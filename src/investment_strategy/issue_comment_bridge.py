@@ -7270,10 +7270,10 @@ def _qualified_review_delivery_history(
                 != _content_sha_at(repository, token, path=path, revision=revision)
             ):
                 return None
-            clarified_indices = _reviewed_task_group_indices(slices, clarification.reviewed_task_ids)
-            if not clarified_indices or any(original[index] is None for index in clarified_indices):
+            mapped_indices = _reviewed_task_group_indices(slices, clarification.reviewed_task_ids)
+            if not mapped_indices or any(original[index] is None for index in mapped_indices):
                 return None
-            remaining = sorted(clarified_indices)
+            remaining = sorted(mapped_indices)
             awaiting_clarification = False
             continue
         if (
