@@ -124,7 +124,11 @@ from investment_strategy.scheduled_agent_wire import (
     MACHINE_EFFECT_REQUEST_WIRE,
     RUNTIME_REPAIR_REQUEST_WIRE,
 )
-from investment_strategy.scheduled_agent_worker import WorkerActionResult, parse_worker_result
+from investment_strategy.scheduled_agent_worker import (
+    FindingScopeClarification,
+    WorkerActionResult,
+    parse_worker_result,
+)
 from investment_strategy.workflow_dispatch import (
     DispatchPreflight,
     ObservationProvenance,
@@ -1212,11 +1216,16 @@ def _application_decision_comment_for_request(
 
 def _worker_semantic_projection(
     raw_worker_result: str, source: WorkerRequest, *, change: str
-) -> tuple[BoundedActionResult, str, tuple[str, ...] | None]:
+) -> tuple[BoundedActionResult, str, tuple[str, ...] | None, FindingScopeClarification | None]:
     """Use the canonical typed parser, not optional wire-field presence, as identity."""
 
     worker = parse_worker_result(raw_worker_result, source, authorized_change=change)
-    return worker.typed_result, worker.result_content, worker.reviewed_task_ids
+    return (
+        worker.typed_result,
+        worker.result_content,
+        worker.reviewed_task_ids,
+        worker.finding_scope_clarification,
+    )
 
 
 def _read_accepted_original_request(

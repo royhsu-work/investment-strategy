@@ -31,6 +31,17 @@ class WorkerRequestedEffect:
 
 
 @dataclass(frozen=True)
+class FindingScopeClarification:
+    """Semantic evidence identifying the original finding and approved plan."""
+
+    finding_application_correlation: str
+    finding_accepted_decision_sha256: str
+    finding_revision: str
+    task_plan_blob: str
+    reviewed_task_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class WorkerActionResult:
     """Typed result bound to one exact machine-selected Action."""
 
@@ -42,6 +53,42 @@ class WorkerActionResult:
     requested_effects: tuple[WorkerRequestedEffect, ...]
     typed_result: BoundedActionResult
     reviewed_task_ids: tuple[str, ...] | None = None
+    finding_scope_clarification: FindingScopeClarification | None = None
+
+
+def _parse_finding_scope_clarification(payload: object) -> FindingScopeClarification:
+    if not isinstance(payload, Mapping) or set(payload) != {
+        "finding_application_correlation",
+        "finding_accepted_decision_sha256",
+        "finding_revision",
+        "task_plan_blob",
+        "reviewed_task_ids",
+    }:
+        raise ValueError("invalid finding scope clarification")
+    correlation = payload["finding_application_correlation"]
+    digest = payload["finding_accepted_decision_sha256"]
+    revision = payload["finding_revision"]
+    plan = payload["task_plan_blob"]
+    task_ids = payload["reviewed_task_ids"]
+    if (
+        not isinstance(correlation, str)
+        or not correlation.startswith("application:")
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        or not isinstance(revision, str)
+        or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+        or not isinstance(plan, str)
+        or re.fullmatch(r"[0-9a-f]{40}", plan) is None
+        or not isinstance(task_ids, list)
+        or not task_ids
+        or any(
+            not isinstance(task_id, str) or re.fullmatch(r"\d+(?:\.\d+)+", task_id) is None
+            for task_id in task_ids
+        )
+        or len(set(task_ids)) != len(task_ids)
+    ):
+        raise ValueError("invalid finding scope clarification")
+    return FindingScopeClarification(correlation, digest, revision, plan, tuple(task_ids))
 
 
 def _effect_from_payload(payload: object) -> WorkerRequestedEffect:
@@ -147,6 +194,11 @@ def parse_worker_result(
         ):
             raise ValueError("invalid structured implementation finding task IDs")
         reviewed_task_ids = tuple(task_ids)
+    clarification = None
+    if "finding_scope_clarification" in decoded:
+        if (model_action, kind) != (ModelAction.RESOLVE_QUESTION, ResultKind.READY):
+            raise ValueError("finding scope clarification requires Lead READY")
+        clarification = _parse_finding_scope_clarification(decoded["finding_scope_clarification"])
     typed = BoundedActionResult(
         issue_number=request.issue_number,
         change=change,
@@ -162,4 +214,5 @@ def parse_worker_result(
         requested_effects=tuple(_effect_from_payload(item) for item in requested_effects),
         typed_result=typed,
         reviewed_task_ids=reviewed_task_ids,
+        finding_scope_clarification=clarification,
     )

@@ -7025,6 +7025,82 @@ def _qualified_finding_origin(
     return finding_binding, tuple(sorted(affected_indices)) if affected_indices else None
 
 
+def _qualified_scope_coordination_worker(
+    repository: str,
+    token: str,
+    *,
+    frontier: CurrentFrontier,
+    event: FormalLifecycleEvent,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    read: GitHubReader,
+) -> WorkerActionResult | None:
+    """Requalify the exact zero-physical-effect coordination consequence."""
+    if (
+        not event.valid
+        or event.issue_number is None
+        or event.role is None
+        or event.action is None
+    ):
+        return None
+    source = WorkerRequest(event.issue_number, event.role, event.action)
+    decisions = _application_decisions(comments)
+    owners = _frontier_application_decisions(decisions, replace(frontier, event=event))
+    if len(owners) != 1:
+        return None
+    record = owners[0]
+    if (
+        record.disposition != "ACCEPTED"
+        or record.application_correlation != event.application_correlation
+        or sum(item.request_comment_id == record.request_comment_id for item in decisions) != 1
+        or _accepted_decision_sha256(record, comments) is None
+        or event.revision != event.default_branch_revision
+        or event.default_branch_revision != record.authorization_revision
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=record.authorization_revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return None
+    original = _qualified_physical_original_accepted_effects(
+        record=record, source=source, repository=repository, token=token, read=read
+    )
+    if original is None or original.effects:
+        return None
+    projection = json.loads(
+        _application_owned_worker_result(
+            record.raw_worker_result,
+            source=source,
+            change=frontier.change,
+            current_revision=record.authorization_revision,
+            result_revision=record.authorization_revision,
+            request_comment_id=record.request_comment_id,
+        )
+    )
+    formal = [
+        comment
+        for comment in comments
+        if comment.get("id") == event.comment_id
+        and parse_formal_result(comment, current_revision=current_revision) == event
+    ]
+    if len(formal) != 1 or not isinstance(formal[0].get("body"), str):
+        return None
+    expected_body = projection.get("result_content")
+    if not isinstance(expected_body, str):
+        return None
+    expected = [line for line in expected_body.splitlines() if line.startswith("Evidence:")]
+    observed = [
+        line for line in cast(str, formal[0]["body"]).splitlines() if line.startswith("Evidence:")
+    ]
+    if len(expected) != 1 or observed != expected:
+        return None
+    return _application_worker_for_record(record, source)
+
+
 def _qualified_review_delivery_history(
     repository: str,
     token: str,
@@ -7101,6 +7177,7 @@ def _qualified_review_delivery_history(
     finding_binding: Mapping[str, object] | None = None
     remaining: list[int] | None = None
     round_revision: str | None = None
+    awaiting_clarification = False
     for event in relevant[relevant.index(latest_event) + 1 :]:
         if (
             not event.valid
@@ -7142,9 +7219,71 @@ def _qualified_review_delivery_history(
             if remaining is not None and any(original[index] is None for index in remaining):
                 return None
             round_revision = event.revision
+            awaiting_clarification = False
+            continue
+        if identity == ("executor", "implement-change", "spec-blocker"):
+            if (
+                finding_binding is None
+                or remaining is not None
+                or awaiting_clarification
+                or event.successor != ("lead", "resolve-question")
+                or _qualified_scope_coordination_worker(
+                    repository,
+                    token,
+                    frontier=frontier,
+                    event=event,
+                    comments=comments,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                is None
+            ):
+                return None
+            awaiting_clarification = True
+            continue
+        if identity == ("lead", "resolve-question", "ready"):
+            if (
+                finding_binding is None
+                or remaining is not None
+                or not awaiting_clarification
+                or event.successor != ("executor", "implement-change")
+                or round_revision is None
+            ):
+                return None
+            worker = _qualified_scope_coordination_worker(
+                repository,
+                token,
+                frontier=frontier,
+                event=event,
+                comments=comments,
+                current_revision=current_revision,
+                read=read,
+            )
+            clarification = worker.finding_scope_clarification if worker is not None else None
+            if clarification is None:
+                return None
+            path = f"openspec/changes/{frontier.change}/tasks.md"
+            if (
+                clarification.finding_application_correlation
+                != finding_binding["finding_application_correlation"]
+                or clarification.finding_accepted_decision_sha256
+                != finding_binding["finding_accepted_decision_sha256"]
+                or clarification.finding_revision != finding_binding["finding_revision"]
+                or clarification.task_plan_blob
+                != _content_sha_at(repository, token, path=path, revision=round_revision)
+                or clarification.task_plan_blob
+                != _content_sha_at(repository, token, path=path, revision=revision)
+            ):
+                return None
+            indices = _reviewed_task_group_indices(slices, clarification.reviewed_task_ids)
+            if not indices or any(original[index] is None for index in indices):
+                return None
+            remaining = sorted(indices)
+            awaiting_clarification = False
             continue
         if (
             finding_binding is None
+            or awaiting_clarification
             or (event.role, event.action) != ("executor", "implement-change")
             or event.result_kind not in ("ready", "more-implementation-required")
             or round_revision is None
@@ -7445,12 +7584,12 @@ def _reviewed_correction_marker(
     finding_index = len(events) - 1
     while finding_index > 0:
         event = events[finding_index]
-        if (
-            not event.valid
-            or (event.role, event.action, event.result_kind)
-            != ("executor", "implement-change", "more-implementation-required")
-            or event.successor != ("executor", "implement-change")
-        ):
+        identity = (event.role, event.action, event.result_kind)
+        if not event.valid or identity not in {
+            ("executor", "implement-change", "more-implementation-required"),
+            ("executor", "implement-change", "spec-blocker"),
+            ("lead", "resolve-question", "ready"),
+        }:
             break
         finding_index -= 1
     finding = events[finding_index]
@@ -7721,7 +7860,14 @@ def _observe_same_head_correction_quality(
     finding = frontier.event
     if (
         not isinstance(finding, FormalLifecycleEvent)
-        or finding.revision != revision
+        or (
+            finding.revision != revision
+            and (
+                (finding.role, finding.action, finding.result_kind)
+                != ("lead", "resolve-question", "ready")
+                or finding.revision != finding.default_branch_revision
+            )
+        )
         or historical_delivery.get("revision") != revision
         or marker.pr_number is None
     ):
