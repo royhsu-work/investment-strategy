@@ -13641,6 +13641,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         else:
             ingress_source = bridge.WorkerRequest(138, "reviewer", "review-implementation")
             ingress_id = 130
+            assert review_ingress is not None
             ingress_wrapper = review_ingress
             ingress_case = review_case
             ingress_revision = prior_head
@@ -13675,7 +13676,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 GitHubIssueObservation(
                     issue_number=138,
                     change=change,
-                    routing=(ingress_source.role, ingress_source.action),
+                    routing=cast(Routing, (ingress_source.role, ingress_source.action)),
                     state="open",
                     created_order=1,
                     authoritative=True,
