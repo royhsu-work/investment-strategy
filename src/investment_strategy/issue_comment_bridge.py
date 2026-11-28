@@ -7010,7 +7010,7 @@ def _qualified_finding_origin(
     affected_indices = _reviewed_task_group_indices(slices, finding_worker.reviewed_task_ids)
     if finding_worker.reviewed_task_ids is not None and not affected_indices:
         return None
-    finding_binding = {
+    finding_binding: dict[str, object] = {
         "finding_application_correlation": finding.application_correlation,
         "finding_accepted_decision_sha256": finding_digest,
         "finding_revision": finding.revision,
