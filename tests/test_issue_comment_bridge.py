@@ -12434,6 +12434,33 @@ def test_historical_unmapped_finding_uses_only_exact_lead_clarification(
     )
 
 
+@pytest.mark.parametrize("wrapper", ["guarded", "direct"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "missing",
+        "wrong-digest",
+        "wrong-head",
+        "wrong-plan",
+        "unknown",
+        "duplicate",
+        "missing-original",
+    ],
+)
+def test_native_lead_scope_clarification_is_qualified_before_application(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str, case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case=case,
+        clarification_ingress=wrapper,
+    )
+
+
 def _assert_next_slice_requires_bound_prior_native_delivery(
     monkeypatch: pytest.MonkeyPatch,
     prior_evidence: str,
@@ -12451,6 +12478,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     review_case: str = "valid",
     later_round: bool = False,
     clarification_case: str | None = None,
+    clarification_ingress: str | None = None,
 ) -> None:
     from investment_strategy import scheduled_agent_validation_resource as resources
 
@@ -13575,43 +13603,79 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 == hashlib.sha256(cast(str, new_accepted["body"]).encode()).hexdigest()
             )
         return
-    if review_ingress is not None:
+    if review_ingress is not None or clarification_ingress is not None:
         from investment_strategy import scheduled_agent_effects as effects
         from investment_strategy import scheduled_agent_merge_acceptance as merge_acceptance
 
-        # Reconstruct the exact READY predecessor, before any finding acceptance.
-        reviewer = bridge.WorkerRequest(138, "reviewer", "review-implementation")
-        comments = comments[: comments.index(finding_accepted)]
+        # Reconstruct the actual predecessor before the proposed acceptance.
+        if clarification_ingress is not None:
+            lead = bridge.WorkerRequest(138, "lead", "resolve-question")
+            ingress_source = lead
+            ingress_id = 190
+            ingress_wrapper = clarification_ingress
+            ingress_case = clarification_case
+            ingress_revision = REVISION
+            comments = comments[: comments.index(coordination_accepted)]
+            raw = dict(coordination_worker)
+            raw["evidence_ref"] = f"https://github.com/{repository}/commit/{REVISION}"
+            request_body = "WORKER_RESULT\n" + json.dumps(raw)
+            if clarification_case == "duplicate":
+                with pytest.raises(ValueError):
+                    application.canonicalize_raw_worker_result(
+                        body=request_body,
+                        source=lead,
+                        authorized_change=change,
+                        repository=repository,
+                        current_revision=REVISION,
+                    )
+                return
+            raw = json.loads(
+                application.canonicalize_raw_worker_result(
+                    body=request_body,
+                    source=lead,
+                    authorized_change=change,
+                    repository=repository,
+                    current_revision=REVISION,
+                ).raw_worker_result
+            )
+        else:
+            ingress_source = bridge.WorkerRequest(138, "reviewer", "review-implementation")
+            ingress_id = 130
+            ingress_wrapper = review_ingress
+            ingress_case = review_case
+            ingress_revision = prior_head
+            comments = comments[: comments.index(finding_accepted)]
+            raw = dict(finding_worker)
+            if review_case == "missing":
+                raw.pop("reviewed_task_ids")
+            elif review_case == "unknown":
+                raw["reviewed_task_ids"] = ["9.9"]
+            elif review_case == "mixed":
+                raw["reviewed_task_ids"] = ["1.1", "9.9"]
+            elif review_case == "stale":
+                raw["evidence_ref"] = f"https://github.com/{repository}/commit/{first_head}"
+            request_body = cast(str, finding_request["body"])
         lifecycle = tuple(_frontier_lifecycle(transitions[:-1]))
         for item in lifecycle:
             if item["id"] in (10, 1000, 1001):
                 item["created_at"] = cast(str, item["created_at"]).replace("02:00:", "01:59:")
             elif item["id"] == 20:
                 item["created_at"] = "2026-09-18T01:59:10Z"
-        issue["labels"] = [{"name": "action:review-implementation"}]
-        raw = dict(finding_worker)
-        if review_case == "missing":
-            raw.pop("reviewed_task_ids")
-        elif review_case == "unknown":
-            raw["reviewed_task_ids"] = ["9.9"]
-        elif review_case == "mixed":
-            raw["reviewed_task_ids"] = ["1.1", "9.9"]
-        elif review_case == "stale":
-            raw["evidence_ref"] = f"https://github.com/{repository}/commit/{first_head}"
+        issue["labels"] = [{"name": f"action:{ingress_source.action}"}]
         raw_result = bridge._application_owned_worker_result(  # noqa: SLF001
             json.dumps(raw),
-            source=reviewer,
+            source=ingress_source,
             change=change,
             current_revision=REVISION,
-            result_revision=prior_head,
-            request_comment_id=130,
+            result_revision=ingress_revision,
+            request_comment_id=ingress_id,
         )
         preflight = acquire_dispatch_preflight(
             observations=(
                 GitHubIssueObservation(
                     issue_number=138,
                     change=change,
-                    routing=("reviewer", "review-implementation"),
+                    routing=(ingress_source.role, ingress_source.action),
                     state="open",
                     created_order=1,
                     authoritative=True,
@@ -13646,31 +13710,31 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             lambda self, effect: effect in applied,
         )
         monkeypatch.setattr(effects.GitHubEffectAdapter, "persist_application_decision", persist)
-        if review_ingress == "guarded":
+        if ingress_wrapper == "guarded":
             _, result = merge_acceptance.run_guarded_effect_application(
                 raw_result,
-                source=reviewer,
+                source=ingress_source,
                 repository=repository,
                 token=token,
                 current_revision=REVISION,
-                request_comment_id=130,
-                application_request_body=cast(str, finding_request["body"]),
+                request_comment_id=ingress_id,
+                application_request_body=request_body,
                 authorization_revision=REVISION,
             )
         else:
             _, result = effects.run_effect_application(
                 raw_result,
-                source=reviewer,
+                source=ingress_source,
                 repository=repository,
                 token=token,
                 current_revision=REVISION,
-                request_comment_id=130,
+                request_comment_id=ingress_id,
                 authorization_revision=REVISION,
             )
-        if review_case == "valid":
+        if ingress_case == "valid":
             assert result.applied, result.reason
             assert [effect.kind for effect in applied] == ["issue-comment", "routing-transition"]
-            if review_ingress == "guarded":
+            if ingress_wrapper == "guarded":
                 assert dispositions == ["ACCEPTED"]
         else:
             assert not result.applied
