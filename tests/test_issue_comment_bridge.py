@@ -13447,12 +13447,12 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             assert correction[4]["scope_task_ids"] == ["1.1"]
             assert correction[6] == "ready"
             assert correction[7]["finding_application_correlation"] == (
-                f"application:230:138:{change}:reviewer:review-implementation:"
-                f"findings:{REVISION}"
+                f"application:230:138:{change}:reviewer:review-implementation:findings:{REVISION}"
             )
-            assert correction[7]["finding_accepted_decision_sha256"] == hashlib.sha256(
-                cast(str, new_accepted["body"]).encode()
-            ).hexdigest()
+            assert (
+                correction[7]["finding_accepted_decision_sha256"]
+                == hashlib.sha256(cast(str, new_accepted["body"]).encode()).hexdigest()
+            )
         return
     if review_ingress is not None:
         from investment_strategy import scheduled_agent_effects as effects
