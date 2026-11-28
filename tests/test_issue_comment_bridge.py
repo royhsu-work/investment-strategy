@@ -12411,7 +12411,16 @@ def test_later_independent_review_does_not_inherit_previous_round_completion(
 
 @pytest.mark.parametrize(
     "case",
-    ["valid", "missing", "wrong-digest", "wrong-head", "wrong-plan", "unknown", "duplicate", "missing-original"],
+    [
+        "valid",
+        "missing",
+        "wrong-digest",
+        "wrong-head",
+        "wrong-plan",
+        "unknown",
+        "duplicate",
+        "missing-original",
+    ],
 )
 def test_historical_unmapped_finding_uses_only_exact_lead_clarification(
     monkeypatch: pytest.MonkeyPatch, case: str
