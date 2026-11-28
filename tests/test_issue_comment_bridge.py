@@ -12923,7 +12923,9 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 change=change,
             )
             coordination_request["user"] = {"login": "royhsu-work"}
-            coordination_request["issue_url"] = f"https://api.github.com/repos/{repository}/issues/140"
+            coordination_request["issue_url"] = (
+                f"https://api.github.com/repos/{repository}/issues/140"
+            )
             coordination_request["updated_at"] = coordination_request["created_at"]
             request_lines = cast(str, coordination_request["body"]).splitlines()
             coordination_worker = json.loads(
