@@ -7393,9 +7393,7 @@ def qualify_initial_implementation_finding(
     if history is None:
         return False
     original_evidence, _, binding, remaining = history
-    if binding or remaining or any(original_evidence[index] is None for index in affected):
-        return False
-    return True
+    return not (binding or remaining or any(original_evidence[index] is None for index in affected))
 
 
 def _reviewed_correction_marker(
