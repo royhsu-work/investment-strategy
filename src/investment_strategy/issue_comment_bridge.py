@@ -6923,6 +6923,294 @@ def _reviewed_task_group_indices(
     return indices
 
 
+def _qualified_finding_origin(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    frontier: CurrentFrontier,
+    finding: FormalLifecycleEvent,
+    comments: tuple[Mapping[str, object], ...],
+    slices: tuple[tuple[tuple[str, bool], ...], ...],
+    revision: str,
+    current_revision: str,
+    read: GitHubReader,
+) -> tuple[dict[str, object], tuple[int, ...] | None] | None:
+    """Bind the immutable accepted finding to its exact reviewed plan and scope."""
+    if (
+        not finding.valid
+        or (finding.role, finding.action, finding.result_kind)
+        != ("reviewer", "review-implementation", "findings")
+        or finding.revision is None
+        or finding.default_branch_revision is None
+    ):
+        return None
+    decisions = _application_decisions(comments)
+    finding_owners = _frontier_application_decisions(decisions, replace(frontier, event=finding))
+    if len(finding_owners) != 1:
+        return None
+    finding_record = finding_owners[0]
+    reviewer = WorkerRequest(source.issue_number, "reviewer", "review-implementation")
+    finding_digest = _accepted_decision_sha256(finding_record, comments)
+    if (
+        finding_record.disposition != "ACCEPTED"
+        or sum(item.request_comment_id == finding_record.request_comment_id for item in decisions)
+        != 1
+        or finding_digest is None
+        or finding.application_correlation is None
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=finding_record.authorization_revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return None
+    original = _qualified_physical_original_accepted_effects(
+        record=finding_record, source=reviewer, repository=repository, token=token, read=read
+    )
+    if original is None or original.effects:
+        return None
+    projection = json.loads(
+        _application_owned_worker_result(
+            finding_record.raw_worker_result,
+            source=reviewer,
+            change=frontier.change,
+            current_revision=finding.default_branch_revision,
+            result_revision=finding.revision,
+            request_comment_id=finding_record.request_comment_id,
+        )
+    )
+    formal = [
+        comment
+        for comment in comments
+        if comment.get("id") == finding.comment_id
+        and parse_formal_result(comment, current_revision=current_revision) == finding
+    ]
+    if len(formal) != 1 or not isinstance(formal[0].get("body"), str):
+        return None
+    expected_body = projection.get("result_content")
+    if not isinstance(expected_body, str):
+        return None
+    expected_evidence = [
+        line for line in expected_body.splitlines() if line.startswith("Evidence:")
+    ]
+    observed_evidence = [
+        line for line in cast(str, formal[0]["body"]).splitlines() if line.startswith("Evidence:")
+    ]
+    if len(expected_evidence) != 1 or observed_evidence != expected_evidence:
+        return None
+    # The immutable accepted finding, already matched to its original
+    # request, owns the structured scope. Prose is evidence, never selection.
+    finding_worker = _application_worker_for_record(finding_record, reviewer)
+    if finding_worker is None:
+        return None
+    affected_indices = _reviewed_task_group_indices(slices, finding_worker.reviewed_task_ids)
+    if finding_worker.reviewed_task_ids is not None and not affected_indices:
+        return None
+    finding_binding = {
+        "finding_application_correlation": finding.application_correlation,
+        "finding_accepted_decision_sha256": finding_digest,
+        "finding_revision": finding.revision,
+    }
+    # The reviewed task plan and all later markers must survive correction.
+    path = f"openspec/changes/{frontier.change}/tasks.md"
+    current_blob = _content_sha_at(repository, token, path=path, revision=revision)
+    if current_blob is None or current_blob != _content_sha_at(
+        repository, token, path=path, revision=finding.revision
+    ):
+        return None
+    return finding_binding, tuple(sorted(affected_indices)) if affected_indices else None
+
+
+def _qualified_review_delivery_history(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    frontier: CurrentFrontier,
+    review: FormalLifecycleEvent,
+    events: tuple[FormalLifecycleEvent, ...],
+    comments: tuple[Mapping[str, object], ...],
+    slices: tuple[tuple[tuple[str, bool], ...], ...],
+    branch: str,
+    pr_number: int,
+    revision: str,
+    current_revision: str,
+    read: GitHubReader,
+) -> (
+    tuple[
+        list[Mapping[str, object] | None],
+        Mapping[str, object],
+        Mapping[str, object],
+        tuple[int, ...],
+    ]
+    | None
+):
+    """Fold original deliveries and each independently qualified review round."""
+    decisions = _application_decisions(comments)
+    relevant = events[events.index(review) + 1 :]
+    deliveries = [
+        event
+        for event in relevant
+        if (event.role, event.action) == ("executor", "implement-change")
+        and event.result_kind in ("ready", "more-implementation-required")
+    ]
+    if not slices or len(deliveries) < len(slices):
+        return None
+
+    def evidence_for(event: FormalLifecycleEvent) -> Mapping[str, object] | None:
+        owners = _frontier_application_decisions(decisions, replace(frontier, event=event))
+        if len(owners) != 1:
+            return None
+        document = json.loads(owners[0].raw_worker_result)
+        evidence = (
+            document.get("_native_implementation_delivery") if isinstance(document, dict) else None
+        )
+        return evidence if isinstance(evidence, Mapping) else None
+
+    def bound(event: FormalLifecycleEvent, index: int) -> bool:
+        return _bound_native_delivery_scope(
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            event=event,
+            review=review,
+            scope=tuple(task_id for task_id, _ in slices[index]),
+            comments=comments,
+            branch=branch,
+            pr_number=pr_number,
+            revision=revision,
+            current_revision=current_revision,
+            read=read,
+        )
+
+    original: list[Mapping[str, object] | None] = []
+    for index, event in enumerate(deliveries[: len(slices)]):
+        expected_kind = "ready" if index == len(slices) - 1 else "more-implementation-required"
+        if event.result_kind != expected_kind or not bound(event, index):
+            return None
+        original.append(evidence_for(event))
+    latest_event = deliveries[len(slices) - 1]
+    latest_delivery = original[-1]
+    if latest_delivery is None:
+        return None
+    finding_binding: Mapping[str, object] | None = None
+    remaining: list[int] | None = None
+    round_revision: str | None = None
+    for event in relevant[relevant.index(latest_event) + 1 :]:
+        if (
+            not event.valid
+            or event.issue_number != source.issue_number
+            or event.change != frontier.change
+        ):
+            return None
+        identity = (event.role, event.action, event.result_kind)
+        if identity == ("reviewer", "review-implementation", "blocked"):
+            if finding_binding is not None or event.successor != (
+                "reviewer",
+                "review-implementation",
+            ):
+                return None
+            continue
+        if identity == ("reviewer", "review-implementation", "findings"):
+            if (
+                finding_binding is not None
+                or latest_event.result_kind != "ready"
+                or latest_event.revision != event.revision
+            ):
+                return None
+            origin = _qualified_finding_origin(
+                repository,
+                token,
+                source=source,
+                frontier=frontier,
+                finding=event,
+                comments=comments,
+                slices=slices,
+                revision=revision,
+                current_revision=current_revision,
+                read=read,
+            )
+            if origin is None:
+                return None
+            finding_binding, indices = origin
+            remaining = list(indices) if indices is not None else None
+            if remaining is not None and any(original[index] is None for index in remaining):
+                return None
+            round_revision = event.revision
+            continue
+        if (
+            finding_binding is None
+            or (event.role, event.action) != ("executor", "implement-change")
+            or event.result_kind not in ("ready", "more-implementation-required")
+            or round_revision is None
+            or event.revision is None
+            or _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=round_revision,
+                current_revision=event.revision,
+                read=read,
+            )
+            is None
+        ):
+            return None
+        occurrence = evidence_for(event)
+        if occurrence is None:
+            return None
+        matching = [
+            index
+            for index, group in enumerate(slices)
+            if [task_id for task_id, _ in group] == occurrence.get("scope_task_ids")
+        ]
+        if len(matching) != 1:
+            return None
+        index = matching[0]
+        original_scope = original[index]
+        if original_scope is None or any(
+            occurrence.get(key) != original_scope.get(key)
+            for key in (
+                "marker_request_comment_id",
+                "marker_accepted_decision_sha256",
+                "marker_revision",
+                "marker_blob",
+            )
+        ):
+            return None
+        if any(key in occurrence for key in finding_binding):
+            if (
+                not remaining
+                or index != remaining[0]
+                or any(occurrence.get(key) != value for key, value in finding_binding.items())
+            ):
+                return None
+            expected_kind = "ready" if len(remaining) == 1 else "more-implementation-required"
+            remaining.pop(0)
+        else:
+            # An already completed legacy single-scope correction remains
+            # historical; missing binding cannot qualify a new partial round.
+            if remaining is not None and remaining != [index]:
+                return None
+            expected_kind = "ready"
+            remaining = []
+        if event.result_kind != expected_kind or not bound(event, index):
+            return None
+        latest_event = event
+        latest_delivery = occurrence
+        round_revision = event.revision
+        if expected_kind == "ready":
+            finding_binding = None
+            remaining = None
+            round_revision = None
+    if finding_binding is not None and not remaining:
+        return None
+    return original, latest_delivery, finding_binding or {}, tuple(remaining or ())
+
+
 def qualify_initial_implementation_finding(
     repository: str,
     token: str,
@@ -7087,72 +7375,26 @@ def qualify_initial_implementation_finding(
         )
     ):
         return False
-    deliveries = [
-        event
-        for event in events[events.index(review) + 1 : ready_index + 1]
-        if (event.role, event.action) == ("executor", "implement-change")
-        and event.result_kind in ("ready", "more-implementation-required")
-    ]
-    if len(deliveries) < len(slices) or deliveries[-1] != ready:
+    history = _qualified_review_delivery_history(
+        repository,
+        token,
+        source=executor,
+        frontier=frontier,
+        review=review,
+        events=events[: ready_index + 1],
+        comments=comments,
+        slices=slices,
+        branch=branch,
+        pr_number=pr_number,
+        revision=revision,
+        current_revision=current_revision,
+        read=read,
+    )
+    if history is None:
         return False
-    for index, group in enumerate(slices):
-        delivery = deliveries[index]
-        if delivery.result_kind != (
-            "ready" if index == len(slices) - 1 else "more-implementation-required"
-        ):
-            return False
-        if not _bound_native_delivery_scope(
-            repository,
-            token,
-            source=executor,
-            frontier=frontier,
-            event=delivery,
-            review=review,
-            scope=tuple(task_id for task_id, _ in group),
-            comments=comments,
-            branch=branch,
-            pr_number=pr_number,
-            revision=revision,
-            current_revision=current_revision,
-            read=read,
-        ):
-            return False
-        if index in affected:
-            delivery_owners = _frontier_application_decisions(
-                decisions, replace(frontier, event=delivery)
-            )
-            if len(delivery_owners) != 1:
-                return False
-            raw = json.loads(delivery_owners[0].raw_worker_result)
-            if not isinstance(raw, dict) or not isinstance(
-                raw.get("_native_implementation_delivery"), Mapping
-            ):
-                return False
-    if len(deliveries) > len(slices):
-        latest_scope = next(
-            (
-                tuple(task_id for task_id, _ in group)
-                for group in slices
-                if [task_id for task_id, _ in group] == evidence.get("scope_task_ids")
-            ),
-            None,
-        )
-        if latest_scope is None or not _bound_native_delivery_scope(
-            repository,
-            token,
-            source=executor,
-            frontier=frontier,
-            event=ready,
-            review=review,
-            scope=latest_scope,
-            comments=comments,
-            branch=branch,
-            pr_number=pr_number,
-            revision=revision,
-            current_revision=current_revision,
-            read=read,
-        ):
-            return False
+    original_evidence, _, binding, remaining = history
+    if binding or remaining or any(original_evidence[index] is None for index in affected):
+        return False
     return True
 
 
@@ -7254,83 +7496,6 @@ def _reviewed_correction_marker(
     ):
         return None
     decisions = _application_decisions(comments)
-    finding_owners = _frontier_application_decisions(decisions, replace(frontier, event=finding))
-    if len(finding_owners) != 1:
-        return None
-    finding_record = finding_owners[0]
-    reviewer = WorkerRequest(source.issue_number, "reviewer", "review-implementation")
-    finding_digest = _accepted_decision_sha256(finding_record, comments)
-    if (
-        finding_record.disposition != "ACCEPTED"
-        or sum(item.request_comment_id == finding_record.request_comment_id for item in decisions)
-        != 1
-        or finding_digest is None
-        or finding.application_correlation is None
-        or _authorization_ancestry(
-            repository,
-            token,
-            authorization_revision=finding_record.authorization_revision,
-            current_revision=current_revision,
-            read=read,
-        )
-        is None
-    ):
-        return None
-    original = _qualified_physical_original_accepted_effects(
-        record=finding_record, source=reviewer, repository=repository, token=token, read=read
-    )
-    if original is None or original.effects:
-        return None
-    projection = json.loads(
-        _application_owned_worker_result(
-            finding_record.raw_worker_result,
-            source=reviewer,
-            change=frontier.change,
-            current_revision=finding.default_branch_revision,
-            result_revision=finding.revision,
-            request_comment_id=finding_record.request_comment_id,
-        )
-    )
-    formal = [
-        comment
-        for comment in comments
-        if comment.get("id") == finding.comment_id
-        and parse_formal_result(comment, current_revision=current_revision) == finding
-    ]
-    if len(formal) != 1 or not isinstance(formal[0].get("body"), str):
-        return None
-    expected_body = projection.get("result_content")
-    if not isinstance(expected_body, str):
-        return None
-    expected_evidence = [
-        line for line in expected_body.splitlines() if line.startswith("Evidence:")
-    ]
-    observed_evidence = [
-        line for line in cast(str, formal[0]["body"]).splitlines() if line.startswith("Evidence:")
-    ]
-    if len(expected_evidence) != 1 or observed_evidence != expected_evidence:
-        return None
-    # The immutable accepted finding, already matched to its original
-    # request, owns the structured scope. Prose is evidence, never selection.
-    finding_worker = _application_worker_for_record(finding_record, reviewer)
-    if finding_worker is None:
-        return None
-    affected_indices = _reviewed_task_group_indices(slices, finding_worker.reviewed_task_ids)
-    if not affected_indices:
-        return None
-    remaining_indices = sorted(affected_indices)
-    finding_binding = {
-        "finding_application_correlation": finding.application_correlation,
-        "finding_accepted_decision_sha256": finding_digest,
-        "finding_revision": finding.revision,
-    }
-    # The reviewed task plan and all later markers must survive correction.
-    path = f"openspec/changes/{frontier.change}/tasks.md"
-    current_blob = _content_sha_at(repository, token, path=path, revision=revision)
-    if current_blob is None or current_blob != _content_sha_at(
-        repository, token, path=path, revision=finding.revision
-    ):
-        return None
     owners = _frontier_application_decisions(decisions, replace(frontier, event=delivered))
     if len(owners) != 1:
         return None
@@ -7348,100 +7513,25 @@ def _reviewed_correction_marker(
     branch = delivery_branch
     if pr_number is None:
         return None
-    deliveries = [
-        event
-        for event in events[events.index(review) + 1 : finding_index]
-        if (event.role, event.action) == ("executor", "implement-change")
-        and event.result_kind in ("ready", "more-implementation-required")
-    ]
-    if len(deliveries) < len(slices) or deliveries[-1] != delivered:
+    history = _qualified_review_delivery_history(
+        repository,
+        token,
+        source=source,
+        frontier=frontier,
+        review=review,
+        events=events,
+        comments=comments,
+        slices=slices,
+        branch=branch,
+        pr_number=pr_number,
+        revision=revision,
+        current_revision=current_revision,
+        read=read,
+    )
+    if history is None:
         return None
-    prior_count = len(deliveries)
-    deliveries.extend(events[finding_index + 1 :])
-    last_correction_revision = finding.revision
-    original_evidence: list[Mapping[str, object] | None] = []
-    for occurrence, delivery_event in enumerate(deliveries):
-        owners = _frontier_application_decisions(decisions, replace(frontier, event=delivery_event))
-        if len(owners) != 1:
-            return None
-        raw = json.loads(owners[0].raw_worker_result)
-        occurrence_evidence = (
-            raw.get("_native_implementation_delivery") if isinstance(raw, dict) else None
-        )
-        if occurrence < len(slices):
-            scope_index = occurrence
-            expected_kind = (
-                "ready" if occurrence == len(slices) - 1 else "more-implementation-required"
-            )
-        else:
-            # Subsequent READY occurrences are reviewed corrections, not new
-            # positions in the original delivery sequence.
-            if not isinstance(occurrence_evidence, Mapping):
-                return None
-            matching = [
-                index
-                for index, group in enumerate(slices)
-                if [task_id for task_id, _ in group] == occurrence_evidence.get("scope_task_ids")
-            ]
-            if len(matching) != 1:
-                return None
-            scope_index = matching[0]
-            original_scope = original_evidence[scope_index]
-            if original_scope is None or any(
-                occurrence_evidence.get(key) != original_scope.get(key)
-                for key in (
-                    "marker_request_comment_id",
-                    "marker_accepted_decision_sha256",
-                    "marker_revision",
-                    "marker_blob",
-                )
-            ):
-                return None
-            expected_kind = "ready"
-            if occurrence >= prior_count:
-                if (
-                    len(remaining_indices) <= 1
-                    or scope_index != remaining_indices[0]
-                    or any(
-                        occurrence_evidence.get(key) != value
-                        for key, value in finding_binding.items()
-                    )
-                    or delivery_event.revision is None
-                    or _authorization_ancestry(
-                        repository,
-                        token,
-                        authorization_revision=last_correction_revision,
-                        current_revision=delivery_event.revision,
-                        read=read,
-                    )
-                    is None
-                ):
-                    return None
-                expected_kind = "more-implementation-required"
-                remaining_indices.pop(0)
-                latest_delivery = occurrence_evidence
-                last_correction_revision = delivery_event.revision
-        if delivery_event.result_kind != expected_kind or not _bound_native_delivery_scope(
-            repository,
-            token,
-            source=source,
-            frontier=frontier,
-            event=delivery_event,
-            review=review,
-            scope=tuple(task_id for task_id, _ in slices[scope_index]),
-            comments=comments,
-            branch=branch,
-            pr_number=pr_number,
-            revision=revision,
-            current_revision=current_revision,
-            read=read,
-        ):
-            return None
-        if occurrence < len(slices):
-            original_evidence.append(
-                occurrence_evidence if isinstance(occurrence_evidence, Mapping) else None
-            )
-    if any(original_evidence[index] is None for index in affected_indices):
+    original_evidence, latest_delivery, finding_binding, remaining_indices = history
+    if not remaining_indices or not finding_binding:
         return None
     correction_kind = "more-implementation-required" if len(remaining_indices) > 1 else "ready"
     evidence = original_evidence[remaining_indices[0]]
