@@ -7046,7 +7046,7 @@ def _qualified_scope_coordination_worker(
     record = owners[0]
     if (
         record.disposition != "ACCEPTED"
-        or record.application_correlation != event.application_correlation
+        or event.application_correlation is None
         or sum(item.request_comment_id == record.request_comment_id for item in decisions) != 1
         or _accepted_decision_sha256(record, comments) is None
         or event.revision != event.default_branch_revision
@@ -7270,10 +7270,10 @@ def _qualified_review_delivery_history(
                 != _content_sha_at(repository, token, path=path, revision=revision)
             ):
                 return None
-            indices = _reviewed_task_group_indices(slices, clarification.reviewed_task_ids)
-            if not indices or any(original[index] is None for index in indices):
+            clarified_indices = _reviewed_task_group_indices(slices, clarification.reviewed_task_ids)
+            if not clarified_indices or any(original[index] is None for index in clarified_indices):
                 return None
-            remaining = sorted(indices)
+            remaining = sorted(clarified_indices)
             awaiting_clarification = False
             continue
         if (
