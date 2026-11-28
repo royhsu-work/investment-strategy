@@ -12914,7 +12914,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         )
         for entry in coordination:
             request_id, decision_id, formal_id, stamp, role, action, kind, successor, prose = entry
-            request = _effect_request_comment(
+            coordination_request = _effect_request_comment(
                 comment_id=request_id,
                 created_at=f"2026-09-18T02:00:{stamp}Z",
                 action=action,
@@ -12922,10 +12922,10 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 result_kind=kind,
                 change=change,
             )
-            request["user"] = {"login": "royhsu-work"}
-            request["issue_url"] = f"https://api.github.com/repos/{repository}/issues/140"
-            request["updated_at"] = request["created_at"]
-            request_lines = cast(str, request["body"]).splitlines()
+            coordination_request["user"] = {"login": "royhsu-work"}
+            coordination_request["issue_url"] = f"https://api.github.com/repos/{repository}/issues/140"
+            coordination_request["updated_at"] = coordination_request["created_at"]
+            request_lines = cast(str, coordination_request["body"]).splitlines()
             coordination_worker = json.loads(
                 base64.b64decode(request_lines[2].removeprefix("Worker-Result-B64: "))
             )
@@ -12935,10 +12935,12 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             coordination_encoded = base64.b64encode(
                 json.dumps(coordination_worker).encode()
             ).decode()
-            request["body"] = "\n".join(
+            coordination_request["body"] = "\n".join(
                 (request_lines[0], request_lines[1], f"Worker-Result-B64: {coordination_encoded}")
             )
-            coordination_accepted = _application_decision_comment(request, comment_id=decision_id)
+            coordination_accepted = _application_decision_comment(
+                coordination_request, comment_id=decision_id
+            )
             coordination_accepted["created_at"] = f"2026-09-18T02:00:{int(stamp) + 1:02d}Z"
             coordination_accepted["updated_at"] = coordination_accepted["created_at"]
             coordination_formal = _formal_frontier_comment(
@@ -12956,7 +12958,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             coordination_formal["updated_at"] = coordination_formal["created_at"]
             comments = (*comments, coordination_accepted, coordination_formal)
             transitions.append((formal_id, action, successor.split(" / ")[1]))
-            older_requests[f"issues/comments/{request_id}"] = request
+            older_requests[f"issues/comments/{request_id}"] = coordination_request
     if repeat_finding or continued_correction:
         # The first correction was delivered at the reviewed head.
         assert earlier_finding or continued_correction
