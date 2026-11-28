@@ -12409,6 +12409,22 @@ def test_later_independent_review_does_not_inherit_previous_round_completion(
     )
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "missing", "wrong-digest", "wrong-head", "wrong-plan", "unknown", "duplicate", "missing-original"],
+)
+def test_historical_unmapped_finding_uses_only_exact_lead_clarification(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case=case,
+    )
+
+
 def _assert_next_slice_requires_bound_prior_native_delivery(
     monkeypatch: pytest.MonkeyPatch,
     prior_evidence: str,
@@ -12425,6 +12441,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     review_ingress: str | None = None,
     review_case: str = "valid",
     later_round: bool = False,
+    clarification_case: str | None = None,
 ) -> None:
     from investment_strategy import scheduled_agent_validation_resource as resources
 
@@ -12840,6 +12857,97 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         finding["updated_at"] = finding["created_at"]
         comments = (*comments, finding_accepted, finding)
         transitions.append((140, "review-implementation", source.action))
+    if clarification_case is not None:
+        clarification: dict[str, object] = {
+            "finding_application_correlation": (
+                f"application:130:138:{change}:reviewer:review-implementation:findings:{REVISION}"
+            ),
+            "finding_accepted_decision_sha256": hashlib.sha256(
+                cast(str, finding_accepted["body"]).encode()
+            ).hexdigest(),
+            "finding_revision": prior_head,
+            "task_plan_blob": task_blob,
+            "reviewed_task_ids": ["2.1", "1.1"],
+        }
+        if clarification_case == "wrong-digest":
+            clarification["finding_accepted_decision_sha256"] = "0" * 64
+        elif clarification_case == "wrong-head":
+            clarification["finding_revision"] = first_head
+        elif clarification_case == "wrong-plan":
+            clarification["task_plan_blob"] = prior_marker_preimage
+        elif clarification_case == "unknown":
+            clarification["reviewed_task_ids"] = ["1.1", "9.9"]
+        elif clarification_case == "duplicate":
+            clarification["reviewed_task_ids"] = ["1.1", "1.1"]
+        coordination = (
+            (
+                155,
+                165,
+                180,
+                "16",
+                "executor",
+                "implement-change",
+                "spec-blocker",
+                "Lead / resolve-question",
+                "Historical accepted finding requires scope clarification.",
+            ),
+            (
+                190,
+                195,
+                210,
+                "19",
+                "lead",
+                "resolve-question",
+                "ready",
+                "Executor / implement-change",
+                "Original finding clarified without plan mutation.",
+            ),
+        )
+        for entry in coordination:
+            request_id, decision_id, formal_id, stamp, role, action, kind, successor, prose = entry
+            request = _effect_request_comment(
+                comment_id=request_id,
+                created_at=f"2026-09-18T02:00:{stamp}Z",
+                action=action,
+                role=role,
+                result_kind=kind,
+                change=change,
+            )
+            request["user"] = {"login": "royhsu-work"}
+            request["issue_url"] = f"https://api.github.com/repos/{repository}/issues/140"
+            request["updated_at"] = request["created_at"]
+            request_lines = cast(str, request["body"]).splitlines()
+            coordination_worker = json.loads(
+                base64.b64decode(request_lines[2].removeprefix("Worker-Result-B64: "))
+            )
+            coordination_worker["result_content"] = prose
+            if role == "lead" and clarification_case != "missing":
+                coordination_worker["finding_scope_clarification"] = clarification
+            coordination_encoded = base64.b64encode(
+                json.dumps(coordination_worker).encode()
+            ).decode()
+            request["body"] = "\n".join(
+                (request_lines[0], request_lines[1], f"Worker-Result-B64: {coordination_encoded}")
+            )
+            coordination_accepted = _application_decision_comment(request, comment_id=decision_id)
+            coordination_accepted["created_at"] = f"2026-09-18T02:00:{int(stamp) + 1:02d}Z"
+            coordination_accepted["updated_at"] = coordination_accepted["created_at"]
+            coordination_formal = _formal_frontier_comment(
+                formal_id,
+                action=action,
+                role=role,
+                result=kind,
+                successor=successor,
+                request_id=request_id,
+                change=change,
+            )
+            coordination_formal["body"] = (
+                cast(str, coordination_formal["body"]) + f"\nEvidence: {prose}"
+            )
+            coordination_formal["updated_at"] = coordination_formal["created_at"]
+            comments = (*comments, coordination_accepted, coordination_formal)
+            transitions.append((formal_id, action, successor.split(" / ")[1]))
+            older_requests[f"issues/comments/{request_id}"] = request
     if repeat_finding or continued_correction:
         # The first correction was delivered at the reviewed head.
         assert earlier_finding or continued_correction
@@ -13122,7 +13230,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         if api_path == "issues/comments/70":
             return prior_request
         if api_path == "issues/comments/130" and finding_correction:
-            return finding_request
+            return {} if clarification_case == "missing-original" else finding_request
         if api_path == "issues/138":
             return issue
         if api_path.startswith("issues/138/comments?"):
@@ -13360,7 +13468,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             lambda *a, **kw: (171, 1, REVISION, "completed", "success"),
         )
         planning_stamp = "2026-09-18T02:00:16Z"
-        if continued_correction:
+        if continued_correction or clarification_case is not None:
             planning_stamp = "2026-09-18T02:00:25Z"
         monkeypatch.setattr(
             bridge,
@@ -13556,7 +13664,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             assert not applied
             assert "ACCEPTED" not in dispositions
         return
-    if finding_correction:
+    if finding_correction and clarification_case is None:
         qualification = bridge.build_qualification_input(
             issue_number=source.issue_number,
             change=change,
@@ -13683,7 +13791,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             ),
         )
         expected_kind = "ready"
-        if affected_groups and not continued_correction:
+        if (affected_groups and not continued_correction) or clarification_case is not None:
             expected_kind = "more-implementation-required"
         requested_kind = expected_kind
         if operation == "wrong-kind":
@@ -13703,7 +13811,8 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         if (
             prior_evidence == "finding-wrong-scope"
             or scope_conflict
-            or omit_scope
+            or (omit_scope and clarification_case is None)
+            or clarification_case not in (None, "valid")
             or invalid_binding
             or operation in ("evidence-only-fail", "evidence-only-owned")
         ):
@@ -13714,7 +13823,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             assert evidence_result["scope_task_ids"] == [target_task]
             assert evidence_result["revision"] == head
             assert evidence_result["result_kind"] == expected_kind
-            if affected_groups:
+            if affected_groups or clarification_case == "valid":
                 assert evidence_result["finding_application_correlation"] == (
                     f"application:130:138:{change}:reviewer:review-implementation:"
                     f"findings:{REVISION}"
