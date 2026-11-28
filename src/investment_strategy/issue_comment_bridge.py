@@ -7036,12 +7036,7 @@ def _qualified_scope_coordination_worker(
     read: GitHubReader,
 ) -> WorkerActionResult | None:
     """Requalify the exact zero-physical-effect coordination consequence."""
-    if (
-        not event.valid
-        or event.issue_number is None
-        or event.role is None
-        or event.action is None
-    ):
+    if not event.valid or event.issue_number is None or event.role is None or event.action is None:
         return None
     source = WorkerRequest(event.issue_number, event.role, event.action)
     decisions = _application_decisions(comments)
