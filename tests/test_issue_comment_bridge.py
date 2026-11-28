@@ -12394,6 +12394,21 @@ def test_native_review_scope_is_qualified_before_application(
     )
 
 
+@pytest.mark.parametrize("invalid_binding", [False, True])
+def test_later_independent_review_does_not_inherit_previous_round_completion(
+    monkeypatch: pytest.MonkeyPatch, invalid_binding: bool
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi",
+        "evidence-only",
+        affected_groups=True,
+        continued_correction=True,
+        invalid_binding=invalid_binding,
+        later_round=True,
+    )
+
+
 def _assert_next_slice_requires_bound_prior_native_delivery(
     monkeypatch: pytest.MonkeyPatch,
     prior_evidence: str,
@@ -12409,6 +12424,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     invalid_binding: bool = False,
     review_ingress: str | None = None,
     review_case: str = "valid",
+    later_round: bool = False,
 ) -> None:
     from investment_strategy import scheduled_agent_validation_resource as resources
 
@@ -12923,6 +12939,100 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             comments = (*comments, repeated_accepted, repeated_delivery)
             transitions.append((180, source.action, source.action))
             older_requests["issues/comments/155"] = repeated_request
+            if later_round:
+                # Complete the first review round with S2 READY. The next
+                # independently accepted finding is a new S1 occurrence.
+                final_evidence = {
+                    **repeated_evidence,
+                    **evidence,
+                    "current_task_blob": task_blob,
+                    "dispatch": {
+                        "dispatch_request_comment_id": 181,
+                        "run_id": 182,
+                        "run_attempt": 1,
+                        "job_id": 183,
+                        "artifact_id": 184,
+                        "artifact_digest": "sha256:" + "4" * 64,
+                        "authorization_revision": REVISION,
+                    },
+                }
+                final_request = {
+                    **prior_request,
+                    "id": 190,
+                    "created_at": "2026-09-18T02:00:19Z",
+                    "updated_at": "2026-09-18T02:00:19Z",
+                }
+                final_encoded = base64.b64encode(
+                    json.dumps(
+                        {**worker, "_native_implementation_delivery": final_evidence}
+                    ).encode()
+                ).decode()
+                final_projection = {
+                    **final_request,
+                    "body": "\n".join((lines[0], lines[1], f"Worker-Result-B64: {final_encoded}")),
+                }
+                final_accepted = _application_decision_comment(final_projection, comment_id=195)
+                final_accepted["body"] = cast(str, final_accepted["body"]).replace(
+                    hashlib.sha256(cast(str, final_projection["body"]).encode()).hexdigest(),
+                    hashlib.sha256(cast(str, final_request["body"]).encode()).hexdigest(),
+                )
+                final_accepted["created_at"] = "2026-09-18T02:00:20Z"
+                final_accepted["updated_at"] = final_accepted["created_at"]
+                final_delivery = _formal_frontier_comment(
+                    210,
+                    action=source.action,
+                    role=source.role,
+                    result="ready",
+                    successor="Reviewer / review-implementation",
+                    request_id=190,
+                    change=change,
+                )
+                final_digest = hashlib.sha256(
+                    json.dumps(final_evidence, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                final_delivery["body"] = (
+                    cast(str, final_delivery["body"]).replace(
+                        f"\nRevision: {REVISION}\n", f"\nRevision: {prior_head}\n"
+                    )
+                    + f"\nEvidence: native-delivery:{final_digest}"
+                )
+                final_delivery["updated_at"] = final_delivery["created_at"]
+                new_worker = {**finding_worker, "reviewed_task_ids": ["1.1"]}
+                new_encoded = base64.b64encode(json.dumps(new_worker).encode()).decode()
+                new_request = {
+                    **finding_request,
+                    "id": 230,
+                    "created_at": "2026-09-18T02:00:23Z",
+                    "updated_at": "2026-09-18T02:00:23Z",
+                    "body": "\n".join(
+                        (finding_lines[0], finding_lines[1], f"Worker-Result-B64: {new_encoded}")
+                    ),
+                }
+                new_accepted = _application_decision_comment(new_request, comment_id=235)
+                new_accepted["created_at"] = "2026-09-18T02:00:24Z"
+                new_accepted["updated_at"] = new_accepted["created_at"]
+                new_finding = {
+                    **finding,
+                    "id": 250,
+                    "created_at": "2026-09-18T02:00:25Z",
+                    "updated_at": "2026-09-18T02:00:25Z",
+                    "body": cast(str, finding["body"]).replace(
+                        "application:130:", "application:230:"
+                    ),
+                }
+                comments = (*comments, final_accepted, final_delivery, new_accepted, new_finding)
+                transitions.extend(
+                    [
+                        (210, source.action, "review-implementation"),
+                        (250, "review-implementation", source.action),
+                    ]
+                )
+                older_requests.update(
+                    {
+                        "issues/comments/190": final_request,
+                        "issues/comments/230": new_request,
+                    }
+                )
         else:
             second_finding_request = {
                 **finding_request,
@@ -13313,6 +13423,37 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             else candidate
         ),
     )
+    if later_round:
+        parsed_slices = bridge._task_slices(candidate)  # noqa: SLF001
+        assert parsed_slices is not None
+        correction = bridge._reviewed_correction_marker(  # noqa: SLF001
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            comments=comments,
+            lifecycle=lifecycle,
+            slices=parsed_slices,
+            branch=branch,
+            revision=prior_head,
+            current_revision=REVISION,
+            read=read,
+        )
+        if invalid_binding:
+            assert correction is None
+        else:
+            assert correction is not None
+            assert correction[1].request_comment_id == 11
+            assert correction[4]["scope_task_ids"] == ["1.1"]
+            assert correction[6] == "ready"
+            assert correction[7]["finding_application_correlation"] == (
+                f"application:230:138:{change}:reviewer:review-implementation:"
+                f"findings:{REVISION}"
+            )
+            assert correction[7]["finding_accepted_decision_sha256"] == hashlib.sha256(
+                cast(str, new_accepted["body"]).encode()
+            ).hexdigest()
+        return
     if review_ingress is not None:
         from investment_strategy import scheduled_agent_effects as effects
         from investment_strategy import scheduled_agent_merge_acceptance as merge_acceptance
