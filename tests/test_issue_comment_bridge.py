@@ -13711,7 +13711,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 GitHubIssueObservation(
                     issue_number=138,
                     change=change,
-                    routing=(source.role, source.action),
+                    routing=("executor", "implement-change"),
                     state="open",
                     created_order=1,
                     authoritative=True,
