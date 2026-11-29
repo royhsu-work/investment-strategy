@@ -7129,9 +7129,7 @@ def _clarified_finding_indices(
     return sorted(mapped)
 
 
-def _review_implementation_ready_index(
-    events: tuple[FormalLifecycleEvent, ...],
-) -> int | None:
+def _review_implementation_ready_index(events: tuple[FormalLifecycleEvent, ...]) -> int | None:
     """Locate the delivered READY behind a qualified same-Action review interval."""
     ready_index = len(events) - 1
     while ready_index >= 0:
