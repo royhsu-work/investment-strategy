@@ -14,6 +14,10 @@ The local Skill carries upstream Propose responsibility for creating the proposa
 
 - Persistent Change activation, single-active admission checks, and combined pre-activation queue handling.
 - `Lead / resolve-question` for Reviewer/specification findings and Human-reserved clarification.
+- Source-bound interpretation of an otherwise qualified historical implementation finding's missing
+  approved task mapping through existing READY, with unchanged meaning and no review adjudication
+  (F1 / OS-F1, PR #497 reviews 6097910739, 6097997376; semantic review 6098231428). Missing raw
+  provenance or unsettled effects remain fail-closed, not semantic clarification.
 - Exact-revision validation readiness, non-closing PR linkage, and durable cross-role handoff evidence.
 - Shared authorized artifact save/reconstruct semantics and input-qualified reuse; full artifact-specific preactivation ingress and local verification/reporting remain required under #473.
 - Consumption of the repository-owned substantive Human-input freshness/disposition invariant before consequential specification/readiness/resolution results and ownership transfers.

@@ -25,6 +25,35 @@ comments as inputs to engineering judgment. A finding does not grant authority t
 approved scope, and Executor does not clear the review gate. Preserve required later-stage
 acceptance at its applicable gate.
 
+### Continue an accepted prior-delivery correction
+
+Freshly qualify the original immutable FINDINGS occurrence, accepted-decision binding, reviewed R,
+approved task plan, marker/delivery evidence, current carrier and the causal chain of qualified
+formal consequences. Use the structured affected-task union from the accepted review (or qualified
+historical clarification); never select scope from free text, incidental task numbers or the first
+unchecked marker. A complete union can identify several groups. Application derives the first
+affected group not yet formally delivered for that occurrence in approved plan order.
+
+Within that authorized group independently assess each finding; preserve all dispositions,
+including substantiated counterevidence or alternative repairs, for final independent adjudication.
+A shared fix may satisfy several affected criteria without duplicate writes. Save partial work,
+qualify exact native verification and deliver the authorized group through the existing
+publication-only result. Use MORE_IMPLEMENTATION_REQUIRED while another affected group remains;
+fresh Dispatch reconstructs the same finding and qualified scoped consequences before the next
+group. Same-head supplementary evidence is legal without a no-op commit; content correction uses
+a newly verified head. READY requires every affected group dispositioned, all current applicable
+criteria/gates and review readiness, with requalification of evidence invalidated by later changes.
+Neither an old checkbox nor a prior group delivery establishes current PASS. Retain earlier
+still-valid work; reconcile unknown/partial publication under its original authority without replay.
+
+For an otherwise qualified historical accepted finding lacking the newly required mapping,
+consume independently proven existing scope when available; otherwise return SPEC_BLOCKER to
+Lead / resolve-question with the exact original finding and reviewed plan. Do not invent a new
+mapping or alter the old acceptance. Missing raw source, ambiguous provenance or competing effects
+are not a semantic clarification opportunity; retain fail-closed/reconciliation protections.
+Material scope or meaning changes also follow the existing Lead and independent OpenSpec review
+path. A later independent review finding is a distinct occurrence, not replay.
+
 ## Implement one bounded slice
 
 For executable feature or defect-correction behavior, load `agents/skills/tdd/SKILL.md` and use its

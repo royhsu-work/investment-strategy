@@ -43,6 +43,30 @@ counterevidence against the same closure condition in the independent re-review.
 semantic or scope questions through the existing governance path. Keep advisory improvements in
 the review evidence without making them new acceptance conditions.
 
+### Map native prior-delivery findings to approved tasks
+
+For a new independent implementation FINDINGS on the same unmerged carrier entering prior-delivery
+correction, first retain **all** blocking findings with their requirement, exact evidence, stage
+and closure condition. Read the approved tasks blob at the reviewed revision R and relate each
+finding to every affected approved task. Supply the complete union as the raw typed result's
+top-level `reviewed_task_ids` (nonempty list of unique exact task ID strings). Use the reviewed
+commit URL as `evidence_ref`; keep the findings and rationale in `result_content`.
+Several findings affecting one task contribute that ID once; cross-cutting findings can affect
+several individually unique task groups. Do not split or omit findings to fit one execution slice.
+
+Before returning FINDINGS, check each ID resolves to exactly one approved group at R, with original
+qualified delivery/marker evidence and complete source identity. Wording, language, incidental
+numbers and the fact that only one group exists cannot establish scope. Do not guess a missing,
+unknown or nonunique mapping or duplicate IDs in the union. If the scope cannot be established,
+use the existing applicable semantic question/blocked path rather than inventing a mapping;
+invalid new native ingress must not ACCEPT or route. A fresh review can provide corrected evidence.
+Application independently qualifies objective identity/provenance before acceptance; it does not
+adjudicate the findings. Historical accepted findings keep their original evidence and reconciliation.
+
+On final exact-head re-review, independently assess every original finding, including alternate
+fixes and counterevidence, against its original closure condition and current applicable gates.
+A scoped Executor disposition or earlier GREEN does not establish independent PASS.
+
 Return one structured PASS, FINDINGS, HUMAN_DECISION_REQUIRED, NO_GO, or BLOCKED result. PASS on the
 exact unchanged open head, or on the exact historical-head/current-default-revision tuple for a
 closed+merged carrier, derives merge-implementation-pr in the executable Action model. A merged-carrier

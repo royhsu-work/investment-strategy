@@ -36,7 +36,9 @@ Skills for authorized physical-only saves, exact native static-first CI, and sep
 formal delivery. For material procedural-only changes, use the approved semantic evaluation. A saved
 candidate can be pending or failed; it is not a formal completion. Preserve the current scope,
 fresh authorization and exact effect protections. Only application-authorized publication after
-the required current exact gates may establish formal delivery.
+the required current exact gates may establish formal delivery. For a qualified prior-delivery finding, follow the implementation Skill to derive
+one affected group from the original accepted review and qualified consequences, not checkbox
+position or prose. Retain every finding's disposition for independent re-review.
 
 Before READY or review handoff, verify the exact current implementation PR head is non-Draft and
 all required checks are current. The implementation-review Action is the next model-derived Action.

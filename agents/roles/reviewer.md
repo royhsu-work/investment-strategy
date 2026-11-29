@@ -32,7 +32,9 @@ Return one structured PASS, FINDINGS, HUMAN_DECISION_REQUIRED, NO_GO, or BLOCKED
 evidence. For a PASS or FINDINGS, use the existing typed `evidence_ref` for the actual reviewed
 commit URL (`https://github.com/<owner>/<repo>/commit/<full-sha>`); other evidence belongs in
 `result_content`. Application independently qualifies the carrier and rejects a mismatched
-reviewed revision. PASS is an independent gate, not permission to invent scope or select a target. The
+reviewed revision. For native prior-delivery implementation FINDINGS, use the structured affected-task
+union from the implementation-review Skill; preserve every substantive finding and its evidence.
+PASS is an independent gate, not permission to invent scope or select a target. The
 executable Action model derives the next Action; Reviewer does not mutate routing or execute a
 successor.
 

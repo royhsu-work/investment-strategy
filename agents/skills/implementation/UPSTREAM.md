@@ -15,6 +15,10 @@ The local Skill preserves the upstream Apply responsibility of implementing appr
 - Per-behavior Test First via the TDD Skill, authorized partial-work persistence, exact native verification, and separate formal slice delivery.
 - Exact CI/OpenSpec evidence handling, constrained branch-integration recovery, and Draft-to-Ready ownership.
 - Explicit routing to Lead when implementation would require new specification meaning.
+- Source-bound prior-delivery correction of one affected group at a time through existing formal
+  consequences, including legitimate multi-group continuation and historical scope clarification
+  (F1 / OS-F1, PR #497 reviews 6097910739, 6097997376; semantic review 6098231428). Preserve all
+  findings for independent re-review, and requalify invalidated evidence without replay.
 - Consumption of the repository-owned substantive Human-input freshness/disposition invariant immediately before implementation `READY` and review handoff.
 
 Reason: repository quality policy and at-least-once scheduled execution require durable revisable saved work, strict role boundaries, and prevention of READY/handoff from silently skipping newer material Human input.
