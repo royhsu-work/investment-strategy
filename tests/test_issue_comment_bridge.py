@@ -6,7 +6,7 @@ import json
 import sys
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -12524,6 +12524,100 @@ def test_review_blocked_before_historical_clarification_delivery(
     )
 
 
+@pytest.mark.parametrize("continued", [False, True])
+@pytest.mark.parametrize("operation", ["corrected", "evidence-only"])
+@pytest.mark.parametrize("waits", [("blocked",), ("blocked", "blocked")])
+def test_native_correction_keeps_scope_across_executor_non_delivery(
+    monkeypatch: pytest.MonkeyPatch, continued: bool, operation: str, waits: tuple[str, ...]
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi" if continued else "finding-multi-earlier",
+        operation,
+        affected_groups=True,
+        continued_correction=continued,
+        non_delivery=waits,
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["missing-source", "wrong-evidence", "duplicate-owner", "wrong-revision", "effect"]
+)
+def test_native_correction_rejects_unqualified_non_delivery(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        affected_groups=True,
+        non_delivery=("blocked",),
+        non_delivery_case=case,
+    )
+
+
+def test_native_correction_keeps_unsettled_non_delivery_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi",
+        "evidence-only-owned",
+        affected_groups=True,
+        continued_correction=True,
+        non_delivery=("blocked",),
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["guarded", "direct"])
+@pytest.mark.parametrize("waits", [("blocked",), ("human-decision-required", "blocked")])
+@pytest.mark.parametrize("case", ["valid", "missing", "wrong-digest"])
+def test_historical_scope_clarification_survives_lead_non_delivery(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str, waits: tuple[str, ...], case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case=case,
+        clarification_ingress=wrapper,
+        non_delivery=waits,
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["guarded", "direct"])
+def test_historical_scope_clarification_rejects_unqualified_lead_wait(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case="valid",
+        clarification_ingress=wrapper,
+        non_delivery=("human-decision-required",),
+        non_delivery_case="missing-source",
+    )
+
+
+@pytest.mark.parametrize("waits", [("blocked",), ("human-decision-required", "blocked")])
+@pytest.mark.parametrize("case", ["valid", "missing-source"])
+def test_historical_scope_delivery_after_qualified_lead_wait(
+    monkeypatch: pytest.MonkeyPatch, waits: tuple[str, ...], case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case="valid",
+        non_delivery=waits,
+        non_delivery_case=case,
+    )
+
+
 def _assert_next_slice_requires_bound_prior_native_delivery(
     monkeypatch: pytest.MonkeyPatch,
     prior_evidence: str,
@@ -12543,6 +12637,8 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     clarification_case: str | None = None,
     clarification_ingress: str | None = None,
     review_blocked: str | None = None,
+    non_delivery: tuple[str, ...] = (),
+    non_delivery_case: str = "valid",
 ) -> None:
     from investment_strategy import scheduled_agent_validation_resource as resources
 
@@ -13349,13 +13445,124 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         transitions.extend(
             [(120, source.action, "resolve-question"), (140, "resolve-question", source.action)]
         )
-    lifecycle = tuple(_frontier_lifecycle(transitions))
-    if multi_finding:
-        for item in lifecycle:
-            if item["id"] in (10, 1000, 1001):
-                item["created_at"] = cast(str, item["created_at"]).replace("02:00:", "01:59:")
-            elif item["id"] == 20:
-                item["created_at"] = "2026-09-18T01:59:10Z"
+    wait_request_id: int | None = None
+    if non_delivery:
+        assert finding_correction and not later_round and not repeat_finding
+        lead_wait = clarification_case is not None
+        role, action = ("lead", "resolve-question") if lead_wait else (source.role, source.action)
+        # Insert actual accepted coordination consequences, with independent
+        # chronological source/ACCEPT/formal timestamps and no delivery effect.
+        # Keep the original finding and marker identities unchanged.
+        insert_at = len(comments)
+        transition_at = len(transitions)
+        if lead_wait:
+            insert_at = comments.index(coordination_accepted)
+            transition_at -= 1
+            for item, stamp in (
+                (coordination_request, "28"),
+                (coordination_accepted, "29"),
+                (coordination_formal, "30"),
+            ):
+                item["created_at"] = f"2026-09-18T02:00:{stamp}Z"
+                item["updated_at"] = item["created_at"]
+        offset = 180 if lead_wait or continued_correction else 140
+        start = 20 if lead_wait or continued_correction else 16
+        for index, kind in enumerate(non_delivery):
+            request_id = offset + 1 + index * 3
+            stamp = start + index * 3
+            wait = _effect_request_comment(
+                comment_id=request_id,
+                created_at=f"2026-09-18T02:00:{stamp:02d}Z",
+                action=action,
+                role=role,
+                result_kind=kind,
+                change=change,
+            )
+            wait["user"] = {"login": "royhsu-work"}
+            wait["issue_url"] = f"https://api.github.com/repos/{repository}/issues/140"
+            wait["updated_at"] = wait["created_at"]
+            if non_delivery_case == "effect":
+                wait_lines = cast(str, wait["body"]).splitlines()
+                wait_worker = json.loads(
+                    base64.b64decode(wait_lines[2].removeprefix("Worker-Result-B64: "))
+                )
+                wait_worker["requested_effects"] = [
+                    {
+                        "kind": "issue-comment",
+                        "payload_json": json.dumps({"issue_number": 138, "body": "extra effect"}),
+                    }
+                ]
+                wait_encoded = base64.b64encode(json.dumps(wait_worker).encode()).decode()
+                wait["body"] = "\n".join(
+                    (wait_lines[0], wait_lines[1], f"Worker-Result-B64: {wait_encoded}")
+                )
+            accepted_wait = _application_decision_comment(wait, comment_id=request_id + 1)
+            accepted_wait["created_at"] = f"2026-09-18T02:00:{stamp + 1:02d}Z"
+            accepted_wait["updated_at"] = accepted_wait["created_at"]
+            wait_formal = _formal_frontier_comment(
+                request_id + 2,
+                action=action,
+                role=role,
+                result=kind,
+                successor=f"{role.capitalize()} / {action}",
+                request_id=request_id,
+                change=change,
+            )
+            wait_formal["created_at"] = f"2026-09-18T02:00:{stamp + 2:02d}Z"
+            wait_formal["updated_at"] = wait_formal["created_at"]
+            wait_formal["body"] = cast(str, wait_formal["body"]) + "\nEvidence: same semantic payload"
+            if non_delivery_case == "wrong-evidence":
+                wait_formal["body"] = cast(str, wait_formal["body"]).replace(
+                    "same semantic payload", "different evidence"
+                )
+            if non_delivery_case == "wrong-revision":
+                wait_formal["body"] = cast(str, wait_formal["body"]).replace(
+                    f"\nRevision: {REVISION}\n", f"\nRevision: {prior_head}\n"
+                )
+            wait_comments: tuple[dict[str, object], ...] = (accepted_wait, wait_formal)
+            if non_delivery_case == "duplicate-owner":
+                wait_comments = (
+                    accepted_wait,
+                    {**accepted_wait, "id": request_id + 1000},
+                    wait_formal,
+                )
+            comments = (*comments[:insert_at], *wait_comments, *comments[insert_at:])
+            insert_at += len(wait_comments)
+            transitions.insert(transition_at, (request_id + 2, action, action))
+            transition_at += 1
+            older_requests[f"issues/comments/{request_id}"] = (
+                {} if non_delivery_case == "missing-source" else wait
+            )
+            wait_request_id = request_id
+
+    def fixture_lifecycle(
+        items: list[tuple[int, str, str | None]],
+    ) -> tuple[dict[str, object], ...]:
+        events = _frontier_lifecycle(items)
+        if multi_finding:
+            for item in events:
+                if item["id"] in (10, 1000, 1001):
+                    item["created_at"] = cast(str, item["created_at"]).replace("02:00:", "01:59:")
+                elif item["id"] == 20:
+                    item["created_at"] = "2026-09-18T01:59:10Z"
+        if non_delivery:
+            # Use the observed fixture event times, not the numeric IDs.
+            stamp = ""
+            for item in events:
+                if item["event"] == "commented":
+                    stamp = next(
+                        cast(str, comment["created_at"])
+                        for comment in comments
+                        if comment["id"] == item["id"]
+                    )
+                    item["created_at"] = stamp
+                else:
+                    item["created_at"] = (
+                        datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(seconds=1)
+                    ).isoformat().replace("+00:00", "Z")
+        return tuple(events)
+
+    lifecycle = fixture_lifecycle(transitions)
     issue = {
         **_current_source_issue(),
         "labels": [{"name": "action:implement-change"}],
@@ -13365,6 +13572,8 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     def read(_repository: str, _token: str, api_path: str) -> object:
         if api_path in older_requests:
             return older_requests[api_path]
+        if non_delivery and api_path.startswith("issues/comments?"):
+            return [marker_request, prior_request, finding_request, *older_requests.values(), *comments]
         if multi_finding and api_path in (
             f"compare/{first_head}...{head}",
             f"compare/{first_head}...{prior_head}",
@@ -13453,6 +13662,8 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         correction_stamp = "2026-09-18T02:00:18Z"
         if repeat_finding or continued_correction:
             correction_stamp = "2026-09-18T02:00:26Z"
+        if non_delivery:
+            correction_stamp = "2026-09-18T02:00:40Z"
         correction_request = {
             **saved_request,
             "id": 190,
@@ -13486,6 +13697,8 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         corrected["created_at"] = "2026-09-18T02:00:19Z"
         if repeat_finding or continued_correction:
             corrected["created_at"] = "2026-09-18T02:00:27Z"
+        if non_delivery:
+            corrected["created_at"] = "2026-09-18T02:00:41Z"
         corrected["updated_at"] = corrected["created_at"]
         comments = (*comments, corrected)
         correction_record = bridge.parse_application_decision(corrected["body"])
@@ -13557,6 +13770,28 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 request_comment_id=155,
             )
 
+        if non_delivery and clarification_case is None:
+            # Observe the real shared completion reducer on the persisted
+            # recurrence history before qualifying the new delivery. Only
+            # an actually completed predecessor can support evidence-only.
+            if non_delivery_case == "valid" and operation == "evidence-only":
+                completion = bridge.qualify_application_completion(
+                    repository,
+                    token,
+                    source=source,
+                    current_revision=REVISION,
+                    read=read,
+                    now=datetime(2026, 9, 18, 3, 0, tzinfo=UTC),
+                )
+                assert completion.state == "COMPLETE", completion.reason
+                assert completion.request_comment_id == wait_request_id
+            else:
+                completion = bridge.ApplicationCompletion(
+                    "RESUMABLE" if operation == "evidence-only-owned" else "COMPLETE",
+                    "application-completion-complete",
+                    request_comment_id=wait_request_id,
+                )
+
         def observe_historical_job(*args: object, **kwargs: object) -> bridge.ApplicationCompletion:
             assert args[:3] == (repository, token, 30)
             assert kwargs["record"] == historical_quality_record
@@ -13617,6 +13852,8 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         planning_stamp = "2026-09-18T02:00:16Z"
         if continued_correction or clarification_case is not None:
             planning_stamp = "2026-09-18T02:00:25Z"
+        if non_delivery:
+            planning_stamp = "2026-09-18T02:00:45Z"
         monkeypatch.setattr(
             bridge,
             "github_complete_job_inventory",
@@ -13762,12 +13999,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             elif review_case == "stale":
                 raw["evidence_ref"] = f"https://github.com/{repository}/commit/{first_head}"
             request_body = cast(str, finding_request["body"])
-        lifecycle = tuple(_frontier_lifecycle(transitions[:-1]))
-        for item in lifecycle:
-            if item["id"] in (10, 1000, 1001):
-                item["created_at"] = cast(str, item["created_at"]).replace("02:00:", "01:59:")
-            elif item["id"] == 20:
-                item["created_at"] = "2026-09-18T01:59:10Z"
+        lifecycle = fixture_lifecycle(transitions[:-1])
         issue["labels"] = [{"name": f"action:{ingress_source.action}"}]
         raw_result = bridge._application_owned_worker_result(  # noqa: SLF001
             json.dumps(raw),
@@ -13838,7 +14070,11 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 request_comment_id=ingress_id,
                 authorization_revision=REVISION,
             )
-        if ingress_case == "valid" and review_blocked in (None, "valid"):
+        if (
+            ingress_case == "valid"
+            and review_blocked in (None, "valid")
+            and non_delivery_case == "valid"
+        ):
             assert result.applied, result.reason
             assert [effect.kind for effect in applied] == ["issue-comment", "routing-transition"]
             if ingress_wrapper == "guarded":
@@ -13863,15 +14099,19 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             expected_events = 6
         if continued_correction:
             expected_events = 5
-        assert len(qualification.events) == expected_events + int(review_blocked is not None)
+        assert len(qualification.events) == (
+            expected_events + int(review_blocked is not None) + len(non_delivery)
+        )
         reviewed = qualification.events[0]
         # Assert the known original READY and FINDINGS identities independently
         # of an intervening same-Action coordination result.
         historical, current_finding = qualification.events[-2:]
         if continued_correction:
             historical, current_finding = qualification.events[-3:-1]
-        if review_blocked is not None:
+        if review_blocked is not None or non_delivery:
             historical = next(event for event in qualification.events if event.comment_id == 100)
+        if non_delivery:
+            current_finding = next(event for event in qualification.events if event.comment_id == 140)
         assert qualification.events[-1] == frontier.event
         assert current_finding.revision == historical.revision == prior_head
         assert current_finding.default_branch_revision == REVISION
@@ -14003,6 +14243,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             or clarification_case not in (None, "valid")
             or invalid_binding
             or review_blocked not in (None, "valid")
+            or non_delivery_case != "valid"
             or operation in ("evidence-only-fail", "evidence-only-owned")
         ):
             assert evidence_result is None
