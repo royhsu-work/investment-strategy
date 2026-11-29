@@ -22,10 +22,27 @@ completed it.
 Use for an independent review gate. Include the reviewed exact revision, PASS/FINDINGS or another
 finite result, and precise findings/evidence.
 
+For new native prior-delivery `review-implementation / FINDINGS` on the same unmerged carrier,
+retain all semantic findings in `result_content`, bind `evidence_ref` to the exact reviewed commit,
+and supply the raw WORKER_RESULT top-level `reviewed_task_ids` array (unique exact approved task
+ID strings, the complete affected union). This is typed evidence, not IDs inferred from comment prose.
+For source-qualified historical missing-scope clarification only, `resolve-question / READY` carries
+`finding_scope_clarification` in the raw typed result: `finding_application_correlation`,
+`finding_accepted_decision_sha256`, `finding_revision`, `task_plan_blob`, and `reviewed_task_ids`.
+READY retains its existing default-branch revision evidence; the clarification identifies the
+original review separately. Do not synthesize these fields for historical accepted effects.
+Scoped implementation delivery identifies the original finding occurrence, approved group,
+current verified head/gates, marker witness and disposition evidence in the existing result.
+Application derives the authorized effects and successor; no comment template grants authority.
+
 ## SLICE_CHECKPOINT
 
-Use only after one implementation slice has passed its required VERIFY gates. Include completed
-task IDs, exact revision, gate evidence, and the remaining approved boundary.
+Historical accepted checkpoint effects retain their exact original format, source qualification and
+reconciliation. For an optional bounded progress report, identify the saved revision, relevant task
+IDs, actual verification status/evidence (including pending or failed), and remaining approved scope.
+A save requires no comment; this message does not establish PASS, task completion, formal delivery,
+routing, or Exit. For new formal delivery use the existing ACTION_RESULT and its qualified task,
+marker, exact gate and occurrence evidence; never require a separate checkpoint message.
 
 ## MERGE_RESULT
 

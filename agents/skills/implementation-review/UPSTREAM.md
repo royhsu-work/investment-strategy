@@ -17,6 +17,10 @@ The local Skill preserves the upstream responsibility of verifying implementatio
 - Independent proactive refactoring assessment and TDD evidence scrutiny; correction stays with Executor and re-review independently closes findings.
 - Explicit classification into implementation findings versus specification findings.
 - Revision-aware handoff to Executor merge or correction owners.
+- Structured complete affected-task union for new native prior-delivery implementation FINDINGS;
+  preserve every semantic finding and closure condition (F1 / OS-F1, PR #497 reviews 6097910739
+  and 6097997376; approved semantic review 6098231428). Application qualifies identity and source;
+  Reviewer owns substantive mapping and independent adjudication.
 - Consumption of the repository-owned substantive Human-input freshness/disposition invariant before finalizing the exact-head gate.
 
 Reason: repository separation of duties requires implementation acceptance to be independent from the Executor that produced the change, and gate completion must not silently skip newer material Human input affecting correctness, scope, traceability, or validity.

@@ -25,6 +25,10 @@ update the required OpenSpec artifacts, preserve unrelated content, and obtain f
 review-openspec before implementation resumes. If no legal interpretation exists, return
 human-decision-required or blocked with the exact unresolved question and evidence.
 
+For an otherwise qualified historical implementation finding whose approved task mapping is absent,
+use the openspec-change Skill's source-bound clarification procedure. This is interpretation of
+unchanged approved scope, not a replacement review, scope expansion or finding adjudication.
+
 When a Human-authorized resolution explicitly retires an unmerged implementation PR instead of
 reconciling its HEAD, Lead may return `READY` with exactly one repository-owned `pull-request-update`
 request setting `state=closed` for the freshly qualified exact PR/head. The Application must

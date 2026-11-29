@@ -34,11 +34,47 @@ an exact manifest with path, blob SHA, and current expected SHA. The worker MUST
 or commit, move a ref, mutate an Issue, or choose routing. Application owns those operations and
 freshly verifies parent, tree, ref, PR/head, file, and validation postconditions.
 
+For authorized artifact saves, apply the shared persistence and continuation contract in
+`agents/AGENTS.md`. Reconstruct the saved content and qualified applicable verification using the
+artifact's exact content, relevant upstream/canonical/config and validator identities. Reuse only
+still-valid work; requalify affected evidence when inputs change. Save/report is not a formal result
+or exit; report artifact-local success only after its applicable validation and fresh readback.
+Preserve the spec-driven DAG, capability coverage, scope, lawful semantic correction, final exact-R
+strict and independent review. The full artifact-specific preactivation delivery in #473 remains
+required; this common procedure does not grant new unset-Change ingress or require full Python CI
+for each artifact.
+
 For a material correction, return one structured ready-for-openspec-review result or one bounded
 human-decision-required/blocked result with exact evidence. Do not choose or execute the successor
 in the same wake. Independent Reviewer / review-openspec must review the resulting exact revision.
 
 For `resolve-question`, return `lifecycle-ready` only when no material semantic OpenSpec revision remains, the already-merged implementation remains valid, and the post-merge lifecycle is again the legal consumer; the executable model derives `finalize-change` and the successor waits for a later wake. A material correction returns `ready-for-openspec-review`, while an implementation-ready resolution keeps `ready` and its existing `implement-change` handoff. `resolve-question` does not perform direct archive mutation.
+
+### Clarify an otherwise qualified historical implementation finding
+
+For resolve-question reached through an implementation SPEC_BLOCKER because the accepted historical
+finding lacks its semantic task mapping, read the exact original accepted FINDINGS and formal
+correlation, reviewed commit R, approved tasks blob, original qualified delivery/marker evidence,
+current carrier and qualified SPEC_BLOCKER frontier. Establish every affected approved task from
+the original finding and plan; each exact ID must resolve uniquely to one group. Multiple valid
+groups are not ambiguity, and repeated findings on one task contribute one ID. Do not reinterpret
+the finding's merits, rewrite its acceptance, infer scope from incidental numbers or expand the
+approved meaning.
+
+When the entire mapping is proven without a material semantic change, return existing
+resolve-question / READY with the raw typed `finding_scope_clarification` object:
+`finding_application_correlation`, `finding_accepted_decision_sha256`, `finding_revision`,
+`task_plan_blob`, and `reviewed_task_ids` (the complete unique affected union). Bind the first
+four fields to the exact original accepted source and reviewed plan; retain the ordinary READY
+default-branch revision evidence separately. Request no PR mutation, replacement review or
+new approval. Application qualifies the source and current plan/carrier before acceptance;
+a fresh implement-change dispatch consumes the clarified scope.
+
+If the actual approved meaning must change, use the ordinary material OpenSpec correction and
+independent semantic review. If the semantic mapping is unresolved, use the existing question/
+blocked path with the precise unresolved evidence. Missing raw source, ambiguous provenance or
+competing effects are not clarification authority; retain existing fail-closed/reconciliation
+protection. Original accepted historical effects remain under their own schema.
 
 Skill maintenance traceability: Lead owns the declaration of materially affected Skills, their
 responsibility treatment, source/reference, rationale, and replacement. Reviewer independently checks
