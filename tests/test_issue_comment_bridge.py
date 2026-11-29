@@ -12618,6 +12618,37 @@ def test_historical_scope_delivery_after_qualified_lead_wait(
     )
 
 
+@pytest.mark.parametrize("continued", [False, True])
+@pytest.mark.parametrize("waits", [("blocked",), ("blocked", "blocked")])
+def test_native_correction_requalifies_dispatch_and_phase_a(
+    monkeypatch: pytest.MonkeyPatch, continued: bool, waits: tuple[str, ...]
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi" if continued else "finding-multi-earlier",
+        "evidence-only",
+        affected_groups=True,
+        continued_correction=continued,
+        non_delivery=waits,
+        native_dispatch=True,
+    )
+
+
+@pytest.mark.parametrize("waits", [("blocked",), ("human-decision-required", "blocked")])
+def test_historical_clarification_requalifies_dispatch_and_phase_a(
+    monkeypatch: pytest.MonkeyPatch, waits: tuple[str, ...]
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case="valid",
+        non_delivery=waits,
+        native_dispatch=True,
+    )
+
+
 def _assert_next_slice_requires_bound_prior_native_delivery(
     monkeypatch: pytest.MonkeyPatch,
     prior_evidence: str,
@@ -12639,6 +12670,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     review_blocked: str | None = None,
     non_delivery: tuple[str, ...] = (),
     non_delivery_case: str = "valid",
+    native_dispatch: bool = False,
 ) -> None:
     from investment_strategy import scheduled_agent_validation_resource as resources
 
@@ -13576,7 +13608,34 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         "body": f"Change: {change}",
     }
 
+    # The supplemental integration cases exercise the native receipt and the
+    # actual Phase A reducer over one fresh read-only GitHub transport fixture.
+    runtime_comments: list[dict[str, object]] = []
+    native_run: dict[str, object] = {}
+    native_job: dict[str, object] = {}
+    native_metadata: dict[str, object] = {}
+
     def read(_repository: str, _token: str, api_path: str) -> object:
+        if native_dispatch:
+            if api_path == "issues/140":
+                return _event(issue_number=140)["issue"]
+            if api_path.startswith("issues/140/comments?"):
+                return runtime_comments
+            if api_path in ("issues/comments/170", "issues/comments/200"):
+                return next(
+                    (item for item in runtime_comments if item["id"] == int(api_path[16:])),
+                    None,
+                )
+            if api_path.startswith("actions/workflows/scheduled-agent-bridge.yml/runs?"):
+                return {"total_count": 1, "workflow_runs": [native_run]}
+            if api_path in ("actions/runs/171", "actions/runs/171/attempts/1"):
+                return native_run
+            if api_path.startswith("actions/runs/171/attempts/1/jobs"):
+                return {"total_count": 1, "jobs": [native_job]}
+            if api_path.startswith("actions/runs/171/artifacts?"):
+                return {"total_count": 1, "artifacts": [native_metadata]}
+            if api_path == "actions/artifacts/173":
+                return native_metadata
         if api_path in older_requests:
             return older_requests[api_path]
         if non_delivery and api_path.startswith("issues/comments?"):
@@ -13586,6 +13645,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 finding_request,
                 *older_requests.values(),
                 *comments,
+                *runtime_comments,
             ]
         if multi_finding and api_path in (
             f"compare/{first_head}...{head}",
@@ -13632,6 +13692,166 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     receipt = bridge.DevelopmentDispatchSource(
         170, 171, 1, 172, 173, "sha256:" + "1" * 64, REVISION
     )
+    if native_dispatch:
+        assert evidence_only and non_delivery and non_delivery_case == "valid"
+        issue_url = f"https://api.github.com/repos/{repository}/issues/140"
+        dispatch_body = "DISPATCH_REQUEST\nRequested-At: 2026-09-18T02:00:43Z"
+        dispatch = {
+            "id": 170,
+            "body": dispatch_body,
+            "created_at": "2026-09-18T02:00:43Z",
+            "updated_at": "2026-09-18T02:00:43Z",
+            "issue_url": issue_url,
+            "user": {"login": "royhsu-work"},
+            "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+        }
+        runtime_comments.append(dispatch)
+        preflight = acquire_dispatch_preflight(
+            observations=(
+                GitHubIssueObservation(
+                    issue_number=138,
+                    change=change,
+                    routing=(source.role, source.action),
+                    state="open",
+                    created_order=1,
+                    authoritative=True,
+                ),
+            ),
+            source_total_count=1,
+            incomplete_results=False,
+            exhausted=True,
+            human_authorized=True,
+        )
+        decision = bridge.classify_dispatch(preflight)
+        assert decision.disposition == "AUTHORIZE"
+        dispatch_completion = bridge.qualify_application_completion(
+            repository,
+            token,
+            source=source,
+            current_revision=REVISION,
+            current_dispatch_request_comment_id=170,
+            current_dispatch_issue_number=140,
+            read=read,
+            now=datetime(2026, 9, 18, 3, 0, tzinfo=UTC),
+        )
+        assert dispatch_completion.state == (
+            "COMPLETE" if clarification_case is None else "NONE"
+        ), dispatch_completion.reason
+        if clarification_case is None:
+            assert dispatch_completion.request_comment_id == wait_request_id
+        plan = bridge.plan_dispatch_decision(
+            event=_event(issue_number=140, comment_id=170, body=dispatch_body),
+            default_branch_revision=REVISION,
+            decision=decision,
+        )
+        assert plan.should_emit and plan.result_body is not None
+        artifact = plan.result_body.encode()
+        digest = "sha256:" + hashlib.sha256(artifact).hexdigest()
+        native_run.update(
+            {
+                "id": 171,
+                "run_attempt": 1,
+                "head_sha": REVISION,
+                "head_branch": "main",
+                "event": "issue_comment",
+                "path": ".github/workflows/scheduled-agent-bridge.yml",
+                "repository": {"full_name": repository},
+                "head_repository": {"full_name": repository},
+                "status": "completed",
+                "conclusion": "success",
+                "display_title": bridge.render_dispatch_run_name(170),
+                "created_at": "2026-09-18T02:00:44Z",
+                "updated_at": "2026-09-18T02:00:49Z",
+            }
+        )
+        native_job.update(
+            {
+                "id": 172,
+                "name": "bridge",
+                "run_id": 171,
+                "run_attempt": 1,
+                "head_sha": REVISION,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-09-18T02:00:44Z",
+                "completed_at": "2026-09-18T02:00:48Z",
+                "steps": [
+                    {
+                        "name": name,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-09-18T02:00:45Z",
+                    }
+                    for name in (
+                        "Check out authoritative default branch",
+                        "Record exact checked-out default-branch revision",
+                        "Plan exact correlated machine dispatch decision",
+                        "Upload exact run-scoped machine dispatch result",
+                    )
+                ],
+            }
+        )
+        native_metadata.update(
+            {
+                "id": 173,
+                "name": "dispatch-result.json",
+                "expired": False,
+                "digest": digest,
+                "workflow_run": {"id": 171, "head_sha": REVISION},
+                "created_at": "2026-09-18T02:00:47Z",
+            }
+        )
+        raw = {
+            "issue_number": 138,
+            "role": source.role,
+            "action": source.action,
+            "change": change,
+            "result_kind": "ready" if continued_correction else "more-implementation-required",
+            "evidence_ref": f"https://github.com/{repository}/commit/{head}",
+            "result_content": "Verified the next affected scope",
+            "requested_effects": [],
+        }
+        request_body = "WORKER_RESULT\n" + json.dumps(raw)
+        application.canonicalize_raw_worker_result(
+            body=request_body,
+            source=source,
+            authorized_change=change,
+            repository=repository,
+            current_revision=REVISION,
+        )
+        runtime_comments.append(
+            {
+                **dispatch,
+                "id": 200,
+                "body": request_body,
+                "created_at": "2026-09-18T02:00:50Z",
+                "updated_at": "2026-09-18T02:00:50Z",
+            }
+        )
+        monkeypatch.setattr(bridge, "read_github_artifact_bytes", lambda *_args: artifact)
+        observed_receipt = bridge.qualify_development_dispatch_source(
+            repository,
+            token,
+            source=source,
+            request_comment_id=200,
+            current_revision=REVISION,
+            default_branch="main",
+            read=read,
+        )
+        receipt = replace(receipt, artifact_digest=digest)
+        assert observed_receipt == receipt
+        phase_a = bridge.qualify_application_completion(
+            repository,
+            token,
+            source=source,
+            current_revision=REVISION,
+            current_dispatch_request_comment_id=170,
+            current_dispatch_issue_number=140,
+            phase_a_request_comment_id=200,
+            read=read,
+            now=datetime(2026, 9, 18, 3, 0, tzinfo=UTC),
+        )
+        assert phase_a == dispatch_completion
     saved_request = _effect_request_comment(
         comment_id=150,
         created_at="2026-09-18T02:00:16Z",
@@ -13783,7 +14003,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 request_comment_id=155,
             )
 
-        if non_delivery and clarification_case is None:
+        if non_delivery and clarification_case is None and not native_dispatch:
             # Observe the real shared completion reducer on the persisted
             # recurrence history before qualifying the new delivery. Only
             # an actually completed predecessor can support evidence-only.
@@ -13852,44 +14072,46 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 50, 51, 1, 52, 53, "sha256:" + "1" * 64, REVISION
             ),
         )
-        monkeypatch.setattr(
-            bridge,
-            "_complete_workflow_runs",
-            lambda *a, **kw: ({"display_title": bridge.render_dispatch_run_name(170)},),
-        )
-        monkeypatch.setattr(
-            bridge,
-            "_quality_bridge_run",
-            lambda *a, **kw: (171, 1, REVISION, "completed", "success"),
-        )
-        planning_stamp = "2026-09-18T02:00:16Z"
-        if continued_correction or clarification_case is not None:
-            planning_stamp = "2026-09-18T02:00:25Z"
-        if non_delivery:
-            planning_stamp = "2026-09-18T02:00:45Z"
-        monkeypatch.setattr(
-            bridge,
-            "github_complete_job_inventory",
-            lambda *a, **kw: (
-                {
-                    "name": "bridge",
-                    "run_id": 171,
-                    "run_attempt": 1,
-                    "head_sha": REVISION,
-                    "started_at": "2026-09-18T02:00:15Z",
-                    "steps": [
-                        {
-                            "name": "Plan exact correlated machine dispatch decision",
-                            "started_at": planning_stamp,
-                        }
-                    ],
-                },
-            ),
-        )
+        if not native_dispatch:
+            monkeypatch.setattr(
+                bridge,
+                "_complete_workflow_runs",
+                lambda *a, **kw: ({"display_title": bridge.render_dispatch_run_name(170)},),
+            )
+            monkeypatch.setattr(
+                bridge,
+                "_quality_bridge_run",
+                lambda *a, **kw: (171, 1, REVISION, "completed", "success"),
+            )
+            planning_stamp = "2026-09-18T02:00:16Z"
+            if continued_correction or clarification_case is not None:
+                planning_stamp = "2026-09-18T02:00:25Z"
+            if non_delivery:
+                planning_stamp = "2026-09-18T02:00:45Z"
+            monkeypatch.setattr(
+                bridge,
+                "github_complete_job_inventory",
+                lambda *a, **kw: (
+                    {
+                        "name": "bridge",
+                        "run_id": 171,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "started_at": "2026-09-18T02:00:15Z",
+                        "steps": [
+                            {
+                                "name": "Plan exact correlated machine dispatch decision",
+                                "started_at": planning_stamp,
+                            }
+                        ],
+                    },
+                ),
+            )
         monkeypatch.setattr(bridge, "_quality_verdicts_precede", lambda *a, **kw: True)
         monkeypatch.setattr(bridge, "plan_native_quality_verification", observe_historical_gate)
-    monkeypatch.setattr(bridge, "qualify_development_dispatch_source", lambda *a, **kw: receipt)
-    monkeypatch.setattr(bridge, "qualify_application_completion", lambda *a, **kw: completion)
+    if not native_dispatch:
+        monkeypatch.setattr(bridge, "qualify_development_dispatch_source", lambda *a, **kw: receipt)
+        monkeypatch.setattr(bridge, "qualify_application_completion", lambda *a, **kw: completion)
     monkeypatch.setattr(
         bridge,
         "qualify_implementation_carrier",
