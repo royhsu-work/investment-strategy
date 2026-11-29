@@ -12584,9 +12584,7 @@ def _assert_saved_development_frontier(
                     module,
                     "_content_sha_at",
                     lambda *a, **kw: (
-                        "2" * 40
-                        if kw["revision"] == saved and delivery != "marker"
-                        else "1" * 40
+                        "2" * 40 if kw["revision"] == saved and delivery != "marker" else "1" * 40
                     ),
                 )
             monkeypatch.setattr(resources, "_blob_text", lambda *a: after)
