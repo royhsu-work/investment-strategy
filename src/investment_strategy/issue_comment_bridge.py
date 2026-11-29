@@ -7149,8 +7149,7 @@ def _review_implementation_ready_index(events: tuple[FormalLifecycleEvent, ...])
         return None
     ready = events[ready_index]
     if (
-        (ready.role, ready.action, ready.result_kind)
-        != ("executor", "implement-change", "ready")
+        (ready.role, ready.action, ready.result_kind) != ("executor", "implement-change", "ready")
         or ready.successor != ("reviewer", "review-implementation")
         or ready.revision is None
     ):
