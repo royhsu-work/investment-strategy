@@ -11613,9 +11613,7 @@ def test_development_frontier_retires_only_causal_saved_prefix(
 def test_saved_work_survives_completed_non_delivery(
     monkeypatch: pytest.MonkeyPatch, phase_a: bool
 ) -> None:
-    _assert_saved_development_frontier(
-        monkeypatch, phase_a, "pass", "COMPLETE", non_delivery=True
-    )
+    _assert_saved_development_frontier(monkeypatch, phase_a, "pass", "COMPLETE", non_delivery=True)
 
 
 def _assert_saved_development_frontier(
