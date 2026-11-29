@@ -7868,11 +7868,7 @@ def _reviewed_correction_marker(
     if finding_index is None:
         return None
     finding = events[finding_index]
-    if (
-        not finding.valid
-        or finding.revision is None
-        or finding.default_branch_revision is None
-    ):
+    if not finding.valid or finding.revision is None or finding.default_branch_revision is None:
         return None
     delivered_index = _review_implementation_ready_index(events[:finding_index])
     if delivered_index is None:
