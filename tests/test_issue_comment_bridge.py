@@ -12723,7 +12723,6 @@ def _assert_saved_development_frontier(
             {
                 "actions/runs/90/attempts/1": ordinary,
                 "actions/runs/90/attempts/1/jobs": {"total_count": 1, "jobs": [ordinary_job]},
-                "actions/jobs/89": ordinary_job,
                 "actions/workflows/scheduled-agent-bridge.yml/runs": {
                     "total_count": len(native_rows),
                     "workflow_runs": native_rows,
@@ -12807,17 +12806,22 @@ def _assert_saved_development_frontier(
                 "status": "completed",
                 "conclusion": "success" if publication else "failure",
             }
-        if path == "actions/jobs/58":
+        if path == "actions/runs/57/attempts/1/jobs":
             return {
-                **quality_job,
-                "id": 58,
-                "run_id": 57,
-                "head_sha": prior_saved,
-                "conclusion": "success" if publication else "failure",
-                "started_at": "2026-09-18T00:35:00Z",
-                "completed_at": (
-                    "2026-09-18T00:51:00Z" if history == "late" else "2026-09-18T00:45:00Z"
-                ),
+                "total_count": 1,
+                "jobs": [
+                    {
+                        **quality_job,
+                        "id": 58,
+                        "run_id": 57,
+                        "head_sha": prior_saved,
+                        "conclusion": "success" if publication else "failure",
+                        "started_at": "2026-09-18T00:35:00Z",
+                        "completed_at": (
+                            "2026-09-18T00:51:00Z" if history == "late" else "2026-09-18T00:45:00Z"
+                        ),
+                    }
+                ],
             }
         if path == "actions/runs/70/attempts/1/jobs":
             return {
@@ -12874,18 +12878,21 @@ def _assert_saved_development_frontier(
             return run
         if path == "actions/jobs/78":
             return planner
-        if path == "actions/jobs/88":
-            if corrected:
-                return {**quality_job, "head_sha": prior_saved, "conclusion": "failure"}
-            return quality_job
-        if path == "actions/jobs/89":
+        if path == "actions/runs/87/attempts/1/jobs":
+            job = (
+                {**quality_job, "head_sha": prior_saved, "conclusion": "failure"}
+                if corrected
+                else quality_job
+            )
+            return {"total_count": 1, "jobs": [job]}
+        if path == "actions/runs/90/attempts/1/jobs":
             job = {**quality_job, "id": 89, "run_id": 90, "conclusion": "success"}
             if corrected:
                 job["started_at"] = "2026-09-18T01:58:10Z"
                 job["completed_at"] = "2026-09-18T01:59:50Z"
             if non_delivery == "late-verdict":
                 job["completed_at"] = "2026-09-18T01:53:00Z"
-            return job
+            return {"total_count": 1, "jobs": [job]}
         if path == "":
             return {"full_name": repository, "default_branch": "main"}
         if path == "git/ref/heads/main":
