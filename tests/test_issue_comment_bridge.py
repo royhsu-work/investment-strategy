@@ -12051,7 +12051,7 @@ def _assert_saved_development_frontier(
         }
         shard[1:1] = [wait_dispatch, wait]
         accepted_comments = [review, *accepted_comments, wait_accepted, wait_formal]
-        transitions = [(500, "review-openspec", source.action)]
+        transitions: list[tuple[int, str, str | None]] = [(500, "review-openspec", source.action)]
         if reviewed:
             # A previously delivered scope is returned by a bound FINDINGS.
             # The correction W then settles before the independent BLOCKED.
