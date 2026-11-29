@@ -12136,7 +12136,9 @@ def _assert_saved_development_frontier(
             bridge,
             "_derive_frontier",
             lambda **_kw: (
-                SimpleNamespace(event=SimpleNamespace(comment_id=500, application_correlation=None)),
+                SimpleNamespace(
+                    event=SimpleNamespace(comment_id=500, application_correlation=None)
+                ),
                 True,
             ),
         )
