@@ -12503,6 +12503,11 @@ def _assert_saved_development_frontier(
         )
         monkeypatch.setattr(bridge, "plan_native_quality_verification", observe)
     else:
+        # The same accepted-application witness is also consumed by the abort
+        # probe; it must not manufacture a missing Application run or ABORTED.
+        monkeypatch.setattr(
+            bridge, "_application_job", lambda *a, **kw: observe_accepted(**kw)
+        )
         native_plan = bridge.plan_native_quality_verification
 
         def native_log_read(_repo: str, _token: str, job_id: int) -> str:
