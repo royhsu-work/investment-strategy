@@ -11659,12 +11659,54 @@ def test_native_saved_work_delivery_after_non_delivery(
 
 
 @pytest.mark.parametrize("phase_a", [False, True])
-@pytest.mark.parametrize("delivery", ["marker", "publication-next"])
+@pytest.mark.parametrize(
+    "delivery", ["marker", "publication-next", "publication-final", "reviewed-correction"]
+)
 def test_native_saved_work_delivery_after_historical_dispatch_rerun(
     monkeypatch: pytest.MonkeyPatch, phase_a: bool, delivery: str
 ) -> None:
     _assert_saved_development_frontier(
         monkeypatch, phase_a, "pass", "COMPLETE", non_delivery="historical-rerun", delivery=delivery
+    )
+
+
+@pytest.mark.parametrize("phase_a", [False, True])
+@pytest.mark.parametrize(
+    "non_delivery",
+    [
+        "historical-rerun-missing-attempt",
+        "historical-rerun-missing-job",
+        "historical-rerun-wrong-job-attempt",
+        "historical-rerun-missing-artifact",
+        "historical-rerun-wrong-digest",
+        "historical-rerun-duplicate-artifact",
+        "historical-rerun-ambiguous-time",
+        "historical-rerun-overlap",
+        "historical-rerun-edited-dispatch",
+        "historical-rerun-competing-ingress",
+    ],
+)
+def test_native_historical_dispatch_rerun_rejects_unqualified_original_source(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool, non_delivery: str
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", "FAIL_CLOSED", non_delivery=non_delivery, delivery="marker"
+    )
+
+
+@pytest.mark.parametrize("phase_a", [False, True])
+@pytest.mark.parametrize(
+    ("non_delivery", "expected"),
+    [
+        ("historical-rerun-active", "PENDING"),
+        ("historical-rerun-incomplete-later-jobs", "INDETERMINATE"),
+    ],
+)
+def test_native_historical_dispatch_rerun_does_not_settle_unknown_current_attempt(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool, non_delivery: str, expected: str
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", expected, non_delivery=non_delivery, delivery="marker"
     )
 
 
@@ -12069,7 +12111,19 @@ def _assert_saved_development_frontier(
             "created_at": "2026-09-18T01:51:00Z",
             "updated_at": "2026-09-18T01:51:00Z",
         }
+        if non_delivery == "historical-rerun-edited-dispatch":
+            wait_dispatch["updated_at"] = "2026-09-18T01:52:00Z"
         shard[1:1] = [wait_dispatch, wait]
+        if non_delivery == "historical-rerun-competing-ingress":
+            shard.insert(
+                2,
+                {
+                    **wait,
+                    "id": 799,
+                    "created_at": "2026-09-18T01:53:55Z",
+                    "updated_at": "2026-09-18T01:53:55Z",
+                },
+            )
         accepted_comments = [review, *accepted_comments, wait_accepted, wait_formal]
         transitions: list[tuple[int, str, str | None]] = [(500, "review-openspec", source.action)]
         if reviewed:
@@ -12366,7 +12420,11 @@ def _assert_saved_development_frontier(
             native_reads[f"{prefix}/attempts/1/jobs"] = {"total_count": 1, "jobs": [job]}
             native_reads[f"{prefix}/artifacts"] = {"total_count": 1, "artifacts": [metadata]}
             native_reads[f"actions/artifacts/{receipt.artifact_id}"] = metadata
-            if non_delivery == "historical-rerun" and receipt == correction_receipt:
+            if (
+                non_delivery
+                and non_delivery.startswith("historical-rerun")
+                and receipt == correction_receipt
+            ):
                 # The original attempt completed and its artifact was used before
                 # BLOCKED ingress. A later cancelled attempt had no jobs or artifact.
                 rerun = {
@@ -12380,6 +12438,29 @@ def _assert_saved_development_frontier(
                 native_reads[prefix] = rerun
                 native_reads[f"{prefix}/attempts/2"] = rerun
                 native_reads[f"{prefix}/attempts/2/jobs"] = {"total_count": 0, "jobs": []}
+                if non_delivery == "historical-rerun-missing-attempt":
+                    native_reads[f"{prefix}/attempts/1"] = None
+                elif non_delivery == "historical-rerun-missing-job":
+                    native_reads[f"{prefix}/attempts/1/jobs"] = {"total_count": 1, "jobs": []}
+                elif non_delivery == "historical-rerun-wrong-job-attempt":
+                    job["run_attempt"] = 2
+                elif non_delivery == "historical-rerun-missing-artifact":
+                    native_reads[f"{prefix}/artifacts"] = {"total_count": 0, "artifacts": []}
+                elif non_delivery == "historical-rerun-wrong-digest":
+                    metadata["digest"] = "sha256:" + "0" * 64
+                elif non_delivery == "historical-rerun-duplicate-artifact":
+                    native_reads[f"{prefix}/artifacts"] = {
+                        "total_count": 2,
+                        "artifacts": [metadata, {**metadata, "id": receipt.artifact_id + 100}],
+                    }
+                elif non_delivery == "historical-rerun-ambiguous-time":
+                    rerun["run_started_at"] = "2026-09-18T01:54:00Z"
+                elif non_delivery == "historical-rerun-overlap":
+                    rerun["run_started_at"] = "2026-09-18T01:53:00Z"
+                elif non_delivery == "historical-rerun-active":
+                    rerun.update(status="in_progress", conclusion=None)
+                elif non_delivery == "historical-rerun-incomplete-later-jobs":
+                    native_reads[f"{prefix}/attempts/2/jobs"] = {"total_count": 1, "jobs": []}
         ordinary = {
             **run,
             "id": 90,
@@ -12796,6 +12877,12 @@ def _assert_saved_development_frontier(
         assert completion.state in ("INVALID", "AMBIGUOUS"), completion.reason
         assert completion.settled_quality_obligation is None
         assert not completion.settled_development_records
+        return
+    if expected in ("PENDING", "INDETERMINATE"):
+        assert completion.state == "RESUMABLE", completion.reason
+        assert completion.settled_quality_obligation is None
+        assert completion.quality_observation is not None
+        assert completion.quality_observation.outcome == expected
         return
     assert completion.state == expected, completion.reason
     if non_delivery:
