@@ -11658,6 +11658,16 @@ def test_native_saved_work_delivery_after_non_delivery(
     )
 
 
+@pytest.mark.parametrize("phase_a", [False, True])
+@pytest.mark.parametrize("delivery", ["marker", "publication-next"])
+def test_native_saved_work_delivery_after_historical_dispatch_rerun(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool, delivery: str
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", "COMPLETE", non_delivery="historical-rerun", delivery=delivery
+    )
+
+
 def _assert_saved_development_frontier(
     monkeypatch: pytest.MonkeyPatch,
     phase_a: bool,
@@ -12356,6 +12366,20 @@ def _assert_saved_development_frontier(
             native_reads[f"{prefix}/attempts/1/jobs"] = {"total_count": 1, "jobs": [job]}
             native_reads[f"{prefix}/artifacts"] = {"total_count": 1, "artifacts": [metadata]}
             native_reads[f"actions/artifacts/{receipt.artifact_id}"] = metadata
+            if non_delivery == "historical-rerun" and receipt == correction_receipt:
+                # The original attempt completed and its artifact was used before
+                # BLOCKED ingress. A later cancelled attempt had no jobs or artifact.
+                rerun = {
+                    **row,
+                    "run_attempt": 2,
+                    "run_started_at": "2026-09-18T01:57:00Z",
+                    "updated_at": "2026-09-18T01:58:00Z",
+                    "conclusion": "cancelled",
+                }
+                native_rows[-1] = rerun
+                native_reads[prefix] = rerun
+                native_reads[f"{prefix}/attempts/2"] = rerun
+                native_reads[f"{prefix}/attempts/2/jobs"] = {"total_count": 0, "jobs": []}
         ordinary = {
             **run,
             "id": 90,
