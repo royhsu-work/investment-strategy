@@ -90,6 +90,7 @@ from investment_strategy.scheduled_agent_carrier import (
     read_github_artifact_bytes,
 )
 from investment_strategy.scheduled_agent_checkin import is_runtime_checkin_issue
+from investment_strategy.scheduled_agent_effect_contract import EvidenceTarget, consequence_spec_for
 from investment_strategy.scheduled_agent_effects import (
     ApplicationDecisionRecord,
     ApplyResult,
@@ -7129,23 +7130,37 @@ def _clarified_finding_indices(
     return sorted(mapped)
 
 
-def _review_implementation_ready_index(events: tuple[FormalLifecycleEvent, ...]) -> int | None:
-    """Locate the delivered READY behind a qualified same-Action review interval."""
-    ready_index = len(events) - 1
-    while ready_index >= 0:
-        event = events[ready_index]
+def _scope_non_delivery_recurrence(event: FormalLifecycleEvent) -> bool:
+    """Recognize a model-defined coordination recurrence, not delivery progress."""
+    if (
+        not event.valid
+        or event.role is None
+        or event.action is None
+        or event.result_kind is None
+        or event.successor != (event.role, event.action)
+    ):
+        return False
+    return (
+        consequence_spec_for(event.action, event.result_kind).evidence_target
+        is EvidenceTarget.DEFAULT_BRANCH
+    )
+
+
+def _last_scope_progress_index(events: tuple[FormalLifecycleEvent, ...]) -> int | None:
+    """Locate a candidate only; the history fold qualifies every recurrence."""
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
         if not event.valid:
             return None
-        if (event.role, event.action, event.result_kind) != (
-            "reviewer",
-            "review-implementation",
-            "blocked",
-        ):
-            break
-        if event.successor != ("reviewer", "review-implementation"):
-            return None
-        ready_index -= 1
-    if ready_index < 1:
+        if not _scope_non_delivery_recurrence(event):
+            return index
+    return None
+
+
+def _review_implementation_ready_index(events: tuple[FormalLifecycleEvent, ...]) -> int | None:
+    """Locate the delivered READY behind a qualified same-Action review interval."""
+    ready_index = _last_scope_progress_index(events)
+    if ready_index is None or ready_index < 1:
         return None
     ready = events[ready_index]
     if (
@@ -7235,19 +7250,20 @@ def _qualified_review_delivery_history(
     remaining: list[int] | None = None
     round_revision: str | None = None
     awaiting_clarification = False
+    expected_route = latest_event.successor
     for event in relevant[relevant.index(latest_event) + 1 :]:
         if (
             not event.valid
             or event.issue_number != source.issue_number
             or event.change != frontier.change
+            or (event.role, event.action) != expected_route
         ):
             return None
+        expected_route = event.successor
         identity = (event.role, event.action, event.result_kind)
-        if identity == ("reviewer", "review-implementation", "blocked"):
+        if _scope_non_delivery_recurrence(event):
             if (
-                finding_binding is not None
-                or event.successor != ("reviewer", "review-implementation")
-                or _qualified_scope_coordination_worker(
+                _qualified_scope_coordination_worker(
                     repository,
                     token,
                     frontier=frontier,
@@ -7473,16 +7489,27 @@ def qualify_initial_finding_scope_clarification(
     events = qualification.events
     if not events or events[-1] != frontier.event:
         return False
-    if (
-        len(events) < 2
-        or (events[-1].role, events[-1].action, events[-1].result_kind)
-        != ("executor", "implement-change", "spec-blocker")
-        or (events[-2].role, events[-2].action, events[-2].result_kind)
-        != ("reviewer", "review-implementation", "findings")
+    blocker_index = _last_scope_progress_index(events)
+    if blocker_index is None:
+        return False
+    blocker = events[blocker_index]
+    if (blocker.role, blocker.action, blocker.result_kind) != (
+        "executor",
+        "implement-change",
+        "spec-blocker",
     ):
         return clarification is None
-    finding = events[-2]
-    delivered_index = _review_implementation_ready_index(events[:-2])
+    finding_index = _last_scope_progress_index(events[:blocker_index])
+    if finding_index is None:
+        return False
+    finding = events[finding_index]
+    if (finding.role, finding.action, finding.result_kind) != (
+        "reviewer",
+        "review-implementation",
+        "findings",
+    ):
+        return clarification is None
+    delivered_index = _review_implementation_ready_index(events[:finding_index])
     if delivered_index is None or finding.revision is None:
         return False
     delivered = events[delivered_index]
@@ -7827,23 +7854,22 @@ def _reviewed_correction_marker(
     events = qualification.events
     if len(events) < 3 or events[-1] != frontier.event:
         return None
-    finding_index = len(events) - 1
-    while finding_index > 0:
-        event = events[finding_index]
-        identity = (event.role, event.action, event.result_kind)
-        if not event.valid or identity not in {
-            ("executor", "implement-change", "more-implementation-required"),
-            ("executor", "implement-change", "spec-blocker"),
-            ("lead", "resolve-question", "ready"),
-        }:
-            break
-        finding_index -= 1
+    # The last finding is a candidate, not an authorization to skip history.
+    # The shared fold must qualify its entire round and remaining delivery scope.
+    finding_index = next(
+        (
+            index
+            for index in range(len(events) - 1, 1, -1)
+            if (events[index].role, events[index].action, events[index].result_kind)
+            == ("reviewer", "review-implementation", "findings")
+        ),
+        None,
+    )
+    if finding_index is None:
+        return None
     finding = events[finding_index]
     if (
-        finding_index < 2
-        or not finding.valid
-        or (finding.role, finding.action, finding.result_kind)
-        != ("reviewer", "review-implementation", "findings")
+        not finding.valid
         or finding.revision is None
         or finding.default_branch_revision is None
     ):
@@ -8102,16 +8128,15 @@ def _observe_same_head_correction_quality(
 ) -> ApplicationCompletion | None:
     """Reobserve the original physical witness, not a new current-occurrence write."""
     finding = frontier.event
+    if not isinstance(finding, FormalLifecycleEvent):
+        return None
+    coordination = finding.revision == finding.default_branch_revision and (
+        _scope_non_delivery_recurrence(finding)
+        or (finding.role, finding.action, finding.result_kind)
+        == ("lead", "resolve-question", "ready")
+    )
     if (
-        not isinstance(finding, FormalLifecycleEvent)
-        or (
-            finding.revision != revision
-            and (
-                (finding.role, finding.action, finding.result_kind)
-                != ("lead", "resolve-question", "ready")
-                or finding.revision != finding.default_branch_revision
-            )
-        )
+        (finding.revision != revision and not coordination)
         or historical_delivery.get("revision") != revision
         or marker.pr_number is None
     ):
@@ -8266,8 +8291,14 @@ def qualify_initial_implementation_delivery(
                 len(owners) != 1
                 or owners[0].disposition != "ACCEPTED"
                 or owners[0].request_comment_id != completion.request_comment_id
-                or (owners[0].role, owners[0].action, owners[0].result_kind)
-                != ("executor", "implement-change", "more-implementation-required")
+                or (owners[0].role, owners[0].action) != (source.role, source.action)
+                or (
+                    owners[0].result_kind != "more-implementation-required"
+                    and (
+                        not isinstance(frontier.event, FormalLifecycleEvent)
+                        or not _scope_non_delivery_recurrence(frontier.event)
+                    )
+                )
             ):
                 return None
         path = f"openspec/changes/{change}/tasks.md"
