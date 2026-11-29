@@ -2621,6 +2621,11 @@ def _quality_bridge_run(
     return run_id, attempt, definition, status, conclusion
 
 
+def _quality_attempt_started_at(run: Mapping[str, object], attempt: int) -> datetime | None:
+    # A rerun retains the original run creation time, not the attempt start.
+    return _quality_time(run.get("created_at" if attempt == 1 else "run_started_at"))
+
+
 _QUALITY_ACTIVE = ("queued", "in_progress", "requested", "waiting", "pending")
 _QUALITY_NO_VERDICT = (
     "cancelled",
@@ -3097,9 +3102,7 @@ def plan_native_quality_verification(
                 or raw.get("run_attempt") != attempt.run_attempt
             ):
                 return None
-            started = _quality_time(
-                raw.get("created_at" if attempt.run_attempt == 1 else "run_started_at")
-            )
+            started = _quality_attempt_started_at(raw, attempt.run_attempt)
             if started is None or started == verdict_before:
                 return None
             if started > verdict_before:
@@ -3150,13 +3153,19 @@ def plan_native_quality_verification(
         if ordinary is None or first is None:
             return unknown
         own = first[request_comment_id]
-        own_state_qualified = (
-            own[3:] == ("completed", "success")
-            if observe_only
-            else own[3] in _QUALITY_ACTIVE and own[4] is None
-        )
-        if own[:3] != (run_id, run_attempt, current_revision) or not own_state_qualified:
-            return unknown
+        if historical:
+            # The current inventory is a completeness/stability observation,
+            # not the identity of the historical planning attempt.
+            if own[0] != run_id or own[2] != current_revision or run_attempt > own[1]:
+                return unknown
+        else:
+            own_state_qualified = (
+                own[3:] == ("completed", "success")
+                if observe_only
+                else own[3] in _QUALITY_ACTIVE and own[4] is None
+            )
+            if own[:3] != (run_id, run_attempt, current_revision) or not own_state_qualified:
+                return unknown
         called: list[NativeQualityAttempt] = []
         for source, latest in first.items():
             observed_run, last, definition, _, _ = latest
@@ -3180,6 +3189,18 @@ def plan_native_quality_verification(
                     or (attempt == last and row != latest)
                 ):
                     return unknown
+                if historical and verdict_before is not None:
+                    began = _quality_attempt_started_at(raw, attempt)
+                    if began is None or began == verdict_before:
+                        return unknown
+                    if source == request_comment_id and attempt == run_attempt:
+                        if began > verdict_before or row[3:] != ("completed", "success"):
+                            return unknown
+                    elif began > verdict_before:
+                        # A later attempt cannot supply or erase the evidence
+                        # available at this historical planning boundary.
+                        # Current verification still observes every attempt.
+                        continue
                 if source == request_comment_id and attempt == run_attempt:
                     continue
                 result = _quality_bridge_attempt(
@@ -3379,6 +3400,39 @@ def qualify_development_dispatch_source(
             ):
                 return None
             attempt = expected_attempt
+        elif latest_attempt > 1:
+            # Without a stored receipt, reconstruct the exact attempt at the
+            # immutable ingress boundary, not the latest attempt today.
+            selected: int | None = None
+            prior_completed: datetime | None = None
+            for number in range(1, latest_attempt + 1):
+                candidate = read(repository, token, f"actions/runs/{run_id}/attempts/{number}")
+                if not isinstance(candidate, Mapping):
+                    return None
+                observed_row = _quality_bridge_run(
+                    candidate, repository, default_branch, dispatch_id
+                )
+                began = _quality_attempt_started_at(candidate, number)
+                if (
+                    observed_row is None
+                    or observed_row[:3] != (run_id, number, current_revision)
+                    or (number == latest_attempt and observed_row != latest_row)
+                    or began is None
+                    or began < requested_at
+                    or began == ingress_at
+                    or (prior_completed is not None and began <= prior_completed)
+                ):
+                    return None
+                if number < latest_attempt:
+                    ended = _quality_time(candidate.get("updated_at"))
+                    if observed_row[3] != "completed" or ended is None or ended < began:
+                        return None
+                    prior_completed = ended
+                if began < ingress_at:
+                    selected = number
+            if selected is None:
+                return None
+            attempt = selected
         row = (run_id, attempt, current_revision, "completed", "success")
         attempt_run = read(repository, token, f"actions/runs/{run_id}/attempts/{attempt}")
         if (
@@ -3395,7 +3449,7 @@ def qualify_development_dispatch_source(
             )
         ):
             return None
-        created = _quality_time(attempt_run.get("created_at"))
+        created = _quality_attempt_started_at(attempt_run, attempt)
         completed = _quality_time(attempt_run.get("updated_at"))
         if (
             created is None
