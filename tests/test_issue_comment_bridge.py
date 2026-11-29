@@ -11636,7 +11636,9 @@ def test_non_delivery_requalifies_changed_quality_producer(
     )
 
 
-@pytest.mark.parametrize("delivery", ["marker", "publication-next", "publication-final"])
+@pytest.mark.parametrize(
+    "delivery", ["marker", "publication-next", "publication-final", "reviewed-correction"]
+)
 @pytest.mark.parametrize("phase_a", [False, True])
 def test_native_saved_work_delivery_after_non_delivery(
     monkeypatch: pytest.MonkeyPatch, delivery: str, phase_a: bool
@@ -11665,6 +11667,8 @@ def _assert_saved_development_frontier(
     change = "native-quality"
     saved, producer = "a" * 40, "b" * 40
     prior_saved = "c" * 40
+    reviewed = delivery == "reviewed-correction"
+    has_base = reviewed or (history is not None and history != "wrong-base")
     invalidated = history is not None and history.startswith("publication-invalidated")
     publication = history in ("publication-pending", "publication-unknown") or invalidated
     corrected = history is not None and history.startswith("publication-invalidated-corrected")
@@ -11695,7 +11699,7 @@ def _assert_saved_development_frontier(
         "expected_change": change,
         "change": change,
         "branch": branch,
-        "base_sha": prior_saved if history is not None and history != "wrong-base" else REVISION,
+        "base_sha": prior_saved if has_base else REVISION,
         "message": "Save test work",
         "files": [
             {
@@ -11755,6 +11759,9 @@ def _assert_saved_development_frontier(
         "kind": "github-mutation",
         "payload_json": json.dumps(prior_payload),
     }
+    if reviewed:
+        prior_payload["files"] = [task_file]
+        prior_effect["payload_json"] = json.dumps(prior_payload)
     prior_worker["requested_effects"] = [prior_effect]
     prior_raw = base64.b64encode(json.dumps(prior_worker).encode()).decode()
     prior_request = {
@@ -11764,6 +11771,9 @@ def _assert_saved_development_frontier(
         "created_at": "2026-09-18T00:00:00Z",
         "updated_at": "2026-09-18T00:00:00Z",
     }
+    if reviewed:
+        prior_request["created_at"] = "2026-09-18T00:05:00Z"
+        prior_request["updated_at"] = prior_request["created_at"]
     if history == "rollover":
         prior_request["issue_url"] = f"https://api.github.com/repos/{repository}/issues/141"
     prior_worker["_native_development_dispatch"] = asdict(prior_receipt)
@@ -11773,10 +11783,12 @@ def _assert_saved_development_frontier(
         **prior_request,
         "body": "\n".join((lines[0], lines[1], f"Worker-Result-B64: {prior_encoded}")),
     }
-    prior = _application_decision_comment(prior_projection, comment_id=600)
+    prior = _application_decision_comment(prior_projection, comment_id=555 if reviewed else 600)
     prior["created_at"] = (
         "2026-09-18T01:30:00Z" if history == "ambiguous-order" else "2026-09-18T00:30:00Z"
     )
+    if reviewed:
+        prior["created_at"] = "2026-09-18T00:06:00Z"
     prior["updated_at"] = prior["created_at"]
     prior["issue_url"] = f"https://api.github.com/repos/{repository}/issues/138"
     prior["body"] = cast(str, prior["body"]).replace(
@@ -11795,7 +11807,13 @@ def _assert_saved_development_frontier(
         REVISION,
     )
     prior_verdict = bridge.NativeQualityAttempt(
-        57, 1, "PASS" if publication else "PYTEST_STEP_FAILURE", 58, prior_saved, prior_saved, None
+        57,
+        1,
+        "PASS" if publication or reviewed else "PYTEST_STEP_FAILURE",
+        58,
+        prior_saved,
+        prior_saved,
+        None,
     )
     if history is not None and history != "missing":
         worker["_native_development_predecessor"] = {
@@ -11855,7 +11873,7 @@ def _assert_saved_development_frontier(
         cast(str, accepted["created_at"]),
         "main",
         saved,
-        prior_saved if history is not None and history != "wrong-base" else REVISION,
+        prior_saved if has_base else REVISION,
     )
     historical_gate = obligation.obligation_id
     if changed_producer:
@@ -11969,7 +11987,9 @@ def _assert_saved_development_frontier(
             else []
         )
         next_worker["result_kind"] = (
-            "ready" if delivery == "publication-final" else "more-implementation-required"
+            "ready"
+            if delivery in ("publication-final", "reviewed-correction")
+            else "more-implementation-required"
         )
         own["body"] = "WORKER_RESULT\n" + json.dumps(next_worker)
     shard = [request, dispatch, *([own] if phase_a else [])]
@@ -11982,6 +12002,7 @@ def _assert_saved_development_frontier(
         shard.insert(2, correction_request)
         accepted_comments.append(correction_accepted)
     lifecycle: list[dict[str, object]] = []
+    reviewed_requests: list[dict[str, object]] = []
     if non_delivery:
         review = _formal_frontier_comment(
             500,
@@ -12030,16 +12051,160 @@ def _assert_saved_development_frontier(
         }
         shard[1:1] = [wait_dispatch, wait]
         accepted_comments = [review, *accepted_comments, wait_accepted, wait_formal]
-        lifecycle = _frontier_lifecycle(
-            [(500, "review-openspec", source.action), (820, source.action, source.action)]
-        )
+        transitions = [(500, "review-openspec", source.action)]
+        if reviewed:
+            # A previously delivered scope is returned by a bound FINDINGS.
+            # The correction W then settles before the independent BLOCKED.
+            source_url = f"https://api.github.com/repos/{repository}/issues/138"
+            previous = _effect_request_comment(
+                comment_id=560,
+                created_at="2026-09-18T00:15:00Z",
+                action=source.action,
+                role=source.role,
+                result_kind="ready",
+                change=change,
+            )
+            previous["issue_url"] = shard_url
+            previous["updated_at"] = previous["created_at"]
+            previous_lines = cast(str, previous["body"]).splitlines()
+            previous_worker = json.loads(
+                base64.b64decode(previous_lines[2].removeprefix("Worker-Result-B64: "))
+            )
+            previous_delivery = {
+                "scope_task_ids": ["1.1"],
+                "revision": prior_saved,
+                "pr_number": 139,
+                "branch": branch,
+                "reviewed_revision": REVISION,
+                "review_comment_id": 500,
+                "marker_request_comment_id": 554,
+                "marker_accepted_decision_sha256": prior_digest,
+                "marker_revision": prior_saved,
+                "marker_blob": task_file["blob_sha"],
+                "quality": {
+                    "request_comment_id": 554,
+                    "accepted_decision_sha256": prior_digest,
+                    "revision": prior_saved,
+                    "branch": branch,
+                    "workflow_blob": producer,
+                    "obligation_id": prior_obligation.obligation_id,
+                    "authorization_revision": REVISION,
+                    "attempts": [asdict(prior_verdict)],
+                },
+                "strict": [[41, 1, 42]],
+                "dispatch": asdict(prior_receipt),
+                "result_kind": "ready",
+            }
+            previous_worker["_native_implementation_delivery"] = previous_delivery
+            previous_encoded = base64.b64encode(json.dumps(previous_worker).encode()).decode()
+            previous_projection = {
+                **previous,
+                "body": "\n".join(
+                    (previous_lines[0], previous_lines[1], f"Worker-Result-B64: {previous_encoded}")
+                ),
+            }
+            previous_accepted = _application_decision_comment(previous_projection, comment_id=561)
+            previous_accepted["body"] = cast(str, previous_accepted["body"]).replace(
+                hashlib.sha256(cast(str, previous_projection["body"]).encode()).hexdigest(),
+                hashlib.sha256(cast(str, previous["body"]).encode()).hexdigest(),
+            )
+            previous_accepted["created_at"] = "2026-09-18T00:16:00Z"
+            previous_accepted["updated_at"] = previous_accepted["created_at"]
+            previous_accepted["issue_url"] = source_url
+            delivered = _formal_frontier_comment(
+                570,
+                action=source.action,
+                role=source.role,
+                result="ready",
+                successor="Reviewer / review-implementation",
+                request_id=560,
+                change=change,
+            )
+            digest = hashlib.sha256(
+                json.dumps(previous_delivery, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            delivered["body"] = (
+                cast(str, delivered["body"]).replace(
+                    f"\nRevision: {REVISION}\n", f"\nRevision: {prior_saved}\n"
+                )
+                + f"\nEvidence: native-delivery:{digest}"
+            )
+            delivered["created_at"] = "2026-09-18T00:17:00Z"
+            delivered["updated_at"] = delivered["created_at"]
+            finding_request = _effect_request_comment(
+                comment_id=580,
+                created_at="2026-09-18T00:25:00Z",
+                role="reviewer",
+                action="review-implementation",
+                result_kind="findings",
+                change=change,
+            )
+            finding_request["issue_url"] = shard_url
+            finding_request["updated_at"] = finding_request["created_at"]
+            finding_lines = cast(str, finding_request["body"]).splitlines()
+            finding_worker = json.loads(
+                base64.b64decode(finding_lines[2].removeprefix("Worker-Result-B64: "))
+            )
+            finding_content = "F1: approved task 1.1 requires content correction."
+            finding_worker["evidence_ref"] = f"https://github.com/{repository}/commit/{prior_saved}"
+            finding_worker["result_content"] = finding_content
+            finding_worker["reviewed_task_ids"] = ["1.1"]
+            finding_encoded = base64.b64encode(json.dumps(finding_worker).encode()).decode()
+            finding_request["body"] = "\n".join(
+                (finding_lines[0], finding_lines[1], f"Worker-Result-B64: {finding_encoded}")
+            )
+            finding_accepted = _application_decision_comment(finding_request, comment_id=581)
+            finding_accepted["created_at"] = "2026-09-18T00:26:00Z"
+            finding_accepted["updated_at"] = finding_accepted["created_at"]
+            finding_accepted["issue_url"] = source_url
+            finding = _formal_frontier_comment(
+                590,
+                action="review-implementation",
+                role="reviewer",
+                result="findings",
+                successor="Executor / implement-change",
+                request_id=580,
+                change=change,
+            )
+            finding["body"] = (
+                cast(str, finding["body"])
+                .replace("ACTION_RESULT", "REVIEW_RESULT", 1)
+                .replace(f"\nRevision: {REVISION}\n", f"\nRevision: {prior_saved}\n")
+                + f"\nEvidence: {finding_content}"
+            )
+            finding["created_at"] = "2026-09-18T00:27:00Z"
+            finding["updated_at"] = finding["created_at"]
+            reviewed_requests = [prior_request, previous, finding_request]
+            accepted_comments[1:1] = [
+                prior,
+                previous_accepted,
+                delivered,
+                finding_accepted,
+                finding,
+            ]
+            transitions.extend(
+                [
+                    (570, source.action, "review-implementation"),
+                    (590, "review-implementation", source.action),
+                ]
+            )
+        transitions.append((820, source.action, source.action))
+        lifecycle = _frontier_lifecycle(transitions)
+        formal_stamp = ""
         for event in lifecycle:
-            if event["id"] == 500:
-                event["created_at"] = review["created_at"]
-            elif event["id"] == 820:
-                event["created_at"] = wait_formal["created_at"]
+            if event["event"] == "commented":
+                formal_stamp = next(
+                    cast(str, item["created_at"])
+                    for item in accepted_comments
+                    if item["id"] == event["id"]
+                )
+                event["created_at"] = formal_stamp
             else:
-                event["created_at"] = "2026-09-18T00:00:01Z"
+                event["created_at"] = (
+                    (datetime.fromisoformat(formal_stamp) + timedelta(seconds=1))
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
     if delivery is not None:
         shard.insert(
             0,
@@ -12051,6 +12216,7 @@ def _assert_saved_development_frontier(
                 "updated_at": "2026-09-18T00:48:00Z",
             },
         )
+    shard[0:0] = reviewed_requests
     global_comments = [*shard, *accepted_comments]
     if history == "rollover":
         global_comments.insert(0, prior_request)
@@ -12355,6 +12521,8 @@ def _assert_saved_development_frontier(
             return {"full_name": repository, "default_branch": "main"}
         if path == "git/ref/heads/main":
             return {"object": {"sha": current_main}}
+        if reviewed and path == f"compare/{prior_saved}...{saved}":
+            return {"status": "ahead", "base_commit": {"sha": prior_saved}}
         if (stale or changed_producer) and path == f"compare/{REVISION}...{current_main}":
             return {"status": "ahead", "base_commit": {"sha": REVISION}}
         if path.startswith("contents/"):
@@ -12400,6 +12568,10 @@ def _assert_saved_development_frontier(
     def observe_accepted(**kw: object) -> bridge.ApplicationCompletion:
         record = kw["record"]
         assert isinstance(record, bridge.ApplicationDecisionRecord)
+        if reviewed and record.request_comment_id in (554, 560, 580):
+            return bridge.ApplicationCompletion(
+                "COMPLETE", "historical delivery", record.request_comment_id
+            )
         if non_delivery and record.request_comment_id == 800:
             return bridge.ApplicationCompletion("COMPLETE", "completed coordination", 800)
         if record.request_comment_id == 754 and republished:
@@ -12580,14 +12752,18 @@ def _assert_saved_development_frontier(
                     module,
                     "_content_text_at",
                     lambda *a, **kw: (
-                        after if kw["revision"] == saved and delivery != "marker" else before
+                        after
+                        if kw["revision"] in (saved, prior_saved) and delivery != "marker"
+                        else before
                     ),
                 )
                 monkeypatch.setattr(
                     module,
                     "_content_sha_at",
                     lambda *a, **kw: (
-                        "2" * 40 if kw["revision"] == saved and delivery != "marker" else "1" * 40
+                        "2" * 40
+                        if kw["revision"] in (saved, prior_saved) and delivery != "marker"
+                        else "1" * 40
                     ),
                 )
             monkeypatch.setattr(resources, "_blob_text", lambda *a: after)
@@ -12630,12 +12806,15 @@ def _assert_saved_development_frontier(
                         disposition="COMPLETE",
                         target=SimpleNamespace(revision=saved, branch=branch, pr_number=139),
                         witness=SimpleNamespace(
-                            revision=saved, desired_blobs=((task_path, "2" * 40),)
+                            revision=prior_saved if reviewed else saved,
+                            desired_blobs=((task_path, "2" * 40),)
                         ),
                     ),
                 )
                 kind = (
-                    "ready" if delivery == "publication-final" else "more-implementation-required"
+                    "ready"
+                    if delivery in ("publication-final", "reviewed-correction")
+                    else "more-implementation-required"
                 )
                 result = bridge.qualify_initial_implementation_delivery(
                     repository,
@@ -12650,7 +12829,9 @@ def _assert_saved_development_frontier(
                     read=read,
                 )
                 assert result is not None
-                assert result["marker_request_comment_id"] == 654
+                assert result["marker_request_comment_id"] == (554 if reviewed else 654)
+                if reviewed:
+                    assert result["marker_revision"] == prior_saved
                 assert result["scope_task_ids"] == ["1.1"]
                 assert result["revision"] == saved
                 assert result["dispatch"] == asdict(current_receipt)
