@@ -523,7 +523,8 @@ The worker MUST NOT independently choose an arbitrary successor routing tuple fo
 - WHEN Application consumes its legal HUMAN_DECISION_REQUIRED result
 - THEN the same Issue returns to the existing Explore Human escalation boundary with Change unset
 - AND the existing provenance-bound Human decision requirement remains in force
-- AND fresh Dispatch derives any applicable unanswered-question wait rather than an illegal formal resolve action or a manufactured Change.
+- AND fresh Dispatch derives any applicable unanswered-question wait only after the exact Lead-owned decision-ready escalation consequence qualifies under the unanswered Human escalation requirement, rather than routing to an illegal formal resolve action or manufacturing a Change.
+- AND if further Lead investigation is needed to make the question decision-ready, the existing research-required path remains available rather than treating an unresolved handoff as a delivered escalation.
 
 ### Requirement: The executable model derives transitions and successors
 
@@ -605,13 +606,15 @@ For the bounded lifecycle-correction path, `finalize-change` MAY return `SPEC_BL
 
 ### Requirement: Unanswered Human escalation is a derived wait without repeated semantic ingress
 
-When the current qualified formal frontier is an unanswered `HUMAN_DECISION_REQUIRED` whose repository-derived successor is the current `Lead / resolve-question` or the existing pre-activation `Lead / explore-change` Human escalation boundary (including return from unset Propose), a later Scheduled Task wake SHALL derive waiting from current repository evidence before invoking the semantic worker. If there is no newer qualifying Human decision and no material change to the authoritative evidence consumed by that question, the wake SHALL emit no new semantic `EFFECT_REQUEST`, formal result, routing mutation, retry record, cursor, lease, mailbox, or persisted waiting state.
+A later Scheduled Task wake SHALL derive unanswered-question waiting at the existing `Lead / resolve-question` or pre-activation `Lead / explore-change` boundary only from the current, qualified, completed Lead-owned `HUMAN_DECISION_REQUIRED` escalation consequence, under the existing decision-ready and Lead-only Human-delivery requirements. The original accepted typed result, source Lead Action, exact formal consequence, derived current route and settled effects MUST bind to the same question occurrence. Lead's existing semantic responsibility for decision-ready options, impact, risks/trade-offs and recommendation is unchanged; the machine SHALL consume the qualified typed consequence rather than reclassifying narrative prose, requiring an external notification receipt or adding a new approval. An internal Reviewer or Executor Human-required handoff to Lead is not that escalation and MUST NOT suppress the first legal Lead resolution. A Lead who still requires research to prepare a decision SHALL use the existing appropriate research path. A qualified Lead Explore or Propose escalation with `Change: unset` may own the current Explore frontier, but successor equality, a result name, incomplete or conflicting evidence, or an ordinary blocked result alone MUST NOT qualify a wait. Existing fail-closed authority/reconciliation rules still apply; failure to prove a wait is not permission to bypass them.
+
+If the established Lead question has no newer qualifying Human decision and no material change to its authoritative evidence, the wake SHALL emit no new semantic `EFFECT_REQUEST`, formal result, routing mutation, retry record, cursor, lease, mailbox, or persisted waiting state. The exact qualified routing effects belonging to that already completed question (including the lawful Propose-to-Explore return) are not themselves new material evidence. Unrelated, unqualified or conflicting observations MUST NOT be ignored to manufacture an unchanged frontier.
 
 The derived wait SHALL be invalidated by a newer qualifying Human decision or materially changed authoritative evidence. After invalidation, ordinary fresh dispatch and the mapped semantic Action SHALL resume. The repository MUST NOT generalize this rule into a cache of arbitrary `BLOCKED` outcomes or suppress evidence changes merely because Issue/Action identity is unchanged.
 
 #### Scenario: Unchanged unanswered Human question is repository-silent
 
-- GIVEN the qualified current frontier is `HUMAN_DECISION_REQUIRED → Lead / resolve-question`
+- GIVEN the qualified current frontier is a completed decision-ready Lead `resolve-question` escalation whose repository-derived successor remains `Lead / resolve-question`
 - AND no newer qualifying Human decision exists
 - AND the authoritative evidence relevant to the question is materially unchanged
 - WHEN a later Scheduled Task wake reconstructs the same current frontier
@@ -628,8 +631,26 @@ The derived wait SHALL be invalidated by a newer qualifying Human decision or ma
 
 #### Scenario: Unchanged pre-activation Human question is a derived wait
 
-- GIVEN a uniquely qualified unset Explore or Propose HUMAN_DECISION_REQUIRED consequence owns the current Explore frontier
+- GIVEN a uniquely qualified completed decision-ready Lead unset Explore or Propose HUMAN_DECISION_REQUIRED consequence owns the current Explore frontier
+- AND its own derived routing effects are proven settled
 - AND there is no newer qualifying Human decision or material evidence change
 - WHEN a later fresh Dispatch reconstructs that frontier
 - THEN it derives the existing unanswered-question wait without new semantic ingress, Change creation, or persisted wait state
 - AND a qualifying decision or materially changed evidence reopens ordinary fresh dispatch under the existing Human authority contract.
+
+#### Scenario: First Lead resolution is not suppressed by a non-Lead handoff
+
+- GIVEN an independently qualified Reviewer or Executor HUMAN_DECISION_REQUIRED result derives the first Lead resolve-question Action for the same immutable Change
+- AND Lead has not yet delivered a qualified decision-ready escalation for this occurrence
+- WHEN a later fresh Dispatch reconstructs the handoff
+- THEN the derived unanswered-question wait does not suppress the eligible Lead Action
+- AND Lead resolves within existing authority or delivers the existing decision-ready escalation when genuine Human authority is required
+- AND only a later qualified completed Lead escalation can establish the existing wait.
+
+#### Scenario: Incomplete or competing escalation cannot establish waiting
+
+- GIVEN an apparent Human-required result lacks a unique qualified accepted Lead source, completed formal consequence or settled current postconditions, or is superseded by materially changed evidence
+- WHEN Dispatch and the existing application qualification owner reconstruct current evidence
+- THEN they do not derive the unanswered-question wait merely from result or routing equality
+- AND existing fresh authorization and accepted-effect reconciliation or fail-closed handling remain authoritative
+- AND a valid newer qualifying Human decision or materially changed evidence permits ordinary fresh selection, without any external receipt or new wait state.
