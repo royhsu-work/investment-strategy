@@ -9,7 +9,7 @@ import json
 import sys
 from collections.abc import Sequence
 from dataclasses import FrozenInstanceError, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -20,8 +20,10 @@ from urllib.request import Request
 
 import pytest
 
+import investment_strategy.issue_comment_bridge as dispatch_bridge
 import investment_strategy.scheduled_agent_application_bridge as bridge
 import investment_strategy.scheduled_agent_carrier as carrier
+import investment_strategy.scheduled_agent_effects as effects
 import investment_strategy.scheduled_agent_runtime as runtime
 from investment_strategy.scheduled_agent_action_model import (
     ApplicationRejection,
@@ -51,6 +53,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
     QualificationDecision,
     QualificationInput,
 )
+from investment_strategy.scheduled_agent_formal_result import parse_formal_result
 from investment_strategy.scheduled_agent_runtime import (
     GitHubIssueObservation,
     WorkerRequest,
@@ -8618,3 +8621,175 @@ def test_development_phase_a_requalifies_native_source_and_shared_frontier(
         assert seen == (
             ["native-source"] if case == "missing-source" else ["native-source", "shared-frontier"]
         )
+
+def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = WorkerRequest(138, "lead", "propose-change")
+    result_kind = "research-required"
+    worker = _worker_result(action=source.action, result_kind=result_kind)
+    body = "WORKER_RESULT\n" + json.dumps(worker)
+    request = bridge.canonicalize_raw_worker_result(
+        body=body,
+        source=source,
+        authorized_change="unset",
+        repository=_REPOSITORY,
+        current_revision=_REVISION,
+    )
+    preflight = _preflight(action=source.action)
+    plan = plan_application(
+        event=_event(body),
+        request=request,
+        preflight=preflight,
+        repository=_REPOSITORY,
+        current_revision=_REVISION,
+        allow_raw_result_transport=True,
+        raw_shard_qualified=True,
+    )
+    assert plan.should_apply
+    projected = bridge._fresh_application_worker_result(
+        request.raw_worker_result,
+        source=source,
+        change="unset",
+        repository=_REPOSITORY,
+        token=_REVISION,
+        current_revision=_REVISION,
+        default_branch="main",
+        request_comment_id=102,
+    )
+    issue: dict[str, object] = {
+        "number": 138,
+        "title": "Research return",
+        "state": "open",
+        "body": "Change: unset",
+        "created_at": "2026-09-03T00:00:00Z",
+        "closed_at": None,
+        "labels": [{"name": "action:propose-change"}],
+    }
+    ingress = {
+        **_connector_comment(102, body),
+        "created_at": "2026-09-03T01:00:00Z",
+        "updated_at": "2026-09-03T01:00:00Z",
+        "issue_url": f"https://api.github.com/repos/{_REPOSITORY}/issues/142",
+    }
+    comments: list[dict[str, object]] = []
+    timeline: list[dict[str, object]] = [
+        {
+            "id": 40,
+            "event": "labeled",
+            "created_at": "2026-09-03T00:01:00Z",
+            "label": {"name": "action:propose-change"},
+        }
+    ]
+
+    def read(
+        repository: str,
+        _token: str,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: object = None,
+        **_kwargs: object,
+    ) -> object:
+        assert repository == _REPOSITORY
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": _REVISION}}
+        if path == "issues/138":
+            if method == "PATCH":
+                assert isinstance(payload, dict)
+                labels = payload["labels"]
+                assert labels == ["action:explore-change"]
+                issue["labels"] = [{"name": label} for label in labels]
+                timeline.extend(
+                    [
+                        {
+                            "id": 301,
+                            "event": "unlabeled",
+                            "created_at": "2026-09-03T02:01:00Z",
+                            "label": {"name": "action:propose-change"},
+                        },
+                        {
+                            "id": 302,
+                            "event": "labeled",
+                            "created_at": "2026-09-03T02:02:00Z",
+                            "label": {"name": "action:explore-change"},
+                        },
+                    ]
+                )
+            return json.loads(json.dumps(issue))
+        if path.startswith("issues/138/comments?"):
+            return list(comments)
+        if path.startswith("issues/138/timeline"):
+            return list(timeline)
+        if path.startswith("issues/comments?"):
+            return [ingress, *comments]
+        if path == "issues/comments/102":
+            return ingress
+        if path == "issues/138/comments" and method == "POST":
+            assert isinstance(payload, dict)
+            comment_id = 201 + len(comments)
+            timestamp = f"2026-09-03T02:00:0{len(comments)}Z"
+            comment = {
+                "id": comment_id,
+                "body": payload["body"],
+                "created_at": timestamp,
+                "updated_at": timestamp,
+                "issue_url": f"https://api.github.com/repos/{_REPOSITORY}/issues/138",
+                "user": {"login": "github-actions[bot]"},
+                "performed_via_github_app": {"slug": "github-actions"},
+            }
+            comments.append(comment)
+            timeline.append({"id": comment_id, "event": "commented", "created_at": timestamp})
+            return comment
+        if path.startswith("issues/comments/"):
+            return next(item for item in comments if str(item["id"]) == path.split("/")[-1])
+        raise AssertionError(f"unexpected GitHub call: {method} {path}")
+
+    monkeypatch.setattr(effects, "_github_json", read)
+    adapter = GitHubEffectAdapter(
+        _REPOSITORY,
+        _REVISION,
+        source,
+        authorized_change="unset",
+        current_revision=_REVISION,
+        expected_result_kind=result_kind,
+        request_comment_id=102,
+    )
+    applied = effects.apply_effect_batch(
+        bridge.parse_effect_batch(projected, source, authorized_change="unset"),
+        fresh_preflight=lambda: preflight,
+        effect_guard=adapter.guard,
+        apply_effect=adapter.apply,
+        observe_postcondition=adapter.observe_postcondition,
+        current_revision=_REVISION,
+        persist_application_decision=lambda decision, disposition, reason: (
+            adapter.persist_application_decision(
+                decision,
+                disposition=disposition,
+                reason=reason,
+                request_body=body,
+                authorization_revision=_REVISION,
+                raw_worker_result=projected,
+            )
+        ),
+    )
+    assert applied.applied, applied
+    assert issue["body"] == "Change: unset"
+    assert issue["labels"] == [{"name": "action:explore-change"}]
+    assert len(comments) == 2
+    assert str(comments[0]["body"]).startswith("APPLICATION_DECISION\n")
+    assert "Disposition: ACCEPTED" in str(comments[0]["body"])
+    formal = parse_formal_result(comments[1], current_revision=_REVISION)
+    assert formal is not None and formal.valid
+    assert formal.successor == ("lead", "explore-change")
+    completion = dispatch_bridge.qualify_application_completion(
+        _REPOSITORY,
+        _REVISION,
+        source=WorkerRequest(138, "lead", "explore-change"),
+        current_revision=_REVISION,
+        read=read,
+        now=datetime(2026, 9, 3, 3, tzinfo=UTC),
+    )
+    assert completion.state == "NONE", completion
