@@ -12807,7 +12807,7 @@ def _assert_saved_development_frontier(
                         target=SimpleNamespace(revision=saved, branch=branch, pr_number=139),
                         witness=SimpleNamespace(
                             revision=prior_saved if reviewed else saved,
-                            desired_blobs=((task_path, "2" * 40),)
+                            desired_blobs=((task_path, "2" * 40),),
                         ),
                     ),
                 )
