@@ -11628,6 +11628,16 @@ def test_non_delivery_cannot_erase_unsettled_saved_work(
 
 
 @pytest.mark.parametrize("phase_a", [False, True])
+@pytest.mark.parametrize("history", ["publication-pending", "publication-unknown"])
+def test_non_delivery_cannot_erase_unsettled_publication(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool, history: str
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", "FAIL_CLOSED", history, non_delivery="valid"
+    )
+
+
+@pytest.mark.parametrize("phase_a", [False, True])
 def test_non_delivery_requalifies_changed_quality_producer(
     monkeypatch: pytest.MonkeyPatch, phase_a: bool
 ) -> None:
@@ -11771,7 +11781,7 @@ def _assert_saved_development_frontier(
         "created_at": "2026-09-18T00:00:00Z",
         "updated_at": "2026-09-18T00:00:00Z",
     }
-    if reviewed:
+    if reviewed or non_delivery:
         prior_request["created_at"] = "2026-09-18T00:05:00Z"
         prior_request["updated_at"] = prior_request["created_at"]
     if history == "rollover":
@@ -12092,7 +12102,16 @@ def _assert_saved_development_frontier(
                     "attempts": [asdict(prior_verdict)],
                 },
                 "strict": [[41, 1, 42]],
-                "dispatch": asdict(prior_receipt),
+                "dispatch": asdict(
+                    replace(
+                        prior_receipt,
+                        dispatch_request_comment_id=557,
+                        run_id=55,
+                        job_id=56,
+                        artifact_id=59,
+                        artifact_digest="sha256:" + "7" * 64,
+                    )
+                ),
                 "result_kind": "ready",
             }
             previous_worker["_native_implementation_delivery"] = previous_delivery
@@ -12406,6 +12425,28 @@ def _assert_saved_development_frontier(
             return lifecycle
         if path.startswith("issues/comments/"):
             return next(item for item in global_comments if path.endswith(f"/{item['id']}"))
+        if path == "actions/runs/50/attempts/1/jobs" and non_delivery:
+            return {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        **planner,
+                        "id": 51,
+                        "run_id": 50,
+                        "head_sha": REVISION,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-09-18T00:02:00Z",
+                        "completed_at": "2026-09-18T00:04:00Z",
+                        "steps": [
+                            {
+                                "name": "Plan exact correlated machine dispatch decision",
+                                "started_at": "2026-09-18T00:03:00Z",
+                            }
+                        ],
+                    }
+                ],
+            }
         if path == "actions/runs/60/attempts/1/jobs":
             return {
                 "total_count": 1,
@@ -12740,6 +12781,14 @@ def _assert_saved_development_frontier(
         ) == (654,)
         assert completion.quality_observation is not None
         assert completion.quality_observation.outcome == ("PASS" if case == "pass" else "FAIL")
+        predecessor = bridge.development_predecessor_evidence(completion, current_main)
+        assert predecessor is not None
+        assert predecessor["request_comment_id"] == 654
+        assert predecessor["revision"] == saved
+        assert predecessor["workflow_blob"] == current_producer
+        assert predecessor["obligation_id"] == obligation.obligation_id
+        assert completion.quality_observation.attempts is not None
+        assert predecessor["attempts"] == [asdict(completion.quality_observation.attempts[0])]
         if delivery is not None and phase_a:
             from investment_strategy import scheduled_agent_validation_resource as resources
 
