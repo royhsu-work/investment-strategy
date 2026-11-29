@@ -3128,13 +3128,17 @@ def plan_native_quality_verification(
     try:
         if not main_is_current():
             return unknown
-        if historical and _authorization_ancestry(
-            repository,
-            token,
-            authorization_revision=current_revision,
-            current_revision=observed_revision,
-            read=read,
-        ) is None:
+        if (
+            historical
+            and _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=current_revision,
+                current_revision=observed_revision,
+                read=read,
+            )
+            is None
+        ):
             return unknown
         if _quality_workflow_blob(repository, token, current_revision, read=read) != workflow_blob:
             return unknown
