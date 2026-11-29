@@ -12461,6 +12461,69 @@ def test_native_lead_scope_clarification_is_qualified_before_application(
     )
 
 
+@pytest.mark.parametrize("operation", ["corrected", "evidence-only"])
+@pytest.mark.parametrize("continued", [False, True])
+@pytest.mark.parametrize("blocked_case", ["valid", "missing-source"])
+def test_review_blocked_before_finding_preserves_scoped_delivery(
+    monkeypatch: pytest.MonkeyPatch, operation: str, continued: bool, blocked_case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi" if continued else "finding-multi-earlier",
+        operation,
+        affected_groups=True,
+        continued_correction=continued,
+        review_blocked=blocked_case,
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["standard", "guarded"])
+@pytest.mark.parametrize(
+    "blocked_case", ["valid", "missing-source", "wrong-evidence", "duplicate-owner"]
+)
+def test_review_blocked_predecessor_is_qualified_before_finding_accept(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str, blocked_case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi",
+        "evidence-only",
+        affected_groups=True,
+        review_ingress=wrapper,
+        review_blocked=blocked_case,
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["guarded", "direct"])
+@pytest.mark.parametrize("blocked_case", ["valid", "missing-source"])
+def test_review_blocked_before_historical_clarification_accept(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str, blocked_case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case="valid",
+        clarification_ingress=wrapper,
+        review_blocked=blocked_case,
+    )
+
+
+@pytest.mark.parametrize("blocked_case", ["valid", "missing-source"])
+def test_review_blocked_before_historical_clarification_delivery(
+    monkeypatch: pytest.MonkeyPatch, blocked_case: str
+) -> None:
+    _assert_next_slice_requires_bound_prior_native_delivery(
+        monkeypatch,
+        "finding-multi-earlier",
+        "evidence-only",
+        omit_scope=True,
+        clarification_case="valid",
+        review_blocked=blocked_case,
+    )
+
+
 def _assert_next_slice_requires_bound_prior_native_delivery(
     monkeypatch: pytest.MonkeyPatch,
     prior_evidence: str,
@@ -12479,6 +12542,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
     later_round: bool = False,
     clarification_case: str | None = None,
     clarification_ingress: str | None = None,
+    review_blocked: str | None = None,
 ) -> None:
     from investment_strategy import scheduled_agent_validation_resource as resources
 
@@ -12825,6 +12889,48 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         comments = (review, older_marker_accepted, older_accepted, older_delivered, *comments[1:])
         transitions.insert(1, (20, source.action, source.action))
         older_requests = {"issues/comments/11": older_marker, "issues/comments/13": older_request}
+    if review_blocked is not None:
+        assert finding_correction
+        blocked_request = _effect_request_comment(
+            comment_id=110,
+            created_at="2026-09-18T02:00:11Z",
+            action="review-implementation",
+            role="reviewer",
+            result_kind="blocked",
+            change=change,
+        )
+        blocked_request["user"] = {"login": "royhsu-work"}
+        blocked_request["issue_url"] = f"https://api.github.com/repos/{repository}/issues/140"
+        blocked_request["updated_at"] = blocked_request["created_at"]
+        blocked_accepted = _application_decision_comment(blocked_request, comment_id=115)
+        blocked_accepted["created_at"] = "2026-09-18T02:00:11Z"
+        blocked_accepted["updated_at"] = blocked_accepted["created_at"]
+        blocked = _formal_frontier_comment(
+            120,
+            action="review-implementation",
+            role="reviewer",
+            result="blocked",
+            successor="Reviewer / review-implementation",
+            request_id=110,
+            change=change,
+        )
+        blocked["body"] = (
+            cast(str, blocked["body"]).replace("ACTION_RESULT", "REVIEW_RESULT", 1)
+            + "\nEvidence: same semantic payload"
+        )
+        if review_blocked == "wrong-evidence":
+            blocked["body"] = cast(str, blocked["body"]).replace(
+                "same semantic payload", "contradictory semantic evidence"
+            )
+        blocked["updated_at"] = blocked["created_at"]
+        comments = (*comments, blocked_accepted)
+        if review_blocked == "duplicate-owner":
+            comments = (*comments, {**blocked_accepted, "id": 116})
+        comments = (*comments, blocked)
+        transitions.append((120, "review-implementation", "review-implementation"))
+        older_requests["issues/comments/110"] = (
+            {} if review_blocked == "missing-source" else blocked_request
+        )
     finding_request = _effect_request_comment(
         comment_id=130,
         created_at="2026-09-18T02:00:12Z",
@@ -13732,7 +13838,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 request_comment_id=ingress_id,
                 authorization_revision=REVISION,
             )
-        if ingress_case == "valid":
+        if ingress_case == "valid" and review_blocked in (None, "valid"):
             assert result.applied, result.reason
             assert [effect.kind for effect in applied] == ["issue-comment", "routing-transition"]
             if ingress_wrapper == "guarded":
@@ -13757,11 +13863,15 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             expected_events = 6
         if continued_correction:
             expected_events = 5
-        assert len(qualification.events) == expected_events
+        assert len(qualification.events) == expected_events + int(review_blocked is not None)
         reviewed = qualification.events[0]
+        # Assert the known original READY and FINDINGS identities independently
+        # of an intervening same-Action coordination result.
         historical, current_finding = qualification.events[-2:]
         if continued_correction:
             historical, current_finding = qualification.events[-3:-1]
+        if review_blocked is not None:
+            historical = next(event for event in qualification.events if event.comment_id == 100)
         assert qualification.events[-1] == frontier.event
         assert current_finding.revision == historical.revision == prior_head
         assert current_finding.default_branch_revision == REVISION
@@ -13892,6 +14002,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             or (omit_scope and clarification_case is None)
             or clarification_case not in (None, "valid")
             or invalid_binding
+            or review_blocked not in (None, "valid")
             or operation in ("evidence-only-fail", "evidence-only-owned")
         ):
             assert evidence_result is None
