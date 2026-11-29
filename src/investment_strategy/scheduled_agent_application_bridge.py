@@ -559,6 +559,7 @@ def canonicalize_raw_worker_result(
         "result_content",
         "requested_effects",
         "reviewed_task_ids",
+        "finding_scope_clarification",
     }
     if set(parsed) - allowed_fields:
         raise ValueError("WORKER_RESULT contains unknown JSON fields")

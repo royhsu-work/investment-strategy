@@ -101,7 +101,10 @@ from investment_strategy.scheduled_agent_wire import (
 from investment_strategy.scheduled_agent_wire import (
     parse_application_decision as parse_application_decision,
 )
-from investment_strategy.scheduled_agent_worker import parse_worker_result
+from investment_strategy.scheduled_agent_worker import (
+    FindingScopeClarification,
+    parse_worker_result,
+)
 from investment_strategy.workflow_dispatch import (
     DispatchPreflight,
     ObservationProvenance,
@@ -152,6 +155,7 @@ class EffectBatch:
     effects: tuple[StagedEffect, ...]
     typed_result: BoundedActionResult | None = None
     reviewed_task_ids: tuple[str, ...] | None = None
+    finding_scope_clarification: FindingScopeClarification | None = None
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -324,6 +328,7 @@ def parse_effect_batch(
         ),
         typed_result=result.typed_result,
         reviewed_task_ids=result.reviewed_task_ids,
+        finding_scope_clarification=result.finding_scope_clarification,
     )
 
 
@@ -805,6 +810,22 @@ def _typed_application_plan(
             decision,
             None,
             ApplyResult(False, "typed application rejected:implementation-finding-scope"),
+        )
+
+    if (
+        not accepted_intent
+        and action == ModelAction.RESOLVE_QUESTION
+        and typed_result.result.kind == ResultKind.READY
+        and (
+            validate_implementation_finding is not None
+            or batch.finding_scope_clarification is not None
+        )
+        and (validate_implementation_finding is None or not validate_implementation_finding(batch))
+    ):
+        return (
+            decision,
+            None,
+            ApplyResult(False, "typed application rejected:finding-scope-clarification"),
         )
 
     qualified_delivery = False
@@ -2171,21 +2192,38 @@ class GitHubEffectAdapter:
             return False
 
     def validate_implementation_finding(self, batch: EffectBatch) -> bool:
-        """Qualify the new native review scope before the immutable ACCEPT."""
+        """Qualify native finding scope and its clarification before ACCEPT."""
         from investment_strategy.issue_comment_bridge import (
+            qualify_initial_finding_scope_clarification,
             qualify_initial_implementation_finding,
         )
 
         typed = batch.typed_result
         revision = self.current_revision
-        if (
-            typed is None
-            or revision is None
-            or not _valid_sha(revision)
-            or len(batch.effects) != 1
-            or batch.effects[0].kind != "issue-comment"
-            or batch.effects[0].derived
-        ):
+        if typed is None or revision is None or not _valid_sha(revision):
+            return False
+        publication_only = (
+            len(batch.effects) == 1
+            and batch.effects[0].kind == "issue-comment"
+            and not batch.effects[0].derived
+        )
+        if (self.source.role, self.source.action) == ("lead", "resolve-question"):
+            try:
+                return self._default_branch_still_current() and (
+                    qualify_initial_finding_scope_clarification(
+                        self.repository,
+                        self.token,
+                        source=self.source,
+                        change=self.authorized_change,
+                        clarification=batch.finding_scope_clarification,
+                        publication_only=publication_only,
+                        current_revision=revision,
+                        read=_github_json,
+                    )
+                )
+            except (OSError, RuntimeError, TypeError, ValueError):
+                return False
+        if not publication_only:
             return False
         payload = _effect_payload(batch.effects[0])
         body = payload.get("body") if payload is not None else None

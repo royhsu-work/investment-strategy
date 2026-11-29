@@ -136,6 +136,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
 )
 from investment_strategy.scheduled_agent_wire import RUNTIME_REPAIR_REQUEST_WIRE
 from investment_strategy.scheduled_agent_worker import (
+    FindingScopeClarification,
     WorkerActionResult,
     parse_worker_result,
 )
@@ -7096,6 +7097,38 @@ def _qualified_scope_coordination_worker(
     return _application_worker_for_record(record, source)
 
 
+def _clarified_finding_indices(
+    repository: str,
+    token: str,
+    *,
+    clarification: FindingScopeClarification | None,
+    finding_binding: Mapping[str, object],
+    slices: tuple[tuple[tuple[str, bool], ...], ...],
+    original: list[Mapping[str, object] | None],
+    path: str,
+    round_revision: str,
+    revision: str,
+) -> list[int] | None:
+    """One scope qualification shared by new ingress and accepted history."""
+    if (
+        clarification is None
+        or clarification.finding_application_correlation
+        != finding_binding["finding_application_correlation"]
+        or clarification.finding_accepted_decision_sha256
+        != finding_binding["finding_accepted_decision_sha256"]
+        or clarification.finding_revision != finding_binding["finding_revision"]
+        or clarification.task_plan_blob
+        != _content_sha_at(repository, token, path=path, revision=round_revision)
+        or clarification.task_plan_blob
+        != _content_sha_at(repository, token, path=path, revision=revision)
+    ):
+        return None
+    mapped = _reviewed_task_group_indices(slices, clarification.reviewed_task_ids)
+    if not mapped or any(original[index] is None for index in mapped):
+        return None
+    return sorted(mapped)
+
+
 def _qualified_review_delivery_history(
     repository: str,
     token: str,
@@ -7111,6 +7144,7 @@ def _qualified_review_delivery_history(
     revision: str,
     current_revision: str,
     read: GitHubReader,
+    proposed_clarification: FindingScopeClarification | None = None,
 ) -> (
     tuple[
         list[Mapping[str, object] | None],
@@ -7255,25 +7289,19 @@ def _qualified_review_delivery_history(
                 read=read,
             )
             clarification = worker.finding_scope_clarification if worker is not None else None
-            if clarification is None:
+            remaining = _clarified_finding_indices(
+                repository,
+                token,
+                clarification=clarification,
+                finding_binding=finding_binding,
+                slices=slices,
+                original=original,
+                path=f"openspec/changes/{frontier.change}/tasks.md",
+                round_revision=round_revision,
+                revision=revision,
+            )
+            if remaining is None:
                 return None
-            path = f"openspec/changes/{frontier.change}/tasks.md"
-            if (
-                clarification.finding_application_correlation
-                != finding_binding["finding_application_correlation"]
-                or clarification.finding_accepted_decision_sha256
-                != finding_binding["finding_accepted_decision_sha256"]
-                or clarification.finding_revision != finding_binding["finding_revision"]
-                or clarification.task_plan_blob
-                != _content_sha_at(repository, token, path=path, revision=round_revision)
-                or clarification.task_plan_blob
-                != _content_sha_at(repository, token, path=path, revision=revision)
-            ):
-                return None
-            mapped_indices = _reviewed_task_group_indices(slices, clarification.reviewed_task_ids)
-            if not mapped_indices or any(original[index] is None for index in mapped_indices):
-                return None
-            remaining = sorted(mapped_indices)
             awaiting_clarification = False
             continue
         if (
@@ -7340,9 +7368,213 @@ def _qualified_review_delivery_history(
             finding_binding = None
             remaining = None
             round_revision = None
+    if proposed_clarification is not None:
+        if (
+            not awaiting_clarification
+            or finding_binding is None
+            or remaining is not None
+            or round_revision is None
+        ):
+            return None
+        remaining = _clarified_finding_indices(
+            repository,
+            token,
+            clarification=proposed_clarification,
+            finding_binding=finding_binding,
+            slices=slices,
+            original=original,
+            path=f"openspec/changes/{frontier.change}/tasks.md",
+            round_revision=round_revision,
+            revision=revision,
+        )
     if finding_binding is not None and not remaining:
         return None
     return original, latest_delivery, finding_binding or {}, tuple(remaining or ())
+
+
+def qualify_initial_finding_scope_clarification(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    change: str,
+    clarification: FindingScopeClarification | None,
+    publication_only: bool,
+    current_revision: str,
+    read: GitHubReader = _github_json,
+) -> bool:
+    """Qualify the missing historical scope on the current Lead frontier."""
+    if (source.role, source.action) != ("lead", "resolve-question"):
+        return False
+    issue = read(repository, token, f"issues/{source.issue_number}")
+    if not isinstance(issue, Mapping) or issue.get("state") != "open":
+        return False
+    comments = _paged_list(repository, token, f"issues/{source.issue_number}/comments", read=read)
+    lifecycle = _paged_list(repository, token, f"issues/{source.issue_number}/timeline", read=read)
+    frontier, qualified = _derive_frontier(
+        repository=repository,
+        token=token,
+        source=source,
+        current_issue=issue,
+        issue_comments=comments,
+        lifecycle_events=lifecycle,
+        current_revision=current_revision,
+        read=read,
+    )
+    if not qualified or frontier is None or frontier.change != change:
+        return False
+    qualification = build_qualification_input(
+        issue_number=source.issue_number,
+        change=change,
+        state="open",
+        current_routing=frontier.current_routing,
+        comments=comments,
+        current_revision=current_revision,
+        lifecycle_events=lifecycle,
+    )
+    events = qualification.events
+    if not events or events[-1] != frontier.event:
+        return False
+    if (
+        len(events) < 2
+        or (events[-1].role, events[-1].action, events[-1].result_kind)
+        != ("executor", "implement-change", "spec-blocker")
+        or (events[-2].role, events[-2].action, events[-2].result_kind)
+        != ("reviewer", "review-implementation", "findings")
+    ):
+        return clarification is None
+    finding = events[-2]
+    if len(events) < 4 or finding.revision is None:
+        return False
+    delivered = events[-3]
+    if (
+        not delivered.valid
+        or (delivered.role, delivered.action, delivered.result_kind)
+        != ("executor", "implement-change", "ready")
+        or delivered.revision != finding.revision
+    ):
+        return False
+    executor = WorkerRequest(source.issue_number, "executor", "implement-change")
+    decisions = _application_decisions(comments)
+    owners = _frontier_application_decisions(decisions, replace(frontier, event=delivered))
+    if len(owners) != 1:
+        return False
+    owner = owners[0]
+    document = json.loads(owner.raw_worker_result)
+    evidence = (
+        document.get("_native_implementation_delivery") if isinstance(document, dict) else None
+    )
+    if evidence is None:
+        # Existing legacy materialization keeps its own coordination contract.
+        original = _qualified_physical_original_accepted_effects(
+            record=owner, source=executor, repository=repository, token=token, read=read
+        )
+        return (
+            clarification is None
+            and original is not None
+            and any(
+                effect.kind == "github-mutation"
+                and find_materialization_payload(json.loads(effect.payload_json), executor)
+                is not None
+                for effect in original.effects
+            )
+        )
+    if not isinstance(evidence, Mapping):
+        return False
+    pr_number = _positive_int(evidence.get("pr_number"))
+    branch = evidence.get("branch")
+    if (
+        pr_number is None
+        or not isinstance(branch, str)
+        or evidence.get("revision") != finding.revision
+    ):
+        return False
+    carrier = qualify_implementation_carrier(
+        repository=repository,
+        token=token,
+        source=executor,
+        change=change,
+        pr_number=pr_number,
+        current_revision=current_revision,
+        read=read,
+    )
+    revision = carrier.head_sha
+    if (
+        carrier.disposition not in {"QUALIFIED", "RECONCILIATION_REQUIRED"}
+        or carrier.branch != branch
+        or revision is None
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=finding.revision,
+            current_revision=revision,
+            read=read,
+        )
+        is None
+    ):
+        return False
+    review = next(
+        (
+            event
+            for event in reversed(events[:-3])
+            if (event.role, event.action, event.result_kind)
+            == ("reviewer", "review-openspec", "pass")
+        ),
+        None,
+    )
+    if (
+        review is None
+        or not review.valid
+        or review.revision is None
+        or not openspec_review_revision_applies(
+            repository,
+            token,
+            change=change,
+            reviewed_revision=review.revision,
+            head_revision=revision,
+        )
+    ):
+        return False
+    path = f"openspec/changes/{change}/tasks.md"
+    slices = _task_slices(_content_text_at(repository, token, path=path, revision=revision))
+    if not slices or not all(checked for group in slices for _, checked in group):
+        return False
+    origin = _qualified_finding_origin(
+        repository,
+        token,
+        source=executor,
+        frontier=frontier,
+        finding=finding,
+        comments=comments,
+        slices=slices,
+        revision=revision,
+        current_revision=current_revision,
+        read=read,
+    )
+    if origin is None:
+        return False
+    if origin[1] is not None:
+        # A structured finding needs no historical scope clarification.
+        return clarification is None
+    if clarification is None or not publication_only:
+        return False
+    history = _qualified_review_delivery_history(
+        repository,
+        token,
+        source=executor,
+        frontier=frontier,
+        review=review,
+        events=events,
+        comments=comments,
+        slices=slices,
+        branch=branch,
+        pr_number=pr_number,
+        revision=revision,
+        current_revision=current_revision,
+        read=read,
+        proposed_clarification=clarification,
+    )
+    return history is not None and bool(history[2]) and bool(history[3])
 
 
 def qualify_initial_implementation_finding(
