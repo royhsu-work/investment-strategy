@@ -11609,12 +11609,23 @@ def test_development_frontier_retires_only_causal_saved_prefix(
     _assert_saved_development_frontier(monkeypatch, phase_a, case, expected, history)
 
 
+@pytest.mark.parametrize("phase_a", [False, True])
+def test_saved_work_survives_completed_non_delivery(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", "COMPLETE", non_delivery=True
+    )
+
+
 def _assert_saved_development_frontier(
     monkeypatch: pytest.MonkeyPatch,
     phase_a: bool,
     case: str,
     expected: str,
     history: str | None = None,
+    *,
+    non_delivery: bool = False,
 ) -> None:
     """Both ingress and dispatch consume the same saved-work qualification."""
     from dataclasses import asdict
@@ -11877,6 +11888,58 @@ def _assert_saved_development_frontier(
     if has_successor:
         shard.insert(2, correction_request)
         accepted_comments.append(correction_accepted)
+    lifecycle: list[dict[str, object]] = []
+    if non_delivery:
+        review = _formal_frontier_comment(
+            500,
+            action="review-openspec",
+            role="reviewer",
+            result="pass",
+            successor="Executor / implement-change",
+            request_id=499,
+            change=change,
+        )
+        review["body"] = cast(str, review["body"]).replace("ACTION_RESULT", "REVIEW_RESULT", 1)
+        review["created_at"] = "2026-09-18T00:00:00Z"
+        review["updated_at"] = review["created_at"]
+        wait = _effect_request_comment(
+            comment_id=800,
+            created_at="2026-09-18T01:54:00Z",
+            action=source.action,
+            role=source.role,
+            result_kind="blocked",
+            change=change,
+        )
+        wait["issue_url"] = shard_url
+        wait["updated_at"] = wait["created_at"]
+        wait_accepted = _application_decision_comment(wait, comment_id=810)
+        wait_accepted["created_at"] = "2026-09-18T01:55:00Z"
+        wait_accepted["updated_at"] = wait_accepted["created_at"]
+        wait_accepted["issue_url"] = f"https://api.github.com/repos/{repository}/issues/138"
+        wait_formal = _formal_frontier_comment(
+            820,
+            action=source.action,
+            role=source.role,
+            result="blocked",
+            successor="Executor / implement-change",
+            request_id=800,
+            change=change,
+        )
+        wait_formal["body"] = cast(str, wait_formal["body"]) + "\nEvidence: same semantic payload"
+        wait_formal["created_at"] = "2026-09-18T01:56:00Z"
+        wait_formal["updated_at"] = wait_formal["created_at"]
+        shard.insert(1, wait)
+        accepted_comments = [review, *accepted_comments, wait_accepted, wait_formal]
+        lifecycle = _frontier_lifecycle(
+            [(500, "review-openspec", source.action), (820, source.action, source.action)]
+        )
+        for event in lifecycle:
+            if event["id"] == 500:
+                event["created_at"] = review["created_at"]
+            elif event["id"] == 820:
+                event["created_at"] = wait_formal["created_at"]
+            else:
+                event["created_at"] = "2026-09-18T00:00:01Z"
     global_comments = [*shard, *accepted_comments]
     if history == "rollover":
         global_comments.insert(0, prior_request)
@@ -11939,7 +12002,7 @@ def _assert_saved_development_frontier(
         if path == "issues/138":
             return issue
         if path.startswith("issues/138/timeline?"):
-            return []
+            return lifecycle
         if path.startswith("issues/comments/"):
             return next(item for item in global_comments if path.endswith(f"/{item['id']}"))
         if path == "actions/runs/60/attempts/1/jobs":
@@ -12068,18 +12131,21 @@ def _assert_saved_development_frontier(
             return bridge.NativeQualityObservation("NO_VERDICT")
         return bridge.NativeQualityObservation("INDETERMINATE")
 
-    monkeypatch.setattr(
-        bridge,
-        "_derive_frontier",
-        lambda **_kw: (
-            SimpleNamespace(event=SimpleNamespace(comment_id=500, application_correlation=None)),
-            True,
-        ),
-    )
+    if not non_delivery:
+        monkeypatch.setattr(
+            bridge,
+            "_derive_frontier",
+            lambda **_kw: (
+                SimpleNamespace(event=SimpleNamespace(comment_id=500, application_correlation=None)),
+                True,
+            ),
+        )
 
     def observe_accepted(**kw: object) -> bridge.ApplicationCompletion:
         record = kw["record"]
         assert isinstance(record, bridge.ApplicationDecisionRecord)
+        if non_delivery and record.request_comment_id == 800:
+            return bridge.ApplicationCompletion("COMPLETE", "completed coordination", 800)
         if record.request_comment_id == 754 and republished:
             return bridge.ApplicationCompletion("RESUMABLE", "pending-write", 754, job_id=81)
         if record.request_comment_id == 654:
@@ -12195,7 +12261,15 @@ def _assert_saved_development_frontier(
         read=read,
         now=datetime(2026, 9, 18, 2, 6, tzinfo=UTC),
     )
-    assert completion.state == expected
+    assert completion.state == expected, completion.reason
+    if non_delivery:
+        assert completion.settled_quality_obligation == obligation
+        assert tuple(
+            item.request_comment_id for item in completion.settled_development_records
+        ) == (654,)
+        assert completion.quality_observation is not None
+        assert completion.quality_observation.outcome == "PASS"
+        return
     if expected == "COMPLETE":
         assert completion.quality_obligation is None
         if history in ("publication-invalidated", "publication-invalidated-stale"):
