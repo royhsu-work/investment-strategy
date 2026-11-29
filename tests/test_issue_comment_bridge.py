@@ -13560,8 +13560,13 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                     item["created_at"] = stamp
                 else:
                     item["created_at"] = (
-                        datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(seconds=1)
-                    ).isoformat().replace("+00:00", "Z")
+                        (
+                            datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                            + timedelta(seconds=1)
+                        )
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                    )
         return tuple(events)
 
     lifecycle = fixture_lifecycle(transitions)
