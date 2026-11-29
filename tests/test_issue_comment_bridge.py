@@ -12117,7 +12117,7 @@ def _assert_saved_development_frontier(
             running = receipt.run_id == 77 and not phase_a
             started_at = f"2026-09-18T{start}Z"
             completed_at = f"2026-09-18T{finish}Z"
-            row = {
+            row: dict[str, object] = {
                 **run,
                 "id": receipt.run_id,
                 "head_sha": receipt.authorization_revision,
