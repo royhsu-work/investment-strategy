@@ -7129,6 +7129,37 @@ def _clarified_finding_indices(
     return sorted(mapped)
 
 
+def _review_implementation_ready_index(
+    events: tuple[FormalLifecycleEvent, ...],
+) -> int | None:
+    """Locate the delivered READY behind a qualified same-Action review interval."""
+    ready_index = len(events) - 1
+    while ready_index >= 0:
+        event = events[ready_index]
+        if not event.valid:
+            return None
+        if (event.role, event.action, event.result_kind) != (
+            "reviewer",
+            "review-implementation",
+            "blocked",
+        ):
+            break
+        if event.successor != ("reviewer", "review-implementation"):
+            return None
+        ready_index -= 1
+    if ready_index < 1:
+        return None
+    ready = events[ready_index]
+    if (
+        (ready.role, ready.action, ready.result_kind)
+        != ("executor", "implement-change", "ready")
+        or ready.successor != ("reviewer", "review-implementation")
+        or ready.revision is None
+    ):
+        return None
+    return ready_index
+
+
 def _qualified_review_delivery_history(
     repository: str,
     token: str,
@@ -7216,9 +7247,19 @@ def _qualified_review_delivery_history(
             return None
         identity = (event.role, event.action, event.result_kind)
         if identity == ("reviewer", "review-implementation", "blocked"):
-            if finding_binding is not None or event.successor != (
-                "reviewer",
-                "review-implementation",
+            if (
+                finding_binding is not None
+                or event.successor != ("reviewer", "review-implementation")
+                or _qualified_scope_coordination_worker(
+                    repository,
+                    token,
+                    frontier=frontier,
+                    event=event,
+                    comments=comments,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                is None
             ):
                 return None
             continue
@@ -7444,15 +7485,11 @@ def qualify_initial_finding_scope_clarification(
     ):
         return clarification is None
     finding = events[-2]
-    if len(events) < 4 or finding.revision is None:
+    delivered_index = _review_implementation_ready_index(events[:-2])
+    if delivered_index is None or finding.revision is None:
         return False
-    delivered = events[-3]
-    if (
-        not delivered.valid
-        or (delivered.role, delivered.action, delivered.result_kind)
-        != ("executor", "implement-change", "ready")
-        or delivered.revision != finding.revision
-    ):
+    delivered = events[delivered_index]
+    if delivered.revision != finding.revision:
         return False
     executor = WorkerRequest(source.issue_number, "executor", "implement-change")
     decisions = _application_decisions(comments)
@@ -7516,7 +7553,7 @@ def qualify_initial_finding_scope_clarification(
     review = next(
         (
             event
-            for event in reversed(events[:-3])
+            for event in reversed(events[:delivered_index])
             if (event.role, event.action, event.result_kind)
             == ("reviewer", "review-openspec", "pass")
         ),
@@ -7621,26 +7658,11 @@ def qualify_initial_implementation_finding(
     if not qualification.events or qualification.events[-1] != frontier.event:
         return False
     events = qualification.events
-    ready_index = len(events) - 1
-    while ready_index >= 0:
-        event = events[ready_index]
-        if (event.role, event.action, event.result_kind) != (
-            "reviewer",
-            "review-implementation",
-            "blocked",
-        ) or event.successor != ("reviewer", "review-implementation"):
-            break
-        ready_index -= 1
-    if ready_index < 1:
+    ready_index = _review_implementation_ready_index(events)
+    if ready_index is None:
         return False
     ready = events[ready_index]
-    if (
-        not ready.valid
-        or (ready.role, ready.action, ready.result_kind)
-        != ("executor", "implement-change", "ready")
-        or ready.successor != ("reviewer", "review-implementation")
-        or ready.revision is None
-    ):
+    if ready.revision is None:
         return False
     executor = WorkerRequest(source.issue_number, "executor", "implement-change")
     decisions = _application_decisions(comments)
@@ -7747,7 +7769,7 @@ def qualify_initial_implementation_finding(
         source=executor,
         frontier=frontier,
         review=review,
-        events=events[: ready_index + 1],
+        events=events,
         comments=comments,
         slices=slices,
         branch=branch,
@@ -7829,18 +7851,16 @@ def _reviewed_correction_marker(
         or finding.default_branch_revision is None
     ):
         return None
-    delivered = events[finding_index - 1]
-    if (
-        not delivered.valid
-        or (delivered.role, delivered.action, delivered.result_kind)
-        != ("executor", "implement-change", "ready")
-        or delivered.revision != finding.revision
-    ):
+    delivered_index = _review_implementation_ready_index(events[:finding_index])
+    if delivered_index is None:
+        return None
+    delivered = events[delivered_index]
+    if delivered.revision != finding.revision:
         return None
     review = next(
         (
             event
-            for event in reversed(events[: finding_index - 1])
+            for event in reversed(events[:delivered_index])
             if (event.role, event.action, event.result_kind)
             == ("reviewer", "review-openspec", "pass")
         ),
