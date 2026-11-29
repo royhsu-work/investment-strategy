@@ -2956,6 +2956,8 @@ def plan_native_quality_verification(
     log_read: Callable[[str, str, int], str] = _github_job_log,
     observe_only: bool = False,
     verdict_before: datetime | None = None,
+    historical: bool = False,
+    observation_revision: str | None = None,
 ) -> NativeQualityObservation:
     """Observe both native producers before admitting one read-only local call.
 
@@ -2965,8 +2967,12 @@ def plan_native_quality_verification(
     cannot issue a verification call; its consumer still qualifies authority.
     """
     unknown = NativeQualityObservation("INDETERMINATE")
+    observed_revision = observation_revision or current_revision
     if (
-        _SHA.fullmatch(revision) is None
+        (historical and (not observe_only or verdict_before is None))
+        or (not historical and observation_revision is not None)
+        or _SHA.fullmatch(observed_revision) is None
+        or _SHA.fullmatch(revision) is None
         or _SHA.fullmatch(current_revision) is None
         or _SHA.fullmatch(workflow_blob) is None
         or re.fullmatch(r"[0-9a-f]{64}", obligation_id) is None
@@ -2985,7 +2991,7 @@ def plan_native_quality_verification(
             and repo.get("full_name") == repository
             and repo.get("default_branch") == default_branch
             and isinstance(obj, Mapping)
-            and obj.get("sha") == current_revision
+            and obj.get("sha") == observed_revision
         )
 
     def snapshot() -> dict[int, tuple[int, int, str, str, str | None]] | None:
@@ -2998,6 +3004,17 @@ def plan_native_quality_verification(
         )
         if runs is None:
             return None
+        later_requests: dict[int, str] = {}
+        if historical and verdict_before is not None:
+            for request, value in requests.items():
+                stamp = _quality_time(value)
+                if stamp is None or stamp == verdict_before:
+                    return None
+                if stamp > verdict_before:
+                    later_requests[request] = value
+            requests = {key: value for key, value in requests.items() if key not in later_requests}
+            if request_comment_id not in requests:
+                return None
         found: dict[int, tuple[int, int, str, str, str | None]] = {}
         for run in runs:
             title = run.get("display_title")
@@ -3006,6 +3023,11 @@ def plan_native_quality_verification(
                 continue
             row = _quality_bridge_run(run, repository, default_branch, source)
             created = _quality_time(run.get("created_at"))
+            if source in later_requests:
+                later = _quality_time(later_requests[source])
+                if row is None or created is None or later is None or created < later:
+                    return None
+                continue
             if source not in requests:
                 if row is None or created is None:
                     return None
@@ -3038,7 +3060,9 @@ def plan_native_quality_verification(
             requested = _quality_time(requests[source])
             if row is None or source in found or created is None or requested is None:
                 return None
-            if created < requested:
+            if created < requested or (
+                historical and verdict_before is not None and created >= verdict_before
+            ):
                 return None
             found[source] = row
         return found if set(found) == set(requests) else None
@@ -3054,8 +3078,63 @@ def plan_native_quality_verification(
             log_read=log_read,
         )
 
+    def historical_attempts(
+        attempts: tuple[NativeQualityAttempt, ...],
+    ) -> tuple[NativeQualityAttempt, ...] | None:
+        """Project terminal attempt evidence onto the earlier planning boundary."""
+        if not historical or verdict_before is None:
+            return attempts
+        selected: list[NativeQualityAttempt] = []
+        for attempt in attempts:
+            raw = read(
+                repository,
+                token,
+                f"actions/runs/{attempt.run_id}/attempts/{attempt.run_attempt}",
+            )
+            if (
+                not isinstance(raw, Mapping)
+                or raw.get("id") != attempt.run_id
+                or raw.get("run_attempt") != attempt.run_attempt
+            ):
+                return None
+            started = _quality_time(
+                raw.get("created_at" if attempt.run_attempt == 1 else "run_started_at")
+            )
+            if started is None or started == verdict_before:
+                return None
+            if started > verdict_before:
+                continue
+            if attempt.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
+                if not _quality_verdicts_precede(
+                    repository,
+                    token,
+                    attempts=(attempt,),
+                    boundary=verdict_before,
+                    accepted_at=accepted_at,
+                    read=read,
+                ):
+                    return None
+            elif attempt.outcome == "NO_VERDICT":
+                completed = _quality_time(raw.get("updated_at"))
+                if raw.get("status") != "completed" or completed is None:
+                    return None
+                if completed >= verdict_before:
+                    return None
+            else:
+                return None
+            selected.append(attempt)
+        return tuple(selected)
+
     try:
         if not main_is_current():
+            return unknown
+        if historical and _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=current_revision,
+            current_revision=observed_revision,
+            read=read,
+        ) is None:
             return unknown
         if _quality_workflow_blob(repository, token, current_revision, read=read) != workflow_blob:
             return unknown
@@ -3119,6 +3198,11 @@ def plan_native_quality_verification(
             or not main_is_current()
         ):
             return unknown
+        historical_ordinary = historical_attempts(ordinary)
+        historical_called = historical_attempts(tuple(called))
+        if historical_ordinary is None or historical_called is None:
+            return unknown
+        ordinary, called = historical_ordinary, list(historical_called)
         if verdict_before is not None and not _quality_verdicts_precede(
             repository,
             token,
@@ -8686,8 +8770,10 @@ def _settled_development_prefix(
     current_issue: Mapping[str, object],
     lifecycle_events: tuple[Mapping[str, object], ...],
     read: GitHubReader,
+    coordination: Mapping[int, FormalLifecycleEvent] | None = None,
+    scope_started_at: datetime | None = None,
 ) -> tuple[ApplicationDecisionRecord, ApplicationCompletion] | None:
-    """Retire only a fully proven causal prefix of physical saves."""
+    """Fold physical saves independently of completed coordination ownership."""
     if (source.role, source.action) != ("executor", "implement-change"):
         return None
     ordered: list[tuple[datetime, ApplicationDecisionRecord]] = []
@@ -8707,6 +8793,82 @@ def _settled_development_prefix(
     seen_revisions: set[str] = set()
     try:
         for index, (stamp, record) in enumerate(ordered):
+            ingress = _quality_time(ingress_times.get(record.request_comment_id))
+            if ingress is None or ingress >= stamp:
+                return None
+            if scope_started_at is not None and scope_started_at >= ingress:
+                return None
+            event = None if coordination is None else coordination.get(record.request_comment_id)
+            if event is not None:
+                # A completed formal recurrence owns no saved-work effect.
+                # Its own native planning boundary must follow the previous
+                # exact settlement; a later verdict cannot repair that history.
+                formal = [item for item in issue_comments if item.get("id") == event.comment_id]
+                formal_at = _quality_time(_comment_time(formal[0])) if len(formal) == 1 else None
+                if formal_at is None or stamp >= formal_at or retired_publication is not None:
+                    return None
+                if prior is not None:
+                    previous, old, previous_digest, previous_stamp = prior
+                    receipt = qualify_development_dispatch_source(
+                        repository,
+                        token,
+                        source=source,
+                        request_comment_id=record.request_comment_id,
+                        current_revision=record.authorization_revision,
+                        default_branch=old.default_branch,
+                        read=read,
+                    )
+                    if receipt is None or receipt.dispatch_request_comment_id in seen_dispatch:
+                        return None
+                    boundary = _development_planning_boundary(
+                        repository, token, receipt=receipt, read=read
+                    )
+                    if (
+                        boundary is None
+                        or not previous_stamp < boundary < ingress
+                        or (scope_started_at is not None and scope_started_at >= boundary)
+                    ):
+                        return None
+                    blob = _quality_workflow_blob(
+                        repository, token, record.authorization_revision, read=read
+                    )
+                    if blob is None or blob != old.workflow_blob:
+                        return None
+                    observation = plan_native_quality_verification(
+                        repository,
+                        token,
+                        revision=old.revision,
+                        branch=old.branch,
+                        workflow_blob=blob,
+                        obligation_id=old.obligation_id,
+                        accepted_at=old.accepted_at,
+                        current_revision=record.authorization_revision,
+                        default_branch=old.default_branch,
+                        request_comment_id=receipt.dispatch_request_comment_id,
+                        run_id=receipt.run_id,
+                        run_attempt=receipt.run_attempt,
+                        read=read,
+                        observe_only=True,
+                        verdict_before=boundary,
+                        historical=True,
+                        observation_revision=current_revision,
+                    )
+                    if (
+                        observation.outcome not in ("PASS", "FAIL", "CONFLICT")
+                        or observation.attempts is None
+                        or not _quality_verdicts_precede(
+                            repository,
+                            token,
+                            attempts=observation.attempts,
+                            boundary=boundary,
+                            accepted_at=old.accepted_at,
+                            read=read,
+                        )
+                    ):
+                        return None
+                    seen_dispatch.add(receipt.dispatch_request_comment_id)
+                scope_started_at = formal_at
+                continue
             completion = accepted_state(record, source)
             obligation = completion.quality_obligation
             publication: Mapping[str, object] | None = None
@@ -8855,11 +9017,14 @@ def _settled_development_prefix(
                 default_branch=default_branch,
                 read=read,
             )
-            ingress = _quality_time(ingress_times.get(record.request_comment_id))
             if receipt is None or receipt.dispatch_request_comment_id in seen_dispatch:
                 return None
-            if ingress is None or ingress >= stamp:
-                return None
+            if scope_started_at is not None:
+                planned = _development_planning_boundary(
+                    repository, token, receipt=receipt, read=read
+                )
+                if planned is None or not scope_started_at < planned < ingress:
+                    return None
             if prior is not None:
                 previous, old, previous_digest, previous_stamp = prior
                 if (
@@ -9094,11 +9259,12 @@ def _settled_development_prefix(
         if (
             retired_publication is not None
             or prior is None
+            or prior_completion is None
             or prior[1].revision != prior[1].carrier_revision
         ):
             return None
-        return record, replace(
-            completion,
+        return prior[0], replace(
+            prior_completion,
             settled_development_records=tuple(settled_records),
         )
     except (OSError, RuntimeError, TypeError, ValueError, LookupError):
@@ -9706,16 +9872,89 @@ def qualify_application_completion(
         if frontier_completion.state != "COMPLETE":
             return frontier_completion
 
-    # The formal qualifier owns the current frontier.  Decisions before its
-    # latest qualified predecessor are historical, even when they have the
-    # same Role/Action as the current route.  This is the recurrence boundary
-    # for both A -> A and A -> B -> A.
+    # Formal effect ownership ends at the latest consequence. The evidence
+    # interval for a not-yet-delivered development scope may start earlier.
+    evidence_frontier = frontier
+    coordination: dict[int, FormalLifecycleEvent] = {}
+    scope_started_at: datetime | None = None
+    if (
+        (source.role, source.action) == ("executor", "implement-change")
+        and frontier is not None
+        and isinstance(frontier.event, FormalLifecycleEvent)
+        and _scope_non_delivery_recurrence(frontier.event)
+    ):
+        qualification = build_qualification_input(
+            issue_number=source.issue_number,
+            change=frontier.change,
+            state="open",
+            current_routing=frontier.current_routing,
+            comments=issue_comments,
+            current_revision=current_revision,
+            lifecycle_events=lifecycle,
+        )
+        progress = _last_scope_progress_index(qualification.events)
+        if progress is not None and qualification.events[-1] == frontier.event:
+            anchor = qualification.events[progress]
+            earlier = replace(frontier, event=anchor)
+            recurrences = qualification.events[progress + 1 :]
+            owners_by_event = [
+                (item, _frontier_application_decisions(decisions, replace(frontier, event=item)))
+                for item in recurrences
+            ]
+            owner_ids = {
+                owner.request_comment_id for _, owners in owners_by_event for owner in owners
+            }
+            prior_records = [
+                record
+                for record in relevant_decisions
+                if record.disposition == "ACCEPTED"
+                and record.request_comment_id not in owner_ids
+                and _belongs_to_current_frontier(record.request_comment_id, earlier)
+                and not _belongs_to_current_frontier(record.request_comment_id, frontier)
+            ]
+            if prior_records:
+                anchor_comments = [
+                    item for item in issue_comments if item.get("id") == anchor.comment_id
+                ]
+                if len(anchor_comments) == 1:
+                    scope_started_at = _quality_time(_comment_time(anchor_comments[0]))
+                if (
+                    scope_started_at is None
+                    or anchor.successor != (source.role, source.action)
+                    or current_dispatch_request_comment_id is None
+                ):
+                    return ApplicationCompletion("INVALID", "development-history-unqualified")
+                for item, owners in owners_by_event:
+                    if (
+                        not isinstance(item, FormalLifecycleEvent)
+                        or not _scope_non_delivery_recurrence(item)
+                        or len(owners) != 1
+                        or owners[0].request_comment_id in conflicting_decision_ids
+                        or (item.role, item.action) != (source.role, source.action)
+                        or _qualified_scope_coordination_worker(
+                            repository,
+                            token,
+                            frontier=frontier,
+                            event=item,
+                            comments=issue_comments,
+                            current_revision=current_revision,
+                            read=read,
+                        )
+                        is None
+                    ):
+                        return ApplicationCompletion("INVALID", "development-history-unqualified")
+                    coordination[owners[0].request_comment_id] = item
+                evidence_frontier = earlier
+
+    # Reconstruct all accepted and unresolved requests in the evidence interval.
+    # The completed coordination owners are consumed by the causal prefix fold,
+    # not returned as new mutation authority.
     current_request_ids = {
         request_id
         for request_id in candidates
         if _belongs_to_current_frontier(
             request_id,
-            frontier,
+            evidence_frontier,
             occurrence_created_at=candidates[request_id].created_at,
         )
     }
@@ -9725,7 +9964,7 @@ def qualify_application_completion(
         if request_id < 0
         or _belongs_to_current_frontier(
             request_id,
-            frontier,
+            evidence_frontier,
             occurrence_created_at=ingress_created_at.get(request_id),
         )
     }
@@ -9734,7 +9973,7 @@ def qualify_application_completion(
         for record in relevant_decisions
         if _belongs_to_current_frontier(
             record.request_comment_id,
-            frontier,
+            evidence_frontier,
             occurrence_created_at=decision_created_at.get(record.request_comment_id),
         )
     ]
@@ -9817,7 +10056,7 @@ def qualify_application_completion(
             request_comment_id=frontier_request_id,
         )
     settled_prefix: tuple[ApplicationDecisionRecord, ApplicationCompletion] | None = None
-    if len(accepted) > 1:
+    if len(accepted) > 1 or coordination:
         settled_prefix = _settled_development_prefix(
             repository,
             token,
@@ -9833,6 +10072,8 @@ def qualify_application_completion(
             current_issue=cast(Mapping[str, object], issue),
             lifecycle_events=lifecycle,
             read=read,
+            coordination=coordination,
+            scope_started_at=scope_started_at,
         )
         if settled_prefix is None:
             return ApplicationCompletion("AMBIGUOUS", "application-completion-accepted-ambiguous")
