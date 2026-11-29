@@ -3785,6 +3785,31 @@ def _qualified_unapplied_terminal_carrier_effect(
     return identity_matches
 
 
+def _development_quality_gate_id(
+    repository: str,
+    record: ApplicationDecisionRecord,
+    accepted_decision_sha256: str,
+    revision: str,
+    branch: str,
+    workflow_blob: str,
+) -> str:
+    """Derive the exact gate identity from an immutable save and its applicable producer."""
+    identity = json.dumps(
+        [
+            repository,
+            record.issue_number,
+            record.change,
+            record.request_comment_id,
+            accepted_decision_sha256,
+            revision,
+            branch,
+            workflow_blob,
+        ],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
 def _saved_development_quality_obligation(
     repository: str,
     token: str,
@@ -3886,24 +3911,13 @@ def _saved_development_quality_obligation(
     blob = _quality_workflow_blob(repository, token, current_revision, read=read)
     if blob is None:
         return None
-    identity = json.dumps(
-        [
-            repository,
-            record.issue_number,
-            record.change,
-            record.request_comment_id,
-            accepted_decision_sha256,
-            witness.revision,
-            target.branch,
-            blob,
-        ],
-        separators=(",", ":"),
-    )
     return NativeQualityObligation(
         witness.revision,
         target.branch,
         blob,
-        hashlib.sha256(identity.encode()).hexdigest(),
+        _development_quality_gate_id(
+            repository, record, accepted_decision_sha256, witness.revision, target.branch, blob
+        ),
         accepted_at,
         default_branch,
         target.revision,
@@ -8836,15 +8850,22 @@ def _settled_development_prefix(
                     blob = _quality_workflow_blob(
                         repository, token, record.authorization_revision, read=read
                     )
-                    if blob is None or blob != old.workflow_blob:
+                    if blob is None:
                         return None
+                    gate = (
+                        old.obligation_id
+                        if blob == old.workflow_blob
+                        else _development_quality_gate_id(
+                            repository, previous, previous_digest, old.revision, old.branch, blob
+                        )
+                    )
                     historical_observation = plan_native_quality_verification(
                         repository,
                         token,
                         revision=old.revision,
                         branch=old.branch,
                         workflow_blob=blob,
-                        obligation_id=old.obligation_id,
+                        obligation_id=gate,
                         accepted_at=old.accepted_at,
                         current_revision=record.authorization_revision,
                         default_branch=old.default_branch,
@@ -9085,20 +9106,9 @@ def _settled_development_prefix(
                 # determines the gate actually used for successor admission.
                 gate = old.obligation_id
                 if blob != old.workflow_blob:
-                    identity = json.dumps(
-                        [
-                            repository,
-                            previous.issue_number,
-                            previous.change,
-                            previous.request_comment_id,
-                            previous_digest,
-                            old.revision,
-                            old.branch,
-                            blob,
-                        ],
-                        separators=(",", ":"),
+                    gate = _development_quality_gate_id(
+                        repository, previous, previous_digest, old.revision, old.branch, blob
                     )
-                    gate = hashlib.sha256(identity.encode()).hexdigest()
                 expected = {
                     "request_comment_id": previous.request_comment_id,
                     "accepted_decision_sha256": previous_digest,
