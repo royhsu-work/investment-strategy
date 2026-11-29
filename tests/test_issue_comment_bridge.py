@@ -13510,7 +13510,9 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
             )
             wait_formal["created_at"] = f"2026-09-18T02:00:{stamp + 2:02d}Z"
             wait_formal["updated_at"] = wait_formal["created_at"]
-            wait_formal["body"] = cast(str, wait_formal["body"]) + "\nEvidence: same semantic payload"
+            wait_formal["body"] = (
+                cast(str, wait_formal["body"]) + "\nEvidence: same semantic payload"
+            )
             if non_delivery_case == "wrong-evidence":
                 wait_formal["body"] = cast(str, wait_formal["body"]).replace(
                     "same semantic payload", "different evidence"
@@ -13573,7 +13575,13 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         if api_path in older_requests:
             return older_requests[api_path]
         if non_delivery and api_path.startswith("issues/comments?"):
-            return [marker_request, prior_request, finding_request, *older_requests.values(), *comments]
+            return [
+                marker_request,
+                prior_request,
+                finding_request,
+                *older_requests.values(),
+                *comments,
+            ]
         if multi_finding and api_path in (
             f"compare/{first_head}...{head}",
             f"compare/{first_head}...{prior_head}",
@@ -14111,7 +14119,9 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         if review_blocked is not None or non_delivery:
             historical = next(event for event in qualification.events if event.comment_id == 100)
         if non_delivery:
-            current_finding = next(event for event in qualification.events if event.comment_id == 140)
+            current_finding = next(
+                event for event in qualification.events if event.comment_id == 140
+            )
         assert qualification.events[-1] == frontier.event
         assert current_finding.revision == historical.revision == prior_head
         assert current_finding.default_branch_revision == REVISION
