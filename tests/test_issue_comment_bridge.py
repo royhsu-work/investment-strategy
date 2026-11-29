@@ -13469,10 +13469,10 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
         start = 20 if lead_wait or continued_correction else 16
         for index, kind in enumerate(non_delivery):
             request_id = offset + 1 + index * 3
-            stamp = start + index * 3
+            wait_second = start + index * 3
             wait = _effect_request_comment(
                 comment_id=request_id,
-                created_at=f"2026-09-18T02:00:{stamp:02d}Z",
+                created_at=f"2026-09-18T02:00:{wait_second:02d}Z",
                 action=action,
                 role=role,
                 result_kind=kind,
@@ -13497,7 +13497,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                     (wait_lines[0], wait_lines[1], f"Worker-Result-B64: {wait_encoded}")
                 )
             accepted_wait = _application_decision_comment(wait, comment_id=request_id + 1)
-            accepted_wait["created_at"] = f"2026-09-18T02:00:{stamp + 1:02d}Z"
+            accepted_wait["created_at"] = f"2026-09-18T02:00:{wait_second + 1:02d}Z"
             accepted_wait["updated_at"] = accepted_wait["created_at"]
             wait_formal = _formal_frontier_comment(
                 request_id + 2,
@@ -13508,7 +13508,7 @@ def _assert_next_slice_requires_bound_prior_native_delivery(
                 request_id=request_id,
                 change=change,
             )
-            wait_formal["created_at"] = f"2026-09-18T02:00:{stamp + 2:02d}Z"
+            wait_formal["created_at"] = f"2026-09-18T02:00:{wait_second + 2:02d}Z"
             wait_formal["updated_at"] = wait_formal["created_at"]
             wait_formal["body"] = (
                 cast(str, wait_formal["body"]) + "\nEvidence: same semantic payload"
