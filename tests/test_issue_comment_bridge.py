@@ -11627,6 +11627,15 @@ def test_non_delivery_cannot_erase_unsettled_saved_work(
     )
 
 
+@pytest.mark.parametrize("phase_a", [False, True])
+def test_non_delivery_requalifies_changed_quality_producer(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", "COMPLETE", non_delivery="changed-producer"
+    )
+
+
 def _assert_saved_development_frontier(
     monkeypatch: pytest.MonkeyPatch,
     phase_a: bool,
@@ -11651,7 +11660,9 @@ def _assert_saved_development_frontier(
     stale = history is not None and history.startswith("publication-invalidated-stale")
     republished = history is not None and "republished" in history
     has_successor = corrected or republished
-    current_main = "f" * 40 if stale else REVISION
+    changed_producer = non_delivery == "changed-producer"
+    current_main = "f" * 40 if stale or changed_producer else REVISION
+    current_producer = "d" * 40 if changed_producer else producer
     target = prior_saved if publication and not corrected else saved
     branch = "agent/native-quality"
     shard_url = f"https://api.github.com/repos/{repository}/issues/142"
@@ -11814,8 +11825,24 @@ def _assert_saved_development_frontier(
         saved,
         prior_saved if history is not None and history != "wrong-base" else REVISION,
     )
+    historical_gate = obligation.obligation_id
+    if changed_producer:
+        digest = hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest()
+
+        def gate(blob: str) -> str:
+            return hashlib.sha256(
+                json.dumps(
+                    [repository, 138, change, 654, digest, saved, branch, blob],
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+
+        historical_gate = gate(producer)
+        obligation = replace(
+            obligation, workflow_blob=current_producer, obligation_id=gate(current_producer)
+        )
     correction_receipt = bridge.DevelopmentDispatchSource(
-        701, 70, 1, 71, 72, "sha256:" + "3" * 64, current_main
+        701, 70, 1, 71, 72, "sha256:" + "3" * 64, REVISION if changed_producer else current_main
     )
     correction_verdict = bridge.NativeQualityAttempt(
         87, 1, "PYTEST_STEP_FAILURE", 88, prior_saved, prior_saved, None
@@ -12073,7 +12100,7 @@ def _assert_saved_development_frontier(
                         **planner,
                         "id": 71,
                         "run_id": 70,
-                        "head_sha": current_main,
+                        "head_sha": REVISION if changed_producer else current_main,
                         "status": "completed",
                         "conclusion": "success",
                         "started_at": (
@@ -12136,13 +12163,22 @@ def _assert_saved_development_frontier(
             return {"full_name": repository, "default_branch": "main"}
         if path == "git/ref/heads/main":
             return {"object": {"sha": current_main}}
-        if stale and path == f"compare/{REVISION}...{current_main}":
+        if (stale or changed_producer) and path == f"compare/{REVISION}...{current_main}":
             return {"status": "ahead", "base_commit": {"sha": REVISION}}
         if path.startswith("contents/"):
-            return {"sha": producer, "type": "file", "path": ".github/workflows/quality.yml"}
+            ref = parse_qs(urlsplit(path).query)["ref"][0]
+            blob = current_producer if ref == current_main else producer
+            return {"sha": blob, "type": "file", "path": ".github/workflows/quality.yml"}
         raise AssertionError(path)
 
-    def observe(*_args: object, **_kwargs: object) -> bridge.NativeQualityObservation:
+    def observe(*_args: object, **kwargs: object) -> bridge.NativeQualityObservation:
+        if changed_producer:
+            historical = kwargs.get("historical") is True
+            assert kwargs["workflow_blob"] == (producer if historical else current_producer)
+            assert kwargs["obligation_id"] == (
+                historical_gate if historical else obligation.obligation_id
+            )
+            assert kwargs["current_revision"] == (REVISION if historical else current_main)
         red = bridge.NativeQualityAttempt(87, 1, "PYTEST_STEP_FAILURE", 88, target, target, None)
         green = bridge.NativeQualityAttempt(90, 1, "PASS", 89, target, target, None)
         if case == "red":
