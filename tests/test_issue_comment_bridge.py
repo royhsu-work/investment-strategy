@@ -11636,6 +11636,16 @@ def test_non_delivery_requalifies_changed_quality_producer(
     )
 
 
+@pytest.mark.parametrize("delivery", ["marker", "publication-next", "publication-final"])
+@pytest.mark.parametrize("phase_a", [False, True])
+def test_native_saved_work_delivery_after_non_delivery(
+    monkeypatch: pytest.MonkeyPatch, delivery: str, phase_a: bool
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", "COMPLETE", non_delivery="valid", delivery=delivery
+    )
+
+
 def _assert_saved_development_frontier(
     monkeypatch: pytest.MonkeyPatch,
     phase_a: bool,
@@ -11644,6 +11654,7 @@ def _assert_saved_development_frontier(
     history: str | None = None,
     *,
     non_delivery: str | None = None,
+    delivery: str | None = None,
 ) -> None:
     """Both ingress and dispatch consume the same saved-work qualification."""
     from dataclasses import asdict
@@ -11695,12 +11706,33 @@ def _assert_saved_development_frontier(
         ],
         "pr_number": 139,
     }
+    task_path = f"openspec/changes/{change}/tasks.md"
+    task_file = {"path": task_path, "expected_sha": "1" * 40, "blob_sha": "2" * 40}
+    if delivery in ("publication-next", "publication-final"):
+        payload["files"] = [task_file]
     worker["requested_effects"] = [{"kind": "github-mutation", "payload_json": json.dumps(payload)}]
     encoded = base64.b64encode(json.dumps(worker).encode()).decode()
     request["body"] = "\n".join((lines[0], lines[1], f"Worker-Result-B64: {encoded}"))
+    artifacts: dict[int, bytes] = {}
+
+    def native_receipt(
+        receipt: bridge.DevelopmentDispatchSource,
+    ) -> bridge.DevelopmentDispatchSource:
+        result = bridge.render_dispatch_result_document(
+            request_comment_id=receipt.dispatch_request_comment_id,
+            default_branch_revision=receipt.authorization_revision,
+            decision=_decision(
+                "AUTHORIZE", issue_number=138, routing=("executor", "implement-change")
+            ),
+        ).encode()
+        artifacts[receipt.artifact_id] = result
+        return replace(receipt, artifact_digest="sha256:" + hashlib.sha256(result).hexdigest())
+
     original_receipt = bridge.DevelopmentDispatchSource(
         601, 60, 1, 61, 62, "sha256:" + "1" * 64, REVISION
     )
+    if delivery is not None:
+        original_receipt = native_receipt(original_receipt)
     worker["_native_development_dispatch"] = asdict(original_receipt)
     worker["_semantic_intent_version"] = 2
     prior_receipt = bridge.DevelopmentDispatchSource(
@@ -11844,6 +11876,13 @@ def _assert_saved_development_frontier(
     correction_receipt = bridge.DevelopmentDispatchSource(
         701, 70, 1, 71, 72, "sha256:" + "3" * 64, REVISION if changed_producer else current_main
     )
+    if delivery is not None:
+        correction_receipt = native_receipt(correction_receipt)
+    current_receipt = bridge.DevelopmentDispatchSource(
+        987, 77, 1, 78, 79, "sha256:" + "9" * 64, current_main
+    )
+    if delivery is not None:
+        current_receipt = native_receipt(current_receipt)
     correction_verdict = bridge.NativeQualityAttempt(
         87, 1, "PYTEST_STEP_FAILURE", 88, prior_saved, prior_saved, None
     )
@@ -11915,6 +11954,24 @@ def _assert_saved_development_frontier(
         "created_at": "2026-09-18T02:05:00Z",
         "updated_at": "2026-09-18T02:05:00Z",
     }
+    if delivery is not None:
+        next_worker = json.loads(base64.b64decode(encoded))
+        next_worker["requested_effects"] = (
+            [
+                {
+                    "kind": "github-mutation",
+                    "payload_json": json.dumps(
+                        {**payload, "base_sha": saved, "files": [task_file]}
+                    ),
+                }
+            ]
+            if delivery == "marker"
+            else []
+        )
+        next_worker["result_kind"] = (
+            "ready" if delivery == "publication-final" else "more-implementation-required"
+        )
+        own["body"] = "WORKER_RESULT\n" + json.dumps(next_worker)
     shard = [request, dispatch, *([own] if phase_a else [])]
     accepted_comments = [accepted]
     if history is not None:
@@ -11983,6 +12040,17 @@ def _assert_saved_development_frontier(
                 event["created_at"] = wait_formal["created_at"]
             else:
                 event["created_at"] = "2026-09-18T00:00:01Z"
+    if delivery is not None:
+        shard.insert(
+            0,
+            {
+                **dispatch,
+                "id": 601,
+                "body": "DISPATCH_REQUEST\nRequested-At: 2026-09-18T00:48:00Z",
+                "created_at": "2026-09-18T00:48:00Z",
+                "updated_at": "2026-09-18T00:48:00Z",
+            },
+        )
     global_comments = [*shard, *accepted_comments]
     if history == "rollover":
         global_comments.insert(0, prior_request)
@@ -12035,7 +12103,131 @@ def _assert_saved_development_frontier(
         "completed_at": "2026-09-18T01:50:00Z",
     }
 
+    native_rows: list[dict[str, object]] = []
+    native_reads: dict[str, object] = {}
+    ordinary: dict[str, object] = {}
+    if delivery is not None:
+        # Real native receipt and quality classifiers consume source-shaped
+        # inventories, exact attempt jobs, artifact bytes and checkout logs.
+        for receipt, start, planning, finish in (
+            (original_receipt, "00:49:00", "00:50:00", "00:59:00"),
+            (correction_receipt, "01:51:10", "01:52:00", "01:53:50"),
+            (current_receipt, "02:00:01", "02:00:10", "02:01:50"),
+        ):
+            running = receipt.run_id == 77 and not phase_a
+            started_at = f"2026-09-18T{start}Z"
+            completed_at = f"2026-09-18T{finish}Z"
+            row = {
+                **run,
+                "id": receipt.run_id,
+                "head_sha": receipt.authorization_revision,
+                "display_title": bridge.render_dispatch_run_name(
+                    receipt.dispatch_request_comment_id
+                ),
+                "created_at": started_at,
+                "updated_at": started_at if running else completed_at,
+                "status": "in_progress" if running else "completed",
+                "conclusion": None if running else "success",
+            }
+            job = {
+                **planner,
+                "id": receipt.job_id,
+                "run_id": receipt.run_id,
+                "head_sha": receipt.authorization_revision,
+                "started_at": started_at,
+                "completed_at": None if running else completed_at,
+                "status": row["status"],
+                "conclusion": row["conclusion"],
+                "steps": [
+                    {
+                        "name": name,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": f"2026-09-18T{planning}Z",
+                    }
+                    for name in (
+                        "Check out authoritative default branch",
+                        "Record exact checked-out default-branch revision",
+                        "Plan exact correlated machine dispatch decision",
+                        "Upload exact run-scoped machine dispatch result",
+                    )
+                ],
+            }
+            metadata = {
+                "id": receipt.artifact_id,
+                "name": "dispatch-result.json",
+                "expired": False,
+                "digest": receipt.artifact_digest,
+                "created_at": completed_at,
+                "workflow_run": {
+                    "id": receipt.run_id,
+                    "head_sha": receipt.authorization_revision,
+                },
+            }
+            native_rows.append(row)
+            prefix = f"actions/runs/{receipt.run_id}"
+            native_reads[prefix] = row
+            native_reads[f"{prefix}/attempts/1"] = row
+            native_reads[f"{prefix}/attempts/1/jobs"] = {"total_count": 1, "jobs": [job]}
+            native_reads[f"{prefix}/artifacts"] = {"total_count": 1, "artifacts": [metadata]}
+            native_reads[f"actions/artifacts/{receipt.artifact_id}"] = metadata
+        ordinary = {
+            **run,
+            "id": 90,
+            "event": "push",
+            "path": ".github/workflows/quality.yml",
+            "head_sha": saved,
+            "head_branch": branch,
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": "2026-09-18T01:39:00Z",
+            "updated_at": "2026-09-18T01:50:00Z",
+        }
+        ordinary_job = {
+            **quality_job,
+            "id": 89,
+            "run_id": 90,
+            "conclusion": "success",
+            "steps": [
+                {"name": name, "number": n, "status": "completed", "conclusion": "success"}
+                for n, name in enumerate(
+                    (
+                        "Set up job",
+                        "Run actions/checkout@v4",
+                        "Prove exact quality checkout",
+                        "Run astral-sh/setup-uv@v6",
+                        "Run actions/setup-python@v5",
+                        "Ruff lint",
+                        "Ruff format check",
+                        "Mypy",
+                        "Run tests",
+                    ),
+                    1,
+                )
+            ],
+        }
+        native_reads.update(
+            {
+                "actions/runs/90/attempts/1": ordinary,
+                "actions/runs/90/attempts/1/jobs": {"total_count": 1, "jobs": [ordinary_job]},
+                "actions/jobs/89": ordinary_job,
+                "actions/workflows/scheduled-agent-bridge.yml/runs": {
+                    "total_count": len(native_rows),
+                    "workflow_runs": native_rows,
+                },
+            }
+        )
+
     def read(_repo: str, _token: str, path: str) -> object:
+        if delivery is not None:
+            url = urlsplit(path)
+            if url.path == "actions/workflows/quality.yml/runs":
+                rows = [ordinary] if parse_qs(url.query)["event"] == ["push"] else []
+                return {"total_count": len(rows), "workflow_runs": rows}
+            if url.path in native_reads:
+                return native_reads[url.path]
+            if path == "issues/142":
+                return _event()["issue"]
         if path.startswith("issues/138/comments?"):
             return accepted_comments
         if path.startswith("issues/142/comments?"):
@@ -12283,32 +12475,64 @@ def _assert_saved_development_frontier(
         )
 
     monkeypatch.setattr(bridge, "_accepted_application_state", observe_accepted)
-    monkeypatch.setattr(
-        bridge,
-        "_qualified_physical_original_accepted_effects",
-        lambda **kw: bridge.parse_effect_batch(
-            kw["record"].raw_worker_result, source, authorized_change=change
-        ),
-    )
-    monkeypatch.setattr(bridge, "_complete_workflow_runs", lambda *_a, **_kw: (run,))
-    monkeypatch.setattr(
-        bridge,
-        "qualify_development_dispatch_source",
-        lambda *_a, **kw: (
-            prior_receipt
-            if kw["request_comment_id"] == 554 or history == "replay"
-            else correction_receipt
-            if kw["request_comment_id"] == 754
-            or (kw["request_comment_id"] == 800 and non_delivery != "reused-dispatch")
-            else original_receipt
-        ),
-    )
-    monkeypatch.setattr(
-        bridge,
-        "read_native_quality_attempt",
-        lambda *_a, **kw: correction_verdict if kw["run_id"] == 87 else prior_verdict,
-    )
-    monkeypatch.setattr(bridge, "plan_native_quality_verification", observe)
+    if delivery is None:
+        monkeypatch.setattr(
+            bridge,
+            "_qualified_physical_original_accepted_effects",
+            lambda **kw: bridge.parse_effect_batch(
+                kw["record"].raw_worker_result, source, authorized_change=change
+            ),
+        )
+        monkeypatch.setattr(bridge, "_complete_workflow_runs", lambda *_a, **_kw: (run,))
+        monkeypatch.setattr(
+            bridge,
+            "qualify_development_dispatch_source",
+            lambda *_a, **kw: (
+                prior_receipt
+                if kw["request_comment_id"] == 554 or history == "replay"
+                else correction_receipt
+                if kw["request_comment_id"] == 754
+                or (kw["request_comment_id"] == 800 and non_delivery != "reused-dispatch")
+                else original_receipt
+            ),
+        )
+        monkeypatch.setattr(
+            bridge,
+            "read_native_quality_attempt",
+            lambda *_a, **kw: correction_verdict if kw["run_id"] == 87 else prior_verdict,
+        )
+        monkeypatch.setattr(bridge, "plan_native_quality_verification", observe)
+    else:
+        native_plan = bridge.plan_native_quality_verification
+
+        def native_log_read(_repo: str, _token: str, job_id: int) -> str:
+            if job_id in (61, 71, 78):
+                return "native_quality_plan=none"
+            assert job_id == 89
+            return "\n".join(
+                [
+                    "##[group]Run actual_sha=$(git rev-parse HEAD)",
+                    "##[endgroup]",
+                    f"quality_repository={repository}",
+                    f"quality_target_sha={saved}",
+                    f"quality_checkout_sha={saved}",
+                    f"quality_definition_sha={saved}",
+                    "quality_run_id=90",
+                    "quality_run_attempt=1",
+                    "##[group]Run astral-sh/setup-uv@v6",
+                ]
+            )
+
+        monkeypatch.setattr(
+            bridge,
+            "read_github_artifact_bytes",
+            lambda _repo, _token, path: artifacts[int(path.split("/")[-2])],
+        )
+        monkeypatch.setattr(
+            bridge,
+            "plan_native_quality_verification",
+            lambda *a, **kw: native_plan(*a, **kw, log_read=native_log_read),
+        )
     if invalidated:
         monkeypatch.setattr(
             bridge,
@@ -12341,6 +12565,96 @@ def _assert_saved_development_frontier(
         ) == (654,)
         assert completion.quality_observation is not None
         assert completion.quality_observation.outcome == ("PASS" if case == "pass" else "FAIL")
+        if delivery is not None and phase_a:
+            from investment_strategy import scheduled_agent_validation_resource as resources
+
+            before = "## Slice 1\n- [ ] 1.1 First\n"
+            if delivery == "publication-next":
+                before += "\n## Slice 2\n- [ ] 2.1 Next\n"
+            after = before.replace("- [ ] 1.1", "- [x] 1.1")
+            for module in (bridge, resources):
+                monkeypatch.setattr(
+                    module,
+                    "_content_text_at",
+                    lambda *a, **kw: (
+                        after if kw["revision"] == saved and delivery != "marker" else before
+                    ),
+                )
+                monkeypatch.setattr(
+                    module,
+                    "_content_sha_at",
+                    lambda *a, **kw: (
+                        "2" * 40
+                        if kw["revision"] == saved and delivery != "marker"
+                        else "1" * 40
+                    ),
+                )
+            monkeypatch.setattr(resources, "_blob_text", lambda *a: after)
+            monkeypatch.setattr(
+                bridge,
+                "qualify_implementation_carrier",
+                lambda **kw: SimpleNamespace(
+                    disposition="QUALIFIED", branch=branch, head_sha=saved
+                ),
+            )
+            monkeypatch.setattr(bridge, "openspec_review_revision_applies", lambda *a, **kw: True)
+            monkeypatch.setattr(
+                bridge, "_native_strict_marker_evidence", lambda *a, **kw: ((91, 1, 92),)
+            )
+            if delivery == "marker":
+                assert bridge.qualify_initial_marker_save(
+                    repository,
+                    token,
+                    request=bridge.MaterializationRequest(
+                        138,
+                        change,
+                        change,
+                        branch,
+                        saved,
+                        "Save first marker",
+                        (resources.WorkProductFile(task_path, "2" * 40, "1" * 40),),
+                        139,
+                    ),
+                    source=source,
+                    request_comment_id=989,
+                    current_revision=current_main,
+                    default_branch="main",
+                    read=read,
+                )
+            else:
+                monkeypatch.setattr(
+                    bridge,
+                    "prove_materialization",
+                    lambda *a, **kw: SimpleNamespace(
+                        disposition="COMPLETE",
+                        target=SimpleNamespace(revision=saved, branch=branch, pr_number=139),
+                        witness=SimpleNamespace(
+                            revision=saved, desired_blobs=((task_path, "2" * 40),)
+                        ),
+                    ),
+                )
+                kind = (
+                    "ready" if delivery == "publication-final" else "more-implementation-required"
+                )
+                result = bridge.qualify_initial_implementation_delivery(
+                    repository,
+                    token,
+                    source=source,
+                    change=change,
+                    revision=saved,
+                    result_kind=kind,
+                    request_comment_id=989,
+                    current_revision=current_main,
+                    default_branch="main",
+                    read=read,
+                )
+                assert result is not None
+                assert result["marker_request_comment_id"] == 654
+                assert result["scope_task_ids"] == ["1.1"]
+                assert result["revision"] == saved
+                assert result["dispatch"] == asdict(current_receipt)
+                quality = result["quality"]
+                assert isinstance(quality, dict) and quality["request_comment_id"] == 654
         return
     if expected == "COMPLETE":
         assert completion.quality_obligation is None
