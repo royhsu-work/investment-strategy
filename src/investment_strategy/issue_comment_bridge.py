@@ -8838,7 +8838,7 @@ def _settled_development_prefix(
                     )
                     if blob is None or blob != old.workflow_blob:
                         return None
-                    observation = plan_native_quality_verification(
+                    historical_observation = plan_native_quality_verification(
                         repository,
                         token,
                         revision=old.revision,
@@ -8858,12 +8858,12 @@ def _settled_development_prefix(
                         observation_revision=current_revision,
                     )
                     if (
-                        observation.outcome not in ("PASS", "FAIL", "CONFLICT")
-                        or observation.attempts is None
+                        historical_observation.outcome not in ("PASS", "FAIL", "CONFLICT")
+                        or historical_observation.attempts is None
                         or not _quality_verdicts_precede(
                             repository,
                             token,
-                            attempts=observation.attempts,
+                            attempts=historical_observation.attempts,
                             boundary=boundary,
                             accepted_at=old.accepted_at,
                             read=read,
