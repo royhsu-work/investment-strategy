@@ -774,6 +774,229 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
                 assert getattr(item, "source_comment_id", None) == 900
 
 
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("exact", "FAIL"),
+        ("omitted-detail-attempt", "FAIL"),
+        ("wrong-listed-attempt", "INDETERMINATE"),
+        ("wrong-listed-head", "INDETERMINATE"),
+        ("incomplete-list", "INDETERMINATE"),
+        ("late-verdict", "INDETERMINATE"),
+        ("wrong-witness", "INDETERMINATE"),
+    ],
+)
+def test_native_quality_static_failure_settles_from_exact_attempt_inventory(
+    case: str, expected: str
+) -> None:
+    """Ordinary push/PR static FAILs precede a fresh dispatch after a no-plan wake."""
+    repository = "royhsu-work/investment-strategy"
+    target, producer, merge_definition = "a" * 40, "b" * 40, "d" * 40
+    branch = "agent/example"
+    accepted_at = "2026-09-03T03:30:00Z"
+    boundary = datetime(2026, 9, 3, 3, 45, 10, tzinfo=UTC)
+    api = f"https://api.github.com/repos/{repository}"
+    quality_path = ".github/workflows/quality.yml"
+    names = (
+        "Set up job",
+        "Run actions/checkout@v4",
+        "Prove exact quality checkout",
+        "Run astral-sh/setup-uv@v6",
+        "Run actions/setup-python@v5",
+        "Ruff lint",
+        "Ruff format check",
+        "Mypy",
+        "Run tests",
+    )
+    outcomes = ("success",) * 6 + ("failure", "skipped", "skipped")
+
+    def comment(source: int) -> dict[str, object]:
+        stamp = "2026-09-03T03:40:00Z" if source == 900 else "2026-09-03T03:45:00Z"
+        return {
+            "id": source,
+            "body": f"DISPATCH_REQUEST\nRequested-At: {stamp}",
+            "created_at": stamp,
+            "updated_at": stamp,
+            "issue_url": f"{api}/issues/142",
+            "user": {"login": "royhsu-work"},
+            "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+        }
+
+    def run(run_id: int) -> dict[str, object]:
+        ordinary = run_id in {80, 81}
+        source = 900 if run_id == 75 else 901
+        active = run_id == 77
+        return {
+            "id": run_id,
+            "run_attempt": 1,
+            "display_title": (
+                "Saved development work" if ordinary else bridge.render_dispatch_run_name(source)
+            ),
+            "head_sha": target if ordinary else REVISION,
+            "head_branch": branch if ordinary else "main",
+            "event": ("push" if run_id == 80 else "pull_request") if ordinary else "issue_comment",
+            "path": quality_path if ordinary else str(WORKFLOW_PATH),
+            "repository": {"full_name": repository},
+            "head_repository": {"full_name": repository},
+            "created_at": "2026-09-03T03:32:00Z" if ordinary else comment(source)["created_at"],
+            "status": "in_progress" if active else "completed",
+            "conclusion": None if active else "failure" if ordinary else "success",
+        }
+
+    def quality_job(run_id: int) -> dict[str, object]:
+        job: dict[str, object] = {
+            "id": run_id * 10 + 1,
+            "run_id": run_id,
+            "run_attempt": 1,
+            "head_sha": target,
+            "name": "quality",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-09-03T03:33:00Z",
+            "completed_at": "2026-09-03T03:34:00Z",
+            "steps": [
+                {"name": name, "number": n, "status": "completed", "conclusion": outcome}
+                for n, (name, outcome) in enumerate(zip(names, outcomes, strict=True), 1)
+            ],
+        }
+        if run_id == 80:
+            if case == "wrong-listed-attempt":
+                job["run_attempt"] = 2
+            elif case == "wrong-listed-head":
+                job["head_sha"] = REVISION
+            elif case == "late-verdict":
+                job["completed_at"] = "2026-09-03T03:45:11Z"
+        return job
+
+    def read(repo: str, token: str, path: str) -> object:
+        assert repo == repository and token
+        url = urlsplit(path)
+        if path == "":
+            return {"full_name": repository, "default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": REVISION}}
+        if path == f"git/commits/{merge_definition}":
+            return {
+                "sha": merge_definition,
+                "parents": [{"sha": REVISION}, {"sha": target}],
+            }
+        if url.path == f"contents/{quality_path}":
+            assert parse_qs(url.query)["ref"][0] in {REVISION, target, merge_definition}
+            return {"type": "file", "path": quality_path, "sha": producer}
+        if url.path == "issues/comments":
+            return [comment(900), comment(901)]
+        if path in {"issues/comments/900", "issues/comments/901"}:
+            return comment(int(path.rsplit("/", 1)[1]))
+        if path == "issues/142":
+            return _event()["issue"]
+        if url.path == "actions/workflows/quality.yml/runs":
+            query = parse_qs(url.query)
+            assert query["head_sha"] == [target]
+            run_id = 80 if query["event"] == ["push"] else 81
+            return {"total_count": 1, "workflow_runs": [run(run_id)]}
+        if url.path == "actions/workflows/scheduled-agent-bridge.yml/runs":
+            return {"total_count": 2, "workflow_runs": [run(75), run(77)]}
+        if path in {"actions/jobs/801", "actions/jobs/811"}:
+            job = quality_job(int(path.rsplit("/", 1)[1]) // 10)
+            if case == "omitted-detail-attempt":
+                del job["run_attempt"]
+            return job
+        if url.path.startswith("actions/runs/"):
+            parts = url.path.split("/")
+            run_id = int(parts[2])
+            assert parts[3:5] == ["attempts", "1"]
+            if len(parts) == 5:
+                return run(run_id)
+            assert parts[5:] == ["jobs"]
+            if run_id in {80, 81}:
+                return {
+                    "total_count": 2 if case == "incomplete-list" and run_id == 80 else 1,
+                    "jobs": [quality_job(run_id)],
+                }
+            assert run_id == 75
+            return {
+                "total_count": 2,
+                "jobs": [
+                    {
+                        "id": 751,
+                        "run_id": 75,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "name": "bridge",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "steps": [
+                            {"name": name, "status": "completed", "conclusion": "success"}
+                            for name in (
+                                "Check out authoritative default branch",
+                                "Record exact checked-out default-branch revision",
+                                "Plan exact correlated machine dispatch decision",
+                                "Upload exact run-scoped machine dispatch result",
+                            )
+                        ],
+                    },
+                    {
+                        "id": 752,
+                        "run_id": 75,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "name": "verify_quality",
+                        "status": "completed",
+                        "conclusion": "skipped",
+                        "steps": [],
+                    },
+                ],
+            }
+        raise AssertionError(path)
+
+    def log_read(repo: str, token: str, job_id: int) -> str:
+        assert repo == repository and token
+        if job_id == 751:
+            return "native_quality_plan=none"
+        assert job_id in {801, 811}
+        definition = target if job_id == 801 else merge_definition
+        return "\n".join(
+            [
+                "##[group]Run actual_sha=$(git rev-parse HEAD)",
+                "##[endgroup]",
+                f"quality_repository={repository}",
+                f"quality_target_sha={target}",
+                f"quality_checkout_sha={REVISION if case == 'wrong-witness' else target}",
+                f"quality_definition_sha={definition}",
+                f"quality_run_id={job_id // 10}",
+                "quality_run_attempt=1",
+                "##[group]Run astral-sh/setup-uv@v6",
+            ]
+        )
+
+    observation = bridge.plan_native_quality_verification(
+        repository,
+        "token",
+        revision=target,
+        branch=branch,
+        workflow_blob=producer,
+        obligation_id="c" * 64,
+        accepted_at=accepted_at,
+        current_revision=REVISION,
+        default_branch="main",
+        request_comment_id=901,
+        run_id=77,
+        run_attempt=1,
+        read=read,
+        log_read=log_read,
+        verdict_before=boundary,
+    )
+    assert observation.outcome == expected
+    assert observation.call is None
+    if expected == "FAIL":
+        assert observation.attempts is not None
+        assert [(item.run_id, item.outcome) for item in observation.attempts] == [
+            (80, "STATIC_STEP_FAILURE"),
+            (81, "STATIC_STEP_FAILURE"),
+            (75, "NO_VERDICT"),
+        ]
+
+
 def test_prior_dispatch_handoff_indexes_run_history_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
