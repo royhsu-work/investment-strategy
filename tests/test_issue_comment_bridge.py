@@ -11610,10 +11610,21 @@ def test_development_frontier_retires_only_causal_saved_prefix(
 
 
 @pytest.mark.parametrize("phase_a", [False, True])
+@pytest.mark.parametrize("case", ["pass", "red"])
 def test_saved_work_survives_completed_non_delivery(
-    monkeypatch: pytest.MonkeyPatch, phase_a: bool
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool, case: str
 ) -> None:
-    _assert_saved_development_frontier(monkeypatch, phase_a, "pass", "COMPLETE", non_delivery=True)
+    _assert_saved_development_frontier(monkeypatch, phase_a, case, "COMPLETE", non_delivery="valid")
+
+
+@pytest.mark.parametrize("phase_a", [False, True])
+@pytest.mark.parametrize("history_case", ["late-verdict", "unknown-write", "reused-dispatch"])
+def test_non_delivery_cannot_erase_unsettled_saved_work(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool, history_case: str
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch, phase_a, "pass", "FAIL_CLOSED", non_delivery=history_case
+    )
 
 
 def _assert_saved_development_frontier(
@@ -11623,7 +11634,7 @@ def _assert_saved_development_frontier(
     expected: str,
     history: str | None = None,
     *,
-    non_delivery: bool = False,
+    non_delivery: str | None = None,
 ) -> None:
     """Both ingress and dispatch consume the same saved-work qualification."""
     from dataclasses import asdict
@@ -11926,7 +11937,14 @@ def _assert_saved_development_frontier(
         wait_formal["body"] = cast(str, wait_formal["body"]) + "\nEvidence: same semantic payload"
         wait_formal["created_at"] = "2026-09-18T01:56:00Z"
         wait_formal["updated_at"] = wait_formal["created_at"]
-        shard.insert(1, wait)
+        wait_dispatch = {
+            **dispatch,
+            "id": correction_receipt.dispatch_request_comment_id,
+            "body": "DISPATCH_REQUEST\nRequested-At: 2026-09-18T01:51:00Z",
+            "created_at": "2026-09-18T01:51:00Z",
+            "updated_at": "2026-09-18T01:51:00Z",
+        }
+        shard[1:1] = [wait_dispatch, wait]
         accepted_comments = [review, *accepted_comments, wait_accepted, wait_formal]
         lifecycle = _frontier_lifecycle(
             [(500, "review-openspec", source.action), (820, source.action, source.action)]
@@ -12058,12 +12076,20 @@ def _assert_saved_development_frontier(
                         "head_sha": current_main,
                         "status": "completed",
                         "conclusion": "success",
-                        "started_at": "2026-09-18T01:54:00Z",
-                        "completed_at": "2026-09-18T01:55:50Z",
+                        "started_at": (
+                            "2026-09-18T01:51:10Z" if non_delivery else "2026-09-18T01:54:00Z"
+                        ),
+                        "completed_at": (
+                            "2026-09-18T01:53:50Z" if non_delivery else "2026-09-18T01:55:50Z"
+                        ),
                         "steps": [
                             {
                                 "name": "Plan exact correlated machine dispatch decision",
-                                "started_at": "2026-09-18T01:55:00Z",
+                                "started_at": (
+                                    "2026-09-18T01:52:00Z"
+                                    if non_delivery
+                                    else "2026-09-18T01:55:00Z"
+                                ),
                             }
                         ],
                     }
@@ -12103,6 +12129,8 @@ def _assert_saved_development_frontier(
             if corrected:
                 job["started_at"] = "2026-09-18T01:58:10Z"
                 job["completed_at"] = "2026-09-18T01:59:50Z"
+            if non_delivery == "late-verdict":
+                job["completed_at"] = "2026-09-18T01:53:00Z"
             return job
         if path == "":
             return {"full_name": repository, "default_branch": "main"}
@@ -12149,6 +12177,8 @@ def _assert_saved_development_frontier(
         if record.request_comment_id == 754 and republished:
             return bridge.ApplicationCompletion("RESUMABLE", "pending-write", 754, job_id=81)
         if record.request_comment_id == 654:
+            if non_delivery == "unknown-write":
+                return bridge.ApplicationCompletion("INVALID", "unknown-write", 654)
             if history in ("latest-pending", "publication-pending"):
                 return bridge.ApplicationCompletion("RESUMABLE", "pending-write", 654, job_id=81)
             if history in ("latest-unknown", "publication-unknown"):
@@ -12233,6 +12263,7 @@ def _assert_saved_development_frontier(
             if kw["request_comment_id"] == 554 or history == "replay"
             else correction_receipt
             if kw["request_comment_id"] == 754
+            or (kw["request_comment_id"] == 800 and non_delivery != "reused-dispatch")
             else original_receipt
         ),
     )
@@ -12261,6 +12292,11 @@ def _assert_saved_development_frontier(
         read=read,
         now=datetime(2026, 9, 18, 2, 6, tzinfo=UTC),
     )
+    if expected == "FAIL_CLOSED":
+        assert completion.state in ("INVALID", "AMBIGUOUS"), completion.reason
+        assert completion.settled_quality_obligation is None
+        assert not completion.settled_development_records
+        return
     assert completion.state == expected, completion.reason
     if non_delivery:
         assert completion.settled_quality_obligation == obligation
@@ -12268,7 +12304,7 @@ def _assert_saved_development_frontier(
             item.request_comment_id for item in completion.settled_development_records
         ) == (654,)
         assert completion.quality_observation is not None
-        assert completion.quality_observation.outcome == "PASS"
+        assert completion.quality_observation.outcome == ("PASS" if case == "pass" else "FAIL")
         return
     if expected == "COMPLETE":
         assert completion.quality_obligation is None
