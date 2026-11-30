@@ -8622,6 +8622,7 @@ def test_development_phase_a_requalifies_native_source_and_shared_frontier(
             ["native-source"] if case == "missing-source" else ["native-source", "shared-frontier"]
         )
 
+
 def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
