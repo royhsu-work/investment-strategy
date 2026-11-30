@@ -20,7 +20,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal, TypeVar, cast
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from investment_strategy.human_authority import (
@@ -2501,6 +2501,42 @@ class NativeQualityObservation:
     read_context: tuple[str, str, str] | None = dataclasses.field(
         default=None, compare=False, repr=False
     )
+    read_detail: tuple[str, str, str, str] | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
+
+
+def _native_job_log_read_detail(
+    repository: str, job_id: int, error: Exception, bucket: str
+) -> tuple[str, str, str, str]:
+    """Summarize only a known log read and its terminal HTTP response, if attributable."""
+    if not isinstance(error, HTTPError):
+        return str(job_id), "na", "unknown", bucket
+    # Inspect only the actual fields of the existing exception. Never use
+    # redirect headers or read or print the URL, body or exception text.
+    fields = vars(error)
+    code, url = fields.get("code"), fields.get("url")
+    status = str(code) if type(code) is int and 100 <= code <= 599 else "na"
+    hop = "unknown"
+    if type(code) is int and 400 <= code <= 599 and type(url) is str:
+        endpoint = github_repository_api_url(repository, f"actions/jobs/{job_id}/logs")
+        if url == endpoint:
+            hop = "api-endpoint"
+        elif not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+            try:
+                parts = urlsplit(url)
+                if (
+                    parts.scheme in ("http", "https")
+                    and parts.hostname
+                    and parts.port != 0
+                    and parts.username is None
+                    and parts.password is None
+                    and not parts.fragment
+                ):
+                    hop = "redirect-download"
+            except ValueError:
+                pass
+    return str(job_id), status, hop, "http-error"
 
 
 def _quality_call_fields(
@@ -3189,7 +3225,7 @@ def plan_native_quality_verification(
 
     observed_revision = observation_revision or current_revision
     phase = "main-preflight"
-    errors: dict[int, tuple[Exception, str, str]] = {}
+    errors: dict[int, tuple[Exception, str, str, int | None]] = {}
     error_lock = Lock()
     json_reader, log_reader = read, log_read
 
@@ -3222,7 +3258,10 @@ def plan_native_quality_verification(
         return "other-json"
 
     def observe(
-        operation: Callable[[], _EvidenceReadValue], family: Callable[[], str]
+        operation: Callable[[], _EvidenceReadValue],
+        family: Callable[[], str],
+        *,
+        job_id: int | None = None,
     ) -> _EvidenceReadValue:
         observed_phase = phase
         try:
@@ -3232,16 +3271,22 @@ def plan_native_quality_verification(
             with error_lock:
                 prior = errors.get(id(error))
                 if prior is None:
-                    errors[id(error)] = (error, source, observed_phase)
-                elif prior[1:] != (source, observed_phase):
-                    errors[id(error)] = (error, "planner-local", "ambiguous")
+                    errors[id(error)] = (error, source, observed_phase, job_id)
+                elif prior[1:3] != (source, observed_phase):
+                    errors[id(error)] = (error, "planner-local", "ambiguous", None)
+                elif prior[3] != job_id:
+                    errors[id(error)] = (error, source, observed_phase, None)
             raise
 
     def observed_read(repo: str, credential: str, path: str) -> object:
         return observe(lambda: json_reader(repo, credential, path), lambda: read_family(path))
 
     def observed_log_read(repo: str, credential: str, job_id: int) -> str:
-        return observe(lambda: log_reader(repo, credential, job_id), lambda: "job-log")
+        return observe(
+            lambda: log_reader(repo, credential, job_id),
+            lambda: "job-log",
+            job_id=job_id if type(job_id) is int and job_id > 0 else None,
+        )
 
     def read_failure(error: Exception) -> NativeQualityObservation:
         label, bucket = "planner-evidence-read-failed", "value-error"
@@ -3274,9 +3319,17 @@ def plan_native_quality_verification(
         # from the same exception that actually reached this boundary.
         with error_lock:
             marked = errors.get(id(error))
-        family, observed_phase = ("planner-local", phase) if marked is None else marked[1:]
+        family, observed_phase = ("planner-local", phase) if marked is None else marked[1:3]
+        job_id = marked[3] if marked is not None and family == "job-log" else None
         return NativeQualityObservation(
-            "INDETERMINATE", diagnostic=label, read_context=(family, observed_phase, bucket)
+            "INDETERMINATE",
+            diagnostic=label,
+            read_context=(family, observed_phase, bucket),
+            read_detail=(
+                _native_job_log_read_detail(repository, job_id, error, bucket)
+                if job_id is not None
+                else None
+            ),
         )
 
     if (
@@ -11441,6 +11494,11 @@ def main() -> int:
                     if observation.read_context is not None:
                         print(
                             "native_quality_read_context=" + "/".join(observation.read_context),
+                            file=sys.stderr,
+                        )
+                    if observation.read_detail is not None:
+                        print(
+                            "native_quality_read_detail=" + "/".join(observation.read_detail),
                             file=sys.stderr,
                         )
                 elif observation.outcome == "NO_VERDICT" and observation.call is not None:

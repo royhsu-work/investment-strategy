@@ -1,11 +1,16 @@
 """Read-only diagnostic coverage for escaped native job log errors."""
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from email.message import Message
+from http.client import HTTPResponse
 from io import BytesIO
+from typing import cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request
+from urllib.request import HTTPSHandler, Request, build_opener
+from urllib.response import addinfourl
 
 import pytest
 
@@ -30,6 +35,7 @@ _CREATED = "2026-09-03T03:45:00Z"
         ("first-party-redirect", ("750", "404", "redirect-download", "http-error"), "http-404"),
         ("signed-redirect", ("750", "451", "redirect-download", "http-error"), "http-other"),
         ("redirect-rejected", ("750", "302", "unknown", "http-error"), "http-other"),
+        ("malformed-terminal-url", ("750", "451", "unknown", "http-error"), "http-other"),
         ("http-no-url", ("750", "429", "unknown", "http-error"), "http-429"),
         ("timeout", ("750", "na", "unknown", "timeout"), "timeout"),
         ("success", None, None),
@@ -65,6 +71,7 @@ def test_native_quality_read_detail_only_reports_escaping_job_log_failure(
                 302,
             ),
             "http-no-url": ("", 429),
+            "malformed-terminal-url": ("https://[bad-host?secret-signed-url", 451),
         }[case]
         expected_error = HTTPError(url, status, _MESSAGE, headers, response)
 
@@ -198,3 +205,119 @@ def test_native_quality_read_detail_only_reports_escaping_job_log_failure(
         with pytest.raises(type(expected_error)) as raised:
             bridge._github_job_log(_REPO, _CREDENTIAL, _JOB)
         assert raised.value is expected_error
+
+
+@pytest.mark.parametrize(
+    "terminal,hop",
+    [
+        (_API, "api-endpoint"),
+        ("https://api.github.com/temporary?token=secret-first-party", "redirect-download"),
+        ("https://storage.example.invalid/raw?token=secret-signed-url", "redirect-download"),
+    ],
+)
+def test_native_quality_log_http_error_reports_terminal_url_without_altering_redirect(
+    monkeypatch: pytest.MonkeyPatch, terminal: str, hop: str
+) -> None:
+    """Exercise actual urllib redirect/error handlers with only HTTP I/O modeled."""
+    exchanges: list[str] = []
+    open_requests: list[tuple[Request, int]] = []
+
+    class MemoryHTTPS(HTTPSHandler):
+        def https_open(self, request: Request) -> HTTPResponse:
+            exchanges.append(request.full_url)
+            headers = Message()
+            if len(exchanges) == 1:
+                assert request.full_url == _API
+                headers["Location"] = terminal
+                code, message = 302, "Found"
+            else:
+                assert request.full_url == terminal
+                code, message = 451, _MESSAGE
+            response = addinfourl(BytesIO(_BODY), headers, request.full_url, code)
+            response.msg = message  # type: ignore[attr-defined]
+            return cast(HTTPResponse, response)
+
+    opener = build_opener(MemoryHTTPS())
+
+    def urlopen(request: Request, *, timeout: int) -> object:
+        open_requests.append((request, timeout))
+        return opener.open(request, timeout=timeout)
+
+    monkeypatch.setattr(bridge, "urlopen", urlopen)
+    with pytest.raises(HTTPError) as raised:
+        bridge._github_job_log(_REPO, _CREDENTIAL, _JOB)
+    assert exchanges == [_API, terminal]
+    assert len(open_requests) == 1
+    request, timeout = open_requests[0]
+    assert timeout == 30 and request.get_method() == "GET" and request.full_url == _API
+    assert raised.value.url == terminal and raised.value.fp is not None
+    detail = bridge._native_job_log_read_detail(_REPO, _JOB, raised.value, "http-other")
+    assert detail == ("750", "451", hop, "http-error")
+    assert "secret-" not in repr(detail)
+
+
+@pytest.mark.parametrize("reuse_exception", [False, True])
+def test_native_quality_log_detail_binds_only_the_escaping_exception_and_its_unique_job(
+    monkeypatch: pytest.MonkeyPatch, reuse_exception: bool
+) -> None:
+    other_job = _JOB + 1
+    swallowed = HTTPError(_API, 451, _MESSAGE, Message(), BytesIO(_BODY))
+    escaping = (
+        swallowed
+        if reuse_exception
+        else HTTPError(
+            f"https://api.github.com/repos/{_REPO}/actions/jobs/{other_job}/logs",
+            451,
+            _MESSAGE,
+            Message(),
+            BytesIO(_BODY),
+        )
+    )
+
+    def log_read(repository: str, credential: str, job_id: int) -> str:
+        assert (repository, credential) == (_REPO, _CREDENTIAL)
+        raise swallowed if job_id == _JOB else escaping
+
+    def history(
+        *_args: object, log_read: Callable[[str, str, int], str], **_kwargs: object
+    ) -> None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(log_read, _REPO, _CREDENTIAL, _JOB)
+            second = pool.submit(log_read, _REPO, _CREDENTIAL, other_job)
+            with pytest.raises(HTTPError) as caught:
+                first.result()
+            assert caught.value is swallowed
+            second.result()
+
+    def read(repository: str, credential: str, path: str) -> object:
+        assert (repository, credential) == (_REPO, _CREDENTIAL)
+        if path == "":
+            return {"full_name": _REPO, "default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": _REVISION}}
+        file = ".github/workflows/quality.yml"
+        assert urlsplit(path).path == f"contents/{file}"
+        return {"type": "file", "path": file, "sha": _QUALITY}
+
+    monkeypatch.setattr(bridge, "read_native_quality_history", history)
+    result = bridge.plan_native_quality_verification(
+        _REPO,
+        _CREDENTIAL,
+        revision=_REVISION,
+        branch="main",
+        workflow_blob=_QUALITY,
+        obligation_id="c" * 64,
+        accepted_at="2026-09-03T03:44:00Z",
+        current_revision=_REVISION,
+        default_branch="main",
+        request_comment_id=91,
+        run_id=77,
+        run_attempt=1,
+        read=read,
+        log_read=log_read,
+    )
+    assert result.outcome == "INDETERMINATE" and result.call is None
+    assert result.read_context == ("job-log", "ordinary-initial", "http-other")
+    assert result.read_detail == (
+        None if reuse_exception else (str(other_job), "451", "api-endpoint", "http-error")
+    )
