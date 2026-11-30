@@ -517,6 +517,7 @@ def test_native_quality_history_preserves_every_exact_attempt(
         ("foreign-current", "INDETERMINATE", False),
         ("stale-main", "INDETERMINATE", False),
         ("read-timeout", "INDETERMINATE", False),
+        ("prior-log-timeout", "INDETERMINATE", False),
         ("wrong-source", "INDETERMINATE", False),
         ("unknown-count", "INDETERMINATE", False),
     ],
@@ -719,6 +720,8 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
         assert repo == repository and token
         attempt = (job_id - 750) // 2
         if job_id % 2 == 0:
+            if case == "prior-log-timeout":
+                raise TimeoutError("private log error fixture")
             if case == "missing-plan":
                 return "no receipt"
             receipt = call(900, 75, attempt)
@@ -770,12 +773,12 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
     assert result.call == (call(901, 77, 1) if will_call else None)
     if case == "stale-main":
         assert result.diagnostic == "planner-default-revision"
-    if case == "read-timeout":
+    if case in {"read-timeout", "prior-log-timeout"}:
         assert result.diagnostic == "planner-evidence-read-failed"
-        assert getattr(result, "read_context", None) == (
-            "default-reference",
-            "main-preflight",
-            "timeout",
+        assert result.read_context == (
+            ("default-reference", "main-preflight", "timeout")
+            if case == "read-timeout"
+            else ("job-log", "prior-attempts", "timeout")
         )
     if result.attempts is not None:
         for item in result.attempts:
@@ -11517,7 +11520,9 @@ def test_saved_development_obligation_drives_native_bridge_output(
             return bridge.NativeQualityObservation("INDETERMINATE")
         if case == "diagnostic":
             return bridge.NativeQualityObservation(
-                "INDETERMINATE", diagnostic="planner-causal-verdict-time"
+                "INDETERMINATE",
+                diagnostic="planner-evidence-read-failed",
+                read_context=("job-log", "prior-attempts", "timeout"),
             )
         call_run = 78 if case == "wrong-call-binding" else 77
         return bridge.NativeQualityObservation(
@@ -11581,7 +11586,7 @@ def test_saved_development_obligation_drives_native_bridge_output(
     expected_refusal = {
         "pending": "observation-pending",
         "unknown": "observation-indeterminate",
-        "diagnostic": "planner-causal-verdict-time",
+        "diagnostic": "planner-evidence-read-failed",
         "wrong-call-binding": "observation-call-run-binding",
         "stale-definition": "native-workflow-revision",
     }.get(case)
@@ -11591,9 +11596,16 @@ def test_saved_development_obligation_drives_native_bridge_output(
     assert refusals == (
         [] if expected_refusal is None else [f"native_quality_refusal={expected_refusal}"]
     )
-    assert "native_quality_refusal=" not in logs.out
-    assert "native_quality_refusal" not in output
-    assert "native_quality_refusal" not in result_path.read_text(encoding="utf-8")
+    contexts = [
+        line for line in logs.err.splitlines() if line.startswith("native_quality_read_context=")
+    ]
+    context_line = "native_quality_read_context=job-log/prior-attempts/timeout"
+    assert contexts == ([context_line] if case == "diagnostic" else [])
+    artifact_text = result_path.read_text(encoding="utf-8")
+    for label in ("native_quality_refusal", "native_quality_read_context"):
+        assert label not in logs.out
+        assert label not in output
+        assert label not in artifact_text
     receipt = next(
         line for line in logs.out.splitlines() if line.startswith("native_quality_plan=")
     )
