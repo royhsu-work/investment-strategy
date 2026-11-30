@@ -3855,12 +3855,7 @@ def qualify_development_dispatch_source(
             or _quality_bridge_run(attempt_run, repository, default_branch, dispatch_id) != row
             or (
                 attempt == latest_attempt
-                and (
-                    latest_row != row
-                    or any(
-                        attempt_run.get(key) != run.get(key) for key in ("created_at", "updated_at")
-                    )
-                )
+                and (latest_row != row or attempt_run.get("created_at") != run.get("created_at"))
             )
         ):
             return None
@@ -3872,6 +3867,19 @@ def qualify_development_dispatch_source(
             or not requested_at <= created < completed < ingress_at
         ):
             return None
+        if attempt == latest_attempt:
+            # The run and exact attempt are distinct API views. Their mutable
+            # update clocks need not match, but both must contain the job
+            # before the immutable ingress. Do not project a later run here.
+            run_created = _quality_attempt_started_at(run, attempt)
+            run_updated = _quality_time(run.get("updated_at"))
+            if (
+                run_created is None
+                or run_updated is None
+                or not requested_at <= run_created < run_updated < ingress_at
+            ):
+                return None
+            created, completed = max(created, run_created), min(completed, run_updated)
         jobs = github_complete_job_inventory(
             repository, token, run_id=run_id, run_attempt=attempt, read=read
         )
@@ -3955,7 +3963,10 @@ def qualify_development_dispatch_source(
             not isinstance(current_run, Mapping)
             or _quality_bridge_run(current_run, repository, default_branch, dispatch_id)
             != latest_row
-            or current_run.get("updated_at") != run.get("updated_at")
+            or any(
+                current_run.get(key) != run.get(key)
+                for key in ("created_at", "run_started_at", "updated_at")
+            )
         ):
             return None
         qualified = DevelopmentDispatchSource(
