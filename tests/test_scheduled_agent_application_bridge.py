@@ -8623,11 +8623,17 @@ def test_development_phase_a_requalifies_native_source_and_shared_frontier(
         )
 
 
+@pytest.mark.parametrize("lost_formal_response", [False, True])
 def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
     monkeypatch: pytest.MonkeyPatch,
+    lost_formal_response: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     source = WorkerRequest(138, "lead", "propose-change")
     result_kind = "research-required"
+    current_revision = _REVISION
+    lose_next_formal = lost_formal_response
     worker = _worker_result(action=source.action, result_kind=result_kind)
     body = "WORKER_RESULT\n" + json.dumps(worker)
     request = bridge.canonicalize_raw_worker_result(
@@ -8683,6 +8689,16 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
         }
     ]
 
+    shard: dict[str, object] = {
+        **cast(dict[str, object], _event(body)["issue"]),
+        "body": (
+            "<!-- scheduled-agent-runtime-checkin -->\nTimezone: Asia/Taipei\n"
+            "Local date: 2026-09-03\nPurpose: repository-owned scheduled-agent wake transport.\n"
+        ),
+        "created_at": "2026-09-03T00:00:00Z",
+        "closed_at": None,
+    }
+
     def read(
         repository: str,
         _token: str,
@@ -8692,11 +8708,26 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
         payload: object = None,
         **_kwargs: object,
     ) -> object:
+        nonlocal lose_next_formal
         assert repository == _REPOSITORY
         if path == "":
-            return {"default_branch": "main"}
+            return {"full_name": _REPOSITORY, "default_branch": "main"}
+        if path.startswith("issues?"):
+            return [shard, issue]
+        if path == "issues/142":
+            return shard
+        if path.startswith("issues/142/comments"):
+            return [ingress]
+        if path.startswith("compare/"):
+            assert path == f"compare/{_REVISION}...{current_revision}"
+            return {
+                "status": "ahead",
+                "ahead_by": 1,
+                "behind_by": 0,
+                "base_commit": {"sha": _REVISION},
+            }
         if path == "git/ref/heads/main":
-            return {"object": {"sha": _REVISION}}
+            return {"object": {"sha": current_revision}}
         if path == "issues/138":
             if method == "PATCH":
                 assert isinstance(payload, dict)
@@ -8743,12 +8774,76 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
             }
             comments.append(comment)
             timeline.append({"id": comment_id, "event": "commented", "created_at": timestamp})
+            if lose_next_formal and str(comment["body"]).startswith("ACTION_RESULT\n"):
+                lose_next_formal = False
+                raise OSError("response lost after durable formal POST")
             return comment
         if path.startswith("issues/comments/"):
             return next(item for item in comments if str(item["id"]) == path.split("/")[-1])
         raise AssertionError(f"unexpected GitHub call: {method} {path}")
 
     monkeypatch.setattr(effects, "_github_json", read)
+
+    if lost_formal_response:
+        # Native HTTP and process ingress only are faked. Both invocations
+        # execute the public Application entrypoint and its ownership checks.
+        event_path = tmp_path / "event.json"
+        event_path.write_text(
+            json.dumps({"action": "created", "issue": shard, "comment": ingress}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("GITHUB_REPOSITORY", _REPOSITORY)
+        monkeypatch.setenv("GITHUB_TOKEN", _REVISION)
+        monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+        monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+        monkeypatch.setattr(bridge, "_github_json", read)
+        merge_port = importlib.import_module("investment_strategy.scheduled_agent_merge_acceptance")
+        monkeypatch.setattr(merge_port, "_github_json", read)
+        monkeypatch.setattr(
+            runtime, "_current_default_branch_revision", lambda *_: current_revision
+        )
+        monkeypatch.setattr(runtime, "_github_issue_pages", lambda *_: [[issue]])
+        monkeypatch.setattr(
+            runtime,
+            "_github_issue_comment_pages",
+            lambda _repo, _token, n: comments if n == 138 else [ingress],
+        )
+        monkeypatch.setattr(runtime, "_github_issue_timeline_pages", lambda *_: timeline)
+
+        def run(attempt: int) -> int:
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "application",
+                    "--event-path",
+                    str(event_path),
+                    "--revision",
+                    current_revision,
+                    "--default-branch",
+                    "main",
+                    "--run-attempt",
+                    str(attempt),
+                ],
+            )
+            return bridge.main()
+
+        assert run(1) == 1
+        unknown = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert unknown["failure_evidence"]["mutation_status"] == "unknown"
+        assert unknown["failure_evidence"]["unfinished_boundary"] == "effect-postcondition"
+        assert issue["labels"] == [{"name": "action:propose-change"}]
+        saved_comments = list(comments)
+        assert len(saved_comments) == 2
+        accepted = bridge.parse_application_decision(saved_comments[0]["body"])
+        assert accepted is not None and accepted.disposition == "ACCEPTED"
+        assert str(saved_comments[1]["body"]).startswith("ACTION_RESULT\n")
+        assert read(_REPOSITORY, _REVISION, "issues/comments/202") == saved_comments[1]
+
+        current_revision = "a" * 40
+        run(2)
+        assert comments == saved_comments, "retry re-posted an already committed formal result"
+        return
     adapter = GitHubEffectAdapter(
         _REPOSITORY,
         _REVISION,
