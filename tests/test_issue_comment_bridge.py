@@ -765,6 +765,8 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
     )
     assert result.outcome == expected
     assert result.call == (call(901, 77, 1) if will_call else None)
+    if case == "stale-main":
+        assert result.diagnostic == "planner-default-revision"
     if result.attempts is not None:
         for item in result.attempts:
             if item.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
@@ -11328,6 +11330,8 @@ def test_native_r9_handoff_cannot_substitute_for_real_application_qualifier() ->
         ("valid", "NO_WORK", True),
         ("pending", "NO_WORK", False),
         ("unknown", "NO_WORK", False),
+        ("diagnostic", "NO_WORK", False),
+        ("wrong-call-binding", "NO_WORK", False),
         ("stale-definition", "NO_WORK", False),
         ("incomplete-write", "FAIL_CLOSED", False),
         ("historical-save", "FAIL_CLOSED", False),
@@ -11501,9 +11505,16 @@ def test_saved_development_obligation_drives_native_bridge_output(
             return bridge.NativeQualityObservation("PENDING")
         if case == "unknown":
             return bridge.NativeQualityObservation("INDETERMINATE")
+        if case == "diagnostic":
+            return bridge.NativeQualityObservation(
+                "INDETERMINATE", diagnostic="planner-causal-verdict-time"
+            )
+        call_run = 78 if case == "wrong-call-binding" else 77
         return bridge.NativeQualityObservation(
             "NO_VERDICT",
-            call=bridge._quality_call_fields(repository, saved, REVISION, obligation, 987, 77, 1),
+            call=bridge._quality_call_fields(
+                repository, saved, REVISION, obligation, 987, call_run, 1
+            ),
         )
 
     monkeypatch.setattr(bridge, "prove_materialization", prove, raising=False)
@@ -11556,10 +11567,25 @@ def test_saved_development_obligation_drives_native_bridge_output(
     if expected == "NO_WORK":
         assert result.reason == "verification-obligation-pending"
     assert ("quality_call=true" in output) == will_call
+    logs = capsys.readouterr()
+    expected_refusal = {
+        "pending": "observation-pending",
+        "unknown": "observation-indeterminate",
+        "diagnostic": "planner-causal-verdict-time",
+        "wrong-call-binding": "observation-call-run-binding",
+        "stale-definition": "native-workflow-revision",
+    }.get(case)
+    refusals = [
+        line for line in logs.err.splitlines() if line.startswith("native_quality_refusal=")
+    ]
+    assert refusals == (
+        [] if expected_refusal is None else [f"native_quality_refusal={expected_refusal}"]
+    )
+    assert "native_quality_refusal=" not in logs.out
+    assert "native_quality_refusal" not in output
+    assert "native_quality_refusal" not in result_path.read_text(encoding="utf-8")
     receipt = next(
-        line
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("native_quality_plan=")
+        line for line in logs.out.splitlines() if line.startswith("native_quality_plan=")
     )
     if will_call:
         assert len(planned) == 1

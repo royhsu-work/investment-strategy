@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import dataclasses
 import hashlib
 import json
 import os
@@ -2488,6 +2489,8 @@ class NativeQualityObservation:
     outcome: _QualityOutcome
     attempts: tuple[NativeQualityAttempt, ...] | None = None
     call: dict[str, str] | None = None
+    # Static, log-only diagnostics; excluded from programmatic evidence equality.
+    diagnostic: str | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 def _quality_call_fields(
@@ -2981,7 +2984,10 @@ def plan_native_quality_verification(
     Observe-only mode requires the exact successful completed dispatcher and
     cannot issue a verification call; its consumer still qualifies authority.
     """
-    unknown = NativeQualityObservation("INDETERMINATE")
+
+    def indeterminate(diagnostic: str) -> NativeQualityObservation:
+        return NativeQualityObservation("INDETERMINATE", diagnostic=diagnostic)
+
     observed_revision = observation_revision or current_revision
     if (
         (historical and (not observe_only or verdict_before is None))
@@ -2995,7 +3001,7 @@ def plan_native_quality_verification(
         or not default_branch
         or not branch
     ):
-        return unknown
+        return indeterminate("planner-input-shape")
 
     def main_is_current() -> bool:
         repo = read(repository, token, "")
@@ -3140,7 +3146,7 @@ def plan_native_quality_verification(
 
     try:
         if not main_is_current():
-            return unknown
+            return indeterminate("planner-default-revision")
         if (
             historical
             and _authorization_ancestry(
@@ -3152,22 +3158,24 @@ def plan_native_quality_verification(
             )
             is None
         ):
-            return unknown
+            return indeterminate("planner-observed-ancestry")
         if _quality_workflow_blob(repository, token, current_revision, read=read) != workflow_blob:
-            return unknown
+            return indeterminate("planner-definition-workflow-blob")
         target_blob = _quality_workflow_blob(repository, token, revision, read=read)
         if target_blob is None:
-            return unknown
+            return indeterminate("planner-target-workflow-blob")
         ordinary = ordinary_history(target_blob)
         first = snapshot()
-        if ordinary is None or first is None:
-            return unknown
+        if ordinary is None:
+            return indeterminate("planner-ordinary-history-unqualified")
+        if first is None:
+            return indeterminate("planner-dispatch-history-unqualified")
         own = first[request_comment_id]
         if historical:
             # The current inventory is a completeness/stability observation,
             # not the identity of the historical planning attempt.
             if own[0] != run_id or own[2] != current_revision or run_attempt > own[1]:
-                return unknown
+                return indeterminate("planner-historical-own-run-identity")
         else:
             own_state_qualified = (
                 own[3:] == ("completed", "success")
@@ -3175,7 +3183,7 @@ def plan_native_quality_verification(
                 else own[3] in _QUALITY_ACTIVE and own[4] is None
             )
             if own[:3] != (run_id, run_attempt, current_revision) or not own_state_qualified:
-                return unknown
+                return indeterminate("planner-active-own-run-identity")
         called: list[NativeQualityAttempt] = []
         for source, latest in first.items():
             observed_run, last, definition, _, _ = latest
@@ -3187,25 +3195,25 @@ def plan_native_quality_verification(
                 read=read,
             )
             if ancestry is None:
-                return unknown
+                return indeterminate("planner-history-definition-ancestry")
             for attempt in range(1, last + 1):
                 raw = read(repository, token, f"actions/runs/{observed_run}/attempts/{attempt}")
                 if not isinstance(raw, Mapping):
-                    return unknown
+                    return indeterminate("planner-history-attempt-unreadable")
                 row = _quality_bridge_run(raw, repository, default_branch, source)
                 if (
                     row is None
                     or row[:3] != (observed_run, attempt, definition)
                     or (attempt == last and row != latest)
                 ):
-                    return unknown
+                    return indeterminate("planner-history-attempt-identity")
                 if historical and verdict_before is not None:
                     began = _quality_attempt_started_at(raw, attempt)
                     if began is None or began == verdict_before:
-                        return unknown
+                        return indeterminate("planner-history-attempt-start")
                     if source == request_comment_id and attempt == run_attempt:
                         if began > verdict_before or row[3:] != ("completed", "success"):
-                            return unknown
+                            return indeterminate("planner-history-own-attempt-boundary")
                     elif began > verdict_before:
                         # A later attempt cannot supply or erase the evidence
                         # available at this historical planning boundary.
@@ -3225,18 +3233,18 @@ def plan_native_quality_verification(
                     log_read=log_read,
                 )
                 if attempt < last and result.outcome == "PENDING":
-                    return unknown
+                    return indeterminate("planner-history-superseded-attempt-pending")
                 called.append(result)
-        if (
-            snapshot() != first
-            or ordinary_history(target_blob) != ordinary
-            or not main_is_current()
-        ):
-            return unknown
+        if snapshot() != first:
+            return indeterminate("planner-dispatch-history-changed")
+        if ordinary_history(target_blob) != ordinary:
+            return indeterminate("planner-ordinary-history-changed")
+        if not main_is_current():
+            return indeterminate("planner-default-revision-changed")
         historical_ordinary = historical_attempts(ordinary)
         historical_called = historical_attempts(tuple(called))
         if historical_ordinary is None or historical_called is None:
-            return unknown
+            return indeterminate("planner-historical-quality-projection")
         ordinary, called = historical_ordinary, list(historical_called)
         if verdict_before is not None and not _quality_verdicts_precede(
             repository,
@@ -3246,7 +3254,7 @@ def plan_native_quality_verification(
             accepted_at=accepted_at,
             read=read,
         ):
-            return unknown
+            return indeterminate("planner-causal-verdict-time")
         if target_blob == workflow_blob:
             history = (*ordinary, *called)
             outcome = reduce_native_quality_attempts(history)
@@ -3258,7 +3266,7 @@ def plan_native_quality_verification(
             if candidate in ("FAIL", "CONFLICT", "PENDING", "INDETERMINATE"):
                 return NativeQualityObservation(candidate, ordinary)
             if outcome == "PASS" and candidate != "PASS":
-                return unknown
+                return indeterminate("planner-candidate-definition-unproven")
         call = (
             _quality_call_fields(
                 repository,
@@ -3273,8 +3281,14 @@ def plan_native_quality_verification(
             else None
         )
         return NativeQualityObservation(outcome, history, call)
+    except HTTPError as error:
+        if error.code == 403:
+            return indeterminate("planner-evidence-http-403")
+        if error.code == 429:
+            return indeterminate("planner-evidence-http-429")
+        return indeterminate("planner-evidence-read-failed")
     except (OSError, RuntimeError, TypeError, ValueError):
-        return unknown
+        return indeterminate("planner-evidence-read-failed")
 
 
 def qualify_development_dispatch_source(
@@ -9370,7 +9384,13 @@ def _current_development_completion(
         or dispatch_request_id is None
     ):
         return completion
-    unknown = replace(completion, quality_observation=NativeQualityObservation("INDETERMINATE"))
+
+    def indeterminate(diagnostic: str) -> ApplicationCompletion:
+        return replace(
+            completion,
+            quality_observation=NativeQualityObservation("INDETERMINATE", diagnostic=diagnostic),
+        )
+
     try:
         original_source = _development_acceptance_source(
             repository,
@@ -9386,7 +9406,7 @@ def _current_development_completion(
             or accepted_decision_sha256 is None
         ):
             return replace(
-                unknown,
+                indeterminate("completion-accepted-source-invalid"),
                 state="INVALID",
                 reason="application-completion-development-source-invalid",
             )
@@ -9394,32 +9414,32 @@ def _current_development_completion(
             repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
         )
         if runs is None:
-            return unknown
+            return indeterminate("completion-dispatch-history-unqualified")
         matching = [
             run
             for run in runs
             if run.get("display_title") == render_dispatch_run_name(dispatch_request_id)
         ]
         if len(matching) != 1:
-            return unknown
+            return indeterminate("completion-dispatch-run-cardinality")
         run = matching[0]
         row = _quality_bridge_run(run, repository, obligation.default_branch, dispatch_request_id)
         if row is None or row[2] != current_revision:
-            return unknown
+            return indeterminate("completion-dispatch-run-identity")
         run_id, attempt, _, status, conclusion = row
         if phase_a:
             if (status, conclusion) != ("completed", "success"):
-                return unknown
+                return indeterminate("completion-dispatch-run-not-successful")
         elif status not in _QUALITY_ACTIVE or conclusion is not None:
-            return unknown
+            return indeterminate("completion-dispatch-run-not-active")
         jobs = github_complete_job_inventory(
             repository, token, run_id=run_id, run_attempt=attempt, read=read
         )
         if jobs is None:
-            return unknown
+            return indeterminate("completion-planner-inventory-unqualified")
         planners = [job for job in jobs if job.get("name") == "bridge"]
         if len(planners) != 1:
-            return unknown
+            return indeterminate("completion-planner-job-cardinality")
         planner = planners[0]
         steps = planner.get("steps")
         if (
@@ -9428,7 +9448,7 @@ def _current_development_completion(
             or planner.get("head_sha") != current_revision
             or not isinstance(steps, list)
         ):
-            return unknown
+            return indeterminate("completion-planner-job-identity")
         planning = [
             step
             for step in steps
@@ -9436,11 +9456,11 @@ def _current_development_completion(
             and step.get("name") == "Plan exact correlated machine dispatch decision"
         ]
         if len(planning) != 1:
-            return unknown
+            return indeterminate("completion-planner-step-cardinality")
         boundary = _quality_time(planning[0].get("started_at"))
         started = _quality_time(planner.get("started_at"))
         if boundary is None or started is None or boundary < started:
-            return unknown
+            return indeterminate("completion-planner-step-time")
         observation = plan_native_quality_verification(
             repository,
             token,
@@ -9460,23 +9480,23 @@ def _current_development_completion(
         )
         if observation.outcome not in ("PASS", "FAIL", "CONFLICT"):
             return replace(completion, quality_observation=observation)
-        if (
-            observation.attempts is None
-            or not any(
-                item.checkout_revision == obligation.revision
-                and item.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE")
-                for item in observation.attempts
-            )
-            or not _quality_verdicts_precede(
-                repository,
-                token,
-                attempts=observation.attempts,
-                boundary=boundary,
-                accepted_at=obligation.accepted_at,
-                read=read,
-            )
+        if observation.attempts is None:
+            return indeterminate("completion-verdict-attempts-unavailable")
+        if not any(
+            item.checkout_revision == obligation.revision
+            and item.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE")
+            for item in observation.attempts
         ):
-            return unknown
+            return indeterminate("completion-saved-head-verdict-missing")
+        if not _quality_verdicts_precede(
+            repository,
+            token,
+            attempts=observation.attempts,
+            boundary=boundary,
+            accepted_at=obligation.accepted_at,
+            read=read,
+        ):
+            return indeterminate("completion-causal-verdict-time")
         return replace(
             completion,
             state="COMPLETE",
@@ -9488,8 +9508,14 @@ def _current_development_completion(
             accepted_record=record,
             accepted_decision_sha256=accepted_decision_sha256,
         )
+    except HTTPError as error:
+        if error.code == 403:
+            return indeterminate("completion-evidence-http-403")
+        if error.code == 429:
+            return indeterminate("completion-evidence-http-429")
+        return indeterminate("completion-evidence-read-failed")
     except (OSError, RuntimeError, TypeError, ValueError):
-        return unknown
+        return indeterminate("completion-evidence-read-failed")
 
 
 def _application_correlation_fields(correlation: str) -> tuple[str, ...] | None:
@@ -11040,9 +11066,11 @@ def main() -> int:
             )
             run_id = _positive_int_string(os.environ.get("GITHUB_RUN_ID", ""))
             run_attempt = _positive_int_string(os.environ.get("GITHUB_RUN_ATTEMPT", ""))
+            event_name = os.environ.get("GITHUB_EVENT_NAME")
+            workflow_revision = os.environ.get("GITHUB_WORKFLOW_SHA")
             if (
-                os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
-                and os.environ.get("GITHUB_WORKFLOW_SHA") == args.revision
+                event_name == "issue_comment"
+                and workflow_revision == args.revision
                 and run_id is not None
                 and run_attempt is not None
             ):
@@ -11071,6 +11099,33 @@ def main() -> int:
                     and observation.call.get("quality_run_attempt") == str(run_attempt)
                 ):
                     quality_call = observation.call
+                elif observation.diagnostic is not None:
+                    print("native_quality_refusal=" + observation.diagnostic, file=sys.stderr)
+                elif observation.outcome == "NO_VERDICT" and observation.call is not None:
+                    print("native_quality_refusal=observation-call-run-binding", file=sys.stderr)
+                else:
+                    observation_refusals = {
+                        "PASS": "observation-pass-without-qualified-continuation",
+                        "FAIL": "observation-fail-without-qualified-continuation",
+                        "CONFLICT": "observation-conflict",
+                        "PENDING": "observation-pending",
+                        "INDETERMINATE": "observation-indeterminate",
+                        "NO_VERDICT": "observation-no-admissible-call",
+                    }
+                    print(
+                        "native_quality_refusal="
+                        + observation_refusals.get(observation.outcome, "observation-unclassified"),
+                        file=sys.stderr,
+                    )
+
+            else:
+                if event_name != "issue_comment":
+                    diagnostic = "native-event-kind"
+                elif workflow_revision != args.revision:
+                    diagnostic = "native-workflow-revision"
+                else:
+                    diagnostic = "native-run-identity"
+                print("native_quality_refusal=" + diagnostic, file=sys.stderr)
         elif completion.state in {"RESUMABLE", "INVALID", "AMBIGUOUS"}:
             if (
                 completion.reason
