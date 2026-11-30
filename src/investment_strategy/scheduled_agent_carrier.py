@@ -354,7 +354,9 @@ def github_complete_job_inventory(
         ):
             return None
         seen_ids.update(qualified.ids)
-        jobs.extend(qualified.jobs)
+        # Each job is already bound to this attempt by the endpoint and page checks.
+        # Carry that identity to consumers even when the job omits the optional field.
+        jobs.extend({**job, "run_attempt": run_attempt} for job in qualified.jobs)
         if len(jobs) == total:
             return tuple(jobs)
         if page == 0:
