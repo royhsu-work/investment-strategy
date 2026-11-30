@@ -516,6 +516,7 @@ def test_native_quality_history_preserves_every_exact_attempt(
         ("changed-attempt", "INDETERMINATE", False),
         ("foreign-current", "INDETERMINATE", False),
         ("stale-main", "INDETERMINATE", False),
+        ("read-timeout", "INDETERMINATE", False),
         ("wrong-source", "INDETERMINATE", False),
         ("unknown-count", "INDETERMINATE", False),
     ],
@@ -679,6 +680,8 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
         if path == "":
             return {"full_name": repository, "default_branch": "main"}
         if path == "git/ref/heads/main":
+            if case == "read-timeout":
+                raise TimeoutError("private read error fixture")
             return {"object": {"sha": "f" * 40 if case == "stale-main" else definition}}
         if url.path == "contents/.github/workflows/quality.yml":
             assert parse_qs(url.query)["ref"][0] in {definition, target}
@@ -767,6 +770,13 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
     assert result.call == (call(901, 77, 1) if will_call else None)
     if case == "stale-main":
         assert result.diagnostic == "planner-default-revision"
+    if case == "read-timeout":
+        assert result.diagnostic == "planner-evidence-read-failed"
+        assert getattr(result, "read_context", None) == (
+            "default-reference",
+            "main-preflight",
+            "timeout",
+        )
     if result.attempts is not None:
         for item in result.attempts:
             if item.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
