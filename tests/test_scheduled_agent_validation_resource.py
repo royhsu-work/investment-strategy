@@ -384,6 +384,7 @@ def test_native_quality_verdict_reads_exact_ordinary_producer(
     ("case", "expected"),
     [
         ("active", "PENDING"),
+        ("static-fail-omitted-job-attempt", "STATIC_STEP_FAILURE"),
         ("missing-attempt", "INDETERMINATE"),
         ("skipped", "NO_VERDICT"),
         ("canceled", "NO_VERDICT"),
@@ -423,6 +424,9 @@ def test_native_quality_attempt_distinguishes_no_verdict_from_unknown(
         failure = {"setup-failure": 3, "proof-failure": 2, "canceled": 8}[case]
         conclusion = "cancelled" if case == "canceled" else "failure"
         outcomes[failure:] = [conclusion] + ["skipped"] * (len(names) - failure - 1)
+    if case == "static-fail-omitted-job-attempt":
+        conclusion = "failure"
+        outcomes[6:] = ["failure", "skipped", "skipped"]
     if case == "skipped":
         conclusion = "skipped"
     run: dict[str, object] = {
@@ -464,6 +468,8 @@ def test_native_quality_attempt_distinguishes_no_verdict_from_unknown(
             for number, (name, outcome) in enumerate(zip(names, outcomes, strict=True), 1)
         ],
     }
+    if case == "static-fail-omitted-job-attempt":
+        del job["run_attempt"]
     if case == "active-job-terminal-run":
         job.update({"status": "in_progress", "conclusion": None})
 

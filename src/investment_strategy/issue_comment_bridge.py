@@ -2918,9 +2918,21 @@ def _quality_verdicts_precede(
             continue
         if attempt.job_id is None:
             return False
-        job = read(repository, token, f"actions/jobs/{attempt.job_id}")
-        if not isinstance(job, Mapping):
+        # Bind timing evidence to the same complete, exact-attempt inventory
+        # used to qualify the verdict, not an optional field on a detail GET.
+        jobs = github_complete_job_inventory(
+            repository,
+            token,
+            run_id=attempt.run_id,
+            run_attempt=attempt.run_attempt,
+            read=read,
+        )
+        if jobs is None:
             return False
+        matches = [job for job in jobs if job.get("id") == attempt.job_id]
+        if len(matches) != 1:
+            return False
+        job = matches[0]
         started = _quality_time(job.get("started_at"))
         completed = _quality_time(job.get("completed_at"))
         expected_head = (
@@ -2929,9 +2941,7 @@ def _quality_verdicts_precede(
             else attempt.definition_revision
         )
         if (
-            job.get("id") != attempt.job_id
-            or job.get("run_id") != attempt.run_id
-            or job.get("run_attempt") != attempt.run_attempt
+            job.get("run_id") != attempt.run_id
             or job.get("head_sha") != expected_head
             or job.get("status") != "completed"
             or job.get("conclusion") != ("success" if attempt.outcome == "PASS" else "failure")
