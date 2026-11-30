@@ -187,11 +187,11 @@ def test_native_quality_read_detail_only_reports_escaping_job_log_failure(
     request = requests[0]
     assert request.get_method() == "GET"
     assert request.full_url == _API
-    assert request.header_items() == [
-        ("Accept", "application/vnd.github+json"),
-        ("Authorization", f"Bearer {_CREDENTIAL}"),
-        ("X-github-api-version", "2022-11-28"),
-    ]
+    assert dict(request.header_items()) == {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {_CREDENTIAL}",
+        "X-github-api-version": "2022-11-28",
+    }
     assert response.tell() == 0
     assert result.outcome == ("NO_VERDICT" if case == "success" else "INDETERMINATE")
     assert (result.call is not None) == (case == "success")
@@ -321,3 +321,74 @@ def test_native_quality_log_detail_binds_only_the_escaping_exception_and_its_uni
     assert result.read_detail == (
         None if reuse_exception else (str(other_job), "451", "api-endpoint", "http-error")
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "direct",
+        "direct-error",
+        "signed-download",
+        "same-origin-signed",
+        "signed-error",
+        "redirect-chain",
+    ],
+)
+def test_job_log_sends_api_bearer_only_to_original_request(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The short-lived download URL, not the REST bearer, authorizes the download."""
+    signed = "https://storage.example.invalid/log?signature=fixture-signed-query"
+    same_origin = "https://api.github.com/fixture-download?signature=fixture-signed-query"
+    urls = {
+        "direct": [_API],
+        "direct-error": [_API],
+        "signed-download": [_API, signed],
+        "signed-error": [_API, signed],
+        "same-origin-signed": [_API, same_origin],
+        "redirect-chain": [_API, same_origin, signed],
+    }[case]
+    seen: list[Request] = []
+    open_timeouts: list[int] = []
+    expected_terminal_status = {"direct-error": 401, "signed-error": 403}.get(case, 200)
+    plaintext = "native_quality_plan=none\n"
+
+    class DeliveryHTTPS(HTTPSHandler):
+        def https_open(self, request: Request) -> HTTPResponse:
+            index = len(seen)
+            seen.append(request)
+            headers = Message()
+            if index < len(urls) - 1:
+                code, message = 302, "Found"
+                headers["Location"] = urls[index + 1]
+            elif index and request.has_header("Authorization"):
+                # Model a signed download endpoint that rejects an API bearer.
+                code, message = 401, "Unexpected upstream Authorization"
+            else:
+                code, message = expected_terminal_status, "Terminal response"
+            response = addinfourl(BytesIO(plaintext.encode()), headers, request.full_url, code)
+            response.msg = message  # type: ignore[attr-defined]
+            return cast(HTTPResponse, response)
+
+    opener = build_opener(DeliveryHTTPS())
+
+    def urlopen(request: Request, *, timeout: int) -> object:
+        open_timeouts.append(timeout)
+        return opener.open(request, timeout=timeout)
+
+    monkeypatch.setattr(bridge, "urlopen", urlopen)
+    status = 200
+    try:
+        received = bridge._github_job_log(_REPO, _CREDENTIAL, _JOB)
+    except HTTPError as error:
+        status, received = error.code, None
+
+    assert [request.full_url for request in seen] == urls
+    assert [request.get_method() for request in seen] == ["GET"] * len(urls)
+    assert open_timeouts == [30]
+    assert seen[0].get_header("Accept") == "application/vnd.github+json"
+    assert seen[0].get_header("X-github-api-version") == "2022-11-28"
+    assert seen[0].get_header("Authorization") == f"Bearer {_CREDENTIAL}"
+    assert not any(request.has_header("Authorization") for request in seen[1:])
+    assert status == expected_terminal_status
+    assert received == (plaintext if status == 200 else None)
