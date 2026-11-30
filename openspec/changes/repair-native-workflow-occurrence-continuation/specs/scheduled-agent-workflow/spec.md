@@ -816,12 +816,14 @@ NOT use a writer that cannot enforce it.
 
 #### Scenario: One selector advances independent work despite a confirmed question wait
 
-- GIVEN complete qualified structural inventory and a valid DAG
-- AND the otherwise first candidate has an exact unchanged decision-ready Lead wait
-- AND a dependent candidate and an independent runnable candidate also exist
-- WHEN the sole selector applies eligibility and its existing order
-- THEN the wait and its unmet dependent do not consume the slot
-- AND the independent candidate receives the only selection and fresh Application authorization
+- GIVEN complete provenance-qualified current open and closed-routing-debt inventories, no current closed-routing debt, and a valid DAG
+- AND A is the sole open formal workflow and would win the existing priority if runnable
+- AND A has an exact qualified unchanged decision-ready Lead wait and no qualified incomplete accepted effect that is eligible to run
+- AND B is an independent runnable queued Explore candidate, and another queued candidate C has an unsatisfied prerequisite on A
+- WHEN the sole selector applies eligibility before the existing priority
+- THEN B receives the only selection, subject to its own full fresh Application authorization; A does not consume the slot and C stays suspended
+- AND if the same complete inputs instead establish that A is runnable with no qualified wait and A is not terminal, only A is selected and C still stays suspended
+- AND neither case emits an unblock effect, new wait effect, second selection, or idle admission
 
 #### Scenario: A structural unknown is not a local wait
 
@@ -1160,9 +1162,9 @@ Workflow-dynamic Scheduled dispatch SHALL use repository-owned executable classi
 1. current open Issues needed for runnable formal and pre-activation selection, including qualified prerequisite declarations; and
 2. current closed Issues carrying any repository-governed workflow `agent:*` or `action:*` routing-label residue and therefore representing current closed-routing debt.
 
-The normal classifier SHALL consume only facts required to select current work: Issue number/state, persisted `Change:` identity, current routing labels/tuple, qualified current prerequisite declarations and completion evidence of referenced prerequisites, GitHub `created_at` ordering, and enumeration/provenance completeness. Any additional admission fact required for a queued candidate MUST come from its existing canonical executable admission predicate rather than model interpretation of prose.
+The normal classifier SHALL consume only facts required to select current work: Issue number/state, persisted `Change:` identity, current routing labels/tuple, qualified current prerequisite declarations and completion evidence of referenced prerequisites, GitHub `created_at` ordering, and enumeration/provenance completeness. Before applying priority, the same classifier SHALL consume only the fresh evidence needed by existing canonical executable predicates to qualify a current wait or preserve eligibility and ownership of an existing accepted-effect continuation, including the evidence necessary to establish independence before isolating an action-local hold. It MUST NOT treat missing, stale, incomplete, contradictory or competing authority as a qualified wait or authorize potentially affected work; unqualified structural observations or unproved independence at an affected boundary MUST fail closed. Any additional admission fact required for a queued candidate MUST come from its existing canonical executable admission predicate rather than model interpretation of prose.
 
-Except for closed Issues referenced as current prerequisites, completed closed workflow history, PR heads, CI state, OpenSpec artifacts, review evidence, lifecycle-specific PR evidence, and effect-specific mutation guards MUST NOT be prerequisites for global Issue selection. Completed terminal history whose routing debt is retired SHALL NOT be re-enumerated or re-adjudicated merely to authorize unrelated current work. Action/effect-specific evidence SHALL be reconstructed only after an exact Issue/Role/Action or exact current closed-routing candidate is selected by the boundary that owns those facts.
+Except for the bounded selector evidence above and terminal evidence for closed Issues referenced as current prerequisites, completed closed workflow history, PR heads, CI state, OpenSpec artifacts, review evidence, lifecycle-specific PR evidence, and effect-specific mutation guards MUST NOT be prerequisites for global Issue selection. Completed terminal history whose routing debt is retired SHALL NOT be re-enumerated or re-adjudicated merely to authorize unrelated current work. Full Action/effect-specific evidence SHALL be reconstructed only after an exact Issue/Role/Action or exact current closed-routing candidate is selected by the boundary that owns those facts. The bounded selector observation does not replace those checks or authorize an effect.
 
 Dispatch read-reduction SHALL stop at that selection boundary. After `AUTHORIZE` selects an exact mapped Action, this Change MUST preserve that Action's existing default-branch evidence-reconstruction and evidence-consumption contract. It MUST NOT filter, truncate, replace, summarize away, impose a latest-comment shortcut on, or otherwise narrow action-required Issue comments, review findings, prior `ACTION_RESULT`/`HANDOFF`, Human-decision evidence, PR/review state, CI evidence, OpenSpec artifacts, or other durable inputs. If the governing Action currently requires complete Issue-comment reconstruction, that completeness requirement remains unchanged by this Change.
 
@@ -1224,22 +1226,22 @@ This separation MUST NOT create a generic fault state machine, hidden recovery r
 
 - GIVEN current open-Issue enumeration is provenance-qualified and complete
 - AND current closed-routing-debt enumeration is provenance-qualified and complete
-- AND exactly one open formal active workflow exists
+- AND exactly one open formal active workflow exists and is qualified as runnable
 - AND no closed-routing debt candidate exists
 - AND one or more routed pre-activation Issues also exist
 - WHEN workflow-dynamic dispatch performs normal classification
-- THEN only the formal active workflow is selected
+- THEN only the runnable formal workflow is selected
 - AND its current routing tuple determines the exact invocation Role/Action
 - AND no queued Explore or Propose action begins
 
 #### Scenario: Clear sole formal workflow does not require detailed closed-history forensics
 
 - GIVEN current open-Issue and closed-routing-debt enumeration are provenance-qualified and complete
-- AND exactly one open formal active workflow exists
+- AND exactly one open formal active workflow exists and is qualified as runnable
 - AND no closed-routing debt candidate exists
 - AND historical terminal workflows exist in the repository
 - WHEN normal dispatch selects work
-- THEN it authorizes the sole open formal workflow without enumerating or fetching retired historical terminal workflow evidence merely for that selection
+- THEN it authorizes the sole runnable formal workflow without enumerating or fetching retired historical terminal workflow evidence merely for that selection
 - AND historical closed workflow state cannot override the current open formal winner by prose or stale context
 
 #### Scenario: Sole formal workflow with a possible closed unfinished conflict does not fast-path authorization
