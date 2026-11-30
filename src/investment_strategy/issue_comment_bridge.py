@@ -17,8 +17,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, cast
-from urllib.error import HTTPError
+from threading import Lock
+from typing import Literal, TypeVar, cast
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -2479,6 +2480,9 @@ def read_native_quality_history(
     return tuple(attempts) if snapshot() == first else None
 
 
+_EvidenceReadValue = TypeVar("_EvidenceReadValue")
+
+
 _QualityOutcome = Literal["PASS", "FAIL", "CONFLICT", "NO_VERDICT", "PENDING", "INDETERMINATE"]
 
 
@@ -2491,6 +2495,9 @@ class NativeQualityObservation:
     call: dict[str, str] | None = None
     # Static, log-only diagnostics; excluded from programmatic evidence equality.
     diagnostic: str | None = dataclasses.field(default=None, compare=False, repr=False)
+    read_context: tuple[str, str, str] | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
 
 
 def _quality_call_fields(
@@ -2989,6 +2996,97 @@ def plan_native_quality_verification(
         return NativeQualityObservation("INDETERMINATE", diagnostic=diagnostic)
 
     observed_revision = observation_revision or current_revision
+    phase = "main-preflight"
+    errors: dict[int, tuple[Exception, str, str]] = {}
+    error_lock = Lock()
+    json_reader, log_reader = read, log_read
+
+    def read_family(path: str) -> str:
+        endpoint = path.split("?", 1)[0]
+        if not endpoint:
+            return "repository"
+        if endpoint.startswith("git/ref/"):
+            return "default-reference"
+        if endpoint.startswith("contents/"):
+            return "workflow-definition"
+        if endpoint.startswith("compare/"):
+            return "revision-ancestry"
+        if endpoint == "issues/comments":
+            return "repository-comments"
+        if endpoint.startswith("issues/comments/"):
+            return "source-comment"
+        if endpoint.startswith("issues/"):
+            return "runtime-shard"
+        if endpoint == f"actions/workflows/{_DISPATCH_WORKFLOW}/runs":
+            return "dispatch-runs"
+        if endpoint == f"actions/workflows/{_QUALITY_WORKFLOW}/runs":
+            return "quality-runs"
+        if endpoint.startswith("actions/jobs/"):
+            return "job-log" if endpoint.endswith("/logs") else "job-detail"
+        if endpoint.startswith("actions/runs/") and endpoint.endswith("/jobs"):
+            return "attempt-jobs"
+        if endpoint.startswith("actions/runs/"):
+            return "run-attempt"
+        return "other-json"
+
+    def observe(
+        operation: Callable[[], _EvidenceReadValue], family: Callable[[], str]
+    ) -> _EvidenceReadValue:
+        observed_phase = phase
+        try:
+            return operation()
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            source = family()
+            with error_lock:
+                prior = errors.get(id(error))
+                if prior is None:
+                    errors[id(error)] = (error, source, observed_phase)
+                elif prior[1:] != (source, observed_phase):
+                    errors[id(error)] = (error, "planner-local", "ambiguous")
+            raise
+
+    def observed_read(repo: str, credential: str, path: str) -> object:
+        return observe(lambda: json_reader(repo, credential, path), lambda: read_family(path))
+
+    def observed_log_read(repo: str, credential: str, job_id: int) -> str:
+        return observe(lambda: log_reader(repo, credential, job_id), lambda: "job-log")
+
+    def read_failure(error: Exception) -> NativeQualityObservation:
+        label, bucket = "planner-evidence-read-failed", "value-error"
+        if isinstance(error, HTTPError):
+            if error.code == 403:
+                label, bucket = "planner-evidence-http-403", "http-403"
+            elif error.code == 429:
+                label, bucket = "planner-evidence-http-429", "http-429"
+            elif error.code == 404:
+                bucket = "http-404"
+            elif type(error.code) is int and 500 <= error.code < 600:
+                bucket = "http-5xx"
+            else:
+                bucket = "http-other"
+        elif isinstance(error, TimeoutError) or (
+            isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
+        ):
+            bucket = "timeout"
+        elif isinstance(error, (UnicodeError, json.JSONDecodeError)):
+            bucket = "decode"
+        elif isinstance(error, URLError):
+            bucket = "url-error"
+        elif isinstance(error, OSError):
+            bucket = "io-error"
+        elif isinstance(error, RuntimeError):
+            bucket = "runtime-error"
+        elif isinstance(error, TypeError):
+            bucket = "type-error"
+        # A child may catch a read failure and keep going. Use metadata only
+        # from the same exception that actually reached this boundary.
+        with error_lock:
+            marked = errors.get(id(error))
+        family, observed_phase = ("planner-local", phase) if marked is None else marked[1:]
+        return NativeQualityObservation(
+            "INDETERMINATE", diagnostic=label, read_context=(family, observed_phase, bucket)
+        )
+
     if (
         (historical and (not observe_only or verdict_before is None))
         or (not historical and observation_revision is not None)
@@ -3002,6 +3100,8 @@ def plan_native_quality_verification(
         or not branch
     ):
         return indeterminate("planner-input-shape")
+
+    read, log_read = observed_read, observed_log_read
 
     def main_is_current() -> bool:
         repo = read(repository, token, "")
@@ -3159,12 +3259,15 @@ def plan_native_quality_verification(
             is None
         ):
             return indeterminate("planner-observed-ancestry")
+        phase = "workflow-definition"
         if _quality_workflow_blob(repository, token, current_revision, read=read) != workflow_blob:
             return indeterminate("planner-definition-workflow-blob")
         target_blob = _quality_workflow_blob(repository, token, revision, read=read)
         if target_blob is None:
             return indeterminate("planner-target-workflow-blob")
+        phase = "ordinary-initial"
         ordinary = ordinary_history(target_blob)
+        phase = "dispatch-initial"
         first = snapshot()
         if ordinary is None:
             return indeterminate("planner-ordinary-history-unqualified")
@@ -3184,6 +3287,7 @@ def plan_native_quality_verification(
             )
             if own[:3] != (run_id, run_attempt, current_revision) or not own_state_qualified:
                 return indeterminate("planner-active-own-run-identity")
+        phase = "prior-attempts"
         called: list[NativeQualityAttempt] = []
         for source, latest in first.items():
             observed_run, last, definition, _, _ = latest
@@ -3235,17 +3339,22 @@ def plan_native_quality_verification(
                 if attempt < last and result.outcome == "PENDING":
                     return indeterminate("planner-history-superseded-attempt-pending")
                 called.append(result)
+        phase = "dispatch-recheck"
         if snapshot() != first:
             return indeterminate("planner-dispatch-history-changed")
+        phase = "ordinary-recheck"
         if ordinary_history(target_blob) != ordinary:
             return indeterminate("planner-ordinary-history-changed")
+        phase = "main-recheck"
         if not main_is_current():
             return indeterminate("planner-default-revision-changed")
+        phase = "historical-projection"
         historical_ordinary = historical_attempts(ordinary)
         historical_called = historical_attempts(tuple(called))
         if historical_ordinary is None or historical_called is None:
             return indeterminate("planner-historical-quality-projection")
         ordinary, called = historical_ordinary, list(historical_called)
+        phase = "causal-verdict"
         if verdict_before is not None and not _quality_verdicts_precede(
             repository,
             token,
@@ -3255,6 +3364,7 @@ def plan_native_quality_verification(
             read=read,
         ):
             return indeterminate("planner-causal-verdict-time")
+        phase = "reduce"
         if target_blob == workflow_blob:
             history = (*ordinary, *called)
             outcome = reduce_native_quality_attempts(history)
@@ -3281,14 +3391,8 @@ def plan_native_quality_verification(
             else None
         )
         return NativeQualityObservation(outcome, history, call)
-    except HTTPError as error:
-        if error.code == 403:
-            return indeterminate("planner-evidence-http-403")
-        if error.code == 429:
-            return indeterminate("planner-evidence-http-429")
-        return indeterminate("planner-evidence-read-failed")
-    except (OSError, RuntimeError, TypeError, ValueError):
-        return indeterminate("planner-evidence-read-failed")
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        return read_failure(error)
 
 
 def qualify_development_dispatch_source(
@@ -11101,6 +11205,11 @@ def main() -> int:
                     quality_call = observation.call
                 elif observation.diagnostic is not None:
                     print("native_quality_refusal=" + observation.diagnostic, file=sys.stderr)
+                    if observation.read_context is not None:
+                        print(
+                            "native_quality_read_context=" + "/".join(observation.read_context),
+                            file=sys.stderr,
+                        )
                 elif observation.outcome == "NO_VERDICT" and observation.call is not None:
                     print("native_quality_refusal=observation-call-run-binding", file=sys.stderr)
                 else:
