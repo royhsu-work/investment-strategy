@@ -704,10 +704,11 @@ def _github_job_log(repository: str, token: str, job_id: int) -> str:
         f"https://api.github.com/repos/{repository}/actions/jobs/{job_id}/logs",
         headers={
             "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
+    # The API authenticates this GET; the short-lived download URL authenticates itself.
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urlopen(request, timeout=30) as response:  # noqa: S310 - fixed GitHub API redirect
         return response.read().decode("utf-8")
 
