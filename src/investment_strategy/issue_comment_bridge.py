@@ -2984,6 +2984,7 @@ def plan_native_quality_verification(
     Observe-only mode requires the exact successful completed dispatcher and
     cannot issue a verification call; its consumer still qualifies authority.
     """
+
     def indeterminate(diagnostic: str) -> NativeQualityObservation:
         return NativeQualityObservation("INDETERMINATE", diagnostic=diagnostic)
 
@@ -9383,6 +9384,7 @@ def _current_development_completion(
         or dispatch_request_id is None
     ):
         return completion
+
     def indeterminate(diagnostic: str) -> ApplicationCompletion:
         return replace(
             completion,
