@@ -33,6 +33,8 @@ _HISTORY, _CURRENT, _QUALITY = "a" * 40, "b" * 40, "c" * 40
         "checkout-mismatch",
         "unavailable-log",
         "changed-source",
+        "duplicate-source-before-accept-first",
+        "duplicate-source-before-accept-last",
         "incomplete-jobs",
         "late-bridge-job",
         "late-handler-step",
@@ -174,7 +176,11 @@ def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: 
         if url.path == f"actions/workflows/{_QUALITY_WORKFLOW.rsplit('/', 1)[-1]}/runs":
             return {"total_count": 0, "workflow_runs": []}
         if url.path == f"actions/workflows/{_BRIDGE_WORKFLOW.rsplit('/', 1)[-1]}/runs":
-            return {"total_count": 2, "workflow_runs": [old_run, own_run]}
+            rows = [old_run, own_run]
+            if case.startswith("duplicate-source-before-accept-"):
+                pre_window = {**old_run, "id": 74, "created_at": "2026-09-03T03:44:59Z"}
+                rows.insert(0 if case.endswith("-first") else len(rows), pre_window)
+            return {"total_count": len(rows), "workflow_runs": rows}
         if path == "actions/runs/75/attempts/1":
             return old_run
         if path == "actions/runs/77/attempts/1":
