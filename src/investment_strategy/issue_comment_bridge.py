@@ -91,7 +91,10 @@ from investment_strategy.scheduled_agent_carrier import (
     qualified_carrier_document,
     read_github_artifact_bytes,
 )
-from investment_strategy.scheduled_agent_checkin import is_runtime_checkin_issue
+from investment_strategy.scheduled_agent_checkin import (
+    _looks_like_runtime_issue,
+    is_runtime_checkin_issue,
+)
 from investment_strategy.scheduled_agent_effect_contract import EvidenceTarget, consequence_spec_for
 from investment_strategy.scheduled_agent_effects import (
     ApplicationDecisionRecord,
@@ -2536,15 +2539,22 @@ def _quality_time(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def _quality_workflow_blob(
-    repository: str, token: str, revision: str, *, read: GitHubReader
+def _quality_content_blob(
+    repository: str, token: str, revision: str, path: str, *, read: GitHubReader
 ) -> str | None:
-    path = f".github/workflows/{_QUALITY_WORKFLOW}"
     file = read(repository, token, f"contents/{path}?{urlencode({'ref': revision})}")
     if not isinstance(file, Mapping) or file.get("type") != "file" or file.get("path") != path:
         return None
     sha = file.get("sha")
     return sha if isinstance(sha, str) and _SHA.fullmatch(sha) is not None else None
+
+
+def _quality_workflow_blob(
+    repository: str, token: str, revision: str, *, read: GitHubReader
+) -> str | None:
+    return _quality_content_blob(
+        repository, token, revision, f".github/workflows/{_QUALITY_WORKFLOW}", read=read
+    )
 
 
 def _quality_dispatch_requests(
@@ -2629,6 +2639,188 @@ def _quality_bridge_run(
     ):
         return None
     return run_id, attempt, definition, status, conclusion
+
+
+# Compatibility is for the audited native ingress contract, not a source/run
+# allowlist. This bounded legacy reader must not infer old Python semantics
+# from today's branch or mistake workflow head_sha for the actual checkout.
+_NO_EMISSION_PRODUCER = (
+    (
+        f".github/workflows/{_DISPATCH_WORKFLOW}",
+        "f7f0cee6e03cfc14fb8f0c64c35bf2559d1e6252",
+    ),
+    (
+        "src/investment_strategy/issue_comment_bridge.py",
+        "309fc539aedca23192a9d21a0edad3abd638fafe",
+    ),
+)
+_NO_EMISSION_STEPS = {
+    "Check out authoritative default branch": (2, "success"),
+    "Record exact checked-out default-branch revision": (5, "success"),
+    "Plan exact correlated machine dispatch decision": (6, "success"),
+    "Upload qualified non-writing Runtime repair admission": (7, "skipped"),
+    "Upload exact run-scoped machine dispatch result": (8, "skipped"),
+}
+
+
+def _quality_non_emission_log(log: str, definition: str) -> bool:
+    lines = [re.sub(r"^\d{4}-\d\d-\d\dT\S+Z ", "", line) for line in log.splitlines()]
+    checkout = [
+        index
+        for index, line in enumerate(lines)
+        if line == "[command]/usr/bin/git log -1 --format=%H"
+    ]
+    handler = [
+        index
+        for index, line in enumerate(lines)
+        if line.startswith(
+            "##[group]Run uv run python -m investment_strategy.issue_comment_bridge "
+        )
+    ]
+    revision = [
+        (index, line.strip())
+        for index, line in enumerate(lines)
+        if line.strip().startswith("DEFAULT_BRANCH_REVISION:")
+    ]
+    plan = [
+        (index, line) for index, line in enumerate(lines) if line.startswith("native_quality_plan=")
+    ]
+    return (
+        len(checkout) == len(handler) == len(revision) == len(plan) == 1
+        and lines[checkout[0] + 1 : checkout[0] + 2] == [definition]
+        and checkout[0] + 1 < handler[0] < revision[0][0] < plan[0][0]
+        and revision[0][1] == f"DEFAULT_BRANCH_REVISION: {definition}"
+        and plan[0][1] == "native_quality_plan=none"
+    )
+
+
+def _quality_edited_non_emission(
+    repository: str,
+    token: str,
+    *,
+    source: int,
+    comment: Mapping[str, object],
+    issue_number: int,
+    run: Mapping[str, object],
+    row: tuple[int, int, str, str, str | None],
+    current_revision: str,
+    default_branch: str,
+    verdict_before: datetime | None,
+    read: GitHubReader,
+    log_read: Callable[[str, str, int], str],
+) -> str | None:
+    """Qualify a stable native non-emission witness, never a Quality verdict."""
+    run_id, attempt, definition, status, conclusion = row
+    if attempt != 1 or (status, conclusion) != ("completed", "success"):
+        return None
+    times = ("created_at", "run_started_at", "updated_at")
+    created, started, completed = (_quality_time(run.get(key)) for key in times)
+    if (
+        created is None
+        or started is None
+        or completed is None
+        or not created <= started < completed
+        or (verdict_before is not None and completed >= verdict_before)
+    ):
+        return None
+    # Current Runtime identity is a veto, not historical source proof. The
+    # physical producer's non-emission establishes what this occurrence did.
+    issue = read(repository, token, f"issues/{issue_number}")
+    if (
+        not isinstance(issue, Mapping)
+        or _positive_int(issue.get("number")) != issue_number
+        or not isinstance(issue.get("title"), str)
+        or not isinstance(issue.get("labels"), list)
+        or _looks_like_runtime_issue(issue)
+    ):
+        return None
+    raw = read(repository, token, f"actions/runs/{run_id}/attempts/1")
+    if (
+        not isinstance(raw, Mapping)
+        or _quality_bridge_run(raw, repository, default_branch, source) != row
+        or any(raw.get(key) != run.get(key) for key in (*times, "workflow_id"))
+        or _positive_int(raw.get("workflow_id")) is None
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=definition,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return None
+    for path, blob in _NO_EMISSION_PRODUCER:
+        if _quality_content_blob(repository, token, definition, path, read=read) != blob:
+            return None
+    jobs = github_complete_job_inventory(
+        repository, token, run_id=run_id, run_attempt=attempt, read=read
+    )
+    if jobs is None or len(jobs) != 2:
+        return None
+    by_name = {job.get("name"): job for job in jobs if isinstance(job.get("name"), str)}
+    if set(by_name) != {"bridge", "verify_quality"} or any(
+        job.get("head_sha") != definition or job.get("status") != "completed" for job in jobs
+    ):
+        return None
+    bridge, quality = by_name["bridge"], by_name["verify_quality"]
+    steps = bridge.get("steps")
+    if (
+        bridge.get("conclusion") != "success"
+        or quality.get("conclusion") != "skipped"
+        or quality.get("steps") != []
+        or not isinstance(steps, list)
+        or any(not isinstance(step, Mapping) for step in steps)
+    ):
+        return None
+    numbers = [_positive_int(step.get("number")) for step in steps]
+    if None in numbers or len(set(numbers)) != len(steps):
+        return None
+    ordered = [
+        step
+        for step in steps
+        if isinstance(step.get("name"), str) and step.get("name") in _NO_EMISSION_STEPS
+    ]
+    if [
+        (step.get("name"), (step.get("number"), step.get("conclusion")), step.get("status"))
+        for step in ordered
+    ] != [(name, expected, "completed") for name, expected in _NO_EMISSION_STEPS.items()]:
+        return None
+    job_start, job_end = (_quality_time(bridge.get(key)) for key in ("started_at", "completed_at"))
+    if job_start is None or job_end is None or not started <= job_start <= job_end <= completed:
+        return None
+    previous = job_start
+    for step in ordered:
+        if step.get("conclusion") == "skipped":
+            continue
+        step_start, step_end = (
+            _quality_time(step.get(key)) for key in ("started_at", "completed_at")
+        )
+        if (
+            step_start is None
+            or step_end is None
+            or not previous <= step_start <= step_end <= job_end
+        ):
+            return None
+        previous = step_end
+    inventory = github_run_artifact_inventory(
+        read(repository, token, f"actions/runs/{run_id}/artifacts?per_page=100")
+    )
+    if inventory != ():
+        return None
+    log = log_read(repository, token, cast(int, bridge["id"]))
+    if not _quality_non_emission_log(log, definition):
+        return None
+    evidence = (
+        row,
+        raw.get("workflow_id"),
+        tuple(raw.get(key) for key in times),
+        tuple(comment.get(key) for key in ("id", "body", "issue_url", "created_at", "updated_at")),
+        (issue.get("title"), issue.get("labels"), "pull_request" in issue),
+        tuple(sorted(jobs, key=lambda job: cast(int, job["id"]))),
+        hashlib.sha256(log.encode()).hexdigest(),
+    )
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
 
 def _quality_attempt_started_at(run: Mapping[str, object], attempt: int) -> datetime | None:
@@ -3115,7 +3307,9 @@ def plan_native_quality_verification(
             and obj.get("sha") == observed_revision
         )
 
-    def snapshot() -> dict[int, tuple[int, int, str, str, str | None]] | None:
+    def snapshot() -> (
+        tuple[dict[int, tuple[int, int, str, str, str | None]], dict[int, str]] | None
+    ):
         boundary = _quality_time(accepted_at)
         requests = _quality_dispatch_requests(repository, token, accepted_at, read=read)
         if boundary is None or requests is None or request_comment_id not in requests:
@@ -3137,6 +3331,8 @@ def plan_native_quality_verification(
             if request_comment_id not in requests:
                 return None
         found: dict[int, tuple[int, int, str, str, str | None]] = {}
+        excluded: dict[int, str] = {}
+        matched_sources: set[int] = set()
         for run in runs:
             title = run.get("display_title")
             source = parse_dispatch_run_name(title) if isinstance(title, str) else None
@@ -3149,10 +3345,15 @@ def plan_native_quality_verification(
                 if row is None or created is None or later is None or created < later:
                     return None
                 continue
+            if source in excluded:
+                return None
             if source not in requests:
                 if row is None or created is None:
                     return None
                 if created < boundary:
+                    # Not current caller evidence, but it still competes
+                    # with an edited source's claimed unique occurrence.
+                    matched_sources.add(source)
                     continue
                 # A run that outlived its source must not disappear from the
                 # inventory merely because the current request list omits it.
@@ -3166,13 +3367,44 @@ def plan_native_quality_verification(
                     _positive_int(comment.get("id")) != source
                     or requested is None
                     or requested > created
-                    or comment.get("updated_at") != comment.get("created_at")
                     or not isinstance(issue_url, str)
                     or not issue_url.startswith(prefix)
-                    or _positive_int_string(issue_url.removeprefix(prefix)) is None
                     or not isinstance(body, str)
                 ):
                     return None
+                issue_number = _positive_int_string(issue_url.removeprefix(prefix))
+                if issue_number is None:
+                    return None
+                if comment.get("updated_at") != comment.get("created_at"):
+                    updated = _quality_time(comment.get("updated_at"))
+                    if (
+                        source in matched_sources
+                        or updated is None
+                        or updated <= requested
+                        or requested <= boundary
+                        or body.splitlines()[:1]
+                        in ([REQUEST_MARKER], [RUNTIME_REPAIR_REQUEST_WIRE.marker])
+                    ):
+                        return None
+                    proof = _quality_edited_non_emission(
+                        repository,
+                        token,
+                        source=source,
+                        comment=comment,
+                        issue_number=issue_number,
+                        run=run,
+                        row=row,
+                        current_revision=current_revision,
+                        default_branch=default_branch,
+                        verdict_before=verdict_before if historical else None,
+                        read=read,
+                        log_read=log_read,
+                    )
+                    if proof is None:
+                        return None
+                    excluded[source] = proof
+                    continue
+                matched_sources.add(source)
                 if requested < boundary:
                     continue
                 if requested == boundary or body.splitlines()[:1] == [REQUEST_MARKER]:
@@ -3186,7 +3418,7 @@ def plan_native_quality_verification(
             ):
                 return None
             found[source] = row
-        return found if set(found) == set(requests) else None
+        return (found, excluded) if set(found) == set(requests) else None
 
     def ordinary_history(blob: str) -> tuple[NativeQualityAttempt, ...] | None:
         return read_native_quality_history(
@@ -3273,7 +3505,8 @@ def plan_native_quality_verification(
             return indeterminate("planner-ordinary-history-unqualified")
         if first is None:
             return indeterminate("planner-dispatch-history-unqualified")
-        own = first[request_comment_id]
+        requests, _ = first
+        own = requests[request_comment_id]
         if historical:
             # The current inventory is a completeness/stability observation,
             # not the identity of the historical planning attempt.
@@ -3289,7 +3522,7 @@ def plan_native_quality_verification(
                 return indeterminate("planner-active-own-run-identity")
         phase = "prior-attempts"
         called: list[NativeQualityAttempt] = []
-        for source, latest in first.items():
+        for source, latest in requests.items():
             observed_run, last, definition, _, _ = latest
             ancestry = _authorization_ancestry(
                 repository,
