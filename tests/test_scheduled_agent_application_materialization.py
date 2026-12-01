@@ -7525,9 +7525,7 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
     proof_git.path = "tests/test_historical_save.py"
     common = proof_git.commit({proof_git.path: "preimage"}, "Common", (proof_git.base,))
     proof_git.base = proof_git.authorization = common
-    accepted = proof_git.commit(
-        {proof_git.path: "accepted content"}, proof_git.message, (common,)
-    )
+    accepted = proof_git.commit({proof_git.path: "accepted content"}, proof_git.message, (common,))
     changes = {"src/investment_strategy/main_advance.py": "default only"}
     default_member = proof_git.commit(changes, "First default advance", (common,))
     changes["src/investment_strategy/default_next.py"] = "more default work"
@@ -7540,7 +7538,9 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
         changes, f"Reconcile default-branch ancestry for {_CHANGE}", (accepted, default)
     )
     carrier_file = (
-        "openspec/changes/unrelated/spec.md" if case == "carrier-edit" else "tests/test_later_save.py"
+        "openspec/changes/unrelated/spec.md"
+        if case == "carrier-edit"
+        else "tests/test_later_save.py"
     )
     head = proof_git.commit({carrier_file: "later save"}, "Later carrier content", (overlay,))
     proof_git.set_head(head)
@@ -7587,9 +7587,12 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
     assert proof.target is not None and proof.target.revision == head
     assert subsequent_carrier <= set(reads)
     if case == "qualified":
-        assert not per_member.intersection(reads), "complete bulk proof must replace both member reads"
+        assert not per_member.intersection(reads), (
+            "complete bulk proof must replace both member reads"
+        )
     else:
         assert per_member <= set(reads), "unusable bulk evidence must retain ordinary proof"
+
 
 @pytest.mark.parametrize(
     "case",
