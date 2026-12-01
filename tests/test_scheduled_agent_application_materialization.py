@@ -7095,3 +7095,128 @@ def test_settled_disjoint_save_imports_main_without_rewriting_prior_witness(
     assert adopted.disposition == "COMPLETE" and adopted.witness is not None, adopted
     assert adopted.witness.revision == t  # New exact Quality target; no verdict inherited.
     assert adopted.target is not None and adopted.target.revision == t
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "settled",
+        "response-lost-before-cas",
+        "stale-target",
+        "wrong-reviewed-authored-id",
+        "bad-parent-order",
+        "extra-import",
+        "extra-authored-path",
+    ],
+)
+def test_distinct_nested_correction_physical_observation_is_not_old_completion(
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Check the canonical *physical* owner, not an authorization substitute.
+
+    Like #503, P is the existing same-ref carrier, D diverges disjointly,
+    N imports D with ordered (P,D), and a distinct reviewed child T changes
+    just one already-existing test. Graph objects are actual local Git objects.
+    The test supplies no Human command, R9 or synthetic qualified permission.
+    """
+    proof_git.source = WorkerRequest(322, "executor", "implement-change")
+    proof_git.routing = proof_git.source.action
+    test_path = "tests/test_scheduled_agent_application_bridge.py"
+    main_path = "src/investment_strategy/main_only.py"
+    carrier_path = "tests/test_workflow_dispatch_runtime.py"
+    fork = proof_git.commit({test_path: "old test"}, "Common", (proof_git.base,))
+    p = proof_git.commit({carrier_path: "earlier RED"}, "Existing saved W", (fork,))
+    d = proof_git.commit({main_path: "deployed N-1 guard"}, "Fresh main", (fork,))
+    proof_git.set_head(p)
+    proof_git.main = d
+    proof_git.prs[0]["draft"] = False
+    cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = d
+    proof_git.authorization = d
+    proof_git.base = p
+    proof_git.path = test_path
+    proof_git.desired = proof_git.blob("genuine independent RED")
+    proof_git.message = "Original accepted test save"
+    from investment_strategy.scheduled_agent_application_carrier import (
+        ImplementationCarrierQualification,
+    )
+
+    def existing_carrier(*_args: object, **_kwargs: object) -> ImplementationCarrierQualification:
+        return ImplementationCarrierQualification(
+            "QUALIFIED",
+            "carrier-qualified-after-disjoint-mergeable-default-advance",
+            proof_git.repository,
+            322,
+            _CHANGE,
+            "implement-change",
+            324,
+            proof_git.branch,
+            proof_git.head,
+            "main",
+            proof_git.main,
+            None,
+        )
+
+    monkeypatch.setattr(materialization, "_qualified_implementation_decision", existing_carrier)
+    monkeypatch.setattr(materialization, "_open_pr_payload", lambda **_kwargs: proof_git.prs[0])
+    old_payload = proof_git.payload()
+    new_payload = {**old_payload, "message": "Distinct reviewed correction"}
+    before = _prove_payload_git(proof_git, old_payload, accepted_intent=True)
+    assert before.witness is None and before.disposition != "COMPLETE", before
+
+    import_content = {main_path: "deployed N-1 guard"}
+    if case == "bad-parent-order":
+        n_parents = (d, p)
+        import_content.update({carrier_path: "earlier RED"})
+    else:
+        n_parents = (p, d)
+    if case == "extra-import":
+        import_content["README.md"] = "unreviewed imported edit"
+    n = proof_git.commit(
+        import_content, f"Reconcile default-branch ancestry for {_CHANGE}", n_parents
+    )
+    corrected_content = {test_path: "genuine independent RED"}
+    if case == "extra-authored-path":
+        corrected_content["README.md"] = "unreviewed authored edit"
+    t = proof_git.commit(corrected_content, cast(str, new_payload["message"]), (n,))
+    if case == "stale-target":
+        proof_git.set_head(
+            proof_git.commit({"README.md": "moved by another writer"}, "Unrelated head", (p,))
+        )
+    elif case != "response-lost-before-cas":
+        # settled models a lost response *after* the one correct ref move:
+        # the observation may prove the new effect, but must never write.
+        proof_git.set_head(t)
+
+    old = _prove_payload_git(proof_git, old_payload, accepted_intent=True)
+    assert old.witness is None and old.disposition != "COMPLETE", old
+    qualified = getattr(materialization, "prove_forward_correction_materialization", None)
+    corrected = (
+        _prove_payload_git(proof_git, new_payload, accepted_intent=True)
+        if qualified is None
+        else qualified(
+            new_payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=d,
+            default_branch="main",
+            normalization_revision=n,
+            authored_revision=p if case == "wrong-reviewed-authored-id" else t,
+        )
+    )
+    if case == "settled":
+        assert corrected.disposition == "COMPLETE", corrected
+        assert corrected.target is not None and corrected.target.revision == t
+        assert corrected.witness is not None and corrected.witness.revision == t
+        assert corrected.witness.revisions.mutation_preimage == n
+        assert proof_git.entries(n) == {
+            **proof_git.entries(p),
+            main_path: proof_git.entries(d)[main_path],
+        }
+        assert proof_git.entries(t) == {
+            **proof_git.entries(n),
+            test_path: proof_git.entries(t)[test_path],
+        }
+    else:
+        assert corrected.disposition != "COMPLETE" and corrected.witness is None, corrected
+    assert proof_git.mutations == []
