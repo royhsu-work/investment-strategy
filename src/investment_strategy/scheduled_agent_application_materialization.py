@@ -1348,16 +1348,14 @@ def _implementation_object_carrier_plan(
     )
 
 
-def _prepare_import_only_implementation_parent(
+def _import_only_implementation_overlay(
     request: MaterializationRequest,
     *,
     repository: str,
     token: str,
     carrier_head: str,
     current_revision: str,
-    recheck: Callable[[], None],
-) -> tuple[str, str]:
-    """Construct a detached, pure overlay; only the existing carrier may move the ref."""
+) -> tuple[str, list[dict[str, object]]]:
     default_paths, carrier_paths = _divergent_path_evidence(
         repository, token, current_revision=current_revision, carrier_revision=carrier_head
     )
@@ -1378,6 +1376,27 @@ def _prepare_import_only_implementation_parent(
     )
     if {item["path"] for item in overlay} != default_paths:
         raise RuntimeError("implementation disjoint reconciliation overlay is incomplete")
+    return base_tree, overlay
+
+
+def _prepare_import_only_implementation_parent(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    carrier_head: str,
+    current_revision: str,
+    recheck: Callable[[], None],
+) -> tuple[str, str]:
+    """Construct a detached, pure overlay; only the existing carrier may move the ref."""
+    base_tree, overlay = _import_only_implementation_overlay(
+        request,
+        repository=repository,
+        token=token,
+        carrier_head=carrier_head,
+        current_revision=current_revision,
+    )
+    import_only = replace(request, files=())
     recheck()
     tree = create_exact_git_tree(
         lambda path, **kwargs: _github_json(repository, token, path, **kwargs),
@@ -2965,6 +2984,153 @@ def prove_materialization(
         _IncompleteGitHubObservation,
     ) as error:
         # Unreadable or structurally incomplete source is not a proven effect.
+        return MaterializationProof("UNKNOWN", reason=str(error) or "GitHub read unavailable")
+    except (RuntimeError, ValueError, TypeError) as error:
+        return MaterializationProof("CONTRADICTORY", reason=str(error))
+
+
+def prove_forward_correction_materialization(
+    payload: Mapping[str, object],
+    source: WorkerRequest,
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    default_branch: str,
+    normalization_revision: str,
+    authored_revision: str,
+) -> MaterializationProof:
+    """Verify only the physical consequence of a separately reviewed operation.
+
+    The input is the prospective manifest, not a rewritten legacy payload.
+    An independent authority owner must qualify the operation and the two
+    reviewed commit identities. This readback neither qualifies a Human source
+    nor grants write, old-plan completion, or continuation authority.
+    """
+    try:
+        request = parse_materialization_payload(payload, source)
+        if (
+            source.role != "executor"
+            or source.action != _IMPLEMENTATION_ACTION
+            or request.expected_change == "unset"
+            or request.pr_number is None
+            or not _effective_materialization_paths(request)
+            or request.message == _reconciliation_message(request.change)
+            or not all(
+                _valid_sha(revision)
+                for revision in (
+                    request.base_sha,
+                    current_revision,
+                    normalization_revision,
+                    authored_revision,
+                )
+            )
+            or len({request.base_sha, current_revision, normalization_revision, authored_revision})
+            != 4
+        ):
+            raise RuntimeError("forward correction lacks a distinct reviewed nested intent")
+        proof = prove_materialization(
+            payload,
+            source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+        )
+        if proof.disposition != "COMPLETE":
+            # Never export a historical witness or a continuation plan from
+            # the ordinary reader as evidence for this separate operation.
+            return MaterializationProof(proof.disposition, reason=proof.reason)
+        if (
+            proof.target is None
+            or proof.witness is None
+            or proof.target.revision != authored_revision
+            or proof.witness.revision != authored_revision
+            or proof.witness.revisions.mutation_preimage != normalization_revision
+            or proof.target.pr_number != request.pr_number
+            or proof.target.branch != request.branch
+        ):
+            raise RuntimeError("forward correction target or witness differs from reviewed intent")
+        normalization, parents = _proof_commit(repository, token, normalization_revision)
+        if parents != (request.base_sha, current_revision) or normalization.get(
+            "message"
+        ) != _reconciliation_message(request.change):
+            raise RuntimeError("forward correction normalization identity contradicts")
+        _base_tree, overlay = _import_only_implementation_overlay(
+            request,
+            repository=repository,
+            token=token,
+            carrier_head=request.base_sha,
+            current_revision=current_revision,
+        )
+        _proof_tree_overlay(
+            repository,
+            token,
+            parent=request.base_sha,
+            revision=normalization_revision,
+            elements=overlay,
+        )
+        authored, parents = _proof_commit(repository, token, authored_revision)
+        if parents != (normalization_revision,) or authored.get("message") != request.message:
+            raise RuntimeError("forward correction authored identity contradicts")
+        _tree, entries = _revision_tree_snapshot(repository, token, normalization_revision)
+        elements: list[dict[str, object]] = []
+        for file in request.files:
+            entry = entries.get(file.path)
+            if (None if entry is None else entry.get("sha")) != file.expected_sha or (
+                entry is not None
+                and (entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"})
+            ):
+                raise RuntimeError("forward correction prospective preimage contradicts")
+            elements.append(
+                {
+                    "path": file.path,
+                    "mode": "100644" if entry is None else entry["mode"],
+                    "type": "blob",
+                    "sha": file.blob_sha,
+                }
+            )
+        _proof_tree_overlay(
+            repository,
+            token,
+            parent=normalization_revision,
+            revision=authored_revision,
+            elements=elements,
+        )
+        pr = _as_mapping(_github_json(repository, token, f"pulls/{request.pr_number}"))
+        base = None if pr is None else _as_mapping(pr.get("base"))
+        observed_base = None if base is None else base.get("sha")
+        if pr is None or not _valid_sha(observed_base):
+            raise _IncompleteGitHubObservation("forward correction carrier readback is unavailable")
+        # A PR may report an earlier base commit than the live ref. The
+        # exact live D is qualified separately; the projected PR base must
+        # be on its lineage, just as in the ordinary materialization proof.
+        _proof_ancestry(repository, token, cast(str, observed_base), current_revision)
+        if (
+            pr.get("number") != request.pr_number
+            or pr.get("merged") is not False
+            or pr.get("draft") is not False
+            or not _pr_matches(
+                pr,
+                repository=repository,
+                branch=request.branch,
+                default_branch=default_branch,
+                revision=authored_revision,
+                issue_number=source.issue_number,
+                change=request.change,
+                require_openspec_title=False,
+            )
+            or _ref_head_sha(repository, token, request.branch) != authored_revision
+            or _ref_head_sha(repository, token, default_branch) != current_revision
+        ):
+            raise RuntimeError("forward correction carrier or default moved during readback")
+        return proof
+    except (
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        _IncompleteGitHubObservation,
+    ) as error:
         return MaterializationProof("UNKNOWN", reason=str(error) or "GitHub read unavailable")
     except (RuntimeError, ValueError, TypeError) as error:
         return MaterializationProof("CONTRADICTORY", reason=str(error))
