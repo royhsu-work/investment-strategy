@@ -4553,7 +4553,9 @@ def test_accepted_frontier_reuses_one_application_job_observation(
     assert observed == [654]
 
 
-def test_distinct_accepted_requests_never_alias_by_equal_payload() -> None:
+def test_distinct_accepted_requests_never_alias_by_equal_payload(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     source = bridge.WorkerRequest(138, "lead", "explore-change")
     requests = [
         _effect_request_comment(
@@ -4592,6 +4594,7 @@ def test_distinct_accepted_requests_never_alias_by_equal_payload() -> None:
 
     assert completion.state == "AMBIGUOUS"
     assert completion.reason == "application-completion-accepted-ambiguous"
+    assert capsys.readouterr().err == "development-prefix-rejected gate=source-scope ordinal=0\n"
 
 
 @pytest.mark.parametrize("alteration", ["copied", "duplicate", "missing-time"])
@@ -16155,11 +16158,12 @@ def test_prospective_correction_verdict_is_distinct_fresh_development_baseline(
         assert evidence is None and completion.state == "RESUMABLE"
 
 
-@pytest.mark.parametrize("quality_is_after_human_label", [True, False])
+@pytest.mark.parametrize("quality_case", ["after-label", "before-label", "unavailable"])
 @pytest.mark.parametrize("old_read_is_conflicting", [True, False])
 def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_quality_clock(
     monkeypatch: pytest.MonkeyPatch,
-    quality_is_after_human_label: bool,
+    capsys: pytest.CaptureFixture[str],
+    quality_case: Literal["after-label", "before-label", "unavailable"],
     old_read_is_conflicting: bool,
 ) -> None:
     source = bridge.WorkerRequest(138, "executor", "implement-change")
@@ -16282,7 +16286,7 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
                 "status": "completed",
                 "conclusion": "success",
                 "started_at": "2026-09-18T02:01:00Z"
-                if quality_is_after_human_label
+                if quality_case == "after-label"
                 else "2026-09-18T01:59:00Z",
                 "completed_at": "2026-09-18T02:02:00Z",
             },
@@ -16291,6 +16295,8 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
 
     def read(_repository: str, _token: str, path: str) -> object:
         assert path == "actions/runs/80/attempts/1"
+        if quality_case == "unavailable":
+            raise OSError("EXACT_PRIVATE_SENTINEL https://sensitive.invalid/actions/runs/80")
         return {"event": "push"}
 
     settled = bridge._settled_development_prefix(
@@ -16312,9 +16318,14 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
         lifecycle_events=(),
         read=read,
     )
-    if not quality_is_after_human_label:
+    diagnostic = capsys.readouterr().err
+    if quality_case != "after-label":
         assert settled is None
+        assert diagnostic == (
+            "development-prefix-rejected gate=predecessor-quality-proof ordinal=2\n"
+        )
     else:
+        assert diagnostic == ""
         assert settled is not None
         assert settled[0] == new
         assert settled[1].settled_development_records == (old, new)
