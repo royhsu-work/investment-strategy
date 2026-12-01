@@ -47,6 +47,7 @@ from investment_strategy.scheduled_agent_application_bridge import (
     _claimed_source,
     _materialization_effects,
     _qualified_accepted_original_effects,
+    _qualified_forward_correction_witness,
     _qualified_physical_original_accepted_effects,
     application_artifact_stage,
     application_continuation_correlation,
@@ -226,6 +227,13 @@ class NativeQualityObligation:
     default_branch: str
     carrier_revision: str
     carrier_base: str
+    forward_correction_comment_id: int | None = None
+    quality_not_before: str | None = None
+
+    @property
+    def quality_boundary(self) -> str:
+        """Native Quality may have a later source than the accepted save order."""
+        return self.accepted_at if self.quality_not_before is None else self.quality_not_before
 
 
 @dataclass(frozen=True)
@@ -4272,6 +4280,8 @@ def _development_quality_gate_id(
     revision: str,
     branch: str,
     workflow_blob: str,
+    *,
+    forward_correction_comment_id: int | None = None,
 ) -> str:
     """Derive the exact gate identity from an immutable save and its applicable producer."""
     identity = json.dumps(
@@ -4284,6 +4294,11 @@ def _development_quality_gate_id(
             revision,
             branch,
             workflow_blob,
+            *(
+                ["forward-correction", forward_correction_comment_id]
+                if forward_correction_comment_id is not None
+                else []
+            ),
         ],
         separators=(",", ":"),
     )
@@ -4301,6 +4316,7 @@ def _saved_development_quality_obligation(
     run: Mapping[str, object],
     job: QualifiedApplicationJob,
     read: GitHubReader,
+    prospective_only: bool = False,
 ) -> NativeQualityObligation | None:
     """Use the existing physical Original and canonical materialization witness."""
     source = WorkerRequest(record.issue_number, record.role, record.action)
@@ -4368,16 +4384,71 @@ def _saved_development_quality_obligation(
     if original is None or not _implementation_development_save(original):
         return None
     payload = json.loads(original.effects[0].payload_json)
-    proof = prove_materialization(
-        payload,
-        source,
-        repository=repository,
-        token=token,
-        current_revision=current_revision,
-        default_branch=default_branch,
-        accepted_authorization_revision=record.authorization_revision,
-        accepted_intent=True,
-    )
+    correction_id = None
+    quality_not_before = None
+    if prospective_only:
+        # The existing Application owns complete independent Source/PR/readback
+        # qualification. Its proof is not a substitute for the old Effect.
+        correction = _qualified_forward_correction_witness(
+            record=record,
+            source=source,
+            original_payload=payload,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            prospective_only=True,
+        )
+        if correction is None or getattr(correction, "prospective", False) is not True:
+            return None
+        original_request = find_materialization_payload(payload, source)
+        proof = correction.materialization
+        target, witness = proof.target, proof.witness
+        correction_id = _positive_int(correction.human_comment_id)
+        qualified_at = getattr(correction, "qualified_at", None)
+        corrected_time, original_time = _quality_time(qualified_at), _quality_time(accepted_at)
+        if (
+            correction_id is None
+            or correction_id in {record.request_comment_id, comment_id}
+            or not isinstance(qualified_at, str)
+            or corrected_time is None
+            or original_time is None
+            or corrected_time <= original_time
+            or original_request is None
+            or original_request.pr_number != correction.repair_pr
+            or len(original_request.files) != 1
+            or target is None
+            or witness is None
+            or target.pr_number != correction.repair_pr
+            or target.branch != original_request.branch
+            or witness.revision != correction.repair_head
+            or witness.desired_blobs
+            != tuple((file.path, file.blob_sha) for file in original_request.files)
+            or witness.revisions.current_default != current_revision
+            or witness.revisions.carrier_base != original_request.base_sha
+            or len(
+                {
+                    original_request.base_sha,
+                    current_revision,
+                    witness.revisions.mutation_preimage,
+                    correction.repair_head,
+                }
+            )
+            != 4
+        ):
+            return None
+        quality_not_before = qualified_at
+    else:
+        proof = prove_materialization(
+            payload,
+            source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            accepted_authorization_revision=record.authorization_revision,
+            accepted_intent=True,
+        )
     target, witness = proof.target, proof.witness
     if (
         proof.disposition != "COMPLETE"
@@ -4396,12 +4467,20 @@ def _saved_development_quality_obligation(
         target.branch,
         blob,
         _development_quality_gate_id(
-            repository, record, accepted_decision_sha256, witness.revision, target.branch, blob
+            repository,
+            record,
+            accepted_decision_sha256,
+            witness.revision,
+            target.branch,
+            blob,
+            forward_correction_comment_id=correction_id,
         ),
         accepted_at,
         default_branch,
         target.revision,
         witness.revisions.carrier_base,
+        forward_correction_comment_id=correction_id,
+        quality_not_before=quality_not_before,
     )
 
 
@@ -4686,6 +4765,30 @@ def _application_job(
             accepted_decision_sha256=accepted_decision_sha256,
         )
         if unresolved is not None:
+            if (
+                current_revision
+                and recovery_artifact.document.get("mutation_status")
+                == "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"
+                and (record.role, record.action, record.result_kind)
+                == ("executor", "implement-change", "more-implementation-required")
+            ):
+                try:
+                    correction_obligation = _saved_development_quality_obligation(
+                        repository,
+                        token,
+                        record=record,
+                        accepted_decision_sha256=accepted_decision_sha256,
+                        issue_comments=issue_comments,
+                        current_revision=current_revision,
+                        run=run,
+                        job=job,
+                        read=read,
+                        prospective_only=True,
+                    )
+                except (HTTPError, OSError, RuntimeError, TypeError, ValueError):
+                    correction_obligation = None
+                if correction_obligation is not None:
+                    return replace(unresolved, quality_obligation=correction_obligation)
             return unresolved
         return ApplicationCompletion(
             "RESUMABLE",
@@ -6964,6 +7067,11 @@ def development_predecessor_evidence(
         "obligation_id": obligation.obligation_id,
         "authorization_revision": authorization_revision,
         "attempts": attempts,
+        **(
+            {"forward_correction_comment_id": obligation.forward_correction_comment_id}
+            if obligation.forward_correction_comment_id is not None
+            else {}
+        ),
     }
 
 
@@ -9145,7 +9253,7 @@ def _historical_development_verdict(
                 comment.get("created_at") if isinstance(comment, Mapping) else None
             )
             created = _quality_time(run.get("created_at"))
-            accepted = _quality_time(obligation.accepted_at)
+            accepted = _quality_time(obligation.quality_boundary)
             if (
                 row is None
                 or row[:2] != (run_id, number)
@@ -9199,7 +9307,7 @@ def _historical_development_verdict(
         token,
         attempts=combined,
         boundary=boundary,
-        accepted_at=obligation.accepted_at,
+        accepted_at=obligation.quality_boundary,
         read=read,
     )
 
@@ -9336,7 +9444,13 @@ def _settled_development_prefix(
                         old.obligation_id
                         if blob == old.workflow_blob
                         else _development_quality_gate_id(
-                            repository, previous, previous_digest, old.revision, old.branch, blob
+                            repository,
+                            previous,
+                            previous_digest,
+                            old.revision,
+                            old.branch,
+                            blob,
+                            forward_correction_comment_id=old.forward_correction_comment_id,
                         )
                     )
                     historical_observation = plan_native_quality_verification(
@@ -9346,7 +9460,7 @@ def _settled_development_prefix(
                         branch=old.branch,
                         workflow_blob=blob,
                         obligation_id=gate,
-                        accepted_at=old.accepted_at,
+                        accepted_at=old.quality_boundary,
                         current_revision=record.authorization_revision,
                         default_branch=old.default_branch,
                         request_comment_id=receipt.dispatch_request_comment_id,
@@ -9366,7 +9480,7 @@ def _settled_development_prefix(
                             token,
                             attempts=historical_observation.attempts,
                             boundary=boundary,
-                            accepted_at=old.accepted_at,
+                            accepted_at=old.quality_boundary,
                             read=read,
                         )
                     ):
@@ -9505,8 +9619,22 @@ def _settled_development_prefix(
                     carrier_branch = materialization.branch
                     carrier_base = materialization.base_sha
             else:
+                # A separately qualified physical correction may have a
+                # verdict while the different old operation still conflicts.
+                # Never promote the old Application proof or state here.
+                correction_from_unresolved = (
+                    completion.state == "INVALID"
+                    and obligation.forward_correction_comment_id is not None
+                    and isinstance(completion.recovery_artifact, ApplicationExceptionArtifact)
+                    and completion.recovery_artifact.document.get("mutation_status")
+                    == "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"
+                    and completion.accepted_proof is not None
+                    and completion.accepted_proof.continuation == "REJECT"
+                    and completion.accepted_record == record
+                    and completion.accepted_decision_sha256 == digest
+                )
                 if (
-                    completion.state != "RESUMABLE"
+                    (completion.state != "RESUMABLE" and not correction_from_unresolved)
                     or _quality_time(obligation.accepted_at) != stamp
                     or obligation.revision in seen_revisions
                 ):
@@ -9587,7 +9715,13 @@ def _settled_development_prefix(
                 gate = old.obligation_id
                 if blob != old.workflow_blob:
                     gate = _development_quality_gate_id(
-                        repository, previous, previous_digest, old.revision, old.branch, blob
+                        repository,
+                        previous,
+                        previous_digest,
+                        old.revision,
+                        old.branch,
+                        blob,
+                        forward_correction_comment_id=old.forward_correction_comment_id,
                     )
                 expected = {
                     "request_comment_id": previous.request_comment_id,
@@ -9598,6 +9732,11 @@ def _settled_development_prefix(
                     "obligation_id": gate,
                     "authorization_revision": record.authorization_revision,
                     "attempts": evidence.get("attempts"),
+                    **(
+                        {"forward_correction_comment_id": old.forward_correction_comment_id}
+                        if old.forward_correction_comment_id is not None
+                        else {}
+                    ),
                 }
                 if evidence != expected or not _historical_development_verdict(
                     repository,
@@ -9870,7 +10009,7 @@ def _current_development_completion(
             branch=obligation.branch,
             workflow_blob=obligation.workflow_blob,
             obligation_id=obligation.obligation_id,
-            accepted_at=obligation.accepted_at,
+            accepted_at=obligation.quality_boundary,
             current_revision=current_revision,
             default_branch=obligation.default_branch,
             request_comment_id=dispatch_request_id,
@@ -9880,7 +10019,11 @@ def _current_development_completion(
             observe_only=phase_a,
             verdict_before=boundary,
         )
-        if observation.outcome not in ("PASS", "FAIL", "CONFLICT"):
+        if observation.outcome not in (
+            ("PASS", "FAIL")
+            if obligation.forward_correction_comment_id is not None
+            else ("PASS", "FAIL", "CONFLICT")
+        ):
             return replace(completion, quality_observation=observation)
         if observation.attempts is None:
             return indeterminate("completion-verdict-attempts-unavailable")
@@ -9895,14 +10038,18 @@ def _current_development_completion(
             token,
             attempts=observation.attempts,
             boundary=boundary,
-            accepted_at=obligation.accepted_at,
+            accepted_at=obligation.quality_boundary,
             read=read,
         ):
             return indeterminate("completion-causal-verdict-time")
         return replace(
             completion,
             state="COMPLETE",
-            reason="application-completion-development-verdict-settled",
+            reason=(
+                "application-completion-forward-correction-verdict-settled"
+                if obligation.forward_correction_comment_id is not None
+                else "application-completion-development-verdict-settled"
+            ),
             quality_obligation=None,
             quality_observation=observation,
             settled_quality_obligation=obligation,
@@ -11453,8 +11600,14 @@ def main() -> int:
         continuation_body = None
         quality_call = None
         if (
-            completion.state == "RESUMABLE"
-            and completion.quality_obligation is not None
+            completion.quality_obligation is not None
+            and (
+                completion.state == "RESUMABLE"
+                or (
+                    completion.state == "INVALID"
+                    and completion.quality_obligation.forward_correction_comment_id is not None
+                )
+            )
             and completion.quality_obligation.carrier_revision
             == completion.quality_obligation.revision
         ):
@@ -11485,7 +11638,7 @@ def main() -> int:
                         branch=obligation.branch,
                         workflow_blob=obligation.workflow_blob,
                         obligation_id=obligation.obligation_id,
-                        accepted_at=obligation.accepted_at,
+                        accepted_at=obligation.quality_boundary,
                         current_revision=args.revision,
                         default_branch=obligation.default_branch,
                         request_comment_id=identity[1],

@@ -11349,6 +11349,9 @@ def test_native_r9_handoff_cannot_substitute_for_real_application_qualifier() ->
         ("incomplete-write", "FAIL_CLOSED", False),
         ("historical-save", "FAIL_CLOSED", False),
         ("active-application", "FAIL_CLOSED", False),
+        ("separate-correction", "NO_WORK", True),
+        ("separate-correction-old-read-conflict", "NO_WORK", True),
+        ("stale-separate-correction", "FAIL_CLOSED", False),
     ],
 )
 def test_saved_development_obligation_drives_native_bridge_output(
@@ -11369,6 +11372,10 @@ def test_saved_development_obligation_drives_native_bridge_output(
     repository = "owner/repo"
     test_token = "test-token"  # noqa: S105
     saved, producer = "a" * 40, "b" * 40
+    correction = "separate-correction" in case
+    old_read_conflict = case == "separate-correction-old-read-conflict"
+    correction_at = "2026-09-18T02:00:00Z"
+    parent = "3" * 40 if correction else REVISION
     current_carrier = "c" * 40 if case == "historical-save" else saved
     source = bridge.WorkerRequest(138, "executor", "implement-change")
     change = "native-quality"
@@ -11389,7 +11396,7 @@ def test_saved_development_obligation_drives_native_bridge_output(
         "expected_change": change,
         "change": change,
         "branch": branch,
-        "base_sha": REVISION,
+        "base_sha": parent,
         "message": "Save test work",
         "files": [
             {
@@ -11418,7 +11425,11 @@ def test_saved_development_obligation_drives_native_bridge_output(
         "id": 75,
         "run_attempt": 1,
         "status": "in_progress" if case == "active-application" else "completed",
-        "conclusion": None if case == "active-application" else "success",
+        "conclusion": None
+        if case == "active-application"
+        else "failure"
+        if correction
+        else "success",
         "head_sha": REVISION,
         "head_branch": "main",
         "repository": {"full_name": repository},
@@ -11427,6 +11438,25 @@ def test_saved_development_obligation_drives_native_bridge_output(
         "event": "issue_comment",
         "display_title": bridge.render_application_run_name(654),
     }
+
+    old_exception = application.ApplicationExceptionArtifact(
+        75,
+        1,
+        76,
+        77,
+        "sha256:" + "c" * 64,
+        record.request_comment_id,
+        hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest(),
+        "d" * 64,
+        "e" * 64,
+        {"mutation_status": "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"},
+    )
+    old_proof = application.AcceptedPostEffectProof(
+        "UNSAFE" if old_read_conflict else "INDETERMINATE",
+        "accepted original Effect postconditions unproven",
+    )
+
+    exception_step = "Upload pre-ACCEPT or interrupted application exception evidence"
 
     def read(_repo: str, _token: str, path: str) -> object:
         if path == "":
@@ -11451,12 +11481,22 @@ def test_saved_development_obligation_drives_native_bridge_output(
                         "id": 76,
                         "name": "apply",
                         "status": "completed",
-                        "conclusion": "success",
+                        "conclusion": "failure" if correction else "success",
                         "steps": [
                             {
                                 "name": "Freshly authorize and apply repository-owned effects",
-                                "conclusion": "success",
-                            }
+                                "conclusion": "failure" if correction else "success",
+                            },
+                            *(
+                                [
+                                    {
+                                        "name": exception_step,
+                                        "conclusion": "success",
+                                    }
+                                ]
+                                if correction
+                                else []
+                            ),
                         ],
                     }
                 ],
@@ -11470,7 +11510,7 @@ def test_saved_development_obligation_drives_native_bridge_output(
     ) -> MaterializationProof:
         assert materialization == payload
         assert observed == source and kw["accepted_intent"] is True
-        if case == "incomplete-write":
+        if case == "incomplete-write" or correction:
             return MaterializationProof("INCOMPLETE")
         return MaterializationProof(
             "COMPLETE",
@@ -11482,6 +11522,46 @@ def test_saved_development_obligation_drives_native_bridge_output(
                 (("tests/test_native_quality.py", "2" * 40),),
                 MaterializationRevisions(REVISION, REVISION, REVISION, REVISION),
             ),
+        )
+
+    def readback(**kw: object) -> object:
+        assert kw["record"] == record and kw["original_payload"] == payload
+        assert kw["current_revision"] == REVISION and kw["source"] == source
+        target = ValidationResourceTarget(
+            repository,
+            saved,
+            "prospective",
+            140 if case == "stale-separate-correction" else 139,
+            change,
+            branch=branch,
+        )
+        return SimpleNamespace(
+            human_comment_id=890,
+            repair_pr=139,
+            repair_head=saved,
+            prospective=True,
+            qualified_at=correction_at,
+            materialization=MaterializationProof(
+                "COMPLETE",
+                target=target,
+                witness=MaterializationWitness(
+                    saved,
+                    (("tests/test_native_quality.py", "2" * 40),),
+                    MaterializationRevisions(REVISION, parent, "d" * 40, REVISION),
+                ),
+            ),
+        )
+
+    if correction:
+        monkeypatch.setattr(
+            bridge, "_qualified_forward_correction_witness", readback, raising=False
+        )
+        monkeypatch.setattr(bridge, "application_artifact_stage", lambda _steps: "PRE_EXCEPTION")
+        monkeypatch.setattr(
+            bridge, "read_application_exception_artifact", lambda *_a, **_kw: old_exception
+        )
+        monkeypatch.setattr(
+            bridge, "classify_application_exception_recovery", lambda **_kw: old_proof
         )
 
     observed_completions: list[bridge.ApplicationCompletion] = []
@@ -11508,7 +11588,7 @@ def test_saved_development_obligation_drives_native_bridge_output(
         assert kw["revision"] == saved
         assert kw["workflow_blob"] == producer
         assert kw["branch"] == branch
-        assert kw["accepted_at"] == accepted["created_at"]
+        assert kw["accepted_at"] == (correction_at if correction else accepted["created_at"])
         assert kw["request_comment_id"] == 987
         assert kw["run_id"] == 77 and kw["run_attempt"] == 1
         obligation = cast(str, kw["obligation_id"])
@@ -11578,6 +11658,23 @@ def test_saved_development_obligation_drives_native_bridge_output(
     assert result.disposition == expected
     assert result.issue_number is None and result.action is None
     assert result.application_continuation is None and result.qualified_carrier is None
+    if correction:
+        observed = observed_completions[0]
+        assert observed.recovery_artifact is old_exception and observed.accepted_proof is old_proof
+        assert observed.state == ("INVALID" if old_read_conflict else "RESUMABLE")
+        assert observed.reason == (
+            "application-completion-exception-unsafe"
+            if old_read_conflict
+            else "application-completion-exception-observing"
+        )
+        if case != "stale-separate-correction":
+            assert observed.quality_obligation is not None
+            assert (
+                getattr(observed.quality_obligation, "forward_correction_comment_id", None) == 890
+            )
+            assert observed.quality_obligation.revision == saved
+        else:
+            assert observed.quality_obligation is None
     output = outputs.read_text(encoding="utf-8")
     if expected == "NO_WORK":
         assert result.reason == "verification-obligation-pending"
@@ -15905,3 +16002,319 @@ def test_native_delivery_reobserves_quality_before_publication(
             effects.ApplyResult(False, "effect precondition rejected", recovery_evidence=recovery)
         )
         assert application._accepted_recovery_boundary(failure) == "READ_ONLY"
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "CONFLICT", "NO_VERDICT", "WRONG_HEAD"])
+def test_prospective_correction_verdict_is_distinct_fresh_development_baseline(
+    monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    repository = "owner/repo"
+    source = bridge.WorkerRequest(138, "executor", "implement-change")
+    raw = _effect_request_comment(
+        comment_id=654,
+        created_at="2026-09-18T01:00:00Z",
+        action=source.action,
+        role=source.role,
+        result_kind="more-implementation-required",
+        change="native-quality",
+    )
+    accepted = _application_decision_comment(raw)
+    record = bridge.parse_application_decision(cast(str, accepted["body"]))
+    assert record is not None
+    digest = hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest()
+    exact_t, parent, blob = "a" * 40, "b" * 40, "c" * 40
+    gate = bridge._development_quality_gate_id(
+        repository,
+        record,
+        digest,
+        exact_t,
+        "agent/native-quality",
+        blob,
+        forward_correction_comment_id=890,
+    )
+    assert gate != bridge._development_quality_gate_id(
+        repository, record, digest, exact_t, "agent/native-quality", blob
+    )
+    obligation = bridge.NativeQualityObligation(
+        exact_t,
+        "agent/native-quality",
+        blob,
+        gate,
+        "2026-09-18T02:00:00Z",
+        "main",
+        exact_t,
+        parent,
+        forward_correction_comment_id=890,
+    )
+    error = application.ApplicationExceptionArtifact(
+        75,
+        1,
+        76,
+        77,
+        "sha256:" + "c" * 64,
+        record.request_comment_id,
+        digest,
+        "d" * 64,
+        "e" * 64,
+        {"mutation_status": "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"},
+    )
+    accepted_proof = application.AcceptedPostEffectProof("INDETERMINATE", "old UNKNOWN")
+    current = bridge.ApplicationCompletion(
+        "RESUMABLE",
+        "application-completion-exception-observing",
+        request_comment_id=record.request_comment_id,
+        recovery_artifact=error,
+        accepted_proof=accepted_proof,
+        accepted_record=record,
+        accepted_decision_sha256=digest,
+        quality_obligation=obligation,
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_development_acceptance_source",
+        lambda *_a, **_kw: SimpleNamespace(dispatch_request_comment_id=987),
+    )
+    run = {
+        "id": 77,
+        "run_attempt": 1,
+        "head_sha": REVISION,
+        "repository": {"full_name": repository},
+        "head_repository": {"full_name": repository},
+        "event": "issue_comment",
+        "path": ".github/workflows/scheduled-agent-bridge.yml",
+        "head_branch": "main",
+        "display_title": bridge.render_dispatch_run_name(901),
+        "status": "completed",
+        "conclusion": "success",
+    }
+    monkeypatch.setattr(bridge, "_complete_workflow_runs", lambda *_a, **_kw: (run,))
+    planner = {
+        "name": "bridge",
+        "run_id": 77,
+        "run_attempt": 1,
+        "head_sha": REVISION,
+        "started_at": "2026-09-18T03:00:00Z",
+        "steps": [
+            {
+                "name": "Plan exact correlated machine dispatch decision",
+                "started_at": "2026-09-18T03:01:00Z",
+            }
+        ],
+    }
+    monkeypatch.setattr(bridge, "github_complete_job_inventory", lambda *_a, **_kw: (planner,))
+    attempts = (
+        bridge.NativeQualityAttempt(
+            80,
+            1,
+            "PYTEST_STEP_FAILURE" if verdict == "FAIL" else "PASS",
+            job_id=81,
+            checkout_revision=parent if verdict == "WRONG_HEAD" else exact_t,
+        ),
+    )
+
+    def observe(*_a: object, **kw: object) -> bridge.NativeQualityObservation:
+        assert kw["revision"] == exact_t and kw["accepted_at"] == obligation.accepted_at
+        assert kw["obligation_id"] == gate and kw["observe_only"] is True
+        if verdict == "FAIL":
+            return bridge.NativeQualityObservation("FAIL", attempts)
+        if verdict == "CONFLICT":
+            return bridge.NativeQualityObservation("CONFLICT", attempts)
+        if verdict == "NO_VERDICT":
+            return bridge.NativeQualityObservation("NO_VERDICT")
+        return bridge.NativeQualityObservation("PASS", attempts)
+
+    monkeypatch.setattr(bridge, "plan_native_quality_verification", observe)
+    monkeypatch.setattr(bridge, "_quality_verdicts_precede", lambda *_a, **_kw: True)
+
+    def forbidden(*_a: object, **_kw: object) -> object:
+        raise AssertionError("the observer has no write, carrier or worker path")
+
+    completion = bridge._current_development_completion(
+        repository,
+        "test-token",
+        source=source,
+        record=record,
+        completion=current,
+        current_revision=REVISION,
+        dispatch_request_id=901,
+        phase_a=True,
+        accepted_decision_sha256=digest,
+        read=forbidden,
+    )
+    evidence = bridge.development_predecessor_evidence(completion, REVISION)
+    assert completion.accepted_proof is accepted_proof and completion.recovery_artifact is error
+    if verdict in {"PASS", "FAIL"}:
+        assert completion.reason == "application-completion-forward-correction-verdict-settled"
+        assert completion.settled_quality_obligation is obligation
+        assert evidence is not None
+        assert evidence["forward_correction_comment_id"] == 890
+        assert evidence["revision"] == exact_t and evidence["branch"] == obligation.branch
+        assert evidence["accepted_decision_sha256"] == digest
+        assert evidence["attempts"] == [bridge.asdict(attempts[0])]
+    else:
+        assert evidence is None and completion.state == "RESUMABLE"
+
+
+@pytest.mark.parametrize("quality_is_after_human_label", [True, False])
+@pytest.mark.parametrize("old_read_is_conflicting", [True, False])
+def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_quality_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    quality_is_after_human_label: bool,
+    old_read_is_conflicting: bool,
+) -> None:
+    source = bridge.WorkerRequest(138, "executor", "implement-change")
+    branch, change = "agent/native-quality", "native-quality"
+    t, w, p, blob = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    old_at = "2026-09-18T01:30:00Z"
+    human_at = "2026-09-18T02:00:00Z"
+    new_at = "2026-09-18T03:10:00Z"
+    original = _effect_request_comment(
+        comment_id=651,
+        created_at="2026-09-18T01:00:00Z",
+        result_kind="more-implementation-required",
+        role=source.role,
+        action=source.action,
+        change=change,
+    )
+    next_raw = _effect_request_comment(
+        comment_id=652,
+        created_at="2026-09-18T03:05:00Z",
+        result_kind="more-implementation-required",
+        role=source.role,
+        action=source.action,
+        change=change,
+    )
+    old_comment = _application_decision_comment(original)
+    old = bridge.parse_application_decision(old_comment["body"])
+    assert old is not None
+    digest = hashlib.sha256(cast(str, old_comment["body"]).encode()).hexdigest()
+    attempt = bridge.NativeQualityAttempt(80, 1, "PASS", job_id=81, checkout_revision=t)
+    gate = bridge._development_quality_gate_id(
+        "owner/repo", old, digest, t, branch, blob, forward_correction_comment_id=890
+    )
+    predecessor = {
+        "request_comment_id": old.request_comment_id,
+        "accepted_decision_sha256": digest,
+        "revision": t,
+        "branch": branch,
+        "workflow_blob": blob,
+        "obligation_id": gate,
+        "authorization_revision": REVISION,
+        "attempts": [bridge.asdict(attempt)],
+        "forward_correction_comment_id": 890,
+    }
+    wire = cast(str, next_raw["body"]).splitlines()
+    worker = json.loads(base64.b64decode(wire[2].removeprefix("Worker-Result-B64: ")))
+    worker["_native_development_predecessor"] = predecessor
+    wire[2] = f"Worker-Result-B64: {base64.b64encode(json.dumps(worker).encode()).decode()}"
+    next_raw["body"] = "\n".join(wire)
+    new_comment = {**_application_decision_comment(next_raw, comment_id=701), "created_at": new_at}
+    new = bridge.parse_application_decision(new_comment["body"])
+    assert new is not None
+    old_qual = bridge.NativeQualityObligation(
+        t,
+        branch,
+        blob,
+        gate,
+        old_at,
+        "main",
+        w,
+        p,
+        forward_correction_comment_id=890,
+        quality_not_before=human_at,
+    )
+    new_qual = bridge.NativeQualityObligation(w, branch, blob, "new", new_at, "main", w, t)
+    old_proof = application.AcceptedPostEffectProof(
+        "UNSAFE" if old_read_is_conflicting else "INDETERMINATE", "original still unresolved"
+    )
+    old_artifact = application.ApplicationExceptionArtifact(
+        75,
+        1,
+        76,
+        77,
+        "sha256:" + "c" * 64,
+        old.request_comment_id,
+        digest,
+        "d" * 64,
+        "e" * 64,
+        {"mutation_status": "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"},
+    )
+    unresolved = bridge._unresolved_accepted_proof_completion(
+        old_proof,
+        origin="EXCEPTION",
+        request_comment_id=old.request_comment_id,
+        recovery_artifact=old_artifact,
+        accepted_record=old,
+        accepted_decision_sha256=digest,
+    )
+    assert unresolved is not None
+    completion = {
+        old: replace(unresolved, quality_obligation=old_qual),
+        new: bridge.ApplicationCompletion(
+            "RESUMABLE", "new-is-verifying", new.request_comment_id, quality_obligation=new_qual
+        ),
+    }
+    monkeypatch.setattr(
+        bridge,
+        "_development_acceptance_source",
+        lambda *_a, **kw: SimpleNamespace(
+            dispatch_request_comment_id=kw["record"].request_comment_id
+        ),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_development_planning_boundary",
+        lambda *_a, **_kw: datetime(2026, 9, 18, 3, tzinfo=UTC),
+    )
+    monkeypatch.setattr(bridge, "_quality_workflow_blob", lambda *_a, **_kw: blob)
+    monkeypatch.setattr(
+        bridge, "_authorization_ancestry", lambda *_a, **_kw: {"status": "identical"}
+    )
+    monkeypatch.setattr(bridge, "read_native_quality_attempt", lambda *_a, **_kw: attempt)
+    monkeypatch.setattr(
+        bridge,
+        "github_complete_job_inventory",
+        lambda *_a, **_kw: (
+            {
+                "id": 81,
+                "run_id": 80,
+                "head_sha": t,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-09-18T02:01:00Z"
+                if quality_is_after_human_label
+                else "2026-09-18T01:59:00Z",
+                "completed_at": "2026-09-18T02:02:00Z",
+            },
+        ),
+    )
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        assert path == "actions/runs/80/attempts/1"
+        return {"event": "push"}
+
+    settled = bridge._settled_development_prefix(
+        "owner/repo",
+        "test-token",
+        source=source,
+        accepted=[old, new],
+        decision_times={old.request_comment_id: old_at, new.request_comment_id: new_at},
+        ingress_times={
+            old.request_comment_id: cast(str, original["created_at"]),
+            new.request_comment_id: cast(str, next_raw["created_at"]),
+        },
+        issue_comments=(old_comment, new_comment),
+        accepted_state=lambda record, _: completion[record],
+        current_revision=REVISION,
+        dispatch_request_id=651,
+        phase_a=True,
+        current_issue={},
+        lifecycle_events=(),
+        read=read,
+    )
+    if not quality_is_after_human_label:
+        assert settled is None
+    else:
+        assert settled is not None
+        assert settled[0] == new
+        assert settled[1].settled_development_records == (old, new)
