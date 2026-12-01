@@ -1,0 +1,167 @@
+"""GitHub REST retry requires positive rate-limit evidence, never write replay."""
+
+from __future__ import annotations
+
+import time
+from email.message import Message
+from io import BytesIO
+from urllib.error import HTTPError
+from urllib.request import Request
+
+import pytest
+from investment_strategy import scheduled_agent_carrier as carrier
+
+_NOW = 1_800_000_000
+_URL = "https://api.github.com/repos/example/repo/issues?secret=query-private"
+_SECONDARY = b'{"message":"You have exceeded a secondary rate limit."}'
+
+
+def _error(status: int, fields: dict[str, str], body: bytes = b"{}") -> HTTPError:
+    headers = Message()
+    for name, value in fields.items():
+        headers[name] = value
+    return HTTPError(_URL, status, "Forbidden", headers, BytesIO(body))
+
+
+class _Transport:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *errors: HTTPError) -> None:
+        self.errors = errors
+        self.delays: list[float] = []
+        self.calls: list[tuple[str, float]] = []
+        self.elapsed = 0.0
+        monkeypatch.setattr(time, "time", lambda: _NOW + self.elapsed)
+        monkeypatch.setattr(time, "monotonic", lambda: self.elapsed)
+
+    def open(self, request: Request, *, timeout: float) -> BytesIO:
+        assert 0 < timeout <= 30
+        index = len(self.calls)
+        self.calls.append((request.get_method(), self.elapsed))
+        if index < len(self.errors):
+            raise self.errors[index]
+        return BytesIO(b'{"observed":"fresh"}')
+
+    def wait(self, seconds: float) -> None:
+        self.delays.append(seconds)
+        self.elapsed += seconds
+
+    def read(self) -> bytes:
+        request = Request(_URL, headers={"Authorization": "Bearer request-private"})
+        return carrier.github_read_bytes_with_retry(request, open_request=self.open, wait=self.wait)
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body", "minimum_delays"),
+    [
+        pytest.param(
+            403,
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(_NOW + 14)},
+            b"{}",
+            (14,),
+            id="primary-reset",
+        ),
+        pytest.param(
+            429,
+            {"Retry-After": "7", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(_NOW + 14)},
+            b"{}",
+            (14,),
+            id="both-primary-later",
+        ),
+        pytest.param(
+            403,
+            {
+                "Retry-After": "19",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(_NOW + 14),
+            },
+            b"{}",
+            (19,),
+            id="both-retry-after-later",
+        ),
+        pytest.param(403, {}, _SECONDARY, (60, 120), id="secondary-in-message"),
+        pytest.param(429, {}, b"{}", (60, 120), id="bare-429"),
+    ],
+)
+def test_recoverable_github_read_waits_for_server_and_returns_fresh_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    headers: dict[str, str],
+    body: bytes,
+    minimum_delays: tuple[int, ...],
+) -> None:
+    transport = _Transport(monkeypatch, *(_error(status, headers, body) for _ in minimum_delays))
+
+    assert transport.read() == b'{"observed":"fresh"}'
+    assert [method for method, _ in transport.calls] == ["GET"] * (len(minimum_delays) + 1)
+    assert len(transport.delays) == len(minimum_delays)
+    assert all(
+        delay >= minimum for delay, minimum in zip(transport.delays, minimum_delays, strict=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "hints", "message"),
+    [
+        (403, {}, "unknown forbidden"),
+        (403, {"X-RateLimit-Remaining": "42"}, "Resource not accessible by integration"),
+        (403, {"X-RateLimit-Reset": str(_NOW + 14)}, "Branch protection rule"),
+        (
+            403,
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "invalid"},
+            "API rate limit exceeded",
+        ),
+        (429, {"Retry-After": "3600"}, "You have exceeded a secondary rate limit."),
+    ],
+)
+def test_github_read_never_retries_ambiguous_or_out_of_budget_and_preserves_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    hints: dict[str, str],
+    message: str,
+) -> None:
+    headers = {"X-GitHub-Request-Id": "B127:0000:00AF", "Set-Cookie": "header-private", **hints}
+    body = ('{"message":"' + message + '","other":"body-private"}').encode()
+    original = _error(status, headers, body)
+    transport = _Transport(monkeypatch, original)
+
+    with pytest.raises(HTTPError) as failure:
+        transport.read()
+
+    assert failure.value is original
+    assert failure.value.code == status
+    assert failure.value.read() == body
+    assert all(failure.value.headers[name] == value for name, value in headers.items())
+    assert transport.calls == [("GET", 0)]
+    assert transport.delays == []
+    output = capsys.readouterr()
+    for secret in ("query-private", "request-private", "header-private", "body-private"):
+        assert secret not in output.out + output.err + caplog.text
+
+
+def test_github_read_bounds_rate_limited_attempts_and_total_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors = tuple(_error(429, {}, _SECONDARY) for _ in range(4))
+    transport = _Transport(monkeypatch, *errors)
+
+    with pytest.raises(HTTPError) as failure:
+        transport.read()
+
+    assert failure.value is errors[2]
+    assert transport.calls == [("GET", 0), ("GET", 60), ("GET", 180)]
+    assert transport.delays == [60, 120]
+
+
+def test_github_rate_limit_wait_budget_is_not_reset_on_second_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = (_error(429, {"Retry-After": "100"}) for _ in range(2))
+    transport = _Transport(monkeypatch, first, second)
+
+    with pytest.raises(HTTPError) as failure:
+        transport.read()
+
+    assert failure.value is second
+    assert transport.calls == [("GET", 0), ("GET", 100)]
+    assert transport.delays == [100]
