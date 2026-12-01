@@ -7254,6 +7254,7 @@ def _qualified_nested_forward_correction_witness(
         reviewed_trees=(manifest.import_tree, manifest.target_tree),
         reviewed_default_revision=manifest.default_revision,
         live_carrier_revision=live_carrier_revision,
+        prospective_approval=approval,
     )
     if proof.disposition != "COMPLETE" or proof.target is None or proof.witness is None:
         return None

@@ -6108,6 +6108,9 @@ def test_separate_forward_correction_git_witness_does_not_launder_original_unkno
     [
         "authorized",
         "nested-forward",
+        "nested-default-workflow",
+        "nested-default-workflow-substitution",
+        "nested-carrier-workflow-overlap",
         "nested-descendant",
         "nested-descendant-new-default",
         "nested-unrelated-head",
@@ -6135,6 +6138,8 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     )
 
     nested = case.startswith("nested-")
+    workflow_path = ".github/workflows/scheduled-agent-application.yml"
+    workflow_import = "workflow" in case
     if nested:
         proof_git.repository = "royhsu-work/investment-strategy"
         for side in ("base", "head"):
@@ -6143,14 +6148,26 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         proof_git.source = WorkerRequest(322, "executor", "implement-change")
         proof_git.path = "tests/test_existing_correction.py"
         proof_git.routing = proof_git.source.action
-        common = proof_git.commit({proof_git.path: "prior content"}, "Common", (proof_git.base,))
+        common_paths = {proof_git.path: "prior content"}
+        if workflow_import:
+            common_paths[workflow_path] = "name: established workflow"
+        common = proof_git.commit(common_paths, "Common", (proof_git.base,))
+        carrier_paths = {
+            "docs/local.md": "keep",
+            f"openspec/changes/{_CHANGE}/proposal.md": "approved",
+        }
+        if case == "nested-carrier-workflow-overlap":
+            carrier_paths[workflow_path] = "name: carrier-authored workflow"
         proof_git.base = proof_git.commit(
-            {"docs/local.md": "keep", f"openspec/changes/{_CHANGE}/proposal.md": "approved"},
+            carrier_paths,
             "Carrier work",
             (common,),
         )
         main_path = "src/investment_strategy/independent_main.py"
-        proof_git.main = proof_git.commit({main_path: "import"}, "Deployed work", (common,))
+        main_paths = {main_path: "import"}
+        if workflow_import:
+            main_paths[workflow_path] = "name: exact deployed workflow"
+        proof_git.main = proof_git.commit(main_paths, "Deployed work", (common,))
         proof_git.authorization = proof_git.main
         proof_git.message = "test: original accepted work"
         proof_git.desired = proof_git.blob("accepted content")
@@ -6158,7 +6175,9 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         proof_git.prs[0]["draft"] = False
         proof_git.prs[0]["user"] = {"login": "royhsu-work", "type": "User", "id": 100}
         proof_git.prs[0]["body"] = "Refs #322"
-        imported = {main_path: "import"}
+        imported = dict(main_paths)
+        if case == "nested-default-workflow-substitution":
+            imported[workflow_path] = "name: not deployed workflow"
         if case == "nested-dirty":
             imported["docs/local.md"] = "wrong"
         parents = (proof_git.base, proof_git.main)
@@ -6511,6 +6530,17 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         return proof_git.api(_repository, _token, path, **kwargs)
 
     monkeypatch.setattr(application_bridge, "_github_json", native)
+    if case == "nested-default-workflow":
+        # Alone, the same exact D/P evidence does not enable the ordinary
+        # #513 constructor or its default guard.
+        with pytest.raises(RuntimeError, match="disjoint reconciliation is not safe"):
+            materialization._import_only_implementation_overlay(
+                materialization.parse_materialization_payload(payload, source),
+                repository=proof_git.repository,
+                token=_TOKEN,
+                carrier_head=proof_git.base,
+                current_revision=proof_git.main,
+            )
     original = _prove_payload_git(proof_git, payload, accepted_intent=True)
     assert original.disposition != "COMPLETE"
     correction = application_bridge._qualified_forward_correction_witness(
@@ -6525,6 +6555,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     if nested:
         expected_corrected = case in {
             "nested-forward",
+            "nested-default-workflow",
             "nested-descendant",
             "nested-descendant-new-default",
         }

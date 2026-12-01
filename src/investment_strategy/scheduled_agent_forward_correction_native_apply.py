@@ -99,6 +99,7 @@ def apply_approved_forward_correction(
         normalization_revision=subject.normalization_sha,
         authored_revision=subject.target_sha,
         reviewed_trees=(manifest.import_tree, manifest.target_tree),
+        prospective_approval=approved,
     )
     # Issue, topology and only the reviewed physical change are fixed; neither
     # an original request nor a review assertion is a substitute for approval.

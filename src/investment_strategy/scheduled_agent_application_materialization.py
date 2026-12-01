@@ -12,7 +12,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import quote, urlencode
 
 from investment_strategy.native_closing_preflight import has_native_closing_reference
@@ -74,6 +74,11 @@ from investment_strategy.scheduled_agent_validation_resource import (
     resolve_validation_resource_target,
     work_product_path_allowed,
 )
+
+if TYPE_CHECKING:
+    from investment_strategy.scheduled_agent_forward_correction_human import (
+        ReservedProspectiveApproval,
+    )
 
 _CHANGE_LINE = re.compile(r"(?m)^Change:\s*([^\s]+)\s*$")
 _ISSUE_LINK = re.compile(r"(?mi)^\s*Refs\s+#([0-9]+)\s*$")
@@ -1355,15 +1360,20 @@ def _import_only_implementation_overlay(
     token: str,
     carrier_head: str,
     current_revision: str,
+    qualified_prospective_workflow_import: bool = False,
 ) -> tuple[str, list[dict[str, object]]]:
     default_paths, carrier_paths = _divergent_path_evidence(
         repository, token, current_revision=current_revision, carrier_revision=carrier_head
     )
     manifest_paths = {file.path for file in request.files}
+    workflow_paths = frozenset(
+        path for path in default_paths if path.startswith(".github/workflows/")
+    )
     if (
         not default_paths
         or not default_paths.isdisjoint(carrier_paths | manifest_paths)
-        or any(path.startswith(".github/workflows/") for path in default_paths | manifest_paths)
+        or any(path.startswith(".github/workflows/") for path in manifest_paths)
+        or (workflow_paths and not qualified_prospective_workflow_import)
     ):
         raise RuntimeError("implementation disjoint reconciliation is not safe")
     import_only = replace(request, files=())
@@ -1376,7 +1386,50 @@ def _import_only_implementation_overlay(
     )
     if {item["path"] for item in overlay} != default_paths:
         raise RuntimeError("implementation disjoint reconciliation overlay is incomplete")
+    if workflow_paths:
+        _prove_default_owned_workflow_import(
+            repository,
+            token,
+            parent=carrier_head,
+            default=current_revision,
+            paths=workflow_paths,
+            overlay=overlay,
+        )
     return base_tree, overlay
+
+
+def _prove_default_owned_workflow_import(
+    repository: str,
+    token: str,
+    *,
+    parent: str,
+    default: str,
+    paths: frozenset[str],
+    overlay: list[dict[str, object]],
+) -> None:
+    """Permit only an already-deployed regular workflow at its exact D path/blob."""
+    compare, _commits, _paths = _proof_comparison(repository, token, default, parent)
+    common = _as_mapping(compare.get("merge_base_commit"))
+    fork = None if common is None else common.get("sha")
+    if not isinstance(fork, str) or not _valid_sha(fork):
+        raise _IncompleteGitHubObservation("forward correction workflow common ancestor missing")
+    _ignored, fork_entries = _revision_tree_snapshot(repository, token, fork)
+    _ignored, parent_entries = _revision_tree_snapshot(repository, token, parent)
+    _ignored, default_entries = _revision_tree_snapshot(repository, token, default)
+    elements = {item["path"]: item for item in overlay}
+    for path in paths:
+        deployed = default_entries.get(path)
+        if (
+            not re.fullmatch(r"[.]github/workflows/[^/]+[.]ya?ml", path)
+            or deployed is None
+            or deployed.get("type") != "blob"
+            or deployed.get("mode") != "100644"
+            or not _valid_sha(deployed.get("sha"))
+            or _tree_entry_identity(parent_entries.get(path))
+            != _tree_entry_identity(fork_entries.get(path))
+            or _tree_entry_identity(elements.get(path)) != _tree_entry_identity(deployed)
+        ):
+            raise RuntimeError("forward correction workflow is not an exact default-owned import")
 
 
 def _prepare_import_only_implementation_parent(
@@ -2998,6 +3051,7 @@ def _proof_forward_correction_objects(
     normalization_revision: str,
     authored_revision: str,
     reviewed_trees: tuple[str, str] | None = None,
+    prospective_approval: ReservedProspectiveApproval | None = None,
 ) -> None:
     """Prove immutable detached N and T; this neither inspects nor updates any ref."""
     normalization, parents = _proof_commit(repository, token, normalization_revision)
@@ -3005,12 +3059,46 @@ def _proof_forward_correction_objects(
         "message"
     ) != _reconciliation_message(request.change):
         raise RuntimeError("forward correction normalization identity contradicts")
+    workflow_import = False
+    if prospective_approval is not None:
+        # The only callers with this source are the existing authorized
+        # prospective Application owner and its separate readback. Binding
+        # again here prevents this proof option being an ordinary escape hatch.
+        subject = prospective_approval.subject
+        target, manifest = subject.target, subject.review.manifest
+        workflow_import = (
+            (target.repository, target.issue, target.change, target.pull_request, target.ref)
+            == (
+                repository,
+                request.issue_number,
+                request.change,
+                request.pr_number,
+                f"refs/heads/{request.branch}",
+            )
+            and (target.role, target.route) == ("executor", _IMPLEMENTATION_ACTION)
+            and (
+                target.parent,
+                target.default_revision,
+                subject.normalization_sha,
+                subject.target_sha,
+            )
+            == (request.base_sha, current_revision, normalization_revision, authored_revision)
+            and reviewed_trees == (manifest.import_tree, manifest.target_tree)
+            and request.expected_change == request.change
+            and request.message == manifest.message
+            and request.files
+            == (WorkProductFile(manifest.path, manifest.postimage, manifest.preimage),)
+            and bool(re.fullmatch(r"tests/test_[a-zA-Z0-9_]+[.]py", manifest.path))
+        )
+        if not workflow_import:
+            raise RuntimeError("forward correction workflow-import source scope contradicts")
     _base_tree, overlay = _import_only_implementation_overlay(
         request,
         repository=repository,
         token=token,
         carrier_head=request.base_sha,
         current_revision=current_revision,
+        qualified_prospective_workflow_import=workflow_import,
     )
     _proof_tree_overlay(
         repository,
@@ -3069,6 +3157,7 @@ def prove_forward_correction_materialization(
     reviewed_trees: tuple[str, str] | None = None,
     reviewed_default_revision: str | None = None,
     live_carrier_revision: str | None = None,
+    prospective_approval: ReservedProspectiveApproval | None = None,
 ) -> MaterializationProof:
     """Verify only the physical consequence of a separately reviewed operation.
 
@@ -3143,6 +3232,7 @@ def prove_forward_correction_materialization(
             normalization_revision=normalization_revision,
             authored_revision=authored_revision,
             reviewed_trees=reviewed_trees,
+            prospective_approval=prospective_approval,
         )
         pr = _as_mapping(_github_json(repository, token, f"pulls/{request.pr_number}"))
         base = None if pr is None else _as_mapping(pr.get("base"))
