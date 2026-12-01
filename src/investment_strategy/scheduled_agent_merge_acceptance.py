@@ -774,6 +774,7 @@ def run_effect_application(
     uncertain_effect_index: int | None = None,
     proven_empty_original_effects: bool = False,
     original_322_recovery: bool = False,
+    settled_reconciliation_base: str | None = None,
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
@@ -803,6 +804,13 @@ def run_effect_application(
         pending_application_correlation=pending_application_correlation,
         authorization_revision=authorization_revision,
         accepted_intent=accepted_intent,
+        settled_reconciliation_base=(
+            settled_reconciliation_base
+            if not accepted_intent
+            and not allow_pending_continuation
+            and _implementation_development_save(batch, include_task_markers=False)
+            else None
+        ),
         accepted_correction_observer=accepted_correction_observer,
     )
 
@@ -894,6 +902,7 @@ def run_guarded_effect_application(
     uncertain_effect_index: int | None = None,
     proven_empty_original_effects: bool = False,
     original_322_recovery: bool = False,
+    settled_reconciliation_base: str | None = None,
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
@@ -946,6 +955,7 @@ def run_guarded_effect_application(
         uncertain_effect_index=uncertain_effect_index,
         proven_empty_original_effects=proven_empty_original_effects,
         original_322_recovery=original_322_recovery,
+        settled_reconciliation_base=settled_reconciliation_base,
         accepted_correction_observer=accepted_correction_observer,
         pre_apply_guard=lambda effect: _merge_effect_allows(
             effect,
