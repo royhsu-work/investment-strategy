@@ -173,7 +173,15 @@ def test_review_source_does_not_assume_undocumented_app_attribution() -> None:
 
 @pytest.mark.parametrize(
     "history",
-    ["unchanged", "withdrawn", "replaced", "missing-citation", "withdrawn-at-cut", "edited"],
+    [
+        "unchanged",
+        "withdrawn",
+        "replaced",
+        "missing-citation",
+        "withdrawn-at-cut",
+        "edited",
+        "tied-old-label",
+    ],
 )
 def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attestation(
     history: str,
@@ -221,6 +229,7 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
         "message": "Reconcile default-branch ancestry for " + t.change,
     }
     reads: dict[str, object] = {
+        "": {"full_name": t.repository, "default_branch": t.default_branch},
         f"issues/{t.issue}/comments?sort=created&direction=asc&per_page=100&page=1": [receipt],
         f"pulls/{t.pull_request}": pull,
         f"pulls/{t.pull_request}/reviews?per_page=100&page=1": [selected],
@@ -368,6 +377,13 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
         }
         history_comments: tuple[Comment, ...] = (receipt,)
         history_events: tuple[NativeLabelEvent, ...] = (label, withdrawal)
+        if history == "tied-old-label":
+            tied_unlabel: NativeLabelEvent = {
+                **label,
+                "id": label["id"] - 1,
+                "event": "unlabeled",
+            }
+            history_events = (tied_unlabel, *history_events)
         if history == "replaced":
             replacement: Comment = {
                 **receipt,
@@ -444,7 +460,9 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
             **_application_decision_comment(new_request, comment_id=61),
             "created_at": later.audit.created_at,
             "updated_at": later.audit.created_at,
+            "issue_url": f"https://api.github.com/repos/{t.repository}/issues/{t.issue}",
         }
+        reads["issues/comments/61"] = new_comment
         new_record = bridge.parse_application_decision(new_comment["body"])
         assert new_record is not None
         latest = bridge.NativeQualityObligation(
@@ -560,7 +578,7 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
             read=get,
             **optional,
         )
-        if history in ("missing-citation", "withdrawn-at-cut", "edited"):
+        if history in ("missing-citation", "withdrawn-at-cut", "edited", "tied-old-label"):
             assert settled is None
         else:
             assert settled == (
