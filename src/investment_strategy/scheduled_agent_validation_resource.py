@@ -1190,6 +1190,7 @@ def read_native_quality_attempt(
     event: str,
     read: Callable[[str, str, str], object],
     log_read: Callable[[str, str, int], str],
+    observe_terminal_job: Callable[[NativeQualityJobTiming], None] | None = None,
 ) -> NativeQualityAttempt:
     """Read an exact ordinary attempt without conflating no verdict and missing evidence.
 
@@ -1356,7 +1357,7 @@ def read_native_quality_attempt(
                 return unknown
         if verdict is None:
             return no_verdict
-        return NativeQualityAttempt(
+        result = NativeQualityAttempt(
             run_id,
             run_attempt,
             verdict,
@@ -1364,6 +1365,11 @@ def read_native_quality_attempt(
             checkout_revision=revision,
             definition_revision=definition_sha,
         )
+        if observe_terminal_job is not None:
+            timing = native_quality_job_timing(result, job)
+            if timing is not None:
+                observe_terminal_job(timing)
+        return result
     except (OSError, RuntimeError, TypeError, ValueError):
         return unknown
 
@@ -1386,6 +1392,40 @@ class NativeQualityAttempt:
     checkout_revision: str | None = None
     definition_revision: str | None = None
     source_comment_id: int | None = None
+
+
+@dataclass(frozen=True)
+class NativeQualityJobTiming:
+    """One exact terminal job clock, local to its qualified observation."""
+
+    attempt: NativeQualityAttempt
+    started_at: str
+    completed_at: str
+
+
+def native_quality_job_timing(
+    attempt: NativeQualityAttempt, job: Mapping[str, object]
+) -> NativeQualityJobTiming | None:
+    expected_head = (
+        attempt.checkout_revision
+        if attempt.source_comment_id is None
+        else attempt.definition_revision
+    )
+    started, completed = job.get("started_at"), job.get("completed_at")
+    if (
+        attempt.outcome not in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE")
+        or attempt.job_id is None
+        or job.get("id") != attempt.job_id
+        or job.get("run_id") != attempt.run_id
+        or job.get("run_attempt") != attempt.run_attempt
+        or job.get("head_sha") != expected_head
+        or job.get("status") != "completed"
+        or job.get("conclusion") != ("success" if attempt.outcome == "PASS" else "failure")
+        or not isinstance(started, str)
+        or not isinstance(completed, str)
+    ):
+        return None
+    return NativeQualityJobTiming(attempt, started, completed)
 
 
 def reduce_native_quality_attempts(
