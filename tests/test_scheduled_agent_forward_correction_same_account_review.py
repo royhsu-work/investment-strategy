@@ -1,12 +1,18 @@
 """Same account is evidence only until the one direct Human attestation qualifies."""
 
+import base64
 import hashlib
+import inspect
 import json
+from collections.abc import Callable
 from dataclasses import asdict, replace
-from typing import TypedDict
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Protocol, TypedDict, cast
 
 import pytest
 
+from investment_strategy import issue_comment_bridge as bridge
 from investment_strategy import scheduled_agent_forward_correction_same_account_review as same
 from investment_strategy.scheduled_agent_forward_correction_human import (
     approved_prospective_comment_body,
@@ -17,7 +23,16 @@ from investment_strategy.scheduled_agent_forward_correction_source import (
     AcceptedAudit,
     CurrentCorrectionTarget,
 )
-from tests.test_scheduled_agent_forward_correction_human import MANIFEST, OWNER, SCOPE, fixture
+from tests.test_issue_comment_bridge import _application_decision_comment, _effect_request_comment
+from tests.test_scheduled_agent_forward_correction_human import (
+    APPROVAL,
+    MANIFEST,
+    OWNER,
+    SCOPE,
+    Comment,
+    NativeLabelEvent,
+    fixture,
+)
 
 CONTEXT = "6" * 64
 NODE = "PRR_exact_review_fixture"
@@ -156,12 +171,39 @@ def test_review_source_does_not_assume_undocumented_app_attribution() -> None:
     )
 
 
-def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attestation() -> None:
+@pytest.mark.parametrize(
+    "history",
+    ["unchanged", "withdrawn", "replaced", "missing-citation", "withdrawn-at-cut", "edited"],
+)
+def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attestation(
+    history: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     token = "fixture"  # noqa: S105 - local fixture only
     selected, graph = reviews()
     observed = candidate()
     assert observed is not None
     subject = replace(SCOPE, same_account_review=observed.attestation)
+    source = bridge.WorkerRequest(subject.target.issue, "executor", "implement-change")
+    old_ingress = _effect_request_comment(
+        comment_id=subject.audit.request_comment_id,
+        created_at="2026-12-01T00:59:00Z",
+        issue_number=source.issue_number,
+        action=source.action,
+        role=source.role,
+        result_kind="more-implementation-required",
+        change=subject.target.change,
+        authorization_revision=subject.target.default_revision,
+    )
+    old_comment = {
+        **_application_decision_comment(old_ingress, comment_id=60),
+        "created_at": subject.audit.created_at,
+        "updated_at": subject.audit.created_at,
+    }
+    old_record = bridge.parse_application_decision(old_comment["body"])
+    assert old_record is not None
+    old_digest = hashlib.sha256(cast(str, old_comment["body"]).encode()).hexdigest()
+    subject = replace(subject, audit=replace(subject.audit, accepted_sha256=old_digest))
     t = subject.target
     event, issue, receipt, label = fixture()
     receipt["body"] = approved_prospective_comment_body(subject)
@@ -244,5 +286,288 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
     pull["head"] = {"sha": subject.target_sha}
     assert same.read_native_observed_prospective_approval(**exact) == approved
     assert same.read_native_reserved_prospective_approval(event, **exact) is None
+    if history != "unchanged":
+        # This prior T is not a proposed detached commit: the actual observer
+        # above already recovered its exact completed head. Its later accepted
+        # tranche cites the earlier exact-T Quality identity while that Human
+        # approval is still effective. This is the existing predecessor shape,
+        # not permission for another write or a new historical ledger.
+        verdict = bridge.NativeQualityAttempt(
+            50, 1, "PYTEST_STEP_FAILURE", job_id=51, checkout_revision=subject.target_sha
+        )
+        predecessor = {
+            "request_comment_id": subject.audit.request_comment_id,
+            "accepted_decision_sha256": subject.audit.accepted_sha256,
+            "revision": subject.target_sha,
+            "forward_correction_comment_id": approved.comment_id,
+            "branch": t.ref.removeprefix("refs/heads/"),
+            "workflow_blob": "a" * 40,
+            "obligation_id": "old-gate",
+            "authorization_revision": t.default_revision,
+            "attempts": [asdict(verdict)],
+        }
+        reads["actions/runs/50/attempts/1/jobs"] = {
+            "total_count": 1,
+            "jobs": [
+                {
+                    "id": 51,
+                    "name": "Python Quality",
+                    "run_id": 50,
+                    "run_attempt": 1,
+                    "head_sha": predecessor["revision"],
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": "2026-12-01T01:04:00Z",
+                    "completed_at": "2026-12-01T01:05:00Z",
+                }
+            ],
+        }
+        assert bridge._quality_verdicts_precede(
+            t.repository,
+            token,
+            attempts=(verdict,),
+            boundary=datetime(2026, 12, 1, 1, 6, tzinfo=UTC),
+            accepted_at=approved.effective_at,
+            read=get,
+        )
+        historical_body = receipt["body"]
+        replacement_target = replace(t, parent=subject.target_sha)
+        replacement_manifest = replace(
+            MANIFEST,
+            parent=subject.target_sha,
+            preimage=MANIFEST.postimage,
+            postimage="3" * 40,
+            message="test: verify a separate later correction",
+        )
+        later = replace(
+            subject,
+            target=replacement_target,
+            audit=replace(
+                subject.audit,
+                request_comment_id=44,
+                accepted_sha256="7" * 64,
+                created_at="2026-12-01T01:06:00Z",
+            ),
+            review=replace(
+                subject.review,
+                review_id=45,
+                reviewed_revision=subject.target_sha,
+                manifest=replacement_manifest,
+                submitted_at="2026-12-01T01:07:00Z",
+            ),
+            normalization_sha="8" * 40,
+            target_sha="9" * 40,
+        )
+        withdrawal: NativeLabelEvent = {
+            **label,
+            "id": 46,
+            "event": "unlabeled",
+            "created_at": (
+                "2026-12-01T01:05:30Z" if history == "withdrawn-at-cut" else "2026-12-01T01:08:00Z"
+            ),
+        }
+        history_comments: tuple[Comment, ...] = (receipt,)
+        history_events: tuple[NativeLabelEvent, ...] = (label, withdrawal)
+        if history == "replaced":
+            replacement: Comment = {
+                **receipt,
+                "id": 47,
+                "body": approved_prospective_comment_body(later),
+                "created_at": "2026-12-01T01:09:00Z",
+                "updated_at": "2026-12-01T01:09:00Z",
+            }
+            relabeled: NativeLabelEvent = {
+                **label,
+                "id": 48,
+                "created_at": "2026-12-01T01:10:00Z",
+            }
+            history_comments += (replacement,)
+            history_events += (relabeled,)
+            assert (
+                qualify_reserved_prospective_approval(
+                    event,
+                    subject=later,
+                    live_issue=issue,
+                    fresh_comment=replacement,
+                    complete_comments=history_comments,
+                    complete_issue_events=history_events,
+                )
+                is not None
+            )
+        else:
+            issue["labels"] = [item for item in issue["labels"] if item != APPROVAL]
+        reads[f"issues/{t.issue}/comments?sort=created&direction=asc&per_page=100&page=1"] = list(
+            history_comments
+        )
+        reads[f"issues/{t.issue}/events?per_page=100&page=1"] = list(history_events)
+        if history == "edited":
+            receipt["updated_at"] = "2026-12-01T01:07:00Z"
+        # Check the provenance gate independently of the existing T!=P live
+        # ref refusal: the old label recipe must no longer authorize anything.
+        assert (
+            qualify_reserved_prospective_approval(
+                event,
+                subject=subject,
+                live_issue=issue,
+                fresh_comment=receipt,
+                complete_comments=history_comments,
+                complete_issue_events=history_events,
+            )
+            is None
+        )
+        assert same.read_native_reserved_prospective_approval(event, **exact) is None
+        assert receipt["body"] == historical_body
+        assert (
+            same.read_native_observed_prospective_approval(
+                **exact, observed_carrier_sha=subject.target_sha
+            )
+            is None
+        ), "a visible fixed T alone cannot excuse withdrawal"
+        new_ingress_at = "2026-12-01T01:05:45Z"
+        new_request = _effect_request_comment(
+            comment_id=later.audit.request_comment_id,
+            created_at=new_ingress_at,
+            issue_number=source.issue_number,
+            action=source.action,
+            role=source.role,
+            result_kind="more-implementation-required",
+            change=t.change,
+            authorization_revision=t.default_revision,
+        )
+        wire = cast(str, new_request["body"]).splitlines()
+        worker = json.loads(base64.b64decode(wire[2].removeprefix("Worker-Result-B64: ")))
+        if history != "missing-citation":
+            worker["_native_development_predecessor"] = predecessor
+        wire[2] = f"Worker-Result-B64: {base64.b64encode(json.dumps(worker).encode()).decode()}"
+        new_request["body"] = "\n".join(wire)
+        new_comment = {
+            **_application_decision_comment(new_request, comment_id=61),
+            "created_at": later.audit.created_at,
+            "updated_at": later.audit.created_at,
+        }
+        new_record = bridge.parse_application_decision(new_comment["body"])
+        assert new_record is not None
+        latest = bridge.NativeQualityObligation(
+            later.target_sha,
+            t.ref.removeprefix("refs/heads/"),
+            "a" * 40,
+            "latest-gate",
+            later.audit.created_at,
+            t.default_branch,
+            later.target_sha,
+            subject.target_sha,
+        )
+        old_quality = bridge.NativeQualityObligation(
+            subject.target_sha,
+            t.ref.removeprefix("refs/heads/"),
+            "a" * 40,
+            "old-gate",
+            subject.audit.created_at,
+            t.default_branch,
+            later.target_sha,
+            t.parent,
+            forward_correction_comment_id=approved.comment_id,
+            quality_not_before=approved.effective_at,
+        )
+        old_completion = bridge.ApplicationCompletion(
+            "RESUMABLE",
+            "fixture historically observed correction",
+            old_record.request_comment_id,
+            quality_obligation=old_quality,
+        )
+        latest_completion = bridge.ApplicationCompletion(
+            "RESUMABLE",
+            "fixture retained latest save",
+            new_record.request_comment_id,
+            quality_obligation=latest,
+        )
+
+        def accepted_state(
+            record: bridge.ApplicationDecisionRecord, _: bridge.WorkerRequest
+        ) -> bridge.ApplicationCompletion:
+            if record == new_record:
+                return latest_completion
+            checked = same.read_native_observed_prospective_approval(
+                **exact, observed_carrier_sha=subject.target_sha
+            )
+            return (
+                old_completion
+                if checked == approved
+                else replace(old_completion, quality_obligation=None)
+            )
+
+        class HistoricalHint(Protocol):
+            cutoff: datetime
+            forward_correction_comment_id: int
+
+        def historical_owner(
+            record: bridge.ApplicationDecisionRecord, _: bridge.WorkerRequest, hint: HistoricalHint
+        ) -> bridge.ApplicationCompletion:
+            # Compatibility Test First: old reducers have neither hook.
+            assert record == old_record
+            cutoff = hint.cutoff
+            assert cutoff == datetime(2026, 12, 1, 1, 5, 30, tzinfo=UTC)
+            assert hint.forward_correction_comment_id == approved.comment_id
+            observer = cast(object, same.read_native_observed_prospective_approval)
+            historical = cast("Callable[..., object]", observer)(
+                **exact, observed_carrier_sha=subject.target_sha, historical_cutoff=cutoff
+            )
+            return (
+                old_completion
+                if historical == approved
+                else replace(old_completion, quality_obligation=None)
+            )
+
+        monkeypatch.setattr(
+            bridge,
+            "_development_acceptance_source",
+            lambda *_a, **kw: SimpleNamespace(
+                dispatch_request_comment_id=kw["record"].request_comment_id
+            ),
+        )
+        monkeypatch.setattr(
+            bridge,
+            "_development_planning_boundary",
+            lambda *_a, **_kw: datetime(2026, 12, 1, 1, 5, 30, tzinfo=UTC),
+        )
+        monkeypatch.setattr(bridge, "_quality_workflow_blob", lambda *_a, **_kw: "a" * 40)
+        monkeypatch.setattr(bridge, "read_native_quality_attempt", lambda *_a, **_kw: verdict)
+        reads["actions/runs/50/attempts/1"] = {"event": "push"}
+        fold = bridge._settled_development_prefix
+        optional: dict[str, object] = {}
+        if "historical_accepted_state" in inspect.signature(fold).parameters:
+            optional["historical_accepted_state"] = historical_owner
+        settled = cast("Callable[..., object]", fold)(
+            t.repository,
+            token,
+            source=source,
+            accepted=[old_record, new_record],
+            decision_times={
+                old_record.request_comment_id: subject.audit.created_at,
+                new_record.request_comment_id: later.audit.created_at,
+            },
+            ingress_times={
+                old_record.request_comment_id: old_ingress["created_at"],
+                new_record.request_comment_id: new_ingress_at,
+            },
+            issue_comments=(old_comment, new_comment),
+            accepted_state=accepted_state,
+            current_revision=t.default_revision,
+            dispatch_request_id=90,
+            phase_a=True,
+            current_issue=issue,
+            lifecycle_events=(),
+            read=get,
+            **optional,
+        )
+        if history in ("missing-citation", "withdrawn-at-cut", "edited"):
+            assert settled is None
+        else:
+            assert settled == (
+                new_record,
+                replace(latest_completion, settled_development_records=(old_record, new_record)),
+            )
+        return
+
     receipt["performed_via_github_app"] = {"slug": "chatgpt-codex-connector"}
     assert same.read_native_observed_prospective_approval(**exact) is None
