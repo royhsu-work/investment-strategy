@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 import pytest
+
 from investment_strategy import scheduled_agent_carrier as carrier
 
 _NOW = 1_800_000_000
