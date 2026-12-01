@@ -1716,7 +1716,14 @@ class _ProofGitRepository:
             entries[path] = {"path": path, "mode": mode, "type": kind, "sha": sha}
         return entries
 
-    def commit(self, content: dict[str, str], message: str, parents: tuple[str, ...]) -> str:
+    def commit(
+        self,
+        content: dict[str, str],
+        message: str,
+        parents: tuple[str, ...],
+        *,
+        modes: Mapping[str, str] | None = None,
+    ) -> str:
         import os
         import subprocess
 
@@ -1738,7 +1745,8 @@ class _ProofGitRepository:
         if parents:
             run("read-tree", parents[0])
         for path, value in content.items():
-            run("update-index", "--add", "--cacheinfo", f"100644,{self.blob(value)},{path}")
+            mode = "100644" if modes is None else modes.get(path, "100644")
+            run("update-index", "--add", "--cacheinfo", f"{mode},{self.blob(value)},{path}")
         tree = run("write-tree")
         args = ["commit-tree", tree]
         for parent in parents:
@@ -6109,6 +6117,10 @@ def test_separate_forward_correction_git_witness_does_not_launder_original_unkno
         "authorized",
         "nested-forward",
         "nested-default-workflow",
+        "nested-default-workflow-added",
+        "nested-default-workflow-unrelated",
+        "nested-default-workflow-executable-before",
+        "nested-default-workflow-executable-after",
         "nested-default-workflow-substitution",
         "nested-carrier-workflow-overlap",
         "nested-descendant",
@@ -6138,7 +6150,17 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     )
 
     nested = case.startswith("nested-")
-    workflow_path = ".github/workflows/scheduled-agent-application.yml"
+    workflow_path = (
+        ".github/workflows/unrelated-maintenance.yml"
+        if case == "nested-default-workflow-unrelated"
+        else ".github/workflows/scheduled-agent-application.yml"
+    )
+    before_modes = (
+        {workflow_path: "100755"} if case == "nested-default-workflow-executable-before" else None
+    )
+    after_modes = (
+        {workflow_path: "100755"} if case == "nested-default-workflow-executable-after" else None
+    )
     workflow_import = "workflow" in case
     if nested:
         proof_git.repository = "royhsu-work/investment-strategy"
@@ -6149,9 +6171,9 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         proof_git.path = "tests/test_existing_correction.py"
         proof_git.routing = proof_git.source.action
         common_paths = {proof_git.path: "prior content"}
-        if workflow_import:
+        if workflow_import and case != "nested-default-workflow-added":
             common_paths[workflow_path] = "name: established workflow"
-        common = proof_git.commit(common_paths, "Common", (proof_git.base,))
+        common = proof_git.commit(common_paths, "Common", (proof_git.base,), modes=before_modes)
         carrier_paths = {
             "docs/local.md": "keep",
             f"openspec/changes/{_CHANGE}/proposal.md": "approved",
@@ -6167,7 +6189,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         main_paths = {main_path: "import"}
         if workflow_import:
             main_paths[workflow_path] = "name: exact deployed workflow"
-        proof_git.main = proof_git.commit(main_paths, "Deployed work", (common,))
+        proof_git.main = proof_git.commit(main_paths, "Deployed work", (common,), modes=after_modes)
         proof_git.authorization = proof_git.main
         proof_git.message = "test: original accepted work"
         proof_git.desired = proof_git.blob("accepted content")
@@ -6184,7 +6206,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         if case == "nested-reversed":
             parents = (parents[1], parents[0])
         normalization = proof_git.commit(
-            imported, f"Reconcile default-branch ancestry for {_CHANGE}", parents
+            imported, f"Reconcile default-branch ancestry for {_CHANGE}", parents, modes=after_modes
         )
         monkeypatch.setattr(
             materialization, "_qualified_implementation_decision", lambda *_args, **_kw: None

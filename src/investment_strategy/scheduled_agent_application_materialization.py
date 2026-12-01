@@ -1407,7 +1407,10 @@ def _prove_default_owned_workflow_import(
     paths: frozenset[str],
     overlay: list[dict[str, object]],
 ) -> None:
-    """Permit only an already-deployed regular workflow at its exact D path/blob."""
+    """Carry an existing unchanged-path Application workflow update from exact D."""
+    path = ".github/workflows/scheduled-agent-application.yml"
+    if paths != {path}:
+        raise RuntimeError("forward correction workflow is not an exact default-owned import")
     compare, _commits, _paths = _proof_comparison(repository, token, default, parent)
     common = _as_mapping(compare.get("merge_base_commit"))
     fork = None if common is None else common.get("sha")
@@ -1417,19 +1420,21 @@ def _prove_default_owned_workflow_import(
     _ignored, parent_entries = _revision_tree_snapshot(repository, token, parent)
     _ignored, default_entries = _revision_tree_snapshot(repository, token, default)
     elements = {item["path"]: item for item in overlay}
-    for path in paths:
-        deployed = default_entries.get(path)
-        if (
-            not re.fullmatch(r"[.]github/workflows/[^/]+[.]ya?ml", path)
-            or deployed is None
-            or deployed.get("type") != "blob"
-            or deployed.get("mode") != "100644"
-            or not _valid_sha(deployed.get("sha"))
-            or _tree_entry_identity(parent_entries.get(path))
-            != _tree_entry_identity(fork_entries.get(path))
-            or _tree_entry_identity(elements.get(path)) != _tree_entry_identity(deployed)
-        ):
-            raise RuntimeError("forward correction workflow is not an exact default-owned import")
+    existing = parent_entries.get(path)
+    deployed = default_entries.get(path)
+    if (
+        existing is None
+        or existing.get("type") != "blob"
+        or existing.get("mode") != "100644"
+        or not _valid_sha(existing.get("sha"))
+        or _tree_entry_identity(existing) != _tree_entry_identity(fork_entries.get(path))
+        or deployed is None
+        or deployed.get("type") != "blob"
+        or deployed.get("mode") != "100644"
+        or not _valid_sha(deployed.get("sha"))
+        or _tree_entry_identity(elements.get(path)) != _tree_entry_identity(deployed)
+    ):
+        raise RuntimeError("forward correction workflow is not an exact default-owned import")
 
 
 def _prepare_import_only_implementation_parent(
