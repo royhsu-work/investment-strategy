@@ -7101,6 +7101,8 @@ def test_settled_disjoint_save_imports_main_without_rewriting_prior_witness(
     "case",
     [
         "settled",
+        "historical-pr-base",
+        "unrelated-pr-base",
         "response-lost-before-cas",
         "stale-target",
         "wrong-reviewed-authored-id",
@@ -7130,7 +7132,10 @@ def test_distinct_nested_correction_physical_observation_is_not_old_completion(
     proof_git.set_head(p)
     proof_git.main = d
     proof_git.prs[0]["draft"] = False
-    cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = d
+    pr_base = fork if case == "historical-pr-base" else d
+    if case == "unrelated-pr-base":
+        pr_base = proof_git.commit({}, "Side branch outside main history", (fork,))
+    cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = pr_base
     proof_git.authorization = d
     proof_git.base = p
     proof_git.path = test_path
@@ -7204,7 +7209,7 @@ def test_distinct_nested_correction_physical_observation_is_not_old_completion(
             authored_revision=p if case == "wrong-reviewed-authored-id" else t,
         )
     )
-    if case == "settled":
+    if case in {"settled", "historical-pr-base"}:
         assert corrected.disposition == "COMPLETE", corrected
         assert corrected.target is not None and corrected.target.revision == t
         assert corrected.witness is not None and corrected.witness.revision == t
