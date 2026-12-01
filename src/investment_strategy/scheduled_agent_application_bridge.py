@@ -109,7 +109,10 @@ from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
     parse_formal_result,
 )
-from investment_strategy.scheduled_agent_forward_correction_human import ReservedProspectiveApproval
+from investment_strategy.scheduled_agent_forward_correction_human import (
+    HistoricalCorrectionObservation,
+    ReservedProspectiveApproval,
+)
 from investment_strategy.scheduled_agent_forward_correction_source import (
     AcceptedAudit,
     CurrentCorrectionTarget,
@@ -6846,6 +6849,7 @@ def _qualified_forward_correction_witness(
     default_branch: str,
     accepted_successor_routing: tuple[str, str] | None = None,
     prospective_only: bool = False,
+    historical_correction: HistoricalCorrectionObservation | None = None,
 ) -> ForwardCorrectionWitness | None:
     """Requalify a Human source and its separate, exact Git witness.
 
@@ -6866,6 +6870,7 @@ def _qualified_forward_correction_witness(
             token=token,
             current_revision=current_revision,
             default_branch=default_branch,
+            historical_correction=historical_correction,
         )
 
     if (
@@ -7032,6 +7037,7 @@ def _read_prospective_forward_correction_witness(
     token: str,
     current_revision: str,
     default_branch: str,
+    historical_correction: HistoricalCorrectionObservation | None = None,
 ) -> ForwardCorrectionWitness | None:
     """Reconstruct the exact native review and reserved Human approval, read only."""
     from investment_strategy.scheduled_agent_forward_correction_same_account_review import (
@@ -7141,8 +7147,15 @@ def _read_prospective_forward_correction_witness(
             observed_carrier_sha=live_head,
             token=token,
             read=_github_json,
+            historical_cutoff=None
+            if historical_correction is None
+            else historical_correction.cutoff,
+            target_sha=None if historical_correction is None else historical_correction.revision,
         )
-        if qualified is None:
+        if qualified is None or (
+            historical_correction is not None
+            and qualified.comment_id != historical_correction.forward_correction_comment_id
+        ):
             return None
         return _qualified_nested_forward_correction_witness(
             record=record,
