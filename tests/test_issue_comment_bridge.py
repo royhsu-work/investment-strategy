@@ -802,7 +802,7 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
     ],
 )
 def test_native_quality_static_failure_settles_from_exact_attempt_inventory(
-    case: str, expected: str
+    case: str, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ordinary push/PR static FAILs precede a fresh dispatch after a no-plan wake."""
     repository = "royhsu-work/investment-strategy"
@@ -1010,6 +1010,40 @@ def test_native_quality_static_failure_settles_from_exact_attempt_inventory(
             (81, "STATIC_STEP_FAILURE"),
             (75, "NO_VERDICT"),
         ]
+
+    if case == "exact":
+        from dataclasses import asdict
+
+        assert observation.attempts is not None
+        evidence = {
+            "attempts": [asdict(a) for a in observation.attempts if a.outcome != "NO_VERDICT"],
+            "workflow_blob": producer,
+            "obligation_id": "c" * 64,
+            "authorization_revision": REVISION,
+        }
+        obligation = bridge.NativeQualityObligation(
+            target, branch, producer, "c" * 64, accepted_at, "main", target, REVISION
+        )
+        seen: list[str] = []
+
+        def observed_reader(repo: str, token: str, path: str) -> object:
+            seen.append(path)
+            return read(repo, token, path)
+
+        monkeypatch.setattr(bridge, "_github_job_log", log_read)
+        assert bridge._historical_development_verdict(
+            repository,
+            "token",
+            obligation=obligation,
+            evidence=evidence,
+            boundary=boundary,
+            read=observed_reader,
+        )
+        assert [
+            seen.count(f"actions/runs/{run_id}/attempts/1{endpoint}")
+            for run_id in (80, 81)
+            for endpoint in ("", "/jobs")
+        ] == [1, 1, 1, 1]
 
 
 def test_prior_dispatch_handoff_indexes_run_history_once(
@@ -16265,11 +16299,15 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
             dispatch_request_comment_id=kw["record"].request_comment_id
         ),
     )
-    monkeypatch.setattr(
-        bridge,
-        "_development_planning_boundary",
-        lambda *_a, **_kw: datetime(2026, 9, 18, 3, tzinfo=UTC),
-    )
+    planned: list[int] = []
+
+    def planning(*_a: object, receipt: SimpleNamespace, **_kw: object) -> datetime:
+        planned.append(receipt.dispatch_request_comment_id)
+        if receipt.dispatch_request_comment_id == old.request_comment_id:
+            return datetime(2026, 9, 18, 0, 59, 30, tzinfo=UTC)
+        return datetime(2026, 9, 18, 3, tzinfo=UTC)
+
+    monkeypatch.setattr(bridge, "_development_planning_boundary", planning)
     monkeypatch.setattr(bridge, "_quality_workflow_blob", lambda *_a, **_kw: blob)
     monkeypatch.setattr(
         bridge, "_authorization_ancestry", lambda *_a, **_kw: {"status": "identical"}
@@ -16317,6 +16355,7 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
         current_issue={},
         lifecycle_events=(),
         read=read,
+        scope_started_at=datetime(2026, 9, 18, 0, 59, tzinfo=UTC),
     )
     diagnostic = capsys.readouterr().err
     if quality_case != "after-label":
@@ -16329,3 +16368,4 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
         assert settled is not None
         assert settled[0] == new
         assert settled[1].settled_development_records == (old, new)
+        assert planned == [old.request_comment_id, new.request_comment_id]
