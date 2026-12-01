@@ -2999,6 +2999,7 @@ def prove_forward_correction_materialization(
     default_branch: str,
     normalization_revision: str,
     authored_revision: str,
+    reviewed_trees: tuple[str, str] | None = None,
 ) -> MaterializationProof:
     """Verify only the physical consequence of a separately reviewed operation.
 
@@ -3029,6 +3030,8 @@ def prove_forward_correction_materialization(
             != 4
         ):
             raise RuntimeError("forward correction lacks a distinct reviewed nested intent")
+        if reviewed_trees is not None and not all(_valid_sha(tree) for tree in reviewed_trees):
+            raise RuntimeError("forward correction reviewed trees are unavailable")
         proof = prove_materialization(
             payload,
             source,
@@ -3036,6 +3039,10 @@ def prove_forward_correction_materialization(
             token=token,
             current_revision=current_revision,
             default_branch=default_branch,
+            # The interested owner already authenticated an independent
+            # prospective source. This only rechecks the present Issue route;
+            # the enclosing operation is a read, never an accepted replay.
+            allow_pending_continuation=reviewed_trees is not None,
         )
         if proof.disposition != "COMPLETE":
             # Never export a historical witness or a continuation plan from
@@ -3073,6 +3080,14 @@ def prove_forward_correction_materialization(
         authored, parents = _proof_commit(repository, token, authored_revision)
         if parents != (normalization_revision,) or authored.get("message") != request.message:
             raise RuntimeError("forward correction authored identity contradicts")
+        normal_tree = _as_mapping(normalization.get("tree"))
+        authored_tree = _as_mapping(authored.get("tree"))
+        if reviewed_trees is not None and (
+            normal_tree is None
+            or authored_tree is None
+            or (normal_tree.get("sha"), authored_tree.get("sha")) != reviewed_trees
+        ):
+            raise RuntimeError("forward correction reviewed tree identity contradicts")
         _tree, entries = _revision_tree_snapshot(repository, token, normalization_revision)
         elements: list[dict[str, object]] = []
         for file in request.files:
