@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import dataclasses
 import hashlib
 import json
 import os
@@ -16,9 +17,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, cast
-from urllib.error import HTTPError
-from urllib.parse import quote, urlencode
+from threading import Lock
+from typing import Literal, TypeVar, cast
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from investment_strategy.human_authority import (
@@ -45,6 +47,7 @@ from investment_strategy.scheduled_agent_application_bridge import (
     _claimed_source,
     _materialization_effects,
     _qualified_accepted_original_effects,
+    _qualified_forward_correction_witness,
     _qualified_physical_original_accepted_effects,
     application_artifact_stage,
     application_continuation_correlation,
@@ -89,7 +92,10 @@ from investment_strategy.scheduled_agent_carrier import (
     qualified_carrier_document,
     read_github_artifact_bytes,
 )
-from investment_strategy.scheduled_agent_checkin import is_runtime_checkin_issue
+from investment_strategy.scheduled_agent_checkin import (
+    _looks_like_runtime_issue,
+    is_runtime_checkin_issue,
+)
 from investment_strategy.scheduled_agent_effect_contract import EvidenceTarget, consequence_spec_for
 from investment_strategy.scheduled_agent_effects import (
     ApplicationDecisionRecord,
@@ -221,6 +227,13 @@ class NativeQualityObligation:
     default_branch: str
     carrier_revision: str
     carrier_base: str
+    forward_correction_comment_id: int | None = None
+    quality_not_before: str | None = None
+
+    @property
+    def quality_boundary(self) -> str:
+        """Native Quality may have a later source than the accepted save order."""
+        return self.accepted_at if self.quality_not_before is None else self.quality_not_before
 
 
 @dataclass(frozen=True)
@@ -699,10 +712,11 @@ def _github_job_log(repository: str, token: str, job_id: int) -> str:
         f"https://api.github.com/repos/{repository}/actions/jobs/{job_id}/logs",
         headers={
             "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
+    # The API authenticates this GET; the short-lived download URL authenticates itself.
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urlopen(request, timeout=30) as response:  # noqa: S310 - fixed GitHub API redirect
         return response.read().decode("utf-8")
 
@@ -2478,6 +2492,9 @@ def read_native_quality_history(
     return tuple(attempts) if snapshot() == first else None
 
 
+_EvidenceReadValue = TypeVar("_EvidenceReadValue")
+
+
 _QualityOutcome = Literal["PASS", "FAIL", "CONFLICT", "NO_VERDICT", "PENDING", "INDETERMINATE"]
 
 
@@ -2488,6 +2505,47 @@ class NativeQualityObservation:
     outcome: _QualityOutcome
     attempts: tuple[NativeQualityAttempt, ...] | None = None
     call: dict[str, str] | None = None
+    # Static, log-only diagnostics; excluded from programmatic evidence equality.
+    diagnostic: str | None = dataclasses.field(default=None, compare=False, repr=False)
+    read_context: tuple[str, str, str] | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
+    read_detail: tuple[str, str, str, str] | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
+
+
+def _native_job_log_read_detail(
+    repository: str, job_id: int, error: Exception, bucket: str
+) -> tuple[str, str, str, str]:
+    """Summarize only a known log read and its terminal HTTP response, if attributable."""
+    if not isinstance(error, HTTPError):
+        return str(job_id), "na", "unknown", bucket
+    # Inspect only the actual fields of the existing exception. Never use
+    # redirect headers or read or print the URL, body or exception text.
+    fields = vars(error)
+    code, url = fields.get("code"), fields.get("url")
+    status = str(code) if type(code) is int and 100 <= code <= 599 else "na"
+    hop = "unknown"
+    if type(code) is int and 400 <= code <= 599 and type(url) is str:
+        endpoint = github_repository_api_url(repository, f"actions/jobs/{job_id}/logs")
+        if url == endpoint:
+            hop = "api-endpoint"
+        elif not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+            try:
+                parts = urlsplit(url)
+                if (
+                    parts.scheme in ("http", "https")
+                    and parts.hostname
+                    and parts.port != 0
+                    and parts.username is None
+                    and parts.password is None
+                    and not parts.fragment
+                ):
+                    hop = "redirect-download"
+            except ValueError:
+                pass
+    return str(job_id), status, hop, "http-error"
 
 
 def _quality_call_fields(
@@ -2526,15 +2584,22 @@ def _quality_time(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def _quality_workflow_blob(
-    repository: str, token: str, revision: str, *, read: GitHubReader
+def _quality_content_blob(
+    repository: str, token: str, revision: str, path: str, *, read: GitHubReader
 ) -> str | None:
-    path = f".github/workflows/{_QUALITY_WORKFLOW}"
     file = read(repository, token, f"contents/{path}?{urlencode({'ref': revision})}")
     if not isinstance(file, Mapping) or file.get("type") != "file" or file.get("path") != path:
         return None
     sha = file.get("sha")
     return sha if isinstance(sha, str) and _SHA.fullmatch(sha) is not None else None
+
+
+def _quality_workflow_blob(
+    repository: str, token: str, revision: str, *, read: GitHubReader
+) -> str | None:
+    return _quality_content_blob(
+        repository, token, revision, f".github/workflows/{_QUALITY_WORKFLOW}", read=read
+    )
 
 
 def _quality_dispatch_requests(
@@ -2619,6 +2684,188 @@ def _quality_bridge_run(
     ):
         return None
     return run_id, attempt, definition, status, conclusion
+
+
+# Compatibility is for the audited native ingress contract, not a source/run
+# allowlist. This bounded legacy reader must not infer old Python semantics
+# from today's branch or mistake workflow head_sha for the actual checkout.
+_NO_EMISSION_PRODUCER = (
+    (
+        f".github/workflows/{_DISPATCH_WORKFLOW}",
+        "f7f0cee6e03cfc14fb8f0c64c35bf2559d1e6252",
+    ),
+    (
+        "src/investment_strategy/issue_comment_bridge.py",
+        "309fc539aedca23192a9d21a0edad3abd638fafe",
+    ),
+)
+_NO_EMISSION_STEPS = {
+    "Check out authoritative default branch": (2, "success"),
+    "Record exact checked-out default-branch revision": (5, "success"),
+    "Plan exact correlated machine dispatch decision": (6, "success"),
+    "Upload qualified non-writing Runtime repair admission": (7, "skipped"),
+    "Upload exact run-scoped machine dispatch result": (8, "skipped"),
+}
+
+
+def _quality_non_emission_log(log: str, definition: str) -> bool:
+    lines = [re.sub(r"^\d{4}-\d\d-\d\dT\S+Z ", "", line) for line in log.splitlines()]
+    checkout = [
+        index
+        for index, line in enumerate(lines)
+        if line == "[command]/usr/bin/git log -1 --format=%H"
+    ]
+    handler = [
+        index
+        for index, line in enumerate(lines)
+        if line.startswith(
+            "##[group]Run uv run python -m investment_strategy.issue_comment_bridge "
+        )
+    ]
+    revision = [
+        (index, line.strip())
+        for index, line in enumerate(lines)
+        if line.strip().startswith("DEFAULT_BRANCH_REVISION:")
+    ]
+    plan = [
+        (index, line) for index, line in enumerate(lines) if line.startswith("native_quality_plan=")
+    ]
+    return (
+        len(checkout) == len(handler) == len(revision) == len(plan) == 1
+        and lines[checkout[0] + 1 : checkout[0] + 2] == [definition]
+        and checkout[0] + 1 < handler[0] < revision[0][0] < plan[0][0]
+        and revision[0][1] == f"DEFAULT_BRANCH_REVISION: {definition}"
+        and plan[0][1] == "native_quality_plan=none"
+    )
+
+
+def _quality_edited_non_emission(
+    repository: str,
+    token: str,
+    *,
+    source: int,
+    comment: Mapping[str, object],
+    issue_number: int,
+    run: Mapping[str, object],
+    row: tuple[int, int, str, str, str | None],
+    current_revision: str,
+    default_branch: str,
+    verdict_before: datetime | None,
+    read: GitHubReader,
+    log_read: Callable[[str, str, int], str],
+) -> str | None:
+    """Qualify a stable native non-emission witness, never a Quality verdict."""
+    run_id, attempt, definition, status, conclusion = row
+    if attempt != 1 or (status, conclusion) != ("completed", "success"):
+        return None
+    times = ("created_at", "run_started_at", "updated_at")
+    created, started, completed = (_quality_time(run.get(key)) for key in times)
+    if (
+        created is None
+        or started is None
+        or completed is None
+        or not created <= started < completed
+        or (verdict_before is not None and completed >= verdict_before)
+    ):
+        return None
+    # Current Runtime identity is a veto, not historical source proof. The
+    # physical producer's non-emission establishes what this occurrence did.
+    issue = read(repository, token, f"issues/{issue_number}")
+    if (
+        not isinstance(issue, Mapping)
+        or _positive_int(issue.get("number")) != issue_number
+        or not isinstance(issue.get("title"), str)
+        or not isinstance(issue.get("labels"), list)
+        or _looks_like_runtime_issue(issue)
+    ):
+        return None
+    raw = read(repository, token, f"actions/runs/{run_id}/attempts/1")
+    if (
+        not isinstance(raw, Mapping)
+        or _quality_bridge_run(raw, repository, default_branch, source) != row
+        or any(raw.get(key) != run.get(key) for key in (*times, "workflow_id"))
+        or _positive_int(raw.get("workflow_id")) is None
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=definition,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return None
+    for path, blob in _NO_EMISSION_PRODUCER:
+        if _quality_content_blob(repository, token, definition, path, read=read) != blob:
+            return None
+    jobs = github_complete_job_inventory(
+        repository, token, run_id=run_id, run_attempt=attempt, read=read
+    )
+    if jobs is None or len(jobs) != 2:
+        return None
+    by_name = {job.get("name"): job for job in jobs if isinstance(job.get("name"), str)}
+    if set(by_name) != {"bridge", "verify_quality"} or any(
+        job.get("head_sha") != definition or job.get("status") != "completed" for job in jobs
+    ):
+        return None
+    bridge, quality = by_name["bridge"], by_name["verify_quality"]
+    steps = bridge.get("steps")
+    if (
+        bridge.get("conclusion") != "success"
+        or quality.get("conclusion") != "skipped"
+        or quality.get("steps") != []
+        or not isinstance(steps, list)
+        or any(not isinstance(step, Mapping) for step in steps)
+    ):
+        return None
+    numbers = [_positive_int(step.get("number")) for step in steps]
+    if None in numbers or len(set(numbers)) != len(steps):
+        return None
+    ordered = [
+        step
+        for step in steps
+        if isinstance(step.get("name"), str) and step.get("name") in _NO_EMISSION_STEPS
+    ]
+    if [
+        (step.get("name"), (step.get("number"), step.get("conclusion")), step.get("status"))
+        for step in ordered
+    ] != [(name, expected, "completed") for name, expected in _NO_EMISSION_STEPS.items()]:
+        return None
+    job_start, job_end = (_quality_time(bridge.get(key)) for key in ("started_at", "completed_at"))
+    if job_start is None or job_end is None or not started <= job_start <= job_end <= completed:
+        return None
+    previous = job_start
+    for step in ordered:
+        if step.get("conclusion") == "skipped":
+            continue
+        step_start, step_end = (
+            _quality_time(step.get(key)) for key in ("started_at", "completed_at")
+        )
+        if (
+            step_start is None
+            or step_end is None
+            or not previous <= step_start <= step_end <= job_end
+        ):
+            return None
+        previous = step_end
+    inventory = github_run_artifact_inventory(
+        read(repository, token, f"actions/runs/{run_id}/artifacts?per_page=100")
+    )
+    if inventory != ():
+        return None
+    log = log_read(repository, token, cast(int, bridge["id"]))
+    if not _quality_non_emission_log(log, definition):
+        return None
+    evidence = (
+        row,
+        raw.get("workflow_id"),
+        tuple(raw.get(key) for key in times),
+        tuple(comment.get(key) for key in ("id", "body", "issue_url", "created_at", "updated_at")),
+        (issue.get("title"), issue.get("labels"), "pull_request" in issue),
+        tuple(sorted(jobs, key=lambda job: cast(int, job["id"]))),
+        hashlib.sha256(log.encode()).hexdigest(),
+    )
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
 
 def _quality_attempt_started_at(run: Mapping[str, object], attempt: int) -> datetime | None:
@@ -2918,9 +3165,21 @@ def _quality_verdicts_precede(
             continue
         if attempt.job_id is None:
             return False
-        job = read(repository, token, f"actions/jobs/{attempt.job_id}")
-        if not isinstance(job, Mapping):
+        # Bind timing evidence to the same complete, exact-attempt inventory
+        # used to qualify the verdict, not an optional field on a detail GET.
+        jobs = github_complete_job_inventory(
+            repository,
+            token,
+            run_id=attempt.run_id,
+            run_attempt=attempt.run_attempt,
+            read=read,
+        )
+        if jobs is None:
             return False
+        matches = [job for job in jobs if job.get("id") == attempt.job_id]
+        if len(matches) != 1:
+            return False
+        job = matches[0]
         started = _quality_time(job.get("started_at"))
         completed = _quality_time(job.get("completed_at"))
         expected_head = (
@@ -2929,9 +3188,7 @@ def _quality_verdicts_precede(
             else attempt.definition_revision
         )
         if (
-            job.get("id") != attempt.job_id
-            or job.get("run_id") != attempt.run_id
-            or job.get("run_attempt") != attempt.run_attempt
+            job.get("run_id") != attempt.run_id
             or job.get("head_sha") != expected_head
             or job.get("status") != "completed"
             or job.get("conclusion") != ("success" if attempt.outcome == "PASS" else "failure")
@@ -2971,8 +3228,119 @@ def plan_native_quality_verification(
     Observe-only mode requires the exact successful completed dispatcher and
     cannot issue a verification call; its consumer still qualifies authority.
     """
-    unknown = NativeQualityObservation("INDETERMINATE")
+
+    def indeterminate(diagnostic: str) -> NativeQualityObservation:
+        return NativeQualityObservation("INDETERMINATE", diagnostic=diagnostic)
+
     observed_revision = observation_revision or current_revision
+    phase = "main-preflight"
+    errors: dict[int, tuple[Exception, str, str, int | None]] = {}
+    error_lock = Lock()
+    json_reader, log_reader = read, log_read
+
+    def read_family(path: str) -> str:
+        endpoint = path.split("?", 1)[0]
+        if not endpoint:
+            return "repository"
+        if endpoint.startswith("git/ref/"):
+            return "default-reference"
+        if endpoint.startswith("contents/"):
+            return "workflow-definition"
+        if endpoint.startswith("compare/"):
+            return "revision-ancestry"
+        if endpoint == "issues/comments":
+            return "repository-comments"
+        if endpoint.startswith("issues/comments/"):
+            return "source-comment"
+        if endpoint.startswith("issues/"):
+            return "runtime-shard"
+        if endpoint == f"actions/workflows/{_DISPATCH_WORKFLOW}/runs":
+            return "dispatch-runs"
+        if endpoint == f"actions/workflows/{_QUALITY_WORKFLOW}/runs":
+            return "quality-runs"
+        if endpoint.startswith("actions/jobs/"):
+            return "job-log" if endpoint.endswith("/logs") else "job-detail"
+        if endpoint.startswith("actions/runs/") and endpoint.endswith("/jobs"):
+            return "attempt-jobs"
+        if endpoint.startswith("actions/runs/"):
+            return "run-attempt"
+        return "other-json"
+
+    def observe(
+        operation: Callable[[], _EvidenceReadValue],
+        family: Callable[[], str],
+        *,
+        job_id: int | None = None,
+    ) -> _EvidenceReadValue:
+        observed_phase = phase
+        try:
+            return operation()
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            source = family()
+            with error_lock:
+                prior = errors.get(id(error))
+                if prior is None:
+                    errors[id(error)] = (error, source, observed_phase, job_id)
+                elif prior[1:3] != (source, observed_phase):
+                    errors[id(error)] = (error, "planner-local", "ambiguous", None)
+                elif prior[3] != job_id:
+                    errors[id(error)] = (error, source, observed_phase, None)
+            raise
+
+    def observed_read(repo: str, credential: str, path: str) -> object:
+        return observe(lambda: json_reader(repo, credential, path), lambda: read_family(path))
+
+    def observed_log_read(repo: str, credential: str, job_id: int) -> str:
+        return observe(
+            lambda: log_reader(repo, credential, job_id),
+            lambda: "job-log",
+            job_id=job_id if type(job_id) is int and job_id > 0 else None,
+        )
+
+    def read_failure(error: Exception) -> NativeQualityObservation:
+        label, bucket = "planner-evidence-read-failed", "value-error"
+        if isinstance(error, HTTPError):
+            if error.code == 403:
+                label, bucket = "planner-evidence-http-403", "http-403"
+            elif error.code == 429:
+                label, bucket = "planner-evidence-http-429", "http-429"
+            elif error.code == 404:
+                bucket = "http-404"
+            elif type(error.code) is int and 500 <= error.code < 600:
+                bucket = "http-5xx"
+            else:
+                bucket = "http-other"
+        elif isinstance(error, TimeoutError) or (
+            isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
+        ):
+            bucket = "timeout"
+        elif isinstance(error, (UnicodeError, json.JSONDecodeError)):
+            bucket = "decode"
+        elif isinstance(error, URLError):
+            bucket = "url-error"
+        elif isinstance(error, OSError):
+            bucket = "io-error"
+        elif isinstance(error, RuntimeError):
+            bucket = "runtime-error"
+        elif isinstance(error, TypeError):
+            bucket = "type-error"
+        # A child may catch a read failure and keep going. Use metadata only
+        # from the same exception that actually reached this boundary.
+        with error_lock:
+            marked = errors.get(id(error))
+        family, observed_phase = ("planner-local", phase) if marked is None else marked[1:3]
+        job_id = marked[3] if marked is not None and family == "job-log" else None
+        return NativeQualityObservation(
+            "INDETERMINATE",
+            diagnostic=label,
+            read_context=(family, observed_phase, bucket),
+            read_detail=(
+                _native_job_log_read_detail(repository, job_id, error, bucket)
+                if job_id is not None
+                else None
+            ),
+        )
+
     if (
         (historical and (not observe_only or verdict_before is None))
         or (not historical and observation_revision is not None)
@@ -2985,7 +3353,9 @@ def plan_native_quality_verification(
         or not default_branch
         or not branch
     ):
-        return unknown
+        return indeterminate("planner-input-shape")
+
+    read, log_read = observed_read, observed_log_read
 
     def main_is_current() -> bool:
         repo = read(repository, token, "")
@@ -2999,7 +3369,9 @@ def plan_native_quality_verification(
             and obj.get("sha") == observed_revision
         )
 
-    def snapshot() -> dict[int, tuple[int, int, str, str, str | None]] | None:
+    def snapshot() -> (
+        tuple[dict[int, tuple[int, int, str, str, str | None]], dict[int, str]] | None
+    ):
         boundary = _quality_time(accepted_at)
         requests = _quality_dispatch_requests(repository, token, accepted_at, read=read)
         if boundary is None or requests is None or request_comment_id not in requests:
@@ -3021,6 +3393,8 @@ def plan_native_quality_verification(
             if request_comment_id not in requests:
                 return None
         found: dict[int, tuple[int, int, str, str, str | None]] = {}
+        excluded: dict[int, str] = {}
+        matched_sources: set[int] = set()
         for run in runs:
             title = run.get("display_title")
             source = parse_dispatch_run_name(title) if isinstance(title, str) else None
@@ -3033,10 +3407,15 @@ def plan_native_quality_verification(
                 if row is None or created is None or later is None or created < later:
                     return None
                 continue
+            if source in excluded:
+                return None
             if source not in requests:
                 if row is None or created is None:
                     return None
                 if created < boundary:
+                    # Not current caller evidence, but it still competes
+                    # with an edited source's claimed unique occurrence.
+                    matched_sources.add(source)
                     continue
                 # A run that outlived its source must not disappear from the
                 # inventory merely because the current request list omits it.
@@ -3050,13 +3429,44 @@ def plan_native_quality_verification(
                     _positive_int(comment.get("id")) != source
                     or requested is None
                     or requested > created
-                    or comment.get("updated_at") != comment.get("created_at")
                     or not isinstance(issue_url, str)
                     or not issue_url.startswith(prefix)
-                    or _positive_int_string(issue_url.removeprefix(prefix)) is None
                     or not isinstance(body, str)
                 ):
                     return None
+                issue_number = _positive_int_string(issue_url.removeprefix(prefix))
+                if issue_number is None:
+                    return None
+                if comment.get("updated_at") != comment.get("created_at"):
+                    updated = _quality_time(comment.get("updated_at"))
+                    if (
+                        source in matched_sources
+                        or updated is None
+                        or updated <= requested
+                        or requested <= boundary
+                        or body.splitlines()[:1]
+                        in ([REQUEST_MARKER], [RUNTIME_REPAIR_REQUEST_WIRE.marker])
+                    ):
+                        return None
+                    proof = _quality_edited_non_emission(
+                        repository,
+                        token,
+                        source=source,
+                        comment=comment,
+                        issue_number=issue_number,
+                        run=run,
+                        row=row,
+                        current_revision=current_revision,
+                        default_branch=default_branch,
+                        verdict_before=verdict_before if historical else None,
+                        read=read,
+                        log_read=log_read,
+                    )
+                    if proof is None:
+                        return None
+                    excluded[source] = proof
+                    continue
+                matched_sources.add(source)
                 if requested < boundary:
                     continue
                 if requested == boundary or body.splitlines()[:1] == [REQUEST_MARKER]:
@@ -3070,7 +3480,7 @@ def plan_native_quality_verification(
             ):
                 return None
             found[source] = row
-        return found if set(found) == set(requests) else None
+        return (found, excluded) if set(found) == set(requests) else None
 
     def ordinary_history(blob: str) -> tuple[NativeQualityAttempt, ...] | None:
         return read_native_quality_history(
@@ -3130,7 +3540,7 @@ def plan_native_quality_verification(
 
     try:
         if not main_is_current():
-            return unknown
+            return indeterminate("planner-default-revision")
         if (
             historical
             and _authorization_ancestry(
@@ -3142,22 +3552,28 @@ def plan_native_quality_verification(
             )
             is None
         ):
-            return unknown
+            return indeterminate("planner-observed-ancestry")
+        phase = "workflow-definition"
         if _quality_workflow_blob(repository, token, current_revision, read=read) != workflow_blob:
-            return unknown
+            return indeterminate("planner-definition-workflow-blob")
         target_blob = _quality_workflow_blob(repository, token, revision, read=read)
         if target_blob is None:
-            return unknown
+            return indeterminate("planner-target-workflow-blob")
+        phase = "ordinary-initial"
         ordinary = ordinary_history(target_blob)
+        phase = "dispatch-initial"
         first = snapshot()
-        if ordinary is None or first is None:
-            return unknown
-        own = first[request_comment_id]
+        if ordinary is None:
+            return indeterminate("planner-ordinary-history-unqualified")
+        if first is None:
+            return indeterminate("planner-dispatch-history-unqualified")
+        requests, _ = first
+        own = requests[request_comment_id]
         if historical:
             # The current inventory is a completeness/stability observation,
             # not the identity of the historical planning attempt.
             if own[0] != run_id or own[2] != current_revision or run_attempt > own[1]:
-                return unknown
+                return indeterminate("planner-historical-own-run-identity")
         else:
             own_state_qualified = (
                 own[3:] == ("completed", "success")
@@ -3165,9 +3581,10 @@ def plan_native_quality_verification(
                 else own[3] in _QUALITY_ACTIVE and own[4] is None
             )
             if own[:3] != (run_id, run_attempt, current_revision) or not own_state_qualified:
-                return unknown
+                return indeterminate("planner-active-own-run-identity")
+        phase = "prior-attempts"
         called: list[NativeQualityAttempt] = []
-        for source, latest in first.items():
+        for source, latest in requests.items():
             observed_run, last, definition, _, _ = latest
             ancestry = _authorization_ancestry(
                 repository,
@@ -3177,25 +3594,25 @@ def plan_native_quality_verification(
                 read=read,
             )
             if ancestry is None:
-                return unknown
+                return indeterminate("planner-history-definition-ancestry")
             for attempt in range(1, last + 1):
                 raw = read(repository, token, f"actions/runs/{observed_run}/attempts/{attempt}")
                 if not isinstance(raw, Mapping):
-                    return unknown
+                    return indeterminate("planner-history-attempt-unreadable")
                 row = _quality_bridge_run(raw, repository, default_branch, source)
                 if (
                     row is None
                     or row[:3] != (observed_run, attempt, definition)
                     or (attempt == last and row != latest)
                 ):
-                    return unknown
+                    return indeterminate("planner-history-attempt-identity")
                 if historical and verdict_before is not None:
                     began = _quality_attempt_started_at(raw, attempt)
                     if began is None or began == verdict_before:
-                        return unknown
+                        return indeterminate("planner-history-attempt-start")
                     if source == request_comment_id and attempt == run_attempt:
                         if began > verdict_before or row[3:] != ("completed", "success"):
-                            return unknown
+                            return indeterminate("planner-history-own-attempt-boundary")
                     elif began > verdict_before:
                         # A later attempt cannot supply or erase the evidence
                         # available at this historical planning boundary.
@@ -3215,19 +3632,24 @@ def plan_native_quality_verification(
                     log_read=log_read,
                 )
                 if attempt < last and result.outcome == "PENDING":
-                    return unknown
+                    return indeterminate("planner-history-superseded-attempt-pending")
                 called.append(result)
-        if (
-            snapshot() != first
-            or ordinary_history(target_blob) != ordinary
-            or not main_is_current()
-        ):
-            return unknown
+        phase = "dispatch-recheck"
+        if snapshot() != first:
+            return indeterminate("planner-dispatch-history-changed")
+        phase = "ordinary-recheck"
+        if ordinary_history(target_blob) != ordinary:
+            return indeterminate("planner-ordinary-history-changed")
+        phase = "main-recheck"
+        if not main_is_current():
+            return indeterminate("planner-default-revision-changed")
+        phase = "historical-projection"
         historical_ordinary = historical_attempts(ordinary)
         historical_called = historical_attempts(tuple(called))
         if historical_ordinary is None or historical_called is None:
-            return unknown
+            return indeterminate("planner-historical-quality-projection")
         ordinary, called = historical_ordinary, list(historical_called)
+        phase = "causal-verdict"
         if verdict_before is not None and not _quality_verdicts_precede(
             repository,
             token,
@@ -3236,7 +3658,8 @@ def plan_native_quality_verification(
             accepted_at=accepted_at,
             read=read,
         ):
-            return unknown
+            return indeterminate("planner-causal-verdict-time")
+        phase = "reduce"
         if target_blob == workflow_blob:
             history = (*ordinary, *called)
             outcome = reduce_native_quality_attempts(history)
@@ -3248,7 +3671,7 @@ def plan_native_quality_verification(
             if candidate in ("FAIL", "CONFLICT", "PENDING", "INDETERMINATE"):
                 return NativeQualityObservation(candidate, ordinary)
             if outcome == "PASS" and candidate != "PASS":
-                return unknown
+                return indeterminate("planner-candidate-definition-unproven")
         call = (
             _quality_call_fields(
                 repository,
@@ -3263,8 +3686,8 @@ def plan_native_quality_verification(
             else None
         )
         return NativeQualityObservation(outcome, history, call)
-    except (OSError, RuntimeError, TypeError, ValueError):
-        return unknown
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        return read_failure(error)
 
 
 def qualify_development_dispatch_source(
@@ -3440,12 +3863,7 @@ def qualify_development_dispatch_source(
             or _quality_bridge_run(attempt_run, repository, default_branch, dispatch_id) != row
             or (
                 attempt == latest_attempt
-                and (
-                    latest_row != row
-                    or any(
-                        attempt_run.get(key) != run.get(key) for key in ("created_at", "updated_at")
-                    )
-                )
+                and (latest_row != row or attempt_run.get("created_at") != run.get("created_at"))
             )
         ):
             return None
@@ -3457,6 +3875,19 @@ def qualify_development_dispatch_source(
             or not requested_at <= created < completed < ingress_at
         ):
             return None
+        if attempt == latest_attempt:
+            # The run and exact attempt are distinct API views. Their mutable
+            # update clocks need not match, but both must contain the job
+            # before the immutable ingress. Do not project a later run here.
+            run_created = _quality_attempt_started_at(run, attempt)
+            run_updated = _quality_time(run.get("updated_at"))
+            if (
+                run_created is None
+                or run_updated is None
+                or not requested_at <= run_created < run_updated < ingress_at
+            ):
+                return None
+            created, completed = max(created, run_created), min(completed, run_updated)
         jobs = github_complete_job_inventory(
             repository, token, run_id=run_id, run_attempt=attempt, read=read
         )
@@ -3540,7 +3971,10 @@ def qualify_development_dispatch_source(
             not isinstance(current_run, Mapping)
             or _quality_bridge_run(current_run, repository, default_branch, dispatch_id)
             != latest_row
-            or current_run.get("updated_at") != run.get("updated_at")
+            or any(
+                current_run.get(key) != run.get(key)
+                for key in ("created_at", "run_started_at", "updated_at")
+            )
         ):
             return None
         qualified = DevelopmentDispatchSource(
@@ -3846,6 +4280,8 @@ def _development_quality_gate_id(
     revision: str,
     branch: str,
     workflow_blob: str,
+    *,
+    forward_correction_comment_id: int | None = None,
 ) -> str:
     """Derive the exact gate identity from an immutable save and its applicable producer."""
     identity = json.dumps(
@@ -3858,6 +4294,11 @@ def _development_quality_gate_id(
             revision,
             branch,
             workflow_blob,
+            *(
+                ["forward-correction", forward_correction_comment_id]
+                if forward_correction_comment_id is not None
+                else []
+            ),
         ],
         separators=(",", ":"),
     )
@@ -3875,6 +4316,7 @@ def _saved_development_quality_obligation(
     run: Mapping[str, object],
     job: QualifiedApplicationJob,
     read: GitHubReader,
+    prospective_only: bool = False,
 ) -> NativeQualityObligation | None:
     """Use the existing physical Original and canonical materialization witness."""
     source = WorkerRequest(record.issue_number, record.role, record.action)
@@ -3942,16 +4384,71 @@ def _saved_development_quality_obligation(
     if original is None or not _implementation_development_save(original):
         return None
     payload = json.loads(original.effects[0].payload_json)
-    proof = prove_materialization(
-        payload,
-        source,
-        repository=repository,
-        token=token,
-        current_revision=current_revision,
-        default_branch=default_branch,
-        accepted_authorization_revision=record.authorization_revision,
-        accepted_intent=True,
-    )
+    correction_id = None
+    quality_not_before = None
+    if prospective_only:
+        # The existing Application owns complete independent Source/PR/readback
+        # qualification. Its proof is not a substitute for the old Effect.
+        correction = _qualified_forward_correction_witness(
+            record=record,
+            source=source,
+            original_payload=payload,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            prospective_only=True,
+        )
+        if correction is None or getattr(correction, "prospective", False) is not True:
+            return None
+        original_request = find_materialization_payload(payload, source)
+        proof = correction.materialization
+        target, witness = proof.target, proof.witness
+        correction_id = _positive_int(correction.human_comment_id)
+        qualified_at = getattr(correction, "qualified_at", None)
+        corrected_time, original_time = _quality_time(qualified_at), _quality_time(accepted_at)
+        if (
+            correction_id is None
+            or correction_id in {record.request_comment_id, comment_id}
+            or not isinstance(qualified_at, str)
+            or corrected_time is None
+            or original_time is None
+            or corrected_time <= original_time
+            or original_request is None
+            or original_request.pr_number != correction.repair_pr
+            or len(original_request.files) != 1
+            or target is None
+            or witness is None
+            or target.pr_number != correction.repair_pr
+            or target.branch != original_request.branch
+            or witness.revision != correction.repair_head
+            or witness.desired_blobs
+            != tuple((file.path, file.blob_sha) for file in original_request.files)
+            or witness.revisions.current_default != current_revision
+            or witness.revisions.carrier_base != original_request.base_sha
+            or len(
+                {
+                    original_request.base_sha,
+                    current_revision,
+                    witness.revisions.mutation_preimage,
+                    correction.repair_head,
+                }
+            )
+            != 4
+        ):
+            return None
+        quality_not_before = qualified_at
+    else:
+        proof = prove_materialization(
+            payload,
+            source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            accepted_authorization_revision=record.authorization_revision,
+            accepted_intent=True,
+        )
     target, witness = proof.target, proof.witness
     if (
         proof.disposition != "COMPLETE"
@@ -3970,12 +4467,20 @@ def _saved_development_quality_obligation(
         target.branch,
         blob,
         _development_quality_gate_id(
-            repository, record, accepted_decision_sha256, witness.revision, target.branch, blob
+            repository,
+            record,
+            accepted_decision_sha256,
+            witness.revision,
+            target.branch,
+            blob,
+            forward_correction_comment_id=correction_id,
         ),
         accepted_at,
         default_branch,
         target.revision,
         witness.revisions.carrier_base,
+        forward_correction_comment_id=correction_id,
+        quality_not_before=quality_not_before,
     )
 
 
@@ -4260,6 +4765,30 @@ def _application_job(
             accepted_decision_sha256=accepted_decision_sha256,
         )
         if unresolved is not None:
+            if (
+                current_revision
+                and recovery_artifact.document.get("mutation_status")
+                == "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"
+                and (record.role, record.action, record.result_kind)
+                == ("executor", "implement-change", "more-implementation-required")
+            ):
+                try:
+                    correction_obligation = _saved_development_quality_obligation(
+                        repository,
+                        token,
+                        record=record,
+                        accepted_decision_sha256=accepted_decision_sha256,
+                        issue_comments=issue_comments,
+                        current_revision=current_revision,
+                        run=run,
+                        job=job,
+                        read=read,
+                        prospective_only=True,
+                    )
+                except (HTTPError, OSError, RuntimeError, TypeError, ValueError):
+                    correction_obligation = None
+                if correction_obligation is not None:
+                    return replace(unresolved, quality_obligation=correction_obligation)
             return unresolved
         return ApplicationCompletion(
             "RESUMABLE",
@@ -6538,6 +7067,11 @@ def development_predecessor_evidence(
         "obligation_id": obligation.obligation_id,
         "authorization_revision": authorization_revision,
         "attempts": attempts,
+        **(
+            {"forward_correction_comment_id": obligation.forward_correction_comment_id}
+            if obligation.forward_correction_comment_id is not None
+            else {}
+        ),
     }
 
 
@@ -8719,7 +9253,7 @@ def _historical_development_verdict(
                 comment.get("created_at") if isinstance(comment, Mapping) else None
             )
             created = _quality_time(run.get("created_at"))
-            accepted = _quality_time(obligation.accepted_at)
+            accepted = _quality_time(obligation.quality_boundary)
             if (
                 row is None
                 or row[:2] != (run_id, number)
@@ -8773,7 +9307,7 @@ def _historical_development_verdict(
         token,
         attempts=combined,
         boundary=boundary,
-        accepted_at=obligation.accepted_at,
+        accepted_at=obligation.quality_boundary,
         read=read,
     )
 
@@ -8910,7 +9444,13 @@ def _settled_development_prefix(
                         old.obligation_id
                         if blob == old.workflow_blob
                         else _development_quality_gate_id(
-                            repository, previous, previous_digest, old.revision, old.branch, blob
+                            repository,
+                            previous,
+                            previous_digest,
+                            old.revision,
+                            old.branch,
+                            blob,
+                            forward_correction_comment_id=old.forward_correction_comment_id,
                         )
                     )
                     historical_observation = plan_native_quality_verification(
@@ -8920,7 +9460,7 @@ def _settled_development_prefix(
                         branch=old.branch,
                         workflow_blob=blob,
                         obligation_id=gate,
-                        accepted_at=old.accepted_at,
+                        accepted_at=old.quality_boundary,
                         current_revision=record.authorization_revision,
                         default_branch=old.default_branch,
                         request_comment_id=receipt.dispatch_request_comment_id,
@@ -8940,7 +9480,7 @@ def _settled_development_prefix(
                             token,
                             attempts=historical_observation.attempts,
                             boundary=boundary,
-                            accepted_at=old.accepted_at,
+                            accepted_at=old.quality_boundary,
                             read=read,
                         )
                     ):
@@ -9079,8 +9619,22 @@ def _settled_development_prefix(
                     carrier_branch = materialization.branch
                     carrier_base = materialization.base_sha
             else:
+                # A separately qualified physical correction may have a
+                # verdict while the different old operation still conflicts.
+                # Never promote the old Application proof or state here.
+                correction_from_unresolved = (
+                    completion.state == "INVALID"
+                    and obligation.forward_correction_comment_id is not None
+                    and isinstance(completion.recovery_artifact, ApplicationExceptionArtifact)
+                    and completion.recovery_artifact.document.get("mutation_status")
+                    == "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"
+                    and completion.accepted_proof is not None
+                    and completion.accepted_proof.continuation == "REJECT"
+                    and completion.accepted_record == record
+                    and completion.accepted_decision_sha256 == digest
+                )
                 if (
-                    completion.state != "RESUMABLE"
+                    (completion.state != "RESUMABLE" and not correction_from_unresolved)
                     or _quality_time(obligation.accepted_at) != stamp
                     or obligation.revision in seen_revisions
                 ):
@@ -9161,7 +9715,13 @@ def _settled_development_prefix(
                 gate = old.obligation_id
                 if blob != old.workflow_blob:
                     gate = _development_quality_gate_id(
-                        repository, previous, previous_digest, old.revision, old.branch, blob
+                        repository,
+                        previous,
+                        previous_digest,
+                        old.revision,
+                        old.branch,
+                        blob,
+                        forward_correction_comment_id=old.forward_correction_comment_id,
                     )
                 expected = {
                     "request_comment_id": previous.request_comment_id,
@@ -9172,6 +9732,11 @@ def _settled_development_prefix(
                     "obligation_id": gate,
                     "authorization_revision": record.authorization_revision,
                     "attempts": evidence.get("attempts"),
+                    **(
+                        {"forward_correction_comment_id": old.forward_correction_comment_id}
+                        if old.forward_correction_comment_id is not None
+                        else {}
+                    ),
                 }
                 if evidence != expected or not _historical_development_verdict(
                     repository,
@@ -9360,7 +9925,13 @@ def _current_development_completion(
         or dispatch_request_id is None
     ):
         return completion
-    unknown = replace(completion, quality_observation=NativeQualityObservation("INDETERMINATE"))
+
+    def indeterminate(diagnostic: str) -> ApplicationCompletion:
+        return replace(
+            completion,
+            quality_observation=NativeQualityObservation("INDETERMINATE", diagnostic=diagnostic),
+        )
+
     try:
         original_source = _development_acceptance_source(
             repository,
@@ -9376,7 +9947,7 @@ def _current_development_completion(
             or accepted_decision_sha256 is None
         ):
             return replace(
-                unknown,
+                indeterminate("completion-accepted-source-invalid"),
                 state="INVALID",
                 reason="application-completion-development-source-invalid",
             )
@@ -9384,32 +9955,32 @@ def _current_development_completion(
             repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
         )
         if runs is None:
-            return unknown
+            return indeterminate("completion-dispatch-history-unqualified")
         matching = [
             run
             for run in runs
             if run.get("display_title") == render_dispatch_run_name(dispatch_request_id)
         ]
         if len(matching) != 1:
-            return unknown
+            return indeterminate("completion-dispatch-run-cardinality")
         run = matching[0]
         row = _quality_bridge_run(run, repository, obligation.default_branch, dispatch_request_id)
         if row is None or row[2] != current_revision:
-            return unknown
+            return indeterminate("completion-dispatch-run-identity")
         run_id, attempt, _, status, conclusion = row
         if phase_a:
             if (status, conclusion) != ("completed", "success"):
-                return unknown
+                return indeterminate("completion-dispatch-run-not-successful")
         elif status not in _QUALITY_ACTIVE or conclusion is not None:
-            return unknown
+            return indeterminate("completion-dispatch-run-not-active")
         jobs = github_complete_job_inventory(
             repository, token, run_id=run_id, run_attempt=attempt, read=read
         )
         if jobs is None:
-            return unknown
+            return indeterminate("completion-planner-inventory-unqualified")
         planners = [job for job in jobs if job.get("name") == "bridge"]
         if len(planners) != 1:
-            return unknown
+            return indeterminate("completion-planner-job-cardinality")
         planner = planners[0]
         steps = planner.get("steps")
         if (
@@ -9418,7 +9989,7 @@ def _current_development_completion(
             or planner.get("head_sha") != current_revision
             or not isinstance(steps, list)
         ):
-            return unknown
+            return indeterminate("completion-planner-job-identity")
         planning = [
             step
             for step in steps
@@ -9426,11 +9997,11 @@ def _current_development_completion(
             and step.get("name") == "Plan exact correlated machine dispatch decision"
         ]
         if len(planning) != 1:
-            return unknown
+            return indeterminate("completion-planner-step-cardinality")
         boundary = _quality_time(planning[0].get("started_at"))
         started = _quality_time(planner.get("started_at"))
         if boundary is None or started is None or boundary < started:
-            return unknown
+            return indeterminate("completion-planner-step-time")
         observation = plan_native_quality_verification(
             repository,
             token,
@@ -9438,7 +10009,7 @@ def _current_development_completion(
             branch=obligation.branch,
             workflow_blob=obligation.workflow_blob,
             obligation_id=obligation.obligation_id,
-            accepted_at=obligation.accepted_at,
+            accepted_at=obligation.quality_boundary,
             current_revision=current_revision,
             default_branch=obligation.default_branch,
             request_comment_id=dispatch_request_id,
@@ -9448,29 +10019,37 @@ def _current_development_completion(
             observe_only=phase_a,
             verdict_before=boundary,
         )
-        if observation.outcome not in ("PASS", "FAIL", "CONFLICT"):
-            return replace(completion, quality_observation=observation)
-        if (
-            observation.attempts is None
-            or not any(
-                item.checkout_revision == obligation.revision
-                and item.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE")
-                for item in observation.attempts
-            )
-            or not _quality_verdicts_precede(
-                repository,
-                token,
-                attempts=observation.attempts,
-                boundary=boundary,
-                accepted_at=obligation.accepted_at,
-                read=read,
-            )
+        if observation.outcome not in (
+            ("PASS", "FAIL")
+            if obligation.forward_correction_comment_id is not None
+            else ("PASS", "FAIL", "CONFLICT")
         ):
-            return unknown
+            return replace(completion, quality_observation=observation)
+        if observation.attempts is None:
+            return indeterminate("completion-verdict-attempts-unavailable")
+        if not any(
+            item.checkout_revision == obligation.revision
+            and item.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE")
+            for item in observation.attempts
+        ):
+            return indeterminate("completion-saved-head-verdict-missing")
+        if not _quality_verdicts_precede(
+            repository,
+            token,
+            attempts=observation.attempts,
+            boundary=boundary,
+            accepted_at=obligation.quality_boundary,
+            read=read,
+        ):
+            return indeterminate("completion-causal-verdict-time")
         return replace(
             completion,
             state="COMPLETE",
-            reason="application-completion-development-verdict-settled",
+            reason=(
+                "application-completion-forward-correction-verdict-settled"
+                if obligation.forward_correction_comment_id is not None
+                else "application-completion-development-verdict-settled"
+            ),
             quality_obligation=None,
             quality_observation=observation,
             settled_quality_obligation=obligation,
@@ -9478,8 +10057,14 @@ def _current_development_completion(
             accepted_record=record,
             accepted_decision_sha256=accepted_decision_sha256,
         )
+    except HTTPError as error:
+        if error.code == 403:
+            return indeterminate("completion-evidence-http-403")
+        if error.code == 429:
+            return indeterminate("completion-evidence-http-429")
+        return indeterminate("completion-evidence-read-failed")
     except (OSError, RuntimeError, TypeError, ValueError):
-        return unknown
+        return indeterminate("completion-evidence-read-failed")
 
 
 def _application_correlation_fields(correlation: str) -> tuple[str, ...] | None:
@@ -11015,8 +11600,14 @@ def main() -> int:
         continuation_body = None
         quality_call = None
         if (
-            completion.state == "RESUMABLE"
-            and completion.quality_obligation is not None
+            completion.quality_obligation is not None
+            and (
+                completion.state == "RESUMABLE"
+                or (
+                    completion.state == "INVALID"
+                    and completion.quality_obligation.forward_correction_comment_id is not None
+                )
+            )
             and completion.quality_obligation.carrier_revision
             == completion.quality_obligation.revision
         ):
@@ -11030,9 +11621,11 @@ def main() -> int:
             )
             run_id = _positive_int_string(os.environ.get("GITHUB_RUN_ID", ""))
             run_attempt = _positive_int_string(os.environ.get("GITHUB_RUN_ATTEMPT", ""))
+            event_name = os.environ.get("GITHUB_EVENT_NAME")
+            workflow_revision = os.environ.get("GITHUB_WORKFLOW_SHA")
             if (
-                os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
-                and os.environ.get("GITHUB_WORKFLOW_SHA") == args.revision
+                event_name == "issue_comment"
+                and workflow_revision == args.revision
                 and run_id is not None
                 and run_attempt is not None
             ):
@@ -11045,7 +11638,7 @@ def main() -> int:
                         branch=obligation.branch,
                         workflow_blob=obligation.workflow_blob,
                         obligation_id=obligation.obligation_id,
-                        accepted_at=obligation.accepted_at,
+                        accepted_at=obligation.quality_boundary,
                         current_revision=args.revision,
                         default_branch=obligation.default_branch,
                         request_comment_id=identity[1],
@@ -11061,6 +11654,43 @@ def main() -> int:
                     and observation.call.get("quality_run_attempt") == str(run_attempt)
                 ):
                     quality_call = observation.call
+                elif observation.diagnostic is not None:
+                    print("native_quality_refusal=" + observation.diagnostic, file=sys.stderr)
+                    if observation.read_context is not None:
+                        print(
+                            "native_quality_read_context=" + "/".join(observation.read_context),
+                            file=sys.stderr,
+                        )
+                    if observation.read_detail is not None:
+                        print(
+                            "native_quality_read_detail=" + "/".join(observation.read_detail),
+                            file=sys.stderr,
+                        )
+                elif observation.outcome == "NO_VERDICT" and observation.call is not None:
+                    print("native_quality_refusal=observation-call-run-binding", file=sys.stderr)
+                else:
+                    observation_refusals = {
+                        "PASS": "observation-pass-without-qualified-continuation",
+                        "FAIL": "observation-fail-without-qualified-continuation",
+                        "CONFLICT": "observation-conflict",
+                        "PENDING": "observation-pending",
+                        "INDETERMINATE": "observation-indeterminate",
+                        "NO_VERDICT": "observation-no-admissible-call",
+                    }
+                    print(
+                        "native_quality_refusal="
+                        + observation_refusals.get(observation.outcome, "observation-unclassified"),
+                        file=sys.stderr,
+                    )
+
+            else:
+                if event_name != "issue_comment":
+                    diagnostic = "native-event-kind"
+                elif workflow_revision != args.revision:
+                    diagnostic = "native-workflow-revision"
+                else:
+                    diagnostic = "native-run-identity"
+                print("native_quality_refusal=" + diagnostic, file=sys.stderr)
         elif completion.state in {"RESUMABLE", "INVALID", "AMBIGUOUS"}:
             if (
                 completion.reason

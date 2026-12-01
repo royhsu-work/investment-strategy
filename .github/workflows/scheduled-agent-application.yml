@@ -5,6 +5,8 @@ run-name: Scheduled Agent Application ${{ github.event.comment.id || inputs.idle
 on:
   issue_comment:
     types: [created]
+  issues:
+    types: [labeled]
   pull_request_target:
     types: [closed]
   workflow_dispatch:
@@ -95,6 +97,12 @@ jobs:
       github.event.pull_request.head.repo.full_name == 'royhsu-work/investment-strategy' &&
       github.event.pull_request.head.ref == 'agent/issue322-pr-merge-recovery-trigger' &&
       github.event.pull_request.number == 388) ||
+      (github.event_name == 'issues' &&
+      github.event.action == 'labeled' &&
+      github.repository == 'royhsu-work/investment-strategy' &&
+      github.event.label.name == 'human:approved' &&
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, 'action:implement-change')) ||
       (github.event_name == 'workflow_dispatch' &&
       inputs.recovery_exit_request_comment_id != '')
     concurrency:
@@ -202,9 +210,15 @@ jobs:
       - name: Freshly authorize and apply repository-owned effects
         id: apply
         if: >-
-          github.event_name == 'issue_comment' &&
+          (github.event_name == 'issue_comment' &&
           github.event.comment.body != 'RECOVERY_EXIT_REQUEST 6019133874'
-          && github.event.comment.body != 'RECOVERY_EXIT_REQUEST 6568245475'
+          && github.event.comment.body != 'RECOVERY_EXIT_REQUEST 6568245475') ||
+          (github.event_name == 'issues' &&
+          github.event.action == 'labeled' &&
+          github.repository == 'royhsu-work/investment-strategy' &&
+          github.event.label.name == 'human:approved' &&
+          !github.event.issue.pull_request &&
+          contains(github.event.issue.labels.*.name, 'action:implement-change'))
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}

@@ -516,6 +516,8 @@ def test_native_quality_history_preserves_every_exact_attempt(
         ("changed-attempt", "INDETERMINATE", False),
         ("foreign-current", "INDETERMINATE", False),
         ("stale-main", "INDETERMINATE", False),
+        ("read-timeout", "INDETERMINATE", False),
+        ("prior-log-timeout", "INDETERMINATE", False),
         ("wrong-source", "INDETERMINATE", False),
         ("unknown-count", "INDETERMINATE", False),
     ],
@@ -679,6 +681,8 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
         if path == "":
             return {"full_name": repository, "default_branch": "main"}
         if path == "git/ref/heads/main":
+            if case == "read-timeout":
+                raise TimeoutError("private read error fixture")
             return {"object": {"sha": "f" * 40 if case == "stale-main" else definition}}
         if url.path == "contents/.github/workflows/quality.yml":
             assert parse_qs(url.query)["ref"][0] in {definition, target}
@@ -716,6 +720,8 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
         assert repo == repository and token
         attempt = (job_id - 750) // 2
         if job_id % 2 == 0:
+            if case == "prior-log-timeout":
+                raise TimeoutError("private log error fixture")
             if case == "missing-plan":
                 return "no receipt"
             receipt = call(900, 75, attempt)
@@ -765,6 +771,15 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
     )
     assert result.outcome == expected
     assert result.call == (call(901, 77, 1) if will_call else None)
+    if case == "stale-main":
+        assert result.diagnostic == "planner-default-revision"
+    if case in {"read-timeout", "prior-log-timeout"}:
+        assert result.diagnostic == "planner-evidence-read-failed"
+        assert result.read_context == (
+            ("default-reference", "main-preflight", "timeout")
+            if case == "read-timeout"
+            else ("job-log", "prior-attempts", "timeout")
+        )
     if result.attempts is not None:
         for item in result.attempts:
             if item.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
@@ -772,6 +787,229 @@ def test_native_quality_obligation_plans_only_after_complete_caller_history(
                 assert getattr(item, "checkout_revision", None) == target
                 assert getattr(item, "definition_revision", None) == definition
                 assert getattr(item, "source_comment_id", None) == 900
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("exact", "FAIL"),
+        ("omitted-detail-attempt", "FAIL"),
+        ("wrong-listed-attempt", "INDETERMINATE"),
+        ("wrong-listed-head", "INDETERMINATE"),
+        ("incomplete-list", "INDETERMINATE"),
+        ("late-verdict", "INDETERMINATE"),
+        ("wrong-witness", "INDETERMINATE"),
+    ],
+)
+def test_native_quality_static_failure_settles_from_exact_attempt_inventory(
+    case: str, expected: str
+) -> None:
+    """Ordinary push/PR static FAILs precede a fresh dispatch after a no-plan wake."""
+    repository = "royhsu-work/investment-strategy"
+    target, producer, merge_definition = "a" * 40, "b" * 40, "d" * 40
+    branch = "agent/example"
+    accepted_at = "2026-09-03T03:30:00Z"
+    boundary = datetime(2026, 9, 3, 3, 45, 10, tzinfo=UTC)
+    api = f"https://api.github.com/repos/{repository}"
+    quality_path = ".github/workflows/quality.yml"
+    names = (
+        "Set up job",
+        "Run actions/checkout@v4",
+        "Prove exact quality checkout",
+        "Run astral-sh/setup-uv@v6",
+        "Run actions/setup-python@v5",
+        "Ruff lint",
+        "Ruff format check",
+        "Mypy",
+        "Run tests",
+    )
+    outcomes = ("success",) * 6 + ("failure", "skipped", "skipped")
+
+    def comment(source: int) -> dict[str, object]:
+        stamp = "2026-09-03T03:40:00Z" if source == 900 else "2026-09-03T03:45:00Z"
+        return {
+            "id": source,
+            "body": f"DISPATCH_REQUEST\nRequested-At: {stamp}",
+            "created_at": stamp,
+            "updated_at": stamp,
+            "issue_url": f"{api}/issues/142",
+            "user": {"login": "royhsu-work"},
+            "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+        }
+
+    def run(run_id: int) -> dict[str, object]:
+        ordinary = run_id in {80, 81}
+        source = 900 if run_id == 75 else 901
+        active = run_id == 77
+        return {
+            "id": run_id,
+            "run_attempt": 1,
+            "display_title": (
+                "Saved development work" if ordinary else bridge.render_dispatch_run_name(source)
+            ),
+            "head_sha": target if ordinary else REVISION,
+            "head_branch": branch if ordinary else "main",
+            "event": ("push" if run_id == 80 else "pull_request") if ordinary else "issue_comment",
+            "path": quality_path if ordinary else str(WORKFLOW_PATH),
+            "repository": {"full_name": repository},
+            "head_repository": {"full_name": repository},
+            "created_at": "2026-09-03T03:32:00Z" if ordinary else comment(source)["created_at"],
+            "status": "in_progress" if active else "completed",
+            "conclusion": None if active else "failure" if ordinary else "success",
+        }
+
+    def quality_job(run_id: int) -> dict[str, object]:
+        job: dict[str, object] = {
+            "id": run_id * 10 + 1,
+            "run_id": run_id,
+            "run_attempt": 1,
+            "head_sha": target,
+            "name": "quality",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-09-03T03:33:00Z",
+            "completed_at": "2026-09-03T03:34:00Z",
+            "steps": [
+                {"name": name, "number": n, "status": "completed", "conclusion": outcome}
+                for n, (name, outcome) in enumerate(zip(names, outcomes, strict=True), 1)
+            ],
+        }
+        if run_id == 80:
+            if case == "wrong-listed-attempt":
+                job["run_attempt"] = 2
+            elif case == "wrong-listed-head":
+                job["head_sha"] = REVISION
+            elif case == "late-verdict":
+                job["completed_at"] = "2026-09-03T03:45:11Z"
+        return job
+
+    def read(repo: str, token: str, path: str) -> object:
+        assert repo == repository and token
+        url = urlsplit(path)
+        if path == "":
+            return {"full_name": repository, "default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": REVISION}}
+        if path == f"git/commits/{merge_definition}":
+            return {
+                "sha": merge_definition,
+                "parents": [{"sha": REVISION}, {"sha": target}],
+            }
+        if url.path == f"contents/{quality_path}":
+            assert parse_qs(url.query)["ref"][0] in {REVISION, target, merge_definition}
+            return {"type": "file", "path": quality_path, "sha": producer}
+        if url.path == "issues/comments":
+            return [comment(900), comment(901)]
+        if path in {"issues/comments/900", "issues/comments/901"}:
+            return comment(int(path.rsplit("/", 1)[1]))
+        if path == "issues/142":
+            return _event()["issue"]
+        if url.path == "actions/workflows/quality.yml/runs":
+            query = parse_qs(url.query)
+            assert query["head_sha"] == [target]
+            run_id = 80 if query["event"] == ["push"] else 81
+            return {"total_count": 1, "workflow_runs": [run(run_id)]}
+        if url.path == "actions/workflows/scheduled-agent-bridge.yml/runs":
+            return {"total_count": 2, "workflow_runs": [run(75), run(77)]}
+        if path in {"actions/jobs/801", "actions/jobs/811"}:
+            job = quality_job(int(path.rsplit("/", 1)[1]) // 10)
+            if case == "omitted-detail-attempt":
+                del job["run_attempt"]
+            return job
+        if url.path.startswith("actions/runs/"):
+            parts = url.path.split("/")
+            run_id = int(parts[2])
+            assert parts[3:5] == ["attempts", "1"]
+            if len(parts) == 5:
+                return run(run_id)
+            assert parts[5:] == ["jobs"]
+            if run_id in {80, 81}:
+                return {
+                    "total_count": 2 if case == "incomplete-list" and run_id == 80 else 1,
+                    "jobs": [quality_job(run_id)],
+                }
+            assert run_id == 75
+            return {
+                "total_count": 2,
+                "jobs": [
+                    {
+                        "id": 751,
+                        "run_id": 75,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "name": "bridge",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "steps": [
+                            {"name": name, "status": "completed", "conclusion": "success"}
+                            for name in (
+                                "Check out authoritative default branch",
+                                "Record exact checked-out default-branch revision",
+                                "Plan exact correlated machine dispatch decision",
+                                "Upload exact run-scoped machine dispatch result",
+                            )
+                        ],
+                    },
+                    {
+                        "id": 752,
+                        "run_id": 75,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "name": "verify_quality",
+                        "status": "completed",
+                        "conclusion": "skipped",
+                        "steps": [],
+                    },
+                ],
+            }
+        raise AssertionError(path)
+
+    def log_read(repo: str, token: str, job_id: int) -> str:
+        assert repo == repository and token
+        if job_id == 751:
+            return "native_quality_plan=none"
+        assert job_id in {801, 811}
+        definition = target if job_id == 801 else merge_definition
+        return "\n".join(
+            [
+                "##[group]Run actual_sha=$(git rev-parse HEAD)",
+                "##[endgroup]",
+                f"quality_repository={repository}",
+                f"quality_target_sha={target}",
+                f"quality_checkout_sha={REVISION if case == 'wrong-witness' else target}",
+                f"quality_definition_sha={definition}",
+                f"quality_run_id={job_id // 10}",
+                "quality_run_attempt=1",
+                "##[group]Run astral-sh/setup-uv@v6",
+            ]
+        )
+
+    observation = bridge.plan_native_quality_verification(
+        repository,
+        "token",
+        revision=target,
+        branch=branch,
+        workflow_blob=producer,
+        obligation_id="c" * 64,
+        accepted_at=accepted_at,
+        current_revision=REVISION,
+        default_branch="main",
+        request_comment_id=901,
+        run_id=77,
+        run_attempt=1,
+        read=read,
+        log_read=log_read,
+        verdict_before=boundary,
+    )
+    assert observation.outcome == expected
+    assert observation.call is None
+    if expected == "FAIL":
+        assert observation.attempts is not None
+        assert [(item.run_id, item.outcome) for item in observation.attempts] == [
+            (80, "STATIC_STEP_FAILURE"),
+            (81, "STATIC_STEP_FAILURE"),
+            (75, "NO_VERDICT"),
+        ]
 
 
 def test_prior_dispatch_handoff_indexes_run_history_once(
@@ -11105,10 +11343,15 @@ def test_native_r9_handoff_cannot_substitute_for_real_application_qualifier() ->
         ("valid", "NO_WORK", True),
         ("pending", "NO_WORK", False),
         ("unknown", "NO_WORK", False),
+        ("diagnostic", "NO_WORK", False),
+        ("wrong-call-binding", "NO_WORK", False),
         ("stale-definition", "NO_WORK", False),
         ("incomplete-write", "FAIL_CLOSED", False),
         ("historical-save", "FAIL_CLOSED", False),
         ("active-application", "FAIL_CLOSED", False),
+        ("separate-correction", "NO_WORK", True),
+        ("separate-correction-old-read-conflict", "NO_WORK", True),
+        ("stale-separate-correction", "FAIL_CLOSED", False),
     ],
 )
 def test_saved_development_obligation_drives_native_bridge_output(
@@ -11129,6 +11372,10 @@ def test_saved_development_obligation_drives_native_bridge_output(
     repository = "owner/repo"
     test_token = "test-token"  # noqa: S105
     saved, producer = "a" * 40, "b" * 40
+    correction = "separate-correction" in case
+    old_read_conflict = case == "separate-correction-old-read-conflict"
+    correction_at = "2026-09-18T02:00:00Z"
+    parent = "3" * 40 if correction else REVISION
     current_carrier = "c" * 40 if case == "historical-save" else saved
     source = bridge.WorkerRequest(138, "executor", "implement-change")
     change = "native-quality"
@@ -11149,7 +11396,7 @@ def test_saved_development_obligation_drives_native_bridge_output(
         "expected_change": change,
         "change": change,
         "branch": branch,
-        "base_sha": REVISION,
+        "base_sha": parent,
         "message": "Save test work",
         "files": [
             {
@@ -11178,7 +11425,11 @@ def test_saved_development_obligation_drives_native_bridge_output(
         "id": 75,
         "run_attempt": 1,
         "status": "in_progress" if case == "active-application" else "completed",
-        "conclusion": None if case == "active-application" else "success",
+        "conclusion": None
+        if case == "active-application"
+        else "failure"
+        if correction
+        else "success",
         "head_sha": REVISION,
         "head_branch": "main",
         "repository": {"full_name": repository},
@@ -11187,6 +11438,25 @@ def test_saved_development_obligation_drives_native_bridge_output(
         "event": "issue_comment",
         "display_title": bridge.render_application_run_name(654),
     }
+
+    old_exception = application.ApplicationExceptionArtifact(
+        75,
+        1,
+        76,
+        77,
+        "sha256:" + "c" * 64,
+        record.request_comment_id,
+        hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest(),
+        "d" * 64,
+        "e" * 64,
+        {"mutation_status": "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"},
+    )
+    old_proof = application.AcceptedPostEffectProof(
+        "UNSAFE" if old_read_conflict else "INDETERMINATE",
+        "accepted original Effect postconditions unproven",
+    )
+
+    exception_step = "Upload pre-ACCEPT or interrupted application exception evidence"
 
     def read(_repo: str, _token: str, path: str) -> object:
         if path == "":
@@ -11211,12 +11481,22 @@ def test_saved_development_obligation_drives_native_bridge_output(
                         "id": 76,
                         "name": "apply",
                         "status": "completed",
-                        "conclusion": "success",
+                        "conclusion": "failure" if correction else "success",
                         "steps": [
                             {
                                 "name": "Freshly authorize and apply repository-owned effects",
-                                "conclusion": "success",
-                            }
+                                "conclusion": "failure" if correction else "success",
+                            },
+                            *(
+                                [
+                                    {
+                                        "name": exception_step,
+                                        "conclusion": "success",
+                                    }
+                                ]
+                                if correction
+                                else []
+                            ),
                         ],
                     }
                 ],
@@ -11230,7 +11510,7 @@ def test_saved_development_obligation_drives_native_bridge_output(
     ) -> MaterializationProof:
         assert materialization == payload
         assert observed == source and kw["accepted_intent"] is True
-        if case == "incomplete-write":
+        if case == "incomplete-write" or correction:
             return MaterializationProof("INCOMPLETE")
         return MaterializationProof(
             "COMPLETE",
@@ -11242,6 +11522,46 @@ def test_saved_development_obligation_drives_native_bridge_output(
                 (("tests/test_native_quality.py", "2" * 40),),
                 MaterializationRevisions(REVISION, REVISION, REVISION, REVISION),
             ),
+        )
+
+    def readback(**kw: object) -> object:
+        assert kw["record"] == record and kw["original_payload"] == payload
+        assert kw["current_revision"] == REVISION and kw["source"] == source
+        target = ValidationResourceTarget(
+            repository,
+            saved,
+            "prospective",
+            140 if case == "stale-separate-correction" else 139,
+            change,
+            branch=branch,
+        )
+        return SimpleNamespace(
+            human_comment_id=890,
+            repair_pr=139,
+            repair_head=saved,
+            prospective=True,
+            qualified_at=correction_at,
+            materialization=MaterializationProof(
+                "COMPLETE",
+                target=target,
+                witness=MaterializationWitness(
+                    saved,
+                    (("tests/test_native_quality.py", "2" * 40),),
+                    MaterializationRevisions(REVISION, parent, "d" * 40, REVISION),
+                ),
+            ),
+        )
+
+    if correction:
+        monkeypatch.setattr(
+            bridge, "_qualified_forward_correction_witness", readback, raising=False
+        )
+        monkeypatch.setattr(bridge, "application_artifact_stage", lambda _steps: "PRE_EXCEPTION")
+        monkeypatch.setattr(
+            bridge, "read_application_exception_artifact", lambda *_a, **_kw: old_exception
+        )
+        monkeypatch.setattr(
+            bridge, "classify_application_exception_recovery", lambda **_kw: old_proof
         )
 
     observed_completions: list[bridge.ApplicationCompletion] = []
@@ -11268,7 +11588,7 @@ def test_saved_development_obligation_drives_native_bridge_output(
         assert kw["revision"] == saved
         assert kw["workflow_blob"] == producer
         assert kw["branch"] == branch
-        assert kw["accepted_at"] == accepted["created_at"]
+        assert kw["accepted_at"] == (correction_at if correction else accepted["created_at"])
         assert kw["request_comment_id"] == 987
         assert kw["run_id"] == 77 and kw["run_attempt"] == 1
         obligation = cast(str, kw["obligation_id"])
@@ -11278,9 +11598,18 @@ def test_saved_development_obligation_drives_native_bridge_output(
             return bridge.NativeQualityObservation("PENDING")
         if case == "unknown":
             return bridge.NativeQualityObservation("INDETERMINATE")
+        if case == "diagnostic":
+            return bridge.NativeQualityObservation(
+                "INDETERMINATE",
+                diagnostic="planner-evidence-read-failed",
+                read_context=("job-log", "prior-attempts", "timeout"),
+            )
+        call_run = 78 if case == "wrong-call-binding" else 77
         return bridge.NativeQualityObservation(
             "NO_VERDICT",
-            call=bridge._quality_call_fields(repository, saved, REVISION, obligation, 987, 77, 1),
+            call=bridge._quality_call_fields(
+                repository, saved, REVISION, obligation, 987, call_run, 1
+            ),
         )
 
     monkeypatch.setattr(bridge, "prove_materialization", prove, raising=False)
@@ -11329,14 +11658,53 @@ def test_saved_development_obligation_drives_native_bridge_output(
     assert result.disposition == expected
     assert result.issue_number is None and result.action is None
     assert result.application_continuation is None and result.qualified_carrier is None
+    if correction:
+        observed = observed_completions[0]
+        assert observed.recovery_artifact is old_exception and observed.accepted_proof is old_proof
+        assert observed.state == ("INVALID" if old_read_conflict else "RESUMABLE")
+        assert observed.reason == (
+            "application-completion-exception-unsafe"
+            if old_read_conflict
+            else "application-completion-exception-observing"
+        )
+        if case != "stale-separate-correction":
+            assert observed.quality_obligation is not None
+            assert (
+                getattr(observed.quality_obligation, "forward_correction_comment_id", None) == 890
+            )
+            assert observed.quality_obligation.revision == saved
+        else:
+            assert observed.quality_obligation is None
     output = outputs.read_text(encoding="utf-8")
     if expected == "NO_WORK":
         assert result.reason == "verification-obligation-pending"
     assert ("quality_call=true" in output) == will_call
+    logs = capsys.readouterr()
+    expected_refusal = {
+        "pending": "observation-pending",
+        "unknown": "observation-indeterminate",
+        "diagnostic": "planner-evidence-read-failed",
+        "wrong-call-binding": "observation-call-run-binding",
+        "stale-definition": "native-workflow-revision",
+    }.get(case)
+    refusals = [
+        line for line in logs.err.splitlines() if line.startswith("native_quality_refusal=")
+    ]
+    assert refusals == (
+        [] if expected_refusal is None else [f"native_quality_refusal={expected_refusal}"]
+    )
+    contexts = [
+        line for line in logs.err.splitlines() if line.startswith("native_quality_read_context=")
+    ]
+    context_line = "native_quality_read_context=job-log/prior-attempts/timeout"
+    assert contexts == ([context_line] if case == "diagnostic" else [])
+    artifact_text = result_path.read_text(encoding="utf-8")
+    for label in ("native_quality_refusal", "native_quality_read_context"):
+        assert label not in logs.out
+        assert label not in output
+        assert label not in artifact_text
     receipt = next(
-        line
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("native_quality_plan=")
+        line for line in logs.out.splitlines() if line.startswith("native_quality_plan=")
     )
     if will_call:
         assert len(planned) == 1
@@ -12500,7 +12868,6 @@ def _assert_saved_development_frontier(
             {
                 "actions/runs/90/attempts/1": ordinary,
                 "actions/runs/90/attempts/1/jobs": {"total_count": 1, "jobs": [ordinary_job]},
-                "actions/jobs/89": ordinary_job,
                 "actions/workflows/scheduled-agent-bridge.yml/runs": {
                     "total_count": len(native_rows),
                     "workflow_runs": native_rows,
@@ -12584,17 +12951,22 @@ def _assert_saved_development_frontier(
                 "status": "completed",
                 "conclusion": "success" if publication else "failure",
             }
-        if path == "actions/jobs/58":
+        if path == "actions/runs/57/attempts/1/jobs":
             return {
-                **quality_job,
-                "id": 58,
-                "run_id": 57,
-                "head_sha": prior_saved,
-                "conclusion": "success" if publication else "failure",
-                "started_at": "2026-09-18T00:35:00Z",
-                "completed_at": (
-                    "2026-09-18T00:51:00Z" if history == "late" else "2026-09-18T00:45:00Z"
-                ),
+                "total_count": 1,
+                "jobs": [
+                    {
+                        **quality_job,
+                        "id": 58,
+                        "run_id": 57,
+                        "head_sha": prior_saved,
+                        "conclusion": "success" if publication else "failure",
+                        "started_at": "2026-09-18T00:35:00Z",
+                        "completed_at": (
+                            "2026-09-18T00:51:00Z" if history == "late" else "2026-09-18T00:45:00Z"
+                        ),
+                    }
+                ],
             }
         if path == "actions/runs/70/attempts/1/jobs":
             return {
@@ -12651,18 +13023,21 @@ def _assert_saved_development_frontier(
             return run
         if path == "actions/jobs/78":
             return planner
-        if path == "actions/jobs/88":
-            if corrected:
-                return {**quality_job, "head_sha": prior_saved, "conclusion": "failure"}
-            return quality_job
-        if path == "actions/jobs/89":
+        if path == "actions/runs/87/attempts/1/jobs":
+            job = (
+                {**quality_job, "head_sha": prior_saved, "conclusion": "failure"}
+                if corrected
+                else quality_job
+            )
+            return {"total_count": 1, "jobs": [job]}
+        if path == "actions/runs/90/attempts/1/jobs":
             job = {**quality_job, "id": 89, "run_id": 90, "conclusion": "success"}
             if corrected:
                 job["started_at"] = "2026-09-18T01:58:10Z"
                 job["completed_at"] = "2026-09-18T01:59:50Z"
             if non_delivery == "late-verdict":
                 job["completed_at"] = "2026-09-18T01:53:00Z"
-            return job
+            return {"total_count": 1, "jobs": [job]}
         if path == "":
             return {"full_name": repository, "default_branch": "main"}
         if path == "git/ref/heads/main":
@@ -15627,3 +16002,319 @@ def test_native_delivery_reobserves_quality_before_publication(
             effects.ApplyResult(False, "effect precondition rejected", recovery_evidence=recovery)
         )
         assert application._accepted_recovery_boundary(failure) == "READ_ONLY"
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "CONFLICT", "NO_VERDICT", "WRONG_HEAD"])
+def test_prospective_correction_verdict_is_distinct_fresh_development_baseline(
+    monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    repository = "owner/repo"
+    source = bridge.WorkerRequest(138, "executor", "implement-change")
+    raw = _effect_request_comment(
+        comment_id=654,
+        created_at="2026-09-18T01:00:00Z",
+        action=source.action,
+        role=source.role,
+        result_kind="more-implementation-required",
+        change="native-quality",
+    )
+    accepted = _application_decision_comment(raw)
+    record = bridge.parse_application_decision(cast(str, accepted["body"]))
+    assert record is not None
+    digest = hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest()
+    exact_t, parent, blob = "a" * 40, "b" * 40, "c" * 40
+    gate = bridge._development_quality_gate_id(
+        repository,
+        record,
+        digest,
+        exact_t,
+        "agent/native-quality",
+        blob,
+        forward_correction_comment_id=890,
+    )
+    assert gate != bridge._development_quality_gate_id(
+        repository, record, digest, exact_t, "agent/native-quality", blob
+    )
+    obligation = bridge.NativeQualityObligation(
+        exact_t,
+        "agent/native-quality",
+        blob,
+        gate,
+        "2026-09-18T02:00:00Z",
+        "main",
+        exact_t,
+        parent,
+        forward_correction_comment_id=890,
+    )
+    error = application.ApplicationExceptionArtifact(
+        75,
+        1,
+        76,
+        77,
+        "sha256:" + "c" * 64,
+        record.request_comment_id,
+        digest,
+        "d" * 64,
+        "e" * 64,
+        {"mutation_status": "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"},
+    )
+    accepted_proof = application.AcceptedPostEffectProof("INDETERMINATE", "old UNKNOWN")
+    current = bridge.ApplicationCompletion(
+        "RESUMABLE",
+        "application-completion-exception-observing",
+        request_comment_id=record.request_comment_id,
+        recovery_artifact=error,
+        accepted_proof=accepted_proof,
+        accepted_record=record,
+        accepted_decision_sha256=digest,
+        quality_obligation=obligation,
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_development_acceptance_source",
+        lambda *_a, **_kw: SimpleNamespace(dispatch_request_comment_id=987),
+    )
+    run = {
+        "id": 77,
+        "run_attempt": 1,
+        "head_sha": REVISION,
+        "repository": {"full_name": repository},
+        "head_repository": {"full_name": repository},
+        "event": "issue_comment",
+        "path": ".github/workflows/scheduled-agent-bridge.yml",
+        "head_branch": "main",
+        "display_title": bridge.render_dispatch_run_name(901),
+        "status": "completed",
+        "conclusion": "success",
+    }
+    monkeypatch.setattr(bridge, "_complete_workflow_runs", lambda *_a, **_kw: (run,))
+    planner = {
+        "name": "bridge",
+        "run_id": 77,
+        "run_attempt": 1,
+        "head_sha": REVISION,
+        "started_at": "2026-09-18T03:00:00Z",
+        "steps": [
+            {
+                "name": "Plan exact correlated machine dispatch decision",
+                "started_at": "2026-09-18T03:01:00Z",
+            }
+        ],
+    }
+    monkeypatch.setattr(bridge, "github_complete_job_inventory", lambda *_a, **_kw: (planner,))
+    attempts = (
+        bridge.NativeQualityAttempt(
+            80,
+            1,
+            "PYTEST_STEP_FAILURE" if verdict == "FAIL" else "PASS",
+            job_id=81,
+            checkout_revision=parent if verdict == "WRONG_HEAD" else exact_t,
+        ),
+    )
+
+    def observe(*_a: object, **kw: object) -> bridge.NativeQualityObservation:
+        assert kw["revision"] == exact_t and kw["accepted_at"] == obligation.accepted_at
+        assert kw["obligation_id"] == gate and kw["observe_only"] is True
+        if verdict == "FAIL":
+            return bridge.NativeQualityObservation("FAIL", attempts)
+        if verdict == "CONFLICT":
+            return bridge.NativeQualityObservation("CONFLICT", attempts)
+        if verdict == "NO_VERDICT":
+            return bridge.NativeQualityObservation("NO_VERDICT")
+        return bridge.NativeQualityObservation("PASS", attempts)
+
+    monkeypatch.setattr(bridge, "plan_native_quality_verification", observe)
+    monkeypatch.setattr(bridge, "_quality_verdicts_precede", lambda *_a, **_kw: True)
+
+    def forbidden(*_a: object, **_kw: object) -> object:
+        raise AssertionError("the observer has no write, carrier or worker path")
+
+    completion = bridge._current_development_completion(
+        repository,
+        "test-token",
+        source=source,
+        record=record,
+        completion=current,
+        current_revision=REVISION,
+        dispatch_request_id=901,
+        phase_a=True,
+        accepted_decision_sha256=digest,
+        read=forbidden,
+    )
+    evidence = bridge.development_predecessor_evidence(completion, REVISION)
+    assert completion.accepted_proof is accepted_proof and completion.recovery_artifact is error
+    if verdict in {"PASS", "FAIL"}:
+        assert completion.reason == "application-completion-forward-correction-verdict-settled"
+        assert completion.settled_quality_obligation is obligation
+        assert evidence is not None
+        assert evidence["forward_correction_comment_id"] == 890
+        assert evidence["revision"] == exact_t and evidence["branch"] == obligation.branch
+        assert evidence["accepted_decision_sha256"] == digest
+        assert evidence["attempts"] == [bridge.asdict(attempts[0])]
+    else:
+        assert evidence is None and completion.state == "RESUMABLE"
+
+
+@pytest.mark.parametrize("quality_is_after_human_label", [True, False])
+@pytest.mark.parametrize("old_read_is_conflicting", [True, False])
+def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_quality_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    quality_is_after_human_label: bool,
+    old_read_is_conflicting: bool,
+) -> None:
+    source = bridge.WorkerRequest(138, "executor", "implement-change")
+    branch, change = "agent/native-quality", "native-quality"
+    t, w, p, blob = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    old_at = "2026-09-18T01:30:00Z"
+    human_at = "2026-09-18T02:00:00Z"
+    new_at = "2026-09-18T03:10:00Z"
+    original = _effect_request_comment(
+        comment_id=651,
+        created_at="2026-09-18T01:00:00Z",
+        result_kind="more-implementation-required",
+        role=source.role,
+        action=source.action,
+        change=change,
+    )
+    next_raw = _effect_request_comment(
+        comment_id=652,
+        created_at="2026-09-18T03:05:00Z",
+        result_kind="more-implementation-required",
+        role=source.role,
+        action=source.action,
+        change=change,
+    )
+    old_comment = _application_decision_comment(original)
+    old = bridge.parse_application_decision(old_comment["body"])
+    assert old is not None
+    digest = hashlib.sha256(cast(str, old_comment["body"]).encode()).hexdigest()
+    attempt = bridge.NativeQualityAttempt(80, 1, "PASS", job_id=81, checkout_revision=t)
+    gate = bridge._development_quality_gate_id(
+        "owner/repo", old, digest, t, branch, blob, forward_correction_comment_id=890
+    )
+    predecessor = {
+        "request_comment_id": old.request_comment_id,
+        "accepted_decision_sha256": digest,
+        "revision": t,
+        "branch": branch,
+        "workflow_blob": blob,
+        "obligation_id": gate,
+        "authorization_revision": REVISION,
+        "attempts": [bridge.asdict(attempt)],
+        "forward_correction_comment_id": 890,
+    }
+    wire = cast(str, next_raw["body"]).splitlines()
+    worker = json.loads(base64.b64decode(wire[2].removeprefix("Worker-Result-B64: ")))
+    worker["_native_development_predecessor"] = predecessor
+    wire[2] = f"Worker-Result-B64: {base64.b64encode(json.dumps(worker).encode()).decode()}"
+    next_raw["body"] = "\n".join(wire)
+    new_comment = {**_application_decision_comment(next_raw, comment_id=701), "created_at": new_at}
+    new = bridge.parse_application_decision(new_comment["body"])
+    assert new is not None
+    old_qual = bridge.NativeQualityObligation(
+        t,
+        branch,
+        blob,
+        gate,
+        old_at,
+        "main",
+        w,
+        p,
+        forward_correction_comment_id=890,
+        quality_not_before=human_at,
+    )
+    new_qual = bridge.NativeQualityObligation(w, branch, blob, "new", new_at, "main", w, t)
+    old_proof = application.AcceptedPostEffectProof(
+        "UNSAFE" if old_read_is_conflicting else "INDETERMINATE", "original still unresolved"
+    )
+    old_artifact = application.ApplicationExceptionArtifact(
+        75,
+        1,
+        76,
+        77,
+        "sha256:" + "c" * 64,
+        old.request_comment_id,
+        digest,
+        "d" * 64,
+        "e" * 64,
+        {"mutation_status": "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"},
+    )
+    unresolved = bridge._unresolved_accepted_proof_completion(
+        old_proof,
+        origin="EXCEPTION",
+        request_comment_id=old.request_comment_id,
+        recovery_artifact=old_artifact,
+        accepted_record=old,
+        accepted_decision_sha256=digest,
+    )
+    assert unresolved is not None
+    completion = {
+        old: replace(unresolved, quality_obligation=old_qual),
+        new: bridge.ApplicationCompletion(
+            "RESUMABLE", "new-is-verifying", new.request_comment_id, quality_obligation=new_qual
+        ),
+    }
+    monkeypatch.setattr(
+        bridge,
+        "_development_acceptance_source",
+        lambda *_a, **kw: SimpleNamespace(
+            dispatch_request_comment_id=kw["record"].request_comment_id
+        ),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_development_planning_boundary",
+        lambda *_a, **_kw: datetime(2026, 9, 18, 3, tzinfo=UTC),
+    )
+    monkeypatch.setattr(bridge, "_quality_workflow_blob", lambda *_a, **_kw: blob)
+    monkeypatch.setattr(
+        bridge, "_authorization_ancestry", lambda *_a, **_kw: {"status": "identical"}
+    )
+    monkeypatch.setattr(bridge, "read_native_quality_attempt", lambda *_a, **_kw: attempt)
+    monkeypatch.setattr(
+        bridge,
+        "github_complete_job_inventory",
+        lambda *_a, **_kw: (
+            {
+                "id": 81,
+                "run_id": 80,
+                "head_sha": t,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-09-18T02:01:00Z"
+                if quality_is_after_human_label
+                else "2026-09-18T01:59:00Z",
+                "completed_at": "2026-09-18T02:02:00Z",
+            },
+        ),
+    )
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        assert path == "actions/runs/80/attempts/1"
+        return {"event": "push"}
+
+    settled = bridge._settled_development_prefix(
+        "owner/repo",
+        "test-token",
+        source=source,
+        accepted=[old, new],
+        decision_times={old.request_comment_id: old_at, new.request_comment_id: new_at},
+        ingress_times={
+            old.request_comment_id: cast(str, original["created_at"]),
+            new.request_comment_id: cast(str, next_raw["created_at"]),
+        },
+        issue_comments=(old_comment, new_comment),
+        accepted_state=lambda record, _: completion[record],
+        current_revision=REVISION,
+        dispatch_request_id=651,
+        phase_a=True,
+        current_issue={},
+        lifecycle_events=(),
+        read=read,
+    )
+    if not quality_is_after_human_label:
+        assert settled is None
+    else:
+        assert settled is not None
+        assert settled[0] == new
+        assert settled[1].settled_development_records == (old, new)

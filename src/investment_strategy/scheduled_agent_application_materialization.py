@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from typing import Literal, cast
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import quote, urlencode
 
 from investment_strategy.native_closing_preflight import has_native_closing_reference
@@ -61,6 +61,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _open_pr_payload,
     _pending_source_is_current,
     _read_source_issue,
+    _reconciliation_message,
     _ref_head_sha,
     _replacement_branch,
     _review_openspec_required,
@@ -73,6 +74,11 @@ from investment_strategy.scheduled_agent_validation_resource import (
     resolve_validation_resource_target,
     work_product_path_allowed,
 )
+
+if TYPE_CHECKING:
+    from investment_strategy.scheduled_agent_forward_correction_human import (
+        ReservedProspectiveApproval,
+    )
 
 _CHANGE_LINE = re.compile(r"(?m)^Change:\s*([^\s]+)\s*$")
 _ISSUE_LINK = re.compile(r"(?mi)^\s*Refs\s+#([0-9]+)\s*$")
@@ -1347,6 +1353,144 @@ def _implementation_object_carrier_plan(
     )
 
 
+def _import_only_implementation_overlay(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    carrier_head: str,
+    current_revision: str,
+    qualified_prospective_workflow_import: bool = False,
+) -> tuple[str, list[dict[str, object]]]:
+    default_paths, carrier_paths = _divergent_path_evidence(
+        repository, token, current_revision=current_revision, carrier_revision=carrier_head
+    )
+    manifest_paths = {file.path for file in request.files}
+    workflow_paths = frozenset(
+        path for path in default_paths if path.startswith(".github/workflows/")
+    )
+    if (
+        not default_paths
+        or not default_paths.isdisjoint(carrier_paths | manifest_paths)
+        or any(path.startswith(".github/workflows/") for path in manifest_paths)
+        or (workflow_paths and not qualified_prospective_workflow_import)
+    ):
+        raise RuntimeError("implementation disjoint reconciliation is not safe")
+    import_only = replace(request, files=())
+    base_tree, overlay = _reconciliation_overlay(
+        import_only,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        carrier_head=carrier_head,
+    )
+    if {item["path"] for item in overlay} != default_paths:
+        raise RuntimeError("implementation disjoint reconciliation overlay is incomplete")
+    if workflow_paths:
+        _prove_default_owned_workflow_import(
+            repository,
+            token,
+            parent=carrier_head,
+            default=current_revision,
+            paths=workflow_paths,
+            overlay=overlay,
+        )
+    return base_tree, overlay
+
+
+def _prove_default_owned_workflow_import(
+    repository: str,
+    token: str,
+    *,
+    parent: str,
+    default: str,
+    paths: frozenset[str],
+    overlay: list[dict[str, object]],
+) -> None:
+    """Carry an existing unchanged-path Application workflow update from exact D."""
+    path = ".github/workflows/scheduled-agent-application.yml"
+    if paths != {path}:
+        raise RuntimeError("forward correction workflow is not an exact default-owned import")
+    compare, _commits, _paths = _proof_comparison(repository, token, default, parent)
+    common = _as_mapping(compare.get("merge_base_commit"))
+    fork = None if common is None else common.get("sha")
+    if not isinstance(fork, str) or not _valid_sha(fork):
+        raise _IncompleteGitHubObservation("forward correction workflow common ancestor missing")
+    _ignored, fork_entries = _revision_tree_snapshot(repository, token, fork)
+    _ignored, parent_entries = _revision_tree_snapshot(repository, token, parent)
+    _ignored, default_entries = _revision_tree_snapshot(repository, token, default)
+    elements = {item["path"]: item for item in overlay}
+    existing = parent_entries.get(path)
+    deployed = default_entries.get(path)
+    if (
+        existing is None
+        or existing.get("type") != "blob"
+        or existing.get("mode") != "100644"
+        or not _valid_sha(existing.get("sha"))
+        or _tree_entry_identity(existing) != _tree_entry_identity(fork_entries.get(path))
+        or deployed is None
+        or deployed.get("type") != "blob"
+        or deployed.get("mode") != "100644"
+        or not _valid_sha(deployed.get("sha"))
+        or _tree_entry_identity(elements.get(path)) != _tree_entry_identity(deployed)
+    ):
+        raise RuntimeError("forward correction workflow is not an exact default-owned import")
+
+
+def _prepare_import_only_implementation_parent(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    carrier_head: str,
+    current_revision: str,
+    recheck: Callable[[], None],
+) -> tuple[str, str]:
+    """Construct a detached, pure overlay; only the existing carrier may move the ref."""
+    base_tree, overlay = _import_only_implementation_overlay(
+        request,
+        repository=repository,
+        token=token,
+        carrier_head=carrier_head,
+        current_revision=current_revision,
+    )
+    import_only = replace(request, files=())
+    recheck()
+    tree = create_exact_git_tree(
+        lambda path, **kwargs: _github_json(repository, token, path, **kwargs),
+        base_tree_sha=base_tree,
+        elements=overlay,
+        label="implementation disjoint reconciliation",
+    )
+    recheck()
+    message = _reconciliation_message(request.change)
+    revision = create_exact_git_commit(
+        lambda path, **kwargs: _github_json(repository, token, path, **kwargs),
+        message=message,
+        tree_sha=tree,
+        parents=[carrier_head, current_revision],
+        label="implementation disjoint reconciliation",
+    )
+    observed, parents = _proof_commit(repository, token, revision)
+    observed_tree = _as_mapping(observed.get("tree"))
+    if (
+        parents != (carrier_head, current_revision)
+        or observed.get("message") != message
+        or observed_tree is None
+        or observed_tree.get("sha") != tree
+    ):
+        raise RuntimeError("implementation disjoint reconciliation commit is not exact")
+    _proof_overlay(
+        import_only,
+        repository=repository,
+        token=token,
+        parents=parents,
+        revision=revision,
+        current_revision=current_revision,
+    )
+    return revision, tree
+
+
 def _materialize_implementation_target(
     request: MaterializationRequest,
     source: WorkerRequest,
@@ -1355,6 +1499,8 @@ def _materialize_implementation_target(
     token: str,
     default_branch: str,
     current_revision: str,
+    settled_reconciliation_base: str | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> ValidationResourceTarget:
     if source.action != _IMPLEMENTATION_ACTION or source.role != "executor":
         raise RuntimeError("implementation carrier materialization source is invalid")
@@ -1375,6 +1521,7 @@ def _materialize_implementation_target(
         current_revision=current_revision,
         carrier_head=current_head,
     )
+    normalized_parent = None
     if decision.disposition == "RECONCILIATION_REQUIRED" and current_head != current_revision:
         base_tree_sha, tree_elements = _reconciliation_overlay(
             request,
@@ -1384,6 +1531,64 @@ def _materialize_implementation_target(
             carrier_head=current_head,
         )
         parents = [current_head, current_revision]
+        message = request.message
+    elif (
+        settled_reconciliation_base is not None
+        and decision.reason == "carrier-qualified-after-disjoint-mergeable-default-advance"
+        and _effective_materialization_paths(request)
+        and not any(file.path.startswith(".github/workflows/") for file in request.files)
+    ):
+        if (
+            before_write is None
+            or request.base_sha != current_head
+            or (settled_reconciliation_base != current_head)
+        ):
+            raise RuntimeError("implementation disjoint reconciliation source is stale")
+
+        proof_check = before_write
+
+        def recheck() -> None:
+            proof_check()
+            _fresh_implementation_write_authorization(
+                request,
+                source,
+                repository=repository,
+                token=token,
+                default_branch=default_branch,
+                current_revision=current_revision,
+                expected_head=current_head,
+            )
+
+        normalized, base_tree_sha = _prepare_import_only_implementation_parent(
+            request,
+            repository=repository,
+            token=token,
+            carrier_head=current_head,
+            current_revision=current_revision,
+            recheck=recheck,
+        )
+        # Only the requested work is authored on the import-only parent.
+        # The live ref remains at current_head until the single carrier CAS.
+        _normal_tree, normalized_entries = _revision_tree_snapshot(repository, token, normalized)
+        tree_elements = []
+        for file in request.files:
+            entry = normalized_entries.get(file.path)
+            if entry is not None and (
+                entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}
+            ):
+                raise RuntimeError("implementation disjoint reconciliation file mode is unsafe")
+            if (None if entry is None else entry.get("sha")) != file.expected_sha:
+                raise RuntimeError("implementation disjoint reconciliation lost the preimage")
+            tree_elements.append(
+                {
+                    "path": file.path,
+                    "mode": "100644" if entry is None else entry["mode"],
+                    "type": "blob",
+                    "sha": file.blob_sha,
+                }
+            )
+        normalized_parent = normalized
+        parents = [normalized]
         message = request.message
     else:
         base_tree_sha, _carrier_entries = _revision_tree_snapshot(
@@ -1403,12 +1608,9 @@ def _materialize_implementation_target(
         parents = [current_head]
         message = request.message
 
-    tree_sha = base_tree_sha
-    if any(file.path.startswith(".github/workflows/") for file in request.files):
-        # Keep the repository-owned authorization/meaning decision inside the
-        # application. GitHub's scoped Actions token cannot construct a tree
-        # containing workflow changes, whereas the existing replaceable carrier
-        # has an already-configured GitHub connector for exact Git writes.
+    def recheck_auth() -> None:
+        if normalized_parent is not None and before_write is not None:
+            before_write()
         _fresh_implementation_write_authorization(
             request,
             source,
@@ -1418,6 +1620,14 @@ def _materialize_implementation_target(
             current_revision=current_revision,
             expected_head=current_head,
         )
+
+    tree_sha = base_tree_sha
+    if any(file.path.startswith(".github/workflows/") for file in request.files):
+        # Keep the repository-owned authorization/meaning decision inside the
+        # application. GitHub's scoped Actions token cannot construct a tree
+        # containing workflow changes, whereas the existing replaceable carrier
+        # has an already-configured GitHub connector for exact Git writes.
+        recheck_auth()
         raise CarrierRequired(
             _implementation_object_carrier_plan(
                 request,
@@ -1434,15 +1644,7 @@ def _materialize_implementation_target(
             )
         )
     if tree_elements:
-        _fresh_implementation_write_authorization(
-            request,
-            source,
-            repository=repository,
-            token=token,
-            default_branch=default_branch,
-            current_revision=current_revision,
-            expected_head=current_head,
-        )
+        recheck_auth()
         tree_sha = create_exact_git_tree(
             lambda api_path, **kwargs: _github_json(repository, token, api_path, **kwargs),
             base_tree_sha=base_tree_sha,
@@ -1450,15 +1652,7 @@ def _materialize_implementation_target(
             label="implementation materialization",
         )
 
-    _fresh_implementation_write_authorization(
-        request,
-        source,
-        repository=repository,
-        token=token,
-        default_branch=default_branch,
-        current_revision=current_revision,
-        expected_head=current_head,
-    )
+    recheck_auth()
     revision = create_exact_git_commit(
         lambda api_path, **kwargs: _github_json(repository, token, api_path, **kwargs),
         message=message,
@@ -1493,6 +1687,11 @@ def _materialize_implementation_target(
         )
     ):
         raise RuntimeError("implementation materialization commit postcondition was not observed")
+    if normalized_parent is not None:
+        _proof_tree_overlay(
+            repository, token, parent=normalized_parent, revision=revision, elements=tree_elements
+        )
+        recheck_auth()
     if _ref_head_sha(repository, token, request.branch) != current_head:
         raise RuntimeError("implementation carrier moved before carrier handoff")
     if _ref_head_sha(repository, token, default_branch) != current_revision:
@@ -1525,6 +1724,7 @@ def _existing_target(
     authorization_revision: str,
     allow_pending_continuation: bool = False,
     before_write: Callable[[], None] | None = None,
+    settled_reconciliation_base: str | None = None,
 ) -> ValidationResourceTarget:
     if request.pr_number is None:
         raise RuntimeError("existing Change materialization requires an exact PR")
@@ -1536,6 +1736,8 @@ def _existing_target(
             token=token,
             default_branch=default_branch,
             current_revision=authorization_revision,
+            before_write=before_write,
+            settled_reconciliation_base=settled_reconciliation_base,
         )
     plan = WorkProductPlan(
         True,
@@ -1595,6 +1797,7 @@ def _construct_materialization(
     validated_revision: str | None = None,
     allow_pending_continuation: bool = False,
     before_write: Callable[[], None] | None = None,
+    settled_reconciliation_base: str | None = None,
 ) -> ValidationResourceTarget:
     """Freshly authorize and apply one generic carrier/materialization effect."""
 
@@ -1731,6 +1934,7 @@ def _construct_materialization(
         authorization_revision=current_revision,
         allow_pending_continuation=allow_pending_continuation,
         before_write=before_write,
+        settled_reconciliation_base=settled_reconciliation_base,
     )
 
 
@@ -1747,6 +1951,7 @@ def apply_materialization(
     validated_revision: str | None = None,
     allow_pending_continuation: bool = False,
     accepted_intent: bool = False,
+    settled_reconciliation_base: str | None = None,
 ) -> ValidationResourceTarget:
     """Only proven missing work reaches the constructor; fresh proof owns its result."""
     proof = prove_materialization(
@@ -1791,6 +1996,7 @@ def apply_materialization(
             validated_revision=validated_revision,
             allow_pending_continuation=allow_pending_continuation,
             before_write=before_write,
+            settled_reconciliation_base=settled_reconciliation_base,
         )
         # A successful API/constructor result is never completion authority.
         proof = prove_materialization(
@@ -2138,7 +2344,18 @@ def _proof_overlay(
         current_revision=parents[1],
         carrier_head=parents[0],
     )
-    _old_tree, expected = _revision_tree_snapshot(repository, token, parents[0])
+    _proof_tree_overlay(repository, token, parent=parents[0], revision=revision, elements=elements)
+
+
+def _proof_tree_overlay(
+    repository: str,
+    token: str,
+    *,
+    parent: str,
+    revision: str,
+    elements: list[dict[str, object]],
+) -> None:
+    _old_tree, expected = _revision_tree_snapshot(repository, token, parent)
     expected = {path: entry for path, entry in expected.items() if entry.get("type") != "tree"}
     for element in elements:
         path = cast(str, element["path"])
@@ -2825,6 +3042,237 @@ def prove_materialization(
         _IncompleteGitHubObservation,
     ) as error:
         # Unreadable or structurally incomplete source is not a proven effect.
+        return MaterializationProof("UNKNOWN", reason=str(error) or "GitHub read unavailable")
+    except (RuntimeError, ValueError, TypeError) as error:
+        return MaterializationProof("CONTRADICTORY", reason=str(error))
+
+
+def _proof_forward_correction_objects(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    normalization_revision: str,
+    authored_revision: str,
+    reviewed_trees: tuple[str, str] | None = None,
+    prospective_approval: ReservedProspectiveApproval | None = None,
+) -> None:
+    """Prove immutable detached N and T; this neither inspects nor updates any ref."""
+    normalization, parents = _proof_commit(repository, token, normalization_revision)
+    if parents != (request.base_sha, current_revision) or normalization.get(
+        "message"
+    ) != _reconciliation_message(request.change):
+        raise RuntimeError("forward correction normalization identity contradicts")
+    workflow_import = False
+    if prospective_approval is not None:
+        # The only callers with this source are the existing authorized
+        # prospective Application owner and its separate readback. Binding
+        # again here prevents this proof option being an ordinary escape hatch.
+        subject = prospective_approval.subject
+        target, manifest = subject.target, subject.review.manifest
+        workflow_import = (
+            (target.repository, target.issue, target.change, target.pull_request, target.ref)
+            == (
+                repository,
+                request.issue_number,
+                request.change,
+                request.pr_number,
+                f"refs/heads/{request.branch}",
+            )
+            and (target.role, target.route) == ("executor", _IMPLEMENTATION_ACTION)
+            and (
+                target.parent,
+                target.default_revision,
+                subject.normalization_sha,
+                subject.target_sha,
+            )
+            == (request.base_sha, current_revision, normalization_revision, authored_revision)
+            and reviewed_trees == (manifest.import_tree, manifest.target_tree)
+            and request.expected_change == request.change
+            and request.message == manifest.message
+            and request.files
+            == (WorkProductFile(manifest.path, manifest.postimage, manifest.preimage),)
+            and bool(re.fullmatch(r"tests/test_[a-zA-Z0-9_]+[.]py", manifest.path))
+        )
+        if not workflow_import:
+            raise RuntimeError("forward correction workflow-import source scope contradicts")
+    _base_tree, overlay = _import_only_implementation_overlay(
+        request,
+        repository=repository,
+        token=token,
+        carrier_head=request.base_sha,
+        current_revision=current_revision,
+        qualified_prospective_workflow_import=workflow_import,
+    )
+    _proof_tree_overlay(
+        repository,
+        token,
+        parent=request.base_sha,
+        revision=normalization_revision,
+        elements=overlay,
+    )
+    authored, parents = _proof_commit(repository, token, authored_revision)
+    if parents != (normalization_revision,) or authored.get("message") != request.message:
+        raise RuntimeError("forward correction authored identity contradicts")
+    normal_tree = _as_mapping(normalization.get("tree"))
+    authored_tree = _as_mapping(authored.get("tree"))
+    if reviewed_trees is not None and (
+        normal_tree is None
+        or authored_tree is None
+        or (normal_tree.get("sha"), authored_tree.get("sha")) != reviewed_trees
+    ):
+        raise RuntimeError("forward correction reviewed tree identity contradicts")
+    _tree, entries = _revision_tree_snapshot(repository, token, normalization_revision)
+    elements: list[dict[str, object]] = []
+    for file in request.files:
+        entry = entries.get(file.path)
+        if (None if entry is None else entry.get("sha")) != file.expected_sha or (
+            entry is not None
+            and (entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"})
+        ):
+            raise RuntimeError("forward correction prospective preimage contradicts")
+        elements.append(
+            {
+                "path": file.path,
+                "mode": "100644" if entry is None else entry["mode"],
+                "type": "blob",
+                "sha": file.blob_sha,
+            }
+        )
+    _proof_tree_overlay(
+        repository,
+        token,
+        parent=normalization_revision,
+        revision=authored_revision,
+        elements=elements,
+    )
+
+
+def prove_forward_correction_materialization(
+    payload: Mapping[str, object],
+    source: WorkerRequest,
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    default_branch: str,
+    normalization_revision: str,
+    authored_revision: str,
+    reviewed_trees: tuple[str, str] | None = None,
+    reviewed_default_revision: str | None = None,
+    live_carrier_revision: str | None = None,
+    prospective_approval: ReservedProspectiveApproval | None = None,
+) -> MaterializationProof:
+    """Verify only the physical consequence of a separately reviewed operation.
+
+    The input is the prospective manifest, not a rewritten legacy payload.
+    An independent authority owner must qualify the operation and the two
+    reviewed commit identities. This readback neither qualifies a Human source
+    nor grants write, old-plan completion, or continuation authority.
+    """
+    try:
+        request = parse_materialization_payload(payload, source)
+        reviewed_default = reviewed_default_revision or current_revision
+        observed_carrier = live_carrier_revision or authored_revision
+        if (
+            source.role != "executor"
+            or source.action != _IMPLEMENTATION_ACTION
+            or request.expected_change == "unset"
+            or request.pr_number is None
+            or not _effective_materialization_paths(request)
+            or request.message == _reconciliation_message(request.change)
+            or not all(
+                _valid_sha(revision)
+                for revision in (
+                    request.base_sha,
+                    reviewed_default,
+                    current_revision,
+                    observed_carrier,
+                    normalization_revision,
+                    authored_revision,
+                )
+            )
+            or len({request.base_sha, reviewed_default, normalization_revision, authored_revision})
+            != 4
+        ):
+            raise RuntimeError("forward correction lacks a distinct reviewed nested intent")
+        if reviewed_trees is not None and not all(_valid_sha(tree) for tree in reviewed_trees):
+            raise RuntimeError("forward correction reviewed trees are unavailable")
+        # Same immutable correction, even if the current qualified PR has
+        # already delivered a later save. No write may rely on this history.
+        _proof_ancestry(repository, token, reviewed_default, current_revision)
+        _proof_ancestry(repository, token, authored_revision, observed_carrier)
+        proof = prove_materialization(
+            payload,
+            source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            # The interested owner already authenticated an independent
+            # prospective source. This only rechecks the present Issue route;
+            # the enclosing operation is a read, never an accepted replay.
+            allow_pending_continuation=reviewed_trees is not None,
+        )
+        if proof.disposition != "COMPLETE":
+            # Never export a historical witness or a continuation plan from
+            # the ordinary reader as evidence for this separate operation.
+            return MaterializationProof(proof.disposition, reason=proof.reason)
+        if (
+            proof.target is None
+            or proof.witness is None
+            or proof.target.revision != observed_carrier
+            or proof.witness.revision != authored_revision
+            or proof.witness.revisions.mutation_preimage != normalization_revision
+            or proof.target.pr_number != request.pr_number
+            or proof.target.branch != request.branch
+        ):
+            raise RuntimeError("forward correction target or witness differs from reviewed intent")
+        _proof_forward_correction_objects(
+            request,
+            repository=repository,
+            token=token,
+            current_revision=reviewed_default,
+            normalization_revision=normalization_revision,
+            authored_revision=authored_revision,
+            reviewed_trees=reviewed_trees,
+            prospective_approval=prospective_approval,
+        )
+        pr = _as_mapping(_github_json(repository, token, f"pulls/{request.pr_number}"))
+        base = None if pr is None else _as_mapping(pr.get("base"))
+        observed_base = None if base is None else base.get("sha")
+        if pr is None or not _valid_sha(observed_base):
+            raise _IncompleteGitHubObservation("forward correction carrier readback is unavailable")
+        # A PR may report an earlier base commit than the live ref. The
+        # exact live D is qualified separately; the projected PR base must
+        # be on its lineage, just as in the ordinary materialization proof.
+        _proof_ancestry(repository, token, cast(str, observed_base), current_revision)
+        if (
+            pr.get("number") != request.pr_number
+            or pr.get("merged") is not False
+            or pr.get("draft") is not False
+            or not _pr_matches(
+                pr,
+                repository=repository,
+                branch=request.branch,
+                default_branch=default_branch,
+                revision=observed_carrier,
+                issue_number=source.issue_number,
+                change=request.change,
+                require_openspec_title=False,
+            )
+            or _ref_head_sha(repository, token, request.branch) != observed_carrier
+            or _ref_head_sha(repository, token, default_branch) != current_revision
+        ):
+            raise RuntimeError("forward correction carrier or default moved during readback")
+        return proof
+    except (
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        _IncompleteGitHubObservation,
+    ) as error:
         return MaterializationProof("UNKNOWN", reason=str(error) or "GitHub read unavailable")
     except (RuntimeError, ValueError, TypeError) as error:
         return MaterializationProof("CONTRADICTORY", reason=str(error))

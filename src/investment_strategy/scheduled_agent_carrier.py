@@ -103,13 +103,17 @@ def observe_github_writes() -> Iterator[GitHubWriteObservation]:
 
 
 def github_write_bytes(
-    request: Request, *, api_path: str, open_request: Callable[..., Any]
+    request: Request,
+    *,
+    api_path: str,
+    open_request: Callable[..., Any],
+    git_mutation: bool = False,
 ) -> bytes:
     """Enter one write call without retrying, even if the response is lost."""
     observation = _github_writes.get()
     if observation is not None:
         observation.calls += 1
-        if api_path.lstrip("/").startswith("git/"):
+        if git_mutation or api_path.lstrip("/").startswith("git/"):
             observation.git_calls += 1
     try:
         response = open_request(request, timeout=30)
@@ -354,7 +358,9 @@ def github_complete_job_inventory(
         ):
             return None
         seen_ids.update(qualified.ids)
-        jobs.extend(qualified.jobs)
+        # Each job is already bound to this attempt by the endpoint and page checks.
+        # Carry that identity to consumers even when the job omits the optional field.
+        jobs.extend({**job, "run_attempt": run_attempt} for job in qualified.jobs)
         if len(jobs) == total:
             return tuple(jobs)
         if page == 0:
@@ -1046,20 +1052,159 @@ def consume_qualified_carrier(
 ) -> CarrierConsumeResult:
     """Execute once after a fresh guard, reconciling an unknown write outcome read-only."""
 
-    before = qualify(qualified)
+    return _consume_carrier_once(lambda: qualify(qualified), lambda: connector(qualified.plan))
+
+
+def _consume_carrier_once(
+    qualify: Callable[[], CarrierQualification],
+    connector: Callable[[], None],
+) -> CarrierConsumeResult:
+    before = qualify()
     if before == "COMPLETE":
         return "already-complete"
     if before != "ELIGIBLE":
         raise RuntimeError(f"qualified carrier is not executable: {before}")
     try:
-        connector(qualified.plan)
+        connector()
     except Exception:
-        if qualify(qualified) == "COMPLETE":
+        if qualify() == "COMPLETE":
             return "reconciled-complete"
         raise
-    if qualify(qualified) != "COMPLETE":
+    if qualify() != "COMPLETE":
         raise RuntimeError("carrier connector result is not durably complete")
     return "executed-complete"
+
+
+class _NoCarrierCASRedirect(HTTPRedirectHandler):
+    """A mutation must never follow even a same-origin redirect."""
+
+    def redirect_request(
+        self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
+
+
+def consume_qualified_ref_cas(
+    qualified: QualifiedCarrierPlan,
+    *,
+    qualify: Callable[[QualifiedCarrierPlan], CarrierQualification],
+    read_repository: Callable[[str], object],
+    token: str,
+) -> CarrierConsumeResult:
+    """Supply the existing qualified Carrier with one exact GitHub CAS.
+
+    The caller must own authentication of this existing plan and its fresh
+    effect/ancestry/PR guards. This adapter has no ingress or authority/
+    retry policy. After an unresolved return, callers may only invoke their
+    canonical readback, not submit this write again.
+    """
+    plan = parse_qualified_carrier_document(qualified_carrier_document(qualified)).plan
+    connector = _exact_carrier_ref_connector(plan, read_repository=read_repository, token=token)
+    return consume_qualified_carrier(
+        qualified, qualify=qualify, connector=lambda _plan: connector()
+    )
+
+
+def _exact_carrier_ref_connector(
+    plan: CarrierPlan,
+    *,
+    read_repository: Callable[[str], object],
+    token: str,
+) -> Callable[[], None]:
+    ref = plan.target.get("ref")
+    pr = plan.target.get("pull_request_number")
+    before = plan.expected.get("ref_sha")
+    after = plan.requested.get("sha")
+    branch = plan.expected_postcondition.get("base_ref")
+    if (
+        plan.operation != "pull-request-head-update"
+        or plan.target.get("repository") != plan.repository
+        or type(pr) is not int
+        or pr <= 0
+        or not isinstance(ref, str)
+        or re.fullmatch(r"refs/heads/[A-Za-z0-9._/-]+", ref) is None
+        or not isinstance(branch, str)
+        or not branch
+        or ref == f"refs/heads/{branch}"
+        or not isinstance(before, str)
+        or not isinstance(after, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", before)
+        or not re.fullmatch(r"[0-9a-f]{40}", after)
+        or "0" * 40 in (before, after)
+        or before == after
+        or plan.expected.get("ref") != ref
+        or plan.requested.get("force") is not False
+        or plan.requested.get("ref") != ref
+        or plan.requested.get("pull_request_number") != pr
+        or plan.requested.get("expected_head_sha") != before
+        or plan.expected_postcondition.get("ref") != ref
+        or plan.expected_postcondition.get("ref_sha") != after
+        or plan.expected_postcondition.get("pull_request_number") != pr
+        or plan.expected_postcondition.get("pull_request_head_sha") != after
+        or plan.expected_postcondition.get("state") != "open"
+        or plan.expected_postcondition.get("merged") is not False
+        or not token
+    ):
+        raise ValueError("exact CAS plan shape is invalid")
+    repository = read_repository(plan.repository)
+    repository_id = repository.get("node_id") if isinstance(repository, Mapping) else None
+    if (
+        not isinstance(repository, Mapping)
+        or repository.get("full_name") != plan.repository
+        or repository.get("default_branch") != branch
+        or not isinstance(repository_id, str)
+        or not repository_id
+        or repository_id.strip() != repository_id
+    ):
+        raise RuntimeError("exact CAS repository identity is unavailable")
+    encoded = json.dumps(
+        {
+            "query": (
+                "mutation ExactCarrierRef($input: UpdateRefsInput!) {"
+                " updateRefs(input: $input) { clientMutationId } }"
+            ),
+            "variables": {
+                "input": {
+                    "repositoryId": repository_id,
+                    "clientMutationId": plan.plan_id,
+                    "refUpdates": [
+                        {"name": ref, "beforeOid": before, "afterOid": after, "force": False}
+                    ],
+                },
+            },
+        },
+        separators=(",", ":"),
+    ).encode()
+
+    def connector() -> None:
+        request = Request(  # noqa: S310 - fixed GitHub API origin
+            "https://api.github.com/graphql",
+            data=encoded,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            raw = github_write_bytes(
+                request,
+                api_path="graphql",
+                open_request=build_opener(_NoCarrierCASRedirect).open,
+                git_mutation=True,
+            )
+            response = json.loads(raw)
+        except (OSError, UnicodeDecodeError, ValueError):
+            raise RuntimeError("exact CAS response is unqualified; observe only") from None
+        data = response.get("data") if isinstance(response, Mapping) else None
+        receipt = data.get("updateRefs") if isinstance(data, Mapping) else None
+        if (
+            not isinstance(response, Mapping)
+            or "errors" in response
+            or not isinstance(receipt, Mapping)
+            or receipt.get("clientMutationId") != plan.plan_id
+        ):
+            raise RuntimeError("exact CAS response is unqualified; observe only")
+
+    return connector
 
 
 def carrier_pr_identity(payload: Mapping[str, object]) -> dict[str, object]:
