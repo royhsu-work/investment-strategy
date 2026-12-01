@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from email.message import Message
+from http.client import HTTPResponse
 from io import BytesIO
+from socket import socketpair
 from urllib.error import HTTPError
 from urllib.request import Request
 
@@ -14,13 +17,17 @@ from investment_strategy import scheduled_agent_carrier as carrier
 
 _NOW = 1_800_000_000
 _URL = "https://api.github.com/repos/example/repo/issues?secret=query-private"
+_PRIMARY_HINTS = {"X-RateLimit-Remaining": "0", "Retry-After": "7"}
 _SECONDARY = b'{"message":"You have exceeded a secondary rate limit."}'
 
 
-def _error(status: int, fields: dict[str, str], body: bytes = b"{}") -> HTTPError:
+def _error(
+    status: int, fields: Mapping[str, str | tuple[str, ...]], body: bytes = b"{}"
+) -> HTTPError:
     headers = Message()
     for name, value in fields.items():
-        headers[name] = value
+        for item in (value,) if isinstance(value, str) else value:
+            headers[name] = item
     return HTTPError(_URL, status, "Forbidden", headers, BytesIO(body))
 
 
@@ -110,6 +117,39 @@ def test_recoverable_github_read_waits_for_server_and_returns_fresh_bytes(
             {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "invalid"},
             "API rate limit exceeded",
         ),
+        pytest.param(
+            403,
+            {**_PRIMARY_HINTS, "X-RateLimit-Reset": str(_NOW + 14)},
+            "Resource not accessible by integration",
+            id="permission-despite-rate-headers",
+        ),
+        pytest.param(
+            403,
+            {**_PRIMARY_HINTS, "X-RateLimit-Reset": str(_NOW + 14)},
+            "Branch protection rule",
+            id="policy-despite-rate-headers",
+        ),
+        pytest.param(
+            403, _PRIMARY_HINTS, "API rate limit exceeded", id="missing-reset-with-retry-after"
+        ),
+        pytest.param(
+            403,
+            {**_PRIMARY_HINTS, "X-RateLimit-Reset": "invalid"},
+            "API rate limit exceeded",
+            id="malformed-reset-with-retry-after",
+        ),
+        pytest.param(
+            403,
+            {**_PRIMARY_HINTS, "X-RateLimit-Reset": str(_NOW - 1)},
+            "API rate limit exceeded",
+            id="stale-reset-with-retry-after",
+        ),
+        pytest.param(
+            403,
+            {**_PRIMARY_HINTS, "X-RateLimit-Reset": (str(_NOW + 14), str(_NOW + 25))},
+            "API rate limit exceeded",
+            id="duplicate-reset-with-retry-after",
+        ),
         (429, {"Retry-After": "3600"}, "You have exceeded a secondary rate limit."),
     ],
 )
@@ -118,7 +158,7 @@ def test_github_read_never_retries_ambiguous_or_out_of_budget_and_preserves_erro
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
     status: int,
-    hints: dict[str, str],
+    hints: dict[str, str | tuple[str, ...]],
     message: str,
 ) -> None:
     headers = {"X-GitHub-Request-Id": "B127:0000:00AF", "Set-Cookie": "header-private", **hints}
@@ -132,7 +172,10 @@ def test_github_read_never_retries_ambiguous_or_out_of_budget_and_preserves_erro
     assert failure.value is original
     assert failure.value.code == status
     assert failure.value.read() == body
-    assert all(failure.value.headers[name] == value for name, value in headers.items())
+    for name, value in headers.items():
+        assert failure.value.headers.get_all(name) == (
+            [value] if isinstance(value, str) else list(value)
+        )
     assert transport.calls == [("GET", 0)]
     assert transport.delays == []
     output = capsys.readouterr()
@@ -166,3 +209,39 @@ def test_github_rate_limit_wait_budget_is_not_reset_on_second_failure(
     assert failure.value is second
     assert transport.calls == [("GET", 0), ("GET", 100)]
     assert transport.delays == [100]
+
+
+@pytest.mark.parametrize(
+    "fragmented", [True, False], ids=["fragmented-permission", "complete-rate"]
+)
+def test_github_read_checks_complete_native_403_body_before_retry(
+    monkeypatch: pytest.MonkeyPatch, fragmented: bool
+) -> None:
+    body = b'{"message":"Resource not accessible by integration"}' if fragmented else b"{}"
+    split = 15 if fragmented else len(body)
+    client, server = socketpair()
+    with client, server:
+        client.settimeout(1)
+        server.sendall(
+            b"HTTP/1.1 403 Forbidden\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode()
+            + b"X-RateLimit-Remaining: 0\r\n"
+            + f"X-RateLimit-Reset: {_NOW + 14}\r\n\r\n".encode()
+            + body[:split]
+        )
+        response = HTTPResponse(client)
+        response.begin()
+        original = HTTPError(_URL, 403, response.reason, response.headers, response)
+        transport = _Transport(monkeypatch, original)
+
+        if fragmented:
+            with pytest.raises(HTTPError) as failure:
+                transport.read()
+            assert failure.value is original
+            assert transport.calls == [("GET", 0)] and not transport.delays
+            server.sendall(body[split:])
+            assert failure.value.read() == body
+        else:
+            assert transport.read() == b'{"observed":"fresh"}'
+            assert transport.calls == [("GET", 0), ("GET", 14)]
+            assert transport.delays == [14]

@@ -6,10 +6,17 @@ import base64
 import hashlib
 import json
 import re
+import sys
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from email.message import Message
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException, HTTPResponse
+from io import BufferedReader, BytesIO
+from math import isfinite
 from typing import Any, Literal, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -127,6 +134,176 @@ def github_write_bytes(
         return cast(bytes, body.read())
 
 
+_GITHUB_GET_WAIT_BUDGET = 180.0
+_GITHUB_ERROR_PREVIEW_BYTES = 4096
+_GITHUB_REQUEST_ID = re.compile(r"[0-9A-F]{4}(?::[0-9A-F]{1,12}){2,4}")
+
+
+def _github_rest_request_path(url: str | None) -> str | None:
+    try:
+        parsed = urlsplit(url or "")
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or parsed.netloc.lower() not in (
+        "api.github.com",
+        "api.github.com:443",
+    ):
+        return None
+    return parsed.path
+
+
+def _github_error_header(error: HTTPError, key: str) -> str | None:
+    headers = error.headers
+    if isinstance(headers, Message):
+        values = headers.get_all(key, [])
+    elif isinstance(headers, Mapping):
+        values = [v for k, v in headers.items() if isinstance(k, str) and k.lower() == key.lower()]
+    else:
+        return None
+    if not values:
+        return None
+    # An ambiguous advertised constraint is not grounds for an earlier retry.
+    return values[0].strip() if len(values) == 1 and isinstance(values[0], str) else ""
+
+
+def _github_integer_header(value: str | None) -> int | None:
+    return int(value) if value is not None and re.fullmatch(r"[0-9]{1,10}", value) else None
+
+
+def _github_retry_after(value: str | None, now: float) -> float | None:
+    delta = _github_integer_header(value)
+    if delta is not None:
+        return float(delta)
+    if value is None or len(value) > 64:
+        return None
+    try:
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is not None and isfinite(now):
+            return max(0.0, deadline.timestamp() - now)
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def _github_error_message(error: HTTPError) -> str | None:
+    """Recognize an empty or complete bounded body without consuming the original fp."""
+    try:
+        body = error.fp
+        if isinstance(body, BytesIO):
+            with body.getbuffer() as view:
+                start = body.tell()
+                if not 0 <= len(view) - start <= _GITHUB_ERROR_PREVIEW_BYTES:
+                    return None
+                raw = bytes(view[start:])
+        elif isinstance(body, (HTTPResponse, BufferedReader)):
+            length = _github_integer_header(_github_error_header(error, "Content-Length"))
+            if (
+                length is None
+                or length > _GITHUB_ERROR_PREVIEW_BYTES
+                or (isinstance(body, HTTPResponse) and body.length != length)
+            ):
+                return None
+            if length == 0:
+                return ""
+            # peek is not required to fill its requested size. If even one byte
+            # is unavailable, the observed prefix cannot rule out a denial.
+            raw = body.peek(length)[:length]
+            if len(raw) != length:
+                return None
+        else:
+            return None
+        if not raw:
+            return ""
+        document = json.loads(raw)
+    except (OSError, ValueError, HTTPException, RecursionError):
+        return None
+    if not isinstance(document, Mapping):
+        return None
+    message = document.get("message", "")
+    return message.casefold() if isinstance(message, str) else None
+
+
+def _github_rate_delay(
+    error: HTTPError, rate_retries: int
+) -> tuple[str, float | None, int | None, int | None]:
+    remaining_value = _github_error_header(error, "X-RateLimit-Remaining")
+    remaining = _github_integer_header(remaining_value)
+    reset = _github_integer_header(_github_error_header(error, "X-RateLimit-Reset"))
+    message = _github_error_message(error) if error.code == 403 else ""
+    if message is None:
+        return "unknown", None, remaining, reset
+    if message.startswith(("resource not accessible by", "must have admin rights")):
+        return "access", None, remaining, reset
+    if message.startswith(("branch protection", "protected branch", "repository rule violation")):
+        return "policy", None, remaining, reset
+    if remaining == 0:
+        kind = "primary-limit"
+    elif message.startswith("you have exceeded a secondary rate limit"):
+        kind = "secondary-limit"
+    elif error.code == 429:
+        kind = "rate-limit"
+    else:
+        return "unknown", None, remaining, reset
+
+    now = time.time()
+    retry_value = _github_error_header(error, "Retry-After")
+    retry = _github_retry_after(retry_value, now)
+    if (retry_value is not None and retry is None) or (
+        remaining_value is not None and remaining is None
+    ):
+        return kind, None, remaining, reset
+    reset_wait = (
+        reset - now
+        if remaining == 0 and reset is not None and isfinite(now) and reset > now
+        else None
+    )
+    if remaining == 0 and reset_wait is None:
+        # Retry-After alone cannot establish the unknown primary reset floor.
+        return kind, None, remaining, reset
+    if retry is not None or reset_wait is not None:
+        return kind, max(retry or 0.0, reset_wait or 0.0), remaining, reset
+    return kind, 60.0 * (2**rate_retries), remaining, reset
+
+
+def _log_github_get_rejection(
+    error: HTTPError,
+    request_path: str,
+    *,
+    kind: str,
+    delay: float | None,
+    retry: bool,
+    remaining: int | None,
+    reset: int | None,
+) -> None:
+    parts = request_path.strip("/").split("/")
+    family = "other"
+    if len(parts) >= 3 and parts[0] == "repos":
+        family = (
+            "repository"
+            if len(parts) == 3
+            else {
+                "actions": "actions",
+                "compare": "compare",
+                "contents": "contents",
+                "git": "git",
+                "issues": "issues",
+                "pulls": "pulls",
+            }.get(parts[3], "other")
+        )
+    request_id = _github_error_header(error, "X-GitHub-Request-Id")
+    safe_id = request_id if request_id and _GITHUB_REQUEST_ID.fullmatch(request_id) else "na"
+    retry_after = _github_integer_header(_github_error_header(error, "Retry-After"))
+    deferred = kind in ("primary-limit", "secondary-limit", "rate-limit")
+    disposition = "retry" if retry else "defer" if deferred else "deny"
+    with suppress(OSError, ValueError):
+        print(
+            f"github_get_http={error.code} family={family} kind={kind} disposition={disposition} "
+            f"request_id={safe_id} remaining={remaining} reset={reset} "
+            f"retry_after={retry_after} required_wait={delay}",
+            file=sys.stderr,
+        )
+
+
 def github_read_bytes_with_retry(
     request: Request,
     *,
@@ -141,14 +318,48 @@ def github_read_bytes_with_retry(
 
     if request.get_method() != "GET":
         raise ValueError("GitHub transient retry only supports GET")
+    waited = 0.0
+    rate_retries = 0
     for attempt in range(3):
         try:
             with open_request(request, timeout=30) as response:
                 return cast(bytes, response.read())
         except HTTPError as exc:
-            if exc.code not in {500, 502, 503, 504} or attempt == 2:
+            delay: float | None
+            if exc.code in {500, 502, 503, 504}:
+                delay = 0.25 * (2**attempt)
+                retry = attempt < 2 and delay <= _GITHUB_GET_WAIT_BUDGET - waited
+            elif (
+                type(exc.code) is int
+                and exc.code in (403, 429)
+                and (
+                    (request_path := _github_rest_request_path(request.full_url)) is not None
+                    and _github_rest_request_path(exc.geturl()) is not None
+                )
+            ):
+                kind, delay, remaining, reset = _github_rate_delay(exc, rate_retries)
+                retry = (
+                    attempt < 2 and delay is not None and delay <= _GITHUB_GET_WAIT_BUDGET - waited
+                )
+                _log_github_get_rejection(
+                    exc,
+                    request_path,
+                    kind=kind,
+                    delay=delay,
+                    retry=retry,
+                    remaining=remaining,
+                    reset=reset,
+                )
+                rate_retries += 1
+            else:
                 raise
-            wait(0.25 * (2**attempt))
+            if not retry or delay is None:
+                # Terminal errors and their body remain the consumer's to read/close.
+                raise
+            with suppress(OSError, ValueError):
+                exc.close()
+            wait(delay)
+            waited += delay
     raise RuntimeError("GitHub GET retry exhausted without a response")
 
 
