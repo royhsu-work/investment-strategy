@@ -8624,17 +8624,27 @@ def test_development_phase_a_requalifies_native_source_and_shared_frontier(
         )
 
 
-@pytest.mark.parametrize("lost_formal_response", [False, True])
+@pytest.mark.parametrize(
+    "lost_formal_response", [False, True, "stale", "blocked", "no-go", "human-decision-required"]
+)
 def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
     monkeypatch: pytest.MonkeyPatch,
-    lost_formal_response: bool,
+    lost_formal_response: bool | str,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     source = WorkerRequest(138, "lead", "propose-change")
-    result_kind = "research-required"
+    sibling_outcomes = {
+        "blocked": ("open", "propose-change"),
+        "no-go": ("closed", None),
+        "human-decision-required": ("open", "resolve-question"),
+    }
+    sibling = sibling_outcomes.get(str(lost_formal_response))
+    result_kind = "research-required" if sibling is None else str(lost_formal_response)
+    expected_state, expected_action = ("open", "explore-change") if sibling is None else sibling
+    expected_labels = [] if expected_action is None else [f"action:{expected_action}"]
     current_revision = _REVISION
-    lose_next_formal = lost_formal_response
+    lose_next_formal = lost_formal_response is True
     worker = _worker_result(action=source.action, result_kind=result_kind)
     body = "WORKER_RESULT\n" + json.dumps(worker)
     request = bridge.canonicalize_raw_worker_result(
@@ -8655,16 +8665,6 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
         raw_shard_qualified=True,
     )
     assert plan.should_apply
-    projected = bridge._fresh_application_worker_result(
-        request.raw_worker_result,
-        source=source,
-        change="unset",
-        repository=_REPOSITORY,
-        token=_REVISION,
-        current_revision=_REVISION,
-        default_branch="main",
-        request_comment_id=102,
-    )
     issue: dict[str, object] = {
         "number": 138,
         "title": "Research return",
@@ -8700,6 +8700,96 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
         "closed_at": None,
     }
 
+    def stamp(second: int) -> str:
+        return f"2026-09-03T00:30:{second:02d}Z"
+
+    dispatch = {
+        **_connector_comment(99, f"DISPATCH_REQUEST\nRequested-At: {stamp(3)}\n"),
+        "created_at": stamp(3),
+        "updated_at": stamp(3),
+        "issue_url": ingress["issue_url"],
+    }
+    run_view = {
+        "id": 901,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "head_branch": "main",
+        "event": "issue_comment",
+        "path": ".github/workflows/scheduled-agent-bridge.yml",
+        "repository": {"full_name": _REPOSITORY},
+        "head_repository": {"full_name": _REPOSITORY},
+        "status": "completed",
+        "conclusion": "success",
+        "display_title": dispatch_bridge.render_dispatch_run_name(99),
+        "created_at": stamp(4),
+        "updated_at": stamp(12),
+    }
+    job = {
+        "name": "bridge",
+        "id": 902,
+        "run_id": 901,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": stamp(5),
+        "completed_at": stamp(11),
+        "steps": [
+            {
+                "name": name,
+                "started_at": stamp(second),
+                "status": "completed",
+                "conclusion": "success",
+            }
+            for second, name in enumerate(
+                (
+                    "Check out authoritative default branch",
+                    "Record exact checked-out default-branch revision",
+                    "Plan exact correlated machine dispatch decision",
+                    "Upload exact run-scoped machine dispatch result",
+                ),
+                6,
+            )
+        ],
+    }
+    native_bytes = json.dumps(
+        {
+            "schema": "scheduled-agent-dispatch-result/v1",
+            "request_comment_id": 99,
+            "default_branch_revision": _REVISION,
+            "disposition": "AUTHORIZE",
+            "issue_number": 138,
+            "action": "propose-change",
+        }
+    ).encode()
+    artifact = {
+        "id": 903,
+        "name": "dispatch-result.json",
+        "created_at": stamp(10),
+        "expired": False,
+        "digest": "sha256:" + hashlib.sha256(native_bytes).hexdigest(),
+        "workflow_run": {"id": 901, "head_sha": _REVISION},
+    }
+    if lost_formal_response == "stale":
+        # An ABA retains current Action/Change but admits a new occurrence
+        # after this native planner finished and before the WORKER_RESULT.
+        timeline.extend(
+            [
+                {
+                    "id": 41,
+                    "event": "unlabeled",
+                    "created_at": stamp(15),
+                    "label": {"name": "action:propose-change"},
+                },
+                {
+                    "id": 42,
+                    "event": "labeled",
+                    "created_at": stamp(16),
+                    "label": {"name": "action:propose-change"},
+                },
+            ]
+        )
+
     def read(
         repository: str,
         _token: str,
@@ -8718,7 +8808,18 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
         if path == "issues/142":
             return shard
         if path.startswith("issues/142/comments"):
-            return [ingress]
+            return [dispatch, ingress]
+        endpoint = path.split("?", 1)[0]
+        if endpoint == "issues/comments/99":
+            return dispatch
+        if endpoint == "actions/workflows/scheduled-agent-bridge.yml/runs":
+            return {"total_count": 1, "workflow_runs": [run_view]}
+        if endpoint in {"actions/runs/901", "actions/runs/901/attempts/1"}:
+            return run_view
+        if endpoint == "actions/runs/901/attempts/1/jobs":
+            return {"total_count": 1, "jobs": [job]}
+        if endpoint == "actions/runs/901/artifacts":
+            return {"total_count": 1, "artifacts": [artifact]}
         if path.startswith("compare/"):
             assert path == f"compare/{_REVISION}...{current_revision}"
             return {
@@ -8733,7 +8834,11 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
             if method == "PATCH":
                 assert isinstance(payload, dict)
                 labels = payload["labels"]
-                assert labels == ["action:explore-change"]
+                assert labels == expected_labels
+                assert payload.get("state", "open") == expected_state
+                if expected_state == "closed":
+                    issue["state"] = "closed"
+                    issue["closed_at"] = "2026-09-03T02:02:00Z"
                 issue["labels"] = [{"name": label} for label in labels]
                 timeline.extend(
                     [
@@ -8745,9 +8850,15 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
                         },
                         {
                             "id": 302,
-                            "event": "labeled",
                             "created_at": "2026-09-03T02:02:00Z",
-                            "label": {"name": "action:explore-change"},
+                            **(
+                                {"event": "closed"}
+                                if expected_action is None
+                                else {
+                                    "event": "labeled",
+                                    "label": {"name": f"action:{expected_action}"},
+                                }
+                            ),
                         },
                     ]
                 )
@@ -8757,7 +8868,7 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
         if path.startswith("issues/138/timeline"):
             return list(timeline)
         if path.startswith("issues/comments?"):
-            return [ingress, *comments]
+            return [dispatch, ingress, *comments]
         if path == "issues/comments/102":
             return ingress
         if path == "issues/138/comments" and method == "POST":
@@ -8785,50 +8896,55 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
 
     monkeypatch.setattr(effects, "_github_json", read)
 
-    if lost_formal_response:
-        # Native HTTP and process ingress only are faked. Both invocations
-        # execute the public Application entrypoint and its ownership checks.
-        event_path = tmp_path / "event.json"
-        event_path.write_text(
-            json.dumps({"action": "created", "issue": shard, "comment": ingress}),
-            encoding="utf-8",
-        )
-        monkeypatch.setenv("GITHUB_REPOSITORY", _REPOSITORY)
-        monkeypatch.setenv("GITHUB_TOKEN", _REVISION)
-        monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-        monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
-        monkeypatch.setattr(bridge, "_github_json", read)
-        merge_port = importlib.import_module("investment_strategy.scheduled_agent_merge_acceptance")
-        monkeypatch.setattr(merge_port, "_github_json", read)
-        monkeypatch.setattr(
-            runtime, "_current_default_branch_revision", lambda *_: current_revision
-        )
-        monkeypatch.setattr(runtime, "_github_issue_pages", lambda *_: [[issue]])
-        monkeypatch.setattr(
-            runtime,
-            "_github_issue_comment_pages",
-            lambda _repo, _token, n: comments if n == 138 else [ingress],
-        )
-        monkeypatch.setattr(runtime, "_github_issue_timeline_pages", lambda *_: timeline)
+    # Native HTTP and process ingress only are faked. Both invocations
+    # execute the public Application entrypoint and its ownership checks.
+    event_path = tmp_path / "event.json"
+    event_path.write_text(
+        json.dumps({"action": "created", "issue": shard, "comment": ingress}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_REPOSITORY", _REPOSITORY)
+    monkeypatch.setenv("GITHUB_TOKEN", _REVISION)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.setattr(bridge, "_github_json", read)
+    monkeypatch.setattr(dispatch_bridge, "read_github_artifact_bytes", lambda *_: native_bytes)
+    merge_port = importlib.import_module("investment_strategy.scheduled_agent_merge_acceptance")
+    monkeypatch.setattr(merge_port, "_github_json", read)
+    monkeypatch.setattr(runtime, "_current_default_branch_revision", lambda *_: current_revision)
+    monkeypatch.setattr(runtime, "_github_issue_pages", lambda *_: [[issue]])
+    monkeypatch.setattr(
+        runtime,
+        "_github_issue_comment_pages",
+        lambda _repo, _token, n: comments if n == 138 else [ingress],
+    )
+    monkeypatch.setattr(runtime, "_github_issue_timeline_pages", lambda *_: timeline)
 
-        def run(attempt: int) -> int:
-            monkeypatch.setattr(
-                sys,
-                "argv",
-                [
-                    "application",
-                    "--event-path",
-                    str(event_path),
-                    "--revision",
-                    current_revision,
-                    "--default-branch",
-                    "main",
-                    "--run-attempt",
-                    str(attempt),
-                ],
-            )
-            return bridge.main()
+    def run(attempt: int) -> int:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "application",
+                "--event-path",
+                str(event_path),
+                "--revision",
+                current_revision,
+                "--default-branch",
+                "main",
+                "--run-attempt",
+                str(attempt),
+            ],
+        )
+        return bridge.main()
 
+    if lost_formal_response == "stale":
+        with pytest.raises(ValueError, match="did not select the current occurrence"):
+            run(1)
+        assert not comments
+        assert issue["labels"] == [{"name": "action:propose-change"}]
+        return
+    if lost_formal_response is True:
         assert run(1) == 1
         unknown = json.loads(capsys.readouterr().out.splitlines()[-1])
         assert unknown["failure_evidence"]["mutation_status"] == "unknown"
@@ -8844,36 +8960,20 @@ def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
         current_revision = "a" * 40
         run(2)
         assert comments == saved_comments, "retry re-posted an already committed formal result"
+        assert issue["labels"] == [{"name": "action:propose-change"}]
         return
-    adapter = GitHubEffectAdapter(
-        _REPOSITORY,
-        _REVISION,
-        source,
-        authorized_change="unset",
-        current_revision=_REVISION,
-        expected_result_kind=result_kind,
-        request_comment_id=102,
-    )
-    applied = effects.apply_effect_batch(
-        bridge.parse_effect_batch(projected, source, authorized_change="unset"),
-        fresh_preflight=lambda: preflight,
-        effect_guard=adapter.guard,
-        apply_effect=adapter.apply,
-        observe_postcondition=adapter.observe_postcondition,
-        current_revision=_REVISION,
-        persist_application_decision=lambda decision, disposition, reason: (
-            adapter.persist_application_decision(
-                decision,
-                disposition=disposition,
-                reason=reason,
-                request_body=body,
-                authorization_revision=_REVISION,
-                raw_worker_result=projected,
-            )
-        ),
-    )
-    assert applied.applied, applied
+    assert run(1) == 0
     assert issue["body"] == "Change: unset"
+    if sibling is not None:
+        assert issue["state"] == expected_state
+        assert issue["labels"] == [{"name": label} for label in expected_labels]
+        assert len(comments) == 2
+        formal_body = cast(str, comments[1]["body"])
+        assert formal_body.startswith("ACTION_RESULT\n")
+        assert f"Result: {result_kind.upper().replace('-', '_')}" in formal_body.splitlines()
+        assert "Application-Correlation:" not in formal_body
+        assert "Repository-derived successor:" not in formal_body
+        return
     assert issue["labels"] == [{"name": "action:explore-change"}]
     assert len(comments) == 2
     assert str(comments[0]["body"]).startswith("APPLICATION_DECISION\n")
