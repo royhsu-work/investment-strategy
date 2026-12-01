@@ -7514,6 +7514,84 @@ def test_settled_disjoint_save_imports_main_without_rewriting_prior_witness(
 
 
 @pytest.mark.parametrize(
+    "case", ["qualified", "bulk-unavailable", "bulk-malformed", "bad-overlay", "carrier-edit"]
+)
+def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """An open accepted save keeps W as witness when only default history was imported."""
+    proof_git.source = WorkerRequest(322, "executor", "implement-change")
+    proof_git.routing = proof_git.source.action
+    proof_git.path = "tests/test_historical_save.py"
+    common = proof_git.commit({proof_git.path: "preimage"}, "Common", (proof_git.base,))
+    proof_git.base = proof_git.authorization = common
+    accepted = proof_git.commit(
+        {proof_git.path: "accepted content"}, proof_git.message, (common,)
+    )
+    changes = {"src/investment_strategy/main_advance.py": "default only"}
+    default_member = proof_git.commit(changes, "First default advance", (common,))
+    changes["src/investment_strategy/default_next.py"] = "more default work"
+    default = proof_git.commit(changes, "Second default advance", (default_member,))
+    proof_git.main = default
+    proof_git.prs[0]["draft"] = False
+    if case == "bad-overlay":
+        changes["README.md"] = "unqualified overlay change"
+    overlay = proof_git.commit(
+        changes, f"Reconcile default-branch ancestry for {_CHANGE}", (accepted, default)
+    )
+    carrier_file = (
+        "openspec/changes/unrelated/spec.md" if case == "carrier-edit" else "tests/test_later_save.py"
+    )
+    head = proof_git.commit({carrier_file: "later save"}, "Later carrier content", (overlay,))
+    proof_git.set_head(head)
+    monkeypatch.setattr(
+        materialization, "_qualified_implementation_decision", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(materialization, "_open_pr_payload", lambda **_kw: proof_git.prs[0])
+    bulk = f"compare/{accepted}...{default}"
+    per_member = {
+        f"compare/{accepted}...{default_member}",
+        f"compare/{default_member}...{default}",
+    }
+    subsequent_carrier = {f"compare/{accepted}...{head}", f"compare/{overlay}...{head}"}
+    reads: list[str] = []
+    ordinary_member = f"compare/{accepted}...{default_member}"
+
+    def observe(repository: str, token: str, path: str, **kwargs: object) -> object:
+        reads.append(path)
+        # The old proof also reads W...D, but only when it reaches D in its
+        # loop. Fault only the earlier optional batch, not that ordinary read.
+        optional_bulk = path == bulk and ordinary_member not in reads
+        if optional_bulk and case == "bulk-unavailable":
+            raise OSError("fixture bulk comparison unavailable")
+        response = proof_git.api(repository, token, path, **kwargs)
+        if optional_bulk and case == "bulk-malformed":
+            return {**cast(dict[str, object], response), "commits": []}
+        return response
+
+    monkeypatch.setattr(materialization, "_github_json", observe)
+    proof = _prove_git(proof_git, accepted_intent=True)
+    assert not proof_git.mutations
+    if case in {"bad-overlay", "carrier-edit"}:
+        assert proof.disposition == "CONTRADICTORY", proof
+        assert proof.witness is None
+        expected = (
+            "materialization reconciliation overwrites unrelated content"
+            if case == "bad-overlay"
+            else "materialization descendant changes unrelated paths"
+        )
+        assert proof.reason == expected
+        return
+    assert proof.disposition == "COMPLETE", proof
+    assert proof.witness is not None and proof.witness.revision == accepted
+    assert proof.target is not None and proof.target.revision == head
+    assert subsequent_carrier <= set(reads)
+    if case == "qualified":
+        assert not per_member.intersection(reads), "complete bulk proof must replace both member reads"
+    else:
+        assert per_member <= set(reads), "unusable bulk evidence must retain ordinary proof"
+
+@pytest.mark.parametrize(
     "case",
     [
         "settled",
