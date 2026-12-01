@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from email.message import Message
@@ -13226,11 +13226,28 @@ def _assert_saved_development_frontier(
                 else original_receipt
             ),
         )
-        monkeypatch.setattr(
-            bridge,
-            "read_native_quality_attempt",
-            lambda *_a, **kw: correction_verdict if kw["run_id"] == 87 else prior_verdict,
-        )
+
+        def fixture_attempt(
+            repo: str,
+            credential: str,
+            *,
+            run_id: int,
+            observe_terminal_job: Callable[[bridge.NativeQualityJobTiming], None] | None = None,
+            **_kw: object,
+        ) -> bridge.NativeQualityAttempt:
+            verdict = correction_verdict if run_id == 87 else prior_verdict
+            if observe_terminal_job is not None:
+                jobs = bridge.github_complete_job_inventory(
+                    repo, credential, run_id=run_id, run_attempt=verdict.run_attempt, read=read
+                )
+                assert jobs is not None
+                [job] = jobs
+                timing = bridge.native_quality_job_timing(verdict, job)
+                if timing is not None:
+                    observe_terminal_job(timing)
+            return verdict
+
+        monkeypatch.setattr(bridge, "read_native_quality_attempt", fixture_attempt)
         monkeypatch.setattr(bridge, "plan_native_quality_verification", observe)
     else:
         # The same accepted-application witness is also consumed by the abort
@@ -16312,24 +16329,32 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
     monkeypatch.setattr(
         bridge, "_authorization_ancestry", lambda *_a, **_kw: {"status": "identical"}
     )
-    monkeypatch.setattr(bridge, "read_native_quality_attempt", lambda *_a, **_kw: attempt)
-    monkeypatch.setattr(
-        bridge,
-        "github_complete_job_inventory",
-        lambda *_a, **_kw: (
-            {
-                "id": 81,
-                "run_id": 80,
-                "head_sha": t,
-                "status": "completed",
-                "conclusion": "success",
-                "started_at": "2026-09-18T02:01:00Z"
-                if quality_case == "after-label"
-                else "2026-09-18T01:59:00Z",
-                "completed_at": "2026-09-18T02:02:00Z",
-            },
-        ),
-    )
+    clock_job = {
+        "id": 81,
+        "run_id": 80,
+        "run_attempt": 1,
+        "head_sha": t,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-09-18T02:01:00Z"
+        if quality_case == "after-label"
+        else "2026-09-18T01:59:00Z",
+        "completed_at": "2026-09-18T02:02:00Z",
+    }
+
+    def fixture_attempt(
+        *_a: object,
+        observe_terminal_job: Callable[[bridge.NativeQualityJobTiming], None] | None = None,
+        **_kw: object,
+    ) -> bridge.NativeQualityAttempt:
+        if observe_terminal_job is not None:
+            timing = bridge.native_quality_job_timing(attempt, clock_job)
+            assert timing is not None
+            observe_terminal_job(timing)
+        return attempt
+
+    monkeypatch.setattr(bridge, "read_native_quality_attempt", fixture_attempt)
+    monkeypatch.setattr(bridge, "github_complete_job_inventory", lambda *_a, **_kw: (clock_job,))
 
     def read(_repository: str, _token: str, path: str) -> object:
         assert path == "actions/runs/80/attempts/1"
