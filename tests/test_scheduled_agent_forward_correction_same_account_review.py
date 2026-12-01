@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import asdict, replace
+from typing import TypedDict
 
 import pytest
 
@@ -11,6 +12,10 @@ from investment_strategy.scheduled_agent_forward_correction_human import (
     approved_prospective_comment_body,
     prospective_decision_ref,
     qualify_reserved_prospective_approval,
+)
+from investment_strategy.scheduled_agent_forward_correction_source import (
+    AcceptedAudit,
+    CurrentCorrectionTarget,
 )
 from tests.test_scheduled_agent_forward_correction_human import MANIFEST, OWNER, SCOPE, fixture
 
@@ -32,8 +37,8 @@ BODY = (
 )
 
 
-def reviews():
-    rest = {
+def reviews() -> tuple[dict[str, object], dict[str, object]]:
+    rest: dict[str, object] = {
         "id": SCOPE.review.review_id,
         "node_id": NODE,
         "commit_id": SCOPE.target.parent,
@@ -43,7 +48,7 @@ def reviews():
         "state": "COMMENTED",
         "pull_request_url": f"https://api.github.com/repos/{REPO}/pulls/{PID}",
     }
-    gql = {
+    gql: dict[str, object] = {
         "id": NODE,
         "fullDatabaseId": str(SCOPE.review.review_id),
         "state": "COMMENTED",
@@ -62,7 +67,9 @@ def reviews():
     return rest, gql
 
 
-def candidate(rest=None, gql=None):
+def candidate(
+    rest: dict[str, object] | None = None, gql: dict[str, object] | None = None
+) -> same.ObservedSameAccountManifestReview | None:
     r, g = reviews()
     return same.observe_same_account_manifest_review(
         SCOPE.target,
@@ -74,7 +81,7 @@ def candidate(rest=None, gql=None):
     )
 
 
-def test_native_same_account_commented_does_not_create_authority_until_same_human_receipt():
+def test_native_same_account_commented_does_not_create_authority_until_same_human_receipt() -> None:
     observed = candidate()
     assert observed is not None and observed.review == SCOPE.review
     assert not hasattr(observed, "can_write")
@@ -118,7 +125,9 @@ def test_native_same_account_commented_does_not_create_authority_until_same_huma
         ("user", {"id": 77, "login": "another", "type": "User"}),
     ],
 )
-def test_same_account_rest_without_exact_evidence_is_not_a_candidate(field, value):
+def test_same_account_rest_without_exact_evidence_is_not_a_candidate(
+    field: str, value: object
+) -> None:
     rest, gql = reviews()
     assert candidate({**rest, field: value}, gql) is None
 
@@ -133,12 +142,12 @@ def test_same_account_rest_without_exact_evidence_is_not_a_candidate(field, valu
         ("authorCanPushToRepository", False),
     ],
 )
-def test_cross_channel_exact_unedited_readback_is_required(field, value):
+def test_cross_channel_exact_unedited_readback_is_required(field: str, value: object) -> None:
     rest, gql = reviews()
     assert candidate(rest, {**gql, field: value}) is None
 
 
-def test_review_source_does_not_assume_undocumented_app_attribution():
+def test_review_source_does_not_assume_undocumented_app_attribution() -> None:
     rest, gql = reviews()
     assert candidate(rest, gql) is not None  # non-authorizing candidate only
     assert (
@@ -147,7 +156,7 @@ def test_review_source_does_not_assume_undocumented_app_attribution():
     )
 
 
-def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attestation():
+def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attestation() -> None:
     token = "fixture"  # noqa: S105 - local fixture only
     selected, graph = reviews()
     observed = candidate()
@@ -157,23 +166,26 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
     event, issue, receipt, label = fixture()
     receipt["body"] = approved_prospective_comment_body(subject)
     key = f"git/ref/{t.ref.removeprefix('refs/')}"
-    reads = {
+    pull: dict[str, object] = {
+        "number": t.pull_request,
+        "user": OWNER,
+        "head": {"sha": t.parent},
+    }
+    parents = [{"sha": t.parent}, {"sha": t.default_revision}]
+    normalization: dict[str, object] = {
+        "sha": subject.normalization_sha,
+        "tree": {"sha": MANIFEST.import_tree},
+        "parents": parents,
+        "message": "Reconcile default-branch ancestry for " + t.change,
+    }
+    reads: dict[str, object] = {
         f"issues/{t.issue}/comments?sort=created&direction=asc&per_page=100&page=1": [receipt],
-        f"pulls/{t.pull_request}": {
-            "number": t.pull_request,
-            "user": OWNER,
-            "head": {"sha": t.parent},
-        },
+        f"pulls/{t.pull_request}": pull,
         f"pulls/{t.pull_request}/reviews?per_page=100&page=1": [selected],
         f"pulls/{t.pull_request}/reviews/{subject.review.review_id}": selected,
         f"git/ref/heads/{t.default_branch}": {"object": {"sha": t.default_revision}},
         key: {"object": {"sha": t.parent}},
-        f"git/commits/{subject.normalization_sha}": {
-            "sha": subject.normalization_sha,
-            "tree": {"sha": MANIFEST.import_tree},
-            "parents": [{"sha": t.parent}, {"sha": t.default_revision}],
-            "message": "Reconcile default-branch ancestry for " + t.change,
-        },
+        f"git/commits/{subject.normalization_sha}": normalization,
         f"git/commits/{subject.target_sha}": {
             "sha": subject.target_sha,
             "tree": {"sha": MANIFEST.target_tree},
@@ -185,40 +197,52 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
         f"issues/{t.issue}/events?per_page=100&page=1": [label],
     }
 
-    def get(repo, credential, path):
+    def get(repo: str, credential: str, path: str) -> object:
         assert (repo, credential) == (t.repository, token)
         return reads.get(path)
 
-    def graphql(credential, node):
+    def graphql(credential: str, node: str) -> object:
         assert (credential, node) == (token, NODE)
         return graph
 
-    kwargs = dict(
+    class Discovery(TypedDict):
+        target: CurrentCorrectionTarget
+        audit: AcceptedAudit
+        token: str
+        read: same.GitHubRead
+        read_review_graphql: same.GraphQLRead
+
+    class Exact(Discovery):
+        normalization_sha: str
+        target_sha: str
+
+    discovery: Discovery = dict(
         target=t,
         audit=subject.audit,
-        normalization_sha=subject.normalization_sha,
-        target_sha=subject.target_sha,
         token=token,
         read=get,
         read_review_graphql=graphql,
     )
-    approved = same.read_native_reserved_prospective_approval(event, **kwargs)
+    exact: Exact = dict(
+        **discovery, normalization_sha=subject.normalization_sha, target_sha=subject.target_sha
+    )
+    approved = same.read_native_reserved_prospective_approval(event, **exact)
     assert approved is not None
-    discovery = {k: v for k, v in kwargs.items() if k not in ("normalization_sha", "target_sha")}
     assert same.read_native_reserved_prospective_approval(event, **discovery) == approved
     fixed_n = f"git/commits/{subject.normalization_sha}"
-    original_n = reads[fixed_n]
-    reads[fixed_n] = {**original_n, "parents": list(reversed(original_n["parents"]))}
+    reads[fixed_n] = {**normalization, "parents": list(reversed(parents))}
     assert same.read_native_reserved_prospective_approval(event, **discovery) is None
-    reads[fixed_n] = original_n
+    reads[fixed_n] = normalization
     assert (
-        same.read_native_reserved_prospective_approval(event, **{**kwargs, "target_sha": "7" * 40})
+        same.read_native_reserved_prospective_approval(
+            event, **discovery, normalization_sha=subject.normalization_sha, target_sha="7" * 40
+        )
         is None
     )
-    assert same.read_native_observed_prospective_approval(**kwargs) is None
+    assert same.read_native_observed_prospective_approval(**exact) is None
     reads[key] = {"object": {"sha": subject.target_sha}}
-    reads[f"pulls/{t.pull_request}"]["head"] = {"sha": subject.target_sha}
-    assert same.read_native_observed_prospective_approval(**kwargs) == approved
-    assert same.read_native_reserved_prospective_approval(event, **kwargs) is None
+    pull["head"] = {"sha": subject.target_sha}
+    assert same.read_native_observed_prospective_approval(**exact) == approved
+    assert same.read_native_reserved_prospective_approval(event, **exact) is None
     receipt["performed_via_github_app"] = {"slug": "chatgpt-codex-connector"}
-    assert same.read_native_observed_prospective_approval(**kwargs) is None
+    assert same.read_native_observed_prospective_approval(**exact) is None

@@ -1,11 +1,12 @@
 """Test First for standard reserved Human binding on the existing Application job."""
 
 from dataclasses import replace
-from typing import Any
+from typing import NotRequired, TypedDict
 
 import pytest
 
 from investment_strategy import scheduled_agent_forward_correction_human as human
+from investment_strategy.human_authority import DecisionComment, LabelEvent
 from investment_strategy.scheduled_agent_forward_correction_source import (
     AcceptedAudit,
     CurrentCorrectionTarget,
@@ -13,10 +14,59 @@ from investment_strategy.scheduled_agent_forward_correction_source import (
     ProspectiveManifest,
 )
 
+
+class Owner(TypedDict):
+    id: int
+    login: str
+    type: str
+
+
+class IssueLabel(TypedDict):
+    name: str
+    id: int
+
+
+class Issue(TypedDict):
+    number: int
+    state: str
+    body: str
+    created_at: str
+    closed_at: None
+    labels: list[IssueLabel]
+
+
+class Event(TypedDict):
+    action: str
+    sender: Owner
+    issue: Issue
+    label: IssueLabel
+    repository: dict[str, str]
+
+
+class Comment(TypedDict):
+    id: int
+    body: str
+    user: Owner
+    issue_url: str
+    author_association: str
+    performed_via_github_app: dict[str, str] | None
+    created_at: str
+    updated_at: str
+
+
+class NativeLabelEvent(TypedDict):
+    id: int
+    event: str
+    actor: Owner
+    label: IssueLabel
+    performed_via_github_app: NotRequired[dict[str, str] | None]
+    created_at: str
+
+
 REPO = "royhsu-work/investment-strategy"
 P, D, T = (v * 40 for v in "abc")
-OWNER = {"id": 41, "login": "royhsu-work", "type": "User"}
-APPROVAL = {"name": "human:approved", "id": 16}
+OWNER: Owner = {"id": 41, "login": "royhsu-work", "type": "User"}
+APPROVAL: IssueLabel = {"name": "human:approved", "id": 16}
 TARGET = CurrentCorrectionTarget(
     REPO,
     OWNER["login"],
@@ -65,8 +115,8 @@ SCOPE = human.ProspectiveApprovalSubject(
 URL = f"https://api.github.com/repos/{REPO}/issues/90"
 
 
-def fixture() -> tuple[dict[str, Any], ...]:
-    issue = {
+def fixture() -> tuple[Event, Issue, Comment, NativeLabelEvent]:
+    issue: Issue = {
         "number": 90,
         "state": "open",
         "body": "Change: example",
@@ -74,14 +124,14 @@ def fixture() -> tuple[dict[str, Any], ...]:
         "closed_at": None,
         "labels": [APPROVAL, {"name": "action:implement-change", "id": 21}],
     }
-    event = {
+    event: Event = {
         "action": "labeled",
         "sender": OWNER,
         "issue": issue,
         "label": APPROVAL,
         "repository": {"full_name": REPO, "default_branch": "main"},
     }
-    comment = {
+    comment: Comment = {
         "id": 32,
         "body": human.approved_prospective_comment_body(SCOPE),
         "user": OWNER,
@@ -91,7 +141,7 @@ def fixture() -> tuple[dict[str, Any], ...]:
         "created_at": "2026-12-01T01:02:00Z",
         "updated_at": "2026-12-01T01:02:00Z",
     }
-    labeled = {
+    labeled: NativeLabelEvent = {
         "id": 41,
         "event": "labeled",
         "actor": OWNER,
@@ -102,7 +152,15 @@ def fixture() -> tuple[dict[str, Any], ...]:
     return event, issue, comment, labeled
 
 
-def evaluate(*, event=None, issue=None, comment=None, comments=None, events=None, subject=SCOPE):
+def evaluate(
+    *,
+    event: Event | None = None,
+    issue: Issue | None = None,
+    comment: Comment | None = None,
+    comments: tuple[Comment, ...] | None = None,
+    events: tuple[NativeLabelEvent, ...] | None = None,
+    subject: human.ProspectiveApprovalSubject = SCOPE,
+) -> human.ReservedProspectiveApproval | None:
     e, i, c, label = fixture()
     return human.qualify_reserved_prospective_approval(
         e if event is None else event,
@@ -114,22 +172,35 @@ def evaluate(*, event=None, issue=None, comment=None, comments=None, events=None
     )
 
 
-def test_exact_direct_decision_precedes_native_human_only_label_and_reuses_policy(monkeypatch):
-    invoked = []
+def test_exact_direct_decision_precedes_native_human_only_label_and_reuses_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoked: list[str] = []
     canonical = human.is_human_decision_approved
 
-    def observe(**arguments):
-        invoked.append(arguments)
-        return canonical(**arguments)
+    def observe(
+        *,
+        expected_ref: str,
+        approval_label_present: bool,
+        comments: tuple[DecisionComment, ...],
+        label_events: tuple[LabelEvent, ...],
+    ) -> bool:
+        invoked.append(expected_ref)
+        return canonical(
+            expected_ref=expected_ref,
+            approval_label_present=approval_label_present,
+            comments=comments,
+            label_events=label_events,
+        )
 
     monkeypatch.setattr(human, "is_human_decision_approved", observe)
     qualified = evaluate()
     assert qualified is not None
     assert qualified.comment_id == 32 and qualified.label_event_id == 41
-    assert invoked[0]["expected_ref"] == human.prospective_decision_ref(SCOPE)
+    assert invoked == [human.prospective_decision_ref(SCOPE)]
 
 
-def test_scope_has_no_unpinned_optional_ids():
+def test_scope_has_no_unpinned_optional_ids() -> None:
     original = human.prospective_decision_ref(SCOPE)
     assert original != human.prospective_decision_ref(replace(SCOPE, target_sha="8" * 40))
     assert original != human.prospective_decision_ref(replace(SCOPE, normalization_sha="7" * 40))
@@ -158,9 +229,11 @@ def test_scope_has_no_unpinned_optional_ids():
         "not actually labeled",
     ],
 )
-def test_comment_or_owner_status_cannot_bypass_chronology_or_provenance(defect):
+def test_comment_or_owner_status_cannot_bypass_chronology_or_provenance(defect: str) -> None:
     e, i, c, label = fixture()
-    comments, events, subject = (c,), (label,), SCOPE
+    comments: tuple[Comment, ...] = (c,)
+    events: tuple[NativeLabelEvent, ...] = (label,)
+    subject = SCOPE
     if defect == "comment created after label":
         c["created_at"] = c["updated_at"] = label["created_at"]
     elif defect == "edited":
@@ -198,7 +271,7 @@ def test_comment_or_owner_status_cannot_bypass_chronology_or_provenance(defect):
     )
 
 
-def test_one_canonical_comment_terminal_reserved_reference_no_second_direct_comment():
+def test_one_canonical_comment_terminal_reserved_reference_no_second_direct_comment() -> None:
     event, issue, comment, label = fixture()
     full = comment["body"]
     comment["body"] = full.splitlines()[-1]
@@ -220,7 +293,7 @@ def test_one_canonical_comment_terminal_reserved_reference_no_second_direct_comm
 @pytest.mark.parametrize(
     "case", ["exact", "still-p", "wrong-t", "wrong-d", "missing-app-provenance", "revoked"]
 )
-def test_passive_postapply_requalifies_same_native_label_and_receipt(case):
+def test_passive_postapply_requalifies_same_native_label_and_receipt(case: str) -> None:
     _, issue, comment, label = fixture()
     historical = evaluate()
     assert historical is not None
@@ -251,7 +324,7 @@ def test_passive_postapply_requalifies_same_native_label_and_receipt(case):
         "issues/comments/32": comment,
     }
 
-    def read(repository, token, path):
+    def read(repository: str, token: str, path: str) -> object:
         assert repository == SCOPE.target.repository and token == str(32)
         if path.startswith("issues/90/comments?"):
             return [comment]
