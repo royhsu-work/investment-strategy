@@ -16,7 +16,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -9105,6 +9105,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         and _fresh_event_observation(event, body, repository, token)
     ):
         raise ValueError("WORKER_RESULT comment changed before Phase-A ACCEPT")
+    settled_reconciliation_base = None
     if physical_only and accepted_intent is None:
         from dataclasses import asdict
 
@@ -9157,6 +9158,13 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             ):
                 raise ValueError("development ingress lacks exact settled predecessor")
             document["_native_development_predecessor"] = predecessor
+            if (
+                raw_transport
+                and not marker_only
+                and frontier.settled_quality_obligation.carrier_revision
+                == parsed_materialization.base_sha
+            ):
+                settled_reconciliation_base = parsed_materialization.base_sha
         application_worker_result = json.dumps(document, sort_keys=True, separators=(",", ":"))
 
     try:
@@ -9168,6 +9176,22 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         # ordinary recovery differ only in their existing governed gates;
         # source qualification, no-replay, and postconditions stay shared.
         activation_validated = first_activation and args.validation_passed
+
+        class _ApplyOptions(TypedDict, total=False):
+            accepted_intent: bool
+            reconcile_only: bool
+            proven_empty_original_effects: bool
+            settled_reconciliation_base: str
+
+        options: _ApplyOptions = {}
+        if accepted_intent is not None:
+            options["accepted_intent"] = True
+        if predecessor_disposition == "INDETERMINATE":
+            options["reconcile_only"] = True
+            if original_effect_count == 0:
+                options["proven_empty_original_effects"] = True
+        if settled_reconciliation_base is not None:
+            options["settled_reconciliation_base"] = settled_reconciliation_base
         batch, result = run_guarded_effect_application(
             application_worker_result,
             source=plan.source,
@@ -9197,15 +9221,9 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             application_request_body=application_request_body,
             authorization_revision=request.authorization_revision,
             authorized_change=plan.change,
-            **({"accepted_intent": True} if accepted_intent is not None else {}),
-            **({"reconcile_only": True} if predecessor_disposition == "INDETERMINATE" else {}),
             uncertain_effect_index=uncertain_effect_index,
             accepted_correction_observer=accepted_correction_observer,
-            **(
-                {"proven_empty_original_effects": True}
-                if original_effect_count == 0 and predecessor_disposition == "INDETERMINATE"
-                else {}
-            ),
+            **options,
         )
         if activation_validated and result.applied:
             if materialization is None or target is None:

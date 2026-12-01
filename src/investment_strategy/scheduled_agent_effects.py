@@ -1996,6 +1996,7 @@ class GitHubEffectAdapter:
         authorization_revision: str | None = None,
         accepted_intent: bool = False,
         physical_marker_save: bool = False,
+        settled_reconciliation_base: str | None = None,
         accepted_correction_observer: (
             Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
         ) = None,
@@ -2014,6 +2015,7 @@ class GitHubEffectAdapter:
         self.authorization_revision = authorization_revision
         self.accepted_intent = accepted_intent
         self._physical_marker_save = physical_marker_save
+        self._settled_reconciliation_base = settled_reconciliation_base
         self._qualified_marker_request: MaterializationRequest | None = None
         self._qualified_delivery_evidence: dict[str, object] | None = None
         self._accepted_correction_observer = (
@@ -3800,6 +3802,7 @@ class GitHubEffectAdapter:
                 validated_revision=self.validated_materialization_revision,
                 allow_pending_continuation=self.allow_pending_continuation,
                 accepted_intent=self.accepted_intent,
+                settled_reconciliation_base=self._settled_reconciliation_base,
             )
             self._materialization_targets[effect] = target
             if self.materialization_promote_change:
