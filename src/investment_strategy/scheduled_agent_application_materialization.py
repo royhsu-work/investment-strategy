@@ -2915,8 +2915,52 @@ def prove_materialization(
         _lineage, descendants, _paths = _proof_comparison(
             repository, token, witness_revision, revision
         )
+        default_members: frozenset[str] = frozenset()
+        default_parents: dict[str, tuple[str, ...]] = {}
+        type_default_identity = tuple[
+            object, object, object, object, tuple[str, ...], frozenset[str]
+        ]
+        default_observation: type_default_identity | None = None
+        default_confirmation: type_default_identity | None = None
+        check_default_members = (
+            accepted_intent
+            and not merged
+            and source.role == "executor"
+            and source.action == _IMPLEMENTATION_ACTION
+            and request.pr_number is not None
+            and request.pr_number == number
+            and request.expected_change == request.change != "unset"
+            and accepted_authorization_revision is not None
+            and accepted_authorization_revision != current_revision
+            and witness_revision != request.base_sha
+            and current_revision in descendants
+        )
+
+        def comparison_identity(
+            relation: Mapping[str, object], commits: tuple[str, ...], paths: frozenset[str]
+        ) -> type_default_identity:
+            fork = cast(Mapping[str, object], relation["merge_base_commit"])
+            return (
+                relation["status"],
+                relation["ahead_by"],
+                relation["behind_by"],
+                fork["sha"],
+                commits,
+                paths,
+            )
+
+        if check_default_members:
+            lineage_fork = cast(Mapping[str, object], _lineage["merge_base_commit"])
+            if (
+                _lineage["status"] != "ahead"
+                or lineage_fork["sha"] != witness_revision
+                or witness_revision in descendants
+            ):
+                raise RuntimeError("materialization carrier graph observations contradict")
         for descendant in descendants:
             commit, parents = _proof_commit(repository, token, descendant)
+            if check_default_members or default_members:
+                default_parents[descendant] = parents
             if len(parents) == 2 and commit.get("message") == (
                 f"Reconcile default-branch ancestry for {request.change}"
             ):
@@ -2930,9 +2974,43 @@ def prove_materialization(
                     preserve_carrier_content=True,
                 )
                 continue
-            relation, _commits, _paths = _proof_comparison(
+            if check_default_members:
+                # The exact open carrier already contains D. Acquire one
+                # optional complete diverged W...D after the direct checks.
+                check_default_members = False
+                try:
+                    default_relation, default_commits, default_paths = _proof_comparison(
+                        repository, token, witness_revision, current_revision
+                    )
+                except (OSError, _IncompleteGitHubObservation, UnicodeError, json.JSONDecodeError):
+                    # Unavailability may fall back; a proof contradiction may not.
+                    pass
+                else:
+                    default_observation = comparison_identity(
+                        default_relation, default_commits, default_paths
+                    )
+                    if default_observation[0] == "diverged":
+                        default_members = frozenset(default_commits)
+                        if (
+                            default_observation[3] in (witness_revision, current_revision)
+                            or current_revision not in default_members
+                            or not default_members.issubset(descendants)
+                        ):
+                            raise RuntimeError(
+                                "materialization default graph observations contradict"
+                            )
+            if descendant != current_revision and descendant in default_members:
+                # Compare enumerates git log W..D. This member is an ancestor
+                # of D, so it cannot descend from W: W itself is not an
+                # ancestor of D. Neither old call's path output is used here.
+                continue
+            relation, compared_commits, compared_paths = _proof_comparison(
                 repository, token, witness_revision, descendant
             )
+            if default_observation is not None and descendant == current_revision:
+                default_confirmation = comparison_identity(
+                    relation, compared_commits, compared_paths
+                )
             if relation.get("behind_by") != 0 or merged:
                 # A second-parent/default-history commit is admitted only by
                 # its observed ancestry to the fresh default branch.
@@ -2943,6 +3021,29 @@ def prove_materialization(
             delta = _proof_ancestry(repository, token, parents[0], descendant)
             if any(not work_product_path_allowed(source, request.change, path) for path in delta):
                 raise RuntimeError("materialization descendant changes unrelated paths")
+        # The ordinary D row independently confirms its comparison. A
+        # canonical-overlay D row instead uses its existing overlay proof.
+        if default_confirmation is not None and default_confirmation != default_observation:
+            raise RuntimeError("materialization default graph observations contradict")
+        if default_members:
+            # Close the admitted set over the already-read raw parents from D.
+            # A parent in W..K must also be in W..D; W itself cannot be reached.
+            visited: set[str] = set()
+            pending = [current_revision]
+            while pending:
+                ancestor = pending.pop()
+                if ancestor in visited:
+                    continue
+                visited.add(ancestor)
+                for parent in default_parents[ancestor]:
+                    if parent == witness_revision or (
+                        parent in default_parents and parent not in default_members
+                    ):
+                        raise RuntimeError("materialization default parent lineage contradicts")
+                    if parent in default_members:
+                        pending.append(parent)
+            if visited != default_members:
+                raise RuntimeError("materialization default parent lineage contradicts")
         target = _target(
             request,
             repository=repository,

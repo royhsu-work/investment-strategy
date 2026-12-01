@@ -7514,7 +7514,18 @@ def test_settled_disjoint_save_imports_main_without_rewriting_prior_witness(
 
 
 @pytest.mark.parametrize(
-    "case", ["qualified", "bulk-unavailable", "bulk-malformed", "bad-overlay", "carrier-edit"]
+    "case",
+    [
+        "qualified",
+        "bulk-unavailable",
+        "bulk-malformed",
+        "bad-overlay",
+        "carrier-edit",
+        "bulk-drift",
+        "bulk-extra-member",
+        "bulk-omit-parent",
+        "canonical-default",
+    ],
 )
 def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
     proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, case: str
@@ -7529,14 +7540,21 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
     changes = {"src/investment_strategy/main_advance.py": "default only"}
     default_member = proof_git.commit(changes, "First default advance", (common,))
     changes["src/investment_strategy/default_next.py"] = "more default work"
-    default = proof_git.commit(changes, "Second default advance", (default_member,))
+    reconcile = f"Reconcile default-branch ancestry for {_CHANGE}"
+    if case == "canonical-default":
+        side = proof_git.commit(
+            {"src/investment_strategy/default_next.py": "more default work"},
+            "Default side",
+            (common,),
+        )
+        default = proof_git.commit(changes, reconcile, (default_member, side))
+    else:
+        default = proof_git.commit(changes, "Second default advance", (default_member,))
     proof_git.main = default
     proof_git.prs[0]["draft"] = False
     if case == "bad-overlay":
         changes["README.md"] = "unqualified overlay change"
-    overlay = proof_git.commit(
-        changes, f"Reconcile default-branch ancestry for {_CHANGE}", (accepted, default)
-    )
+    overlay = proof_git.commit(changes, reconcile, (accepted, default))
     carrier_file = (
         "openspec/changes/unrelated/spec.md"
         if case == "carrier-edit"
@@ -7564,14 +7582,46 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
         optional_bulk = path == bulk and ordinary_member not in reads
         if optional_bulk and case == "bulk-unavailable":
             raise OSError("fixture bulk comparison unavailable")
+        if case == "canonical-default" and path == bulk and reads.count(bulk) > 1:
+            raise OSError("redundant confirmation unavailable")
         response = proof_git.api(repository, token, path, **kwargs)
         if optional_bulk and case == "bulk-malformed":
             return {**cast(dict[str, object], response), "commits": []}
+        if optional_bulk and case == "bulk-drift":
+            # Only the new early read sees a coherent but conflicting graph;
+            # baseline never makes that read before the ordinary pair.
+            return {
+                **cast(dict[str, object], response),
+                "status": "ahead",
+                "behind_by": 0,
+                "merge_base_commit": {"sha": accepted},
+            }
+        if path == bulk and case in {"bulk-extra-member", "bulk-omit-parent"}:
+            result = cast(dict[str, object], response)
+            items = cast(list[dict[str, object]], result["commits"])
+            edited = (
+                [items[0], {"sha": head}, items[-1]] if case == "bulk-extra-member" else items[1:]
+            )
+            return {
+                **result,
+                "commits": edited,
+                "ahead_by": len(edited),
+                "total_commits": len(edited),
+            }
         return response
 
     monkeypatch.setattr(materialization, "_github_json", observe)
     proof = _prove_git(proof_git, accepted_intent=True)
     assert not proof_git.mutations
+    if case in {"bulk-drift", "bulk-extra-member", "bulk-omit-parent"}:
+        expected_reason = (
+            "materialization default graph observations contradict"
+            if case == "bulk-drift"
+            else "materialization default parent lineage contradicts"
+        )
+        assert (proof.disposition, proof.reason) == ("CONTRADICTORY", expected_reason)
+        assert proof.witness is None
+        return
     if case in {"bad-overlay", "carrier-edit"}:
         assert proof.disposition == "CONTRADICTORY", proof
         assert proof.witness is None
@@ -7586,7 +7636,9 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
     assert proof.witness is not None and proof.witness.revision == accepted
     assert proof.target is not None and proof.target.revision == head
     assert subsequent_carrier <= set(reads)
-    if case == "qualified":
+    if case == "canonical-default":
+        assert reads.count(bulk) <= 1, reads  # D's existing overlay is sufficient.
+    elif case == "qualified":
         assert not per_member.intersection(reads), (
             "complete bulk proof must replace both member reads"
         )
