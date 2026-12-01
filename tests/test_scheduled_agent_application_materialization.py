@@ -6917,3 +6917,181 @@ def test_long_B_to_P_carrier_rejects_incomplete_or_inconsistent_page(
     with pytest.raises(RuntimeError):
         _apply_git(proof_git, accepted_intent=True)
     assert proof_git.mutations == []
+
+
+@pytest.mark.parametrize(
+    "case", ["settled", "no-settled-source", "legacy-noop", "overlap", "main-race"]
+)
+def test_settled_disjoint_save_imports_main_without_rewriting_prior_witness(
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Use real Git trees and the existing carrier with one requalified settled base."""
+    import inspect
+
+    from investment_strategy.scheduled_agent_application_carrier import (
+        ImplementationCarrierQualification,
+    )
+
+    proof_git.source = WorkerRequest(322, "executor", "implement-change")
+    proof_git.routing = proof_git.source.action
+    old_path = "tests/test_previous_development.py"
+    new_path = "tests/test_independent_work.py"
+    main_path = new_path if case == "overlap" else "src/investment_strategy/main_fix.py"
+    common = proof_git.commit(
+        {old_path: "Old preimage", new_path: "New preimage"}, "Common base", (proof_git.base,)
+    )
+    w = proof_git.commit({old_path: "Completed earlier save"}, "Earlier work W", (common,))
+    main = proof_git.commit({main_path: "Default fix"}, "Default work M", (common,))
+    proof_git.set_head(w)
+    proof_git.base = w
+    proof_git.main = main
+    proof_git.authorization = main
+    proof_git.path = new_path
+    proof_git.message = (
+        f"Reconcile default-branch ancestry for {_CHANGE}"
+        if case == "legacy-noop"
+        else "Save actual disjoint test assertions"
+    )
+    proof_git.desired = (
+        cast(str, proof_git.entries(w)[new_path]["sha"])
+        if case == "legacy-noop"
+        else proof_git.blob("Authored test with intended behavioral assertions")
+    )
+    payload = proof_git.payload()
+    old = {
+        **payload,
+        "base_sha": common,
+        "message": "Earlier work W",
+        "files": [
+            {
+                "path": old_path,
+                "expected_sha": proof_git.entries(common)[old_path]["sha"],
+                "blob_sha": proof_git.entries(w)[old_path]["sha"],
+            }
+        ],
+    }
+
+    def carrier(*_args: object, **_kwargs: object) -> ImplementationCarrierQualification:
+        return ImplementationCarrierQualification(
+            "QUALIFIED",
+            "carrier-qualified-after-disjoint-mergeable-default-advance",
+            proof_git.repository,
+            322,
+            _CHANGE,
+            "implement-change",
+            324,
+            proof_git.branch,
+            proof_git.head,
+            "main",
+            main,
+            None,
+        )
+
+    monkeypatch.setattr(materialization, "_qualified_implementation_decision", carrier)
+    monkeypatch.setattr(materialization, "_open_pr_payload", lambda **_kwargs: proof_git.prs[0])
+    proof_git.allow_writes = True
+    if case == "main-race":
+        # The native default moves after the first detached object; a later
+        # insert or a carrier plan cannot be issued on the old authority.
+        new_main = proof_git.commit(
+            {"docs/another-advance.md": "Concurrent change"}, "Concurrent default work", (main,)
+        )
+
+        def race(repo: str, credential: str, path: str, **kwargs: object) -> object:
+            result = proof_git.api(repo, credential, path, **kwargs)
+            if path == "git/trees" and kwargs.get("method") == "POST":
+                proof_git.main = new_main
+            return result
+
+        monkeypatch.setattr(materialization, "_github_json", race)
+        monkeypatch.setattr(validation_resource, "_github_json", race)
+
+    def apply() -> ValidationResourceTarget:
+        # Test First also exercises the exact pre-feature implementation; missing
+        # internal keyword must not replace the intended physical-result assertion.
+        parameters = inspect.signature(materialization.apply_materialization).parameters
+        evidence = (
+            {"settled_reconciliation_base": w}
+            if case != "no-settled-source" and "settled_reconciliation_base" in parameters
+            else {}
+        )
+        apply_materialization = cast(
+            Callable[..., ValidationResourceTarget], materialization.apply_materialization
+        )
+        return apply_materialization(
+            payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=main,
+            default_branch="main",
+            accepted_authorization_revision=main,
+            **evidence,
+        )
+
+    if case == "legacy-noop":
+        assert apply().revision == w
+        assert not proof_git.mutations
+        return
+    if case == "overlap":
+        with pytest.raises(RuntimeError, match="overlaps default branch"):
+            apply()
+        assert not proof_git.mutations
+        return
+    if case == "main-race":
+        with pytest.raises(RuntimeError, match="default.*changed"):
+            apply()
+        assert proof_git.mutations == ["git/trees"]
+        assert proof_git.git("rev-parse", f"refs/heads/{proof_git.branch}") == w
+        return
+
+    with pytest.raises(CarrierRequired) as raised:
+        apply()
+    plan = raised.value.plan
+    assert plan.expected["ref_sha"] == w and plan.force is False
+    assert proof_git.head == w
+    t = cast(str, plan.requested["sha"])
+    raw_parents = plan.requested["commit_parents"]
+    assert isinstance(raw_parents, list) and len(raw_parents) == 1
+    parent = cast(str, raw_parents[0])
+    if case == "no-settled-source":
+        assert parent == w
+        return
+
+    assert parent != w, "the authored save must follow a detached import-only reconciliation"
+    assert proof_git.git("show", "-s", "--format=%P", parent).split() == [w, main]
+    assert proof_git.git("show", "-s", "--format=%s", parent) == (
+        f"Reconcile default-branch ancestry for {_CHANGE}"
+    )
+    imported = proof_git.entries(parent)
+    assert imported == {**proof_git.entries(w), main_path: proof_git.entries(main)[main_path]}
+    assert proof_git.entries(t) == {
+        **imported,
+        new_path: {**imported[new_path], "sha": proof_git.desired},
+    }
+    assert proof_git.git("show", "-s", "--format=%P", t).split() == [parent]
+    assert proof_git.git("show", "-s", "--format=%s", t) == proof_git.message
+    assert plan.expected_postcondition["commit_sha"] == t
+    assert plan.expected_postcondition["commit_parents"] == [parent]
+    assert all("ref" not in operation for operation in proof_git.mutations)
+    proof_git.set_head(t)  # External non-force carrier result, observed in the fixture only.
+
+    def qualify(receipt: dict[str, object], auth: str) -> materialization.MaterializationProof:
+        return materialization.prove_materialization(
+            receipt,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=main,
+            default_branch="main",
+            accepted_authorization_revision=auth,
+            accepted_intent=True,
+        )
+
+    archived = qualify(old, common)
+    assert archived.disposition == "COMPLETE" and archived.witness is not None, archived
+    assert archived.witness.revision == w  # The old A1 Quality witness remains immutable.
+    adopted = qualify(payload, main)
+    assert adopted.disposition == "COMPLETE" and adopted.witness is not None, adopted
+    assert adopted.witness.revision == t  # New exact Quality target; no verdict inherited.
+    assert adopted.target is not None and adopted.target.revision == t
