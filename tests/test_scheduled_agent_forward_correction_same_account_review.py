@@ -549,7 +549,28 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
             lambda *_a, **_kw: datetime(2026, 12, 1, 1, 5, 30, tzinfo=UTC),
         )
         monkeypatch.setattr(bridge, "_quality_workflow_blob", lambda *_a, **_kw: "a" * 40)
-        monkeypatch.setattr(bridge, "read_native_quality_attempt", lambda *_a, **_kw: verdict)
+
+        def fixture_attempt(
+            *_a: object,
+            observe_terminal_job: Callable[[bridge.NativeQualityJobTiming], None] | None = None,
+            **_kw: object,
+        ) -> bridge.NativeQualityAttempt:
+            if observe_terminal_job is not None:
+                jobs = bridge.github_complete_job_inventory(
+                    t.repository,
+                    token,
+                    run_id=verdict.run_id,
+                    run_attempt=verdict.run_attempt,
+                    read=get,
+                )
+                assert jobs is not None
+                [job] = jobs
+                timing = bridge.native_quality_job_timing(verdict, job)
+                assert timing is not None
+                observe_terminal_job(timing)
+            return verdict
+
+        monkeypatch.setattr(bridge, "read_native_quality_attempt", fixture_attempt)
         reads["actions/runs/50/attempts/1"] = {"event": "push"}
         fold = bridge._settled_development_prefix
         optional: dict[str, object] = {}

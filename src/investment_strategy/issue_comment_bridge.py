@@ -134,9 +134,11 @@ from investment_strategy.scheduled_agent_runtime import (
 )
 from investment_strategy.scheduled_agent_validation_resource import (
     NativeQualityAttempt,
+    NativeQualityJobTiming,
     _content_sha_at,
     _content_text_at,
     _task_slices,
+    native_quality_job_timing,
     native_quality_setup_failure_index,
     native_quality_witness_matches,
     openspec_review_revision_applies,
@@ -2901,6 +2903,7 @@ def _quality_bridge_attempt(
     read: GitHubReader,
     log_read: Callable[[str, str, int], str],
     audit_result_sha256: str | None = None,
+    observe_terminal_job: Callable[[NativeQualityJobTiming], None] | None = None,
 ) -> NativeQualityAttempt:
     run_id, attempt, definition, status, conclusion = row
     unknown = NativeQualityAttempt(run_id, attempt, "INDETERMINATE")
@@ -3040,7 +3043,7 @@ def _quality_bridge_attempt(
     if verdict is None:
         return unknown
     if obligation_id is None or gate == obligation_id:
-        return NativeQualityAttempt(
+        result = NativeQualityAttempt(
             run_id,
             attempt,
             verdict,
@@ -3049,6 +3052,11 @@ def _quality_bridge_attempt(
             definition_revision=definition,
             source_comment_id=source,
         )
+        if observe_terminal_job is not None:
+            timing = native_quality_job_timing(result, quality)
+            if timing is not None:
+                observe_terminal_job(timing)
+        return result
     return absent
 
 
@@ -3159,14 +3167,33 @@ def _quality_verdicts_precede(
     boundary: datetime,
     accepted_at: str,
     read: GitHubReader,
+    observed_timings: tuple[NativeQualityJobTiming, ...] | None = None,
 ) -> bool:
     """Qualify the actual job event, not a later observation of its verdict."""
     accepted = _quality_time(accepted_at)
     if accepted is None or accepted >= boundary:
         return False
-    for attempt in attempts:
-        if attempt.outcome not in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
-            continue
+    terminal = tuple(
+        attempt
+        for attempt in attempts
+        if attempt.outcome in ("PASS", "STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE")
+    )
+
+    def precedes(timing: NativeQualityJobTiming) -> bool:
+        started = _quality_time(timing.started_at)
+        completed = _quality_time(timing.completed_at)
+        return (
+            started is not None
+            and completed is not None
+            and accepted < started <= completed < boundary
+        )
+
+    if observed_timings is not None:
+        return tuple(timing.attempt for timing in observed_timings) == terminal and all(
+            precedes(timing) for timing in observed_timings
+        )
+
+    for attempt in terminal:
         if attempt.job_id is None:
             return False
         # Bind timing evidence to the same complete, exact-attempt inventory
@@ -3183,23 +3210,8 @@ def _quality_verdicts_precede(
         matches = [job for job in jobs if job.get("id") == attempt.job_id]
         if len(matches) != 1:
             return False
-        job = matches[0]
-        started = _quality_time(job.get("started_at"))
-        completed = _quality_time(job.get("completed_at"))
-        expected_head = (
-            attempt.checkout_revision
-            if attempt.source_comment_id is None
-            else attempt.definition_revision
-        )
-        if (
-            job.get("run_id") != attempt.run_id
-            or job.get("head_sha") != expected_head
-            or job.get("status") != "completed"
-            or job.get("conclusion") != ("success" if attempt.outcome == "PASS" else "failure")
-            or started is None
-            or completed is None
-            or not accepted < started <= completed < boundary
-        ):
+        timing = native_quality_job_timing(attempt, matches[0])
+        if timing is None or not precedes(timing):
             return False
     return True
 
@@ -9219,6 +9231,7 @@ def _historical_development_verdict(
     if target_blob is None:
         return False
     attempts: list[NativeQualityAttempt] = []
+    observed_timings: list[NativeQualityJobTiming] = []
     ordinary: list[NativeQualityAttempt] = []
     called: list[NativeQualityAttempt] = []
     for reference in references:
@@ -9232,7 +9245,8 @@ def _historical_development_verdict(
             or reference.get("checkout_revision") != obligation.revision
         ):
             return False
-        run = read(repository, token, f"actions/runs/{run_id}/attempts/{number}")
+        endpoint = f"actions/runs/{run_id}/attempts/{number}"
+        run = read(repository, token, endpoint)
         if not isinstance(run, Mapping):
             return False
         source_id = reference.get("source_comment_id")
@@ -9240,6 +9254,20 @@ def _historical_development_verdict(
             event = run.get("event")
             if not isinstance(event, str) or event not in ("push", "pull_request"):
                 return False
+
+            def exact_read(
+                repo: str,
+                credential: str,
+                path: str,
+                *,
+                observed: Mapping[str, object] = run,
+                attempt_path: str = endpoint,
+            ) -> object:
+                # Reuse only the attempt that selected this exact event.
+                if (repo, credential, path) == (repository, token, attempt_path):
+                    return observed
+                return read(repo, credential, path)
+
             attempt = read_native_quality_attempt(
                 repository,
                 token,
@@ -9249,8 +9277,9 @@ def _historical_development_verdict(
                 run_id=run_id,
                 run_attempt=number,
                 event=event,
-                read=read,
+                read=exact_read,
                 log_read=_github_job_log,
+                observe_terminal_job=observed_timings.append,
             )
             ordinary.append(attempt)
         else:
@@ -9297,6 +9326,7 @@ def _historical_development_verdict(
                 workflow_blob=blob,
                 read=read,
                 log_read=_github_job_log,
+                observe_terminal_job=observed_timings.append,
             )
             called.append(attempt)
         if asdict(attempt) != reference or attempt.outcome not in (
@@ -9319,6 +9349,7 @@ def _historical_development_verdict(
         boundary=boundary,
         accepted_at=obligation.quality_boundary,
         read=read,
+        observed_timings=tuple(observed_timings),
     )
 
 
@@ -9855,6 +9886,7 @@ def _settled_development_prefix(
             if receipt is None or receipt.dispatch_request_comment_id in seen_dispatch:
                 reject("accepted-dispatch-source")
                 return None
+            planned: datetime | None = None
             if scope_started_at is not None:
                 read_gate = "dispatch-scope-time"
                 planned = _development_planning_boundary(
@@ -9878,9 +9910,12 @@ def _settled_development_prefix(
                     reject("predecessor-carrier-binding")
                     return None
                 read_gate = "predecessor-planning-time"
-                boundary = _development_planning_boundary(
-                    repository, token, receipt=receipt, read=read
-                )
+                # The same qualified receipt already supplied this row's boundary.
+                boundary = planned
+                if boundary is None:
+                    boundary = _development_planning_boundary(
+                        repository, token, receipt=receipt, read=read
+                    )
                 if boundary is None or not previous_stamp < boundary < ingress:
                     reject("predecessor-planning-time")
                     return None
