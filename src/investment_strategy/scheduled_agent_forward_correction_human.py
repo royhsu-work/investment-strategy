@@ -67,6 +67,15 @@ class ReservedProspectiveApproval:
     effective_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class HistoricalCorrectionObservation:
+    """A provisional read cutoff, never a current Human approval."""
+
+    cutoff: datetime
+    forward_correction_comment_id: int
+    revision: str
+
+
 def _mapping(raw: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else {}
 
@@ -245,7 +254,7 @@ def _reserved_comments(
 def _effective_label(
     raw_events: tuple[Mapping[str, object], ...],
     *,
-    label_id: int,
+    label_id: int | None,
 ) -> Mapping[str, object] | None:
     changes: dict[int, tuple[datetime, Mapping[str, object]]] = {}
     for raw in raw_events:
@@ -253,7 +262,7 @@ def _effective_label(
         if raw.get("event") not in ("labeled", "unlabeled") or label.get("name") != APPROVAL_LABEL:
             continue
         # REST timeline represents the label by name; it need not expose its id.
-        if "id" in label and _positive(label.get("id")) != label_id:
+        if label_id is not None and "id" in label and _positive(label.get("id")) != label_id:
             return None
         identity, created_at = _positive(raw.get("id")), raw.get("created_at")
         if identity is None or identity in changes or not isinstance(created_at, str):
@@ -307,7 +316,7 @@ def _qualify_reserved_observables(
     fresh_comment: Mapping[str, object],
     complete_comments: tuple[Mapping[str, object], ...],
     complete_issue_events: tuple[Mapping[str, object], ...],
-    label_id: int,
+    label_id: int | None,
 ) -> ReservedProspectiveApproval | None:
     target = subject.target
     labels = live_issue.get("labels")
@@ -320,14 +329,18 @@ def _qualify_reserved_observables(
         or (observation.issue_number, observation.change, observation.routing)
         != (target.issue, target.change, (target.role, target.route))
         or not isinstance(labels, list)
-        or len(
-            [
-                label
-                for label in map(_mapping, labels)
-                if label.get("name") == APPROVAL_LABEL and _positive(label.get("id")) == label_id
-            ]
+        or (
+            label_id is not None
+            and len(
+                [
+                    label
+                    for label in map(_mapping, labels)
+                    if label.get("name") == APPROVAL_LABEL
+                    and _positive(label.get("id")) == label_id
+                ]
+            )
+            != 1
         )
-        != 1
     ):
         return None
     try:
@@ -411,6 +424,7 @@ def read_observed_reserved_prospective_approval(
     token: str,
     read: GitHubRead,
     observed_heads: tuple[str, str] | None = None,
+    historical_cutoff: datetime | None = None,
 ) -> ReservedProspectiveApproval | None:
     """Read the same approval from native timeline, without forging a webhook.
 
@@ -419,7 +433,12 @@ def read_observed_reserved_prospective_approval(
     ancestry separately. Never use this read-only path to authorize a write.
     """
     return _read_reserved_prospective_approval(
-        subject=subject, token=token, read=read, event=None, observed_heads=observed_heads
+        subject=subject,
+        token=token,
+        read=read,
+        event=None,
+        observed_heads=observed_heads,
+        historical_cutoff=historical_cutoff,
     )
 
 
@@ -430,6 +449,7 @@ def _read_reserved_prospective_approval(
     read: GitHubRead,
     event: Mapping[str, object] | None,
     observed_heads: tuple[str, str] | None = None,
+    historical_cutoff: datetime | None = None,
 ) -> ReservedProspectiveApproval | None:
     target = subject.target
 
@@ -483,6 +503,57 @@ def _read_reserved_prospective_approval(
                 fresh_comment=fresh_comment,
                 complete_comments=comments,
                 complete_issue_events=events,
+            )
+        if historical_cutoff is not None:
+            # Titles or later snapshots do not authorize replay. Reconstruct
+            # only the earlier interval preceding the sealed successor.
+            bound_ids = {comment.id for comment in selected[0]}
+            prior_comments = []
+            for row in comments:
+                if row.get("id") not in bound_ids:
+                    continue
+                stamp = row.get("created_at")
+                if not isinstance(stamp, str):
+                    return None
+                when = _time(stamp)
+                if when == historical_cutoff:
+                    return None
+                if when < historical_cutoff:
+                    prior_comments.append(row)
+            prior_events = []
+            event_times: list[datetime] = []
+            label_ids = set()
+            for row in events:
+                label = _mapping(row.get("label"))
+                if row.get("event") not in ("labeled", "unlabeled") or (
+                    label.get("name") != APPROVAL_LABEL
+                ):
+                    continue
+                stamp = row.get("created_at")
+                if not isinstance(stamp, str):
+                    return None
+                when = _time(stamp)
+                if when == historical_cutoff:
+                    return None
+                if when < historical_cutoff:
+                    if "id" in label:
+                        identity = _positive(label.get("id"))
+                        if identity is None:
+                            return None
+                        label_ids.add(identity)
+                    prior_events.append(row)
+                    event_times.append(when)
+            # A latest same-second tie cannot establish which label state
+            # was effective. Event IDs identify records, not causal order.
+            if len(label_ids) > 1 or (event_times and event_times.count(max(event_times)) != 1):
+                return None
+            return _qualify_reserved_observables(
+                subject=subject,
+                live_issue=live_issue,
+                fresh_comment=fresh_comment,
+                complete_comments=tuple(prior_comments),
+                complete_issue_events=tuple(prior_events),
+                label_id=None,
             )
         labels = live_issue.get("labels")
         if not isinstance(labels, list):

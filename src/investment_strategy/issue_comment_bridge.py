@@ -122,6 +122,9 @@ from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
     parse_formal_result,
 )
+from investment_strategy.scheduled_agent_forward_correction_human import (
+    HistoricalCorrectionObservation,
+)
 from investment_strategy.scheduled_agent_merge_acceptance import run_guarded_effect_application
 from investment_strategy.scheduled_agent_runtime import (
     WorkerRequest,
@@ -4318,6 +4321,7 @@ def _saved_development_quality_obligation(
     job: QualifiedApplicationJob,
     read: GitHubReader,
     prospective_only: bool = False,
+    historical_correction: HistoricalCorrectionObservation | None = None,
 ) -> NativeQualityObligation | None:
     """Use the existing physical Original and canonical materialization witness."""
     source = WorkerRequest(record.issue_number, record.role, record.action)
@@ -4399,6 +4403,7 @@ def _saved_development_quality_obligation(
             current_revision=current_revision,
             default_branch=default_branch,
             prospective_only=True,
+            historical_correction=historical_correction,
         )
         if correction is None or getattr(correction, "prospective", False) is not True:
             return None
@@ -4498,6 +4503,7 @@ def _application_job(
     current_dispatch_request_comment_id: int | None = None,
     current_revision: str | None = None,
     issue_comments: tuple[Mapping[str, object], ...] = (),
+    historical_correction: HistoricalCorrectionObservation | None = None,
 ) -> ApplicationCompletion:
     """Locate one exact application run and prefer its durable carrier handoff."""
 
@@ -4785,6 +4791,7 @@ def _application_job(
                         job=job,
                         read=read,
                         prospective_only=True,
+                        historical_correction=historical_correction,
                     )
                 except (HTTPError, OSError, RuntimeError, TypeError, ValueError):
                     correction_obligation = None
@@ -5650,6 +5657,7 @@ def _accepted_application_state(
     continuation_transport_comment_ids: tuple[int, ...] | None = (),
     recent_comments: tuple[Mapping[str, object], ...] = (),
     current_dispatch_request_comment_id: int | None = None,
+    historical_correction: HistoricalCorrectionObservation | None = None,
 ) -> ApplicationCompletion:
     worker = _application_worker_for_record(record, source)
     if worker is None or record.disposition != "ACCEPTED":
@@ -5799,6 +5807,7 @@ def _accepted_application_state(
             current_dispatch_request_comment_id=current_dispatch_request_comment_id,
             current_revision=current_revision,
             issue_comments=issue_comments,
+            historical_correction=historical_correction,
         )
 
     # New semantic envelopes resume Phase B even with zero worker Effects.
@@ -9361,6 +9370,106 @@ def _native_delivery_never_called(
     )
 
 
+def _historical_correction_before_successor(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    successor: ApplicationDecisionRecord,
+    ingress_time: str | None,
+    accepted_at: datetime,
+    successor_at: datetime,
+    scope_started_at: datetime | None,
+    issue_comments: tuple[Mapping[str, object], ...],
+    digest: str,
+    read: GitHubReader,
+) -> tuple[HistoricalCorrectionObservation, DevelopmentDispatchSource] | None:
+    """Choose a cutoff from sealed later native ingress, not today's grant."""
+    if record.change != successor.change or (
+        successor.issue_number,
+        successor.role,
+        successor.action,
+        successor.result_kind,
+    ) != (source.issue_number, source.role, source.action, "more-implementation-required"):
+        return None
+    document = json.loads(successor.raw_worker_result)
+    if not isinstance(document, Mapping) or "_native_implementation_delivery" in document:
+        return None
+    raw = document.get("_native_development_predecessor")
+    if not isinstance(raw, Mapping) or (
+        raw.get("request_comment_id") != record.request_comment_id
+        or raw.get("accepted_decision_sha256") != digest
+        or raw.get("authorization_revision") != successor.authorization_revision
+    ):
+        return None
+    correction = _positive_int(raw.get("forward_correction_comment_id"))
+    target = raw.get("revision")
+    attempts = raw.get("attempts")
+    if (
+        correction is None
+        or not isinstance(target, str)
+        or _SHA.fullmatch(target) is None
+        or not isinstance(attempts, list)
+        or not attempts
+    ):
+        return None
+    matches = [
+        row
+        for row in issue_comments
+        if is_github_actions_comment(row)
+        and parse_application_decision(row.get("body")) == successor
+    ]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    comment_id = _positive_int(row.get("id"))
+    if (
+        comment_id is None
+        or row.get("issue_url")
+        != github_repository_api_url(repository, f"issues/{source.issue_number}")
+        or row.get("created_at") != row.get("updated_at")
+        or _quality_time(row.get("created_at")) != successor_at
+    ):
+        return None
+    observed = read(repository, token, f"issues/comments/{comment_id}")
+    if (
+        not isinstance(observed, Mapping)
+        or not is_github_actions_comment(observed)
+        or any(
+            observed.get(field) != row.get(field)
+            for field in ("id", "body", "issue_url", "created_at", "updated_at")
+        )
+    ):
+        return None
+    repo = read(repository, token, "")
+    default_branch = repo.get("default_branch") if isinstance(repo, Mapping) else None
+    if (
+        not isinstance(repo, Mapping)
+        or repo.get("full_name") != repository
+        or not isinstance(default_branch, str)
+        or not default_branch
+    ):
+        return None
+    receipt = _development_acceptance_source(
+        repository, token, source=source, record=successor, default_branch=default_branch, read=read
+    )
+    if receipt is None:
+        return None
+    cutoff = _development_planning_boundary(repository, token, receipt=receipt, read=read)
+    ingress = _quality_time(ingress_time)
+    if (
+        cutoff is None
+        or ingress is None
+        or not accepted_at < cutoff < ingress < successor_at
+        or (scope_started_at is not None and cutoff <= scope_started_at)
+    ):
+        return None
+    # This is not a proof of settlement. The caller still has to verify the
+    # exact original T and the successor's complete cited native Quality.
+    return HistoricalCorrectionObservation(cutoff, correction, target), receipt
+
+
 def _settled_development_prefix(
     repository: str,
     token: str,
@@ -9379,6 +9488,11 @@ def _settled_development_prefix(
     read: GitHubReader,
     coordination: Mapping[int, FormalLifecycleEvent] | None = None,
     scope_started_at: datetime | None = None,
+    historical_accepted_state: Callable[
+        [ApplicationDecisionRecord, WorkerRequest, HistoricalCorrectionObservation],
+        ApplicationCompletion,
+    ]
+    | None = None,
 ) -> tuple[ApplicationDecisionRecord, ApplicationCompletion] | None:
     """Fold physical saves independently of completed coordination ownership."""
     ordinal = 0
@@ -9410,6 +9524,7 @@ def _settled_development_prefix(
     retired_publication: tuple[datetime, ApplicationRecoveryArtifact, str] | None = None
     seen_dispatch: set[int] = set()
     seen_revisions: set[str] = set()
+    historical_receipts: dict[int, tuple[DevelopmentDispatchSource, datetime]] = {}
     try:
         for index, (stamp, record) in enumerate(ordered):
             ordinal = index + 1
@@ -9522,6 +9637,45 @@ def _settled_development_prefix(
             if digest is None or completion.request_comment_id != record.request_comment_id:
                 reject("accepted-owner-binding")
                 return None
+            if (
+                obligation is None
+                and historical_accepted_state is not None
+                and index + 1 < len(ordered)
+                and completion.state in ("RESUMABLE", "INVALID")
+            ):
+                later_at, later = ordered[index + 1]
+                if coordination is None or later.request_comment_id not in coordination:
+                    candidate = _historical_correction_before_successor(
+                        repository,
+                        token,
+                        source=source,
+                        record=record,
+                        successor=later,
+                        ingress_time=ingress_times.get(later.request_comment_id),
+                        accepted_at=stamp,
+                        successor_at=later_at,
+                        scope_started_at=scope_started_at,
+                        issue_comments=issue_comments,
+                        digest=digest,
+                        read=read,
+                    )
+                    if candidate is not None:
+                        hint, later_receipt = candidate
+                        historical_completion = historical_accepted_state(record, source, hint)
+                        previous_witness = historical_completion.quality_obligation
+                        if (
+                            previous_witness is not None
+                            and historical_completion.request_comment_id
+                            == record.request_comment_id
+                            and previous_witness.revision == hint.revision
+                            and previous_witness.forward_correction_comment_id
+                            == hint.forward_correction_comment_id
+                        ):
+                            completion, obligation = historical_completion, previous_witness
+                            historical_receipts[later.request_comment_id] = (
+                                later_receipt,
+                                hint.cutoff,
+                            )
             if obligation is None:
                 # The final accepted owner may still have an incomplete or
                 # unknown effect. Qualify its exact Original and intended
@@ -9728,6 +9882,10 @@ def _settled_development_prefix(
                     repository, token, receipt=receipt, read=read
                 )
                 if boundary is None or not previous_stamp < boundary < ingress:
+                    reject("predecessor-planning-time")
+                    return None
+                earlier_read = historical_receipts.get(record.request_comment_id)
+                if earlier_read is not None and earlier_read != (receipt, boundary):
                     reject("predecessor-planning-time")
                     return None
                 read_gate = "predecessor-quality-binding"
@@ -10440,7 +10598,9 @@ def qualify_application_completion(
     # current frontiers. Reconstruct the continuation transport from this
     # invocation's fresh sources; never memoize an earlier wake's proof.
     def accepted_state(
-        accepted_record: ApplicationDecisionRecord, accepted_source: WorkerRequest
+        accepted_record: ApplicationDecisionRecord,
+        accepted_source: WorkerRequest,
+        historical_correction: HistoricalCorrectionObservation | None = None,
     ) -> ApplicationCompletion:
         return _accepted_application_state(
             repository=repository,
@@ -10454,6 +10614,7 @@ def qualify_application_completion(
             read=read,
             recent_comments=runtime_comments,
             current_dispatch_request_comment_id=current_dispatch_request_comment_id,
+            historical_correction=historical_correction,
             continuation_transport_comment_ids=_continuation_transport_comment_ids(
                 repository=repository,
                 owner=owner,
@@ -10796,6 +10957,7 @@ def qualify_application_completion(
             read=read,
             coordination=coordination,
             scope_started_at=scope_started_at,
+            historical_accepted_state=accepted_state,
         )
         if settled_prefix is None:
             return ApplicationCompletion("AMBIGUOUS", "application-completion-accepted-ambiguous")

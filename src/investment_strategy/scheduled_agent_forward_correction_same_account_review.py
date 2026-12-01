@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from urllib.request import Request, urlopen
 
 from investment_strategy.human_authority import DECISION_REF_PREFIX
@@ -470,6 +471,7 @@ def read_native_observed_prospective_approval(
     normalization_sha: str | None = None,
     target_sha: str | None = None,
     observed_carrier_sha: str | None = None,
+    historical_cutoff: datetime | None = None,
     token: str,
     read: GitHubRead,
     read_review_graphql: GraphQLRead | None = None,
@@ -496,6 +498,7 @@ def read_native_observed_prospective_approval(
                 subject=subject,
                 token=token,
                 read=read,
+                historical_cutoff=historical_cutoff,
                 observed_heads=None
                 if observed_carrier_sha is None
                 else (target.default_revision, observed_carrier_sha),
