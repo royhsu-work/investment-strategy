@@ -61,6 +61,7 @@ def test_quality_proves_checkout_before_running_quality_commands(matching: bool)
         env={
             **os.environ,
             "EXPECTED_QUALITY_SHA": target,
+            "GITHUB_EVENT_NAME": "push",
             "GITHUB_REPOSITORY": "owner/repository",
             "GITHUB_WORKFLOW_SHA": "a" * 40,
             "GITHUB_RUN_ID": "12345",
