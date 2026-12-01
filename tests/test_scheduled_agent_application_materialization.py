@@ -6108,6 +6108,9 @@ def test_separate_forward_correction_git_witness_does_not_launder_original_unkno
     [
         "authorized",
         "nested-forward",
+        "nested-descendant",
+        "nested-descendant-new-default",
+        "nested-unrelated-head",
         "nested-reversed",
         "nested-dirty",
         "nested-r9-only",
@@ -6190,13 +6193,26 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             {proof_git.path: "accepted content"}, corrected_message, (normalization,)
         )
         assert intended_head != head and proof_git.entries(intended_head) == proof_git.entries(head)
-    proof_git.set_head(head)
+    visible_head = head
+    if case in {"nested-descendant", "nested-descendant-new-default", "nested-unrelated-head"}:
+        base = proof_git.base if case == "nested-unrelated-head" else head
+        visible_head = proof_git.commit(
+            {"tests/test_next_save.py": "next authorized work\n"}, "test: follow-up change", (base,)
+        )
+    reviewed_main = proof_git.main
+    if case == "nested-descendant-new-default":
+        proof_git.main = proof_git.commit(
+            {"docs/later-default.md": "later default baseline\n"},
+            "docs: later default change",
+            (reviewed_main,),
+        )
+    proof_git.set_head(visible_head)
     if nested:
 
         def validation_read(repo: str, token: str, path: str, **kwargs: object) -> object:
             if path.startswith("pulls/324/files?"):
                 base = cast(dict[str, object], proof_git.prs[0]["base"])["sha"]
-                return proof_git.comparison(cast(str, base), head)["files"]
+                return proof_git.comparison(cast(str, base), visible_head)["files"]
             return proof_git.api(repo, token, path, **kwargs)
 
         monkeypatch.setattr(validation_resource, "_github_json", validation_read)
@@ -6334,7 +6350,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             324,
             f"refs/heads/{proof_git.branch}",
             proof_git.base,
-            proof_git.main,
+            reviewed_main,
             (
                 ("f" * 40)
                 if case == "nested-wrong-tree"
@@ -6418,7 +6434,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
                 324,
                 manifest.ref,
                 proof_git.base,
-                proof_git.main,
+                reviewed_main,
                 "main",
             ),
             audit,
@@ -6507,6 +6523,11 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         default_branch="main",
     )
     if nested:
+        expected_corrected = case in {
+            "nested-forward",
+            "nested-descendant",
+            "nested-descendant-new-default",
+        }
         assert correction is None, "legacy R9 alone never binds the distinct nested witness"
         monkeypatch.setattr(
             materialization,
@@ -6523,13 +6544,13 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             default_branch="main",
             prospective_only=True,
         )
-        if case == "nested-forward":
+        if expected_corrected:
             assert corrected is not None
             assert corrected.prospective and corrected.human_comment_id == 712
             assert corrected.qualified_at == "2026-11-22T18:45:00+00:00"
             assert corrected.repair_head == head
             assert corrected.materialization.target is not None
-            assert corrected.materialization.target.revision == head
+            assert corrected.materialization.target.revision == visible_head
             assert not corrected.materialization.target.validation_required
             assert corrected.materialization.witness is not None
             assert corrected.materialization.witness.revisions.mutation_preimage == normalization
@@ -6559,11 +6580,13 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             read=native,
             prospective_only=True,
         )
-        if case == "nested-forward":
+        if expected_corrected:
             assert quality is not None
             assert quality.revision == head
+            assert quality.carrier_revision == visible_head
             assert quality.forward_correction_comment_id == 712
-            assert quality.accepted_at == "2026-11-22T18:45:00+00:00"
+            assert quality.accepted_at == "2026-11-22T14:00:00Z"
+            assert quality.quality_not_before == "2026-11-22T18:45:00+00:00"
         else:
             assert quality is None
         batch = application_bridge.parse_effect_batch(raw, source, authorized_change=record.change)

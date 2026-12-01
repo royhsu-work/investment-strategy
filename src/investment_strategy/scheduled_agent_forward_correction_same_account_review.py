@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from urllib.request import Request, urlopen
 
 from investment_strategy.human_authority import DECISION_REF_PREFIX
@@ -205,7 +205,17 @@ def _read_graphql_review(token: str, node_id: str) -> object:
 
 
 @dataclass(frozen=True, slots=True)
-class RequestedSameAccountReview:
+class SameAccountReceiptCandidate:
+    """Untrusted discovery fields only, never a review or an authorization."""
+
+    issue_number: int
+    change: str
+    pull_request: int
+    parent_sha: str
+    default_revision: str
+    accepted_request_id: int
+    accepted_digest: str
+    reviewed_revision: str
     review_id: int
     manifest_digest: str
     context_digest: str
@@ -213,65 +223,102 @@ class RequestedSameAccountReview:
     target_sha: str
 
 
+def parse_same_account_prospective_receipt(body: object) -> SameAccountReceiptCandidate | None:
+    """Parse the one exact envelope to discover which objects require trusted reads."""
+    if not isinstance(body, str) or len(body) > 12_000:
+        return None
+    lines = body.removesuffix("\n").split("\n")
+    if (
+        len(lines) < 6
+        or not lines[-5].startswith(CONTEXT_PREFIX)
+        or lines[-4] != SEPARATE_CONTEXT_ATTESTATION
+        or not lines[-3].startswith(N_PREFIX)
+        or not lines[-2].startswith(T_PREFIX)
+        or not lines[-1].startswith(DECISION_REF_PREFIX)
+    ):
+        return None
+    fields = PROSPECTIVE_CORRECTION_APPROVAL_WIRE.parse("\n".join(lines[:-5]))
+    if fields is None:
+        return None
+    issue, pr, accepted, review = (
+        _id(fields[name])
+        for name in ("Issue", "Repair-PR", "Accepted-Request-Comment", "Independent-Review-ID")
+    )
+    n, t = lines[-3].removeprefix(N_PREFIX), lines[-2].removeprefix(T_PREFIX)
+    context = lines[-5].removeprefix(CONTEXT_PREFIX)
+    p, d = fields["Expected-Head"], fields["Default-Revision"]
+    if (
+        issue is None
+        or pr is None
+        or accepted is None
+        or review is None
+        or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", fields["Change"])
+        or fields["Change"] == "unset"
+        or not re.fullmatch(
+            rf"{DECISION_REF_PREFIX}issue:{issue}:forward-correction:[0-9a-f]{{64}}", lines[-1]
+        )
+        or not all(_OID.fullmatch(sha) for sha in (p, d, n, t))
+        or len({p, d, n, t}) != 4
+        or fields["Reviewed-Revision"] != p
+        or not all(
+            _DIGEST.fullmatch(digest)
+            for digest in (fields["Accepted-Decision-SHA256"], fields["Manifest-SHA256"], context)
+        )
+    ):
+        return None
+    return SameAccountReceiptCandidate(
+        issue,
+        fields["Change"],
+        pr,
+        p,
+        d,
+        accepted,
+        fields["Accepted-Decision-SHA256"],
+        fields["Reviewed-Revision"],
+        review,
+        fields["Manifest-SHA256"],
+        context,
+        n,
+        t,
+    )
+
+
 def _receipt_request(
     raw_comments: tuple[Mapping[str, object], ...],
     target: CurrentCorrectionTarget,
     audit: AcceptedAudit,
-) -> RequestedSameAccountReview | None:
-    matches: list[RequestedSameAccountReview] = []
+    *,
+    observe_history: bool,
+) -> SameAccountReceiptCandidate | None:
+    matches: list[SameAccountReceiptCandidate] = []
+    expected = (
+        target.issue,
+        target.change,
+        target.pull_request,
+        target.parent,
+        audit.request_comment_id,
+        audit.accepted_sha256,
+        target.parent,
+    )
     for row in raw_comments:
-        body = row.get("body")
-        if not isinstance(body, str) or not _native_owner_id(row.get("user"), target):
+        if not _native_owner_id(row.get("user"), target):
             continue
-        lines = body.removesuffix("\n").split("\n")
-        if len(lines) < 6 or not lines[-5].startswith(CONTEXT_PREFIX):
-            continue
+        candidate = parse_same_account_prospective_receipt(row.get("body"))
         if (
-            lines[-4] != SEPARATE_CONTEXT_ATTESTATION
-            or not lines[-3].startswith(N_PREFIX)
-            or not lines[-2].startswith(T_PREFIX)
-            or not lines[-1].startswith(DECISION_REF_PREFIX)
-        ):
-            continue
-        fields = PROSPECTIVE_CORRECTION_APPROVAL_WIRE.parse("\n".join(lines[:-5]))
-        if fields is None or (
-            fields["Issue"],
-            fields["Change"],
-            fields["Repair-PR"],
-            fields["Expected-Head"],
-            fields["Default-Revision"],
-            fields["Accepted-Request-Comment"],
-            fields["Accepted-Decision-SHA256"],
-            fields["Reviewed-Revision"],
-        ) != (
-            str(target.issue),
-            target.change,
-            str(target.pull_request),
-            target.parent,
-            target.default_revision,
-            str(audit.request_comment_id),
-            audit.accepted_sha256,
-            target.parent,
-        ):
-            continue
-        review_id = _id(fields["Independent-Review-ID"])
-        normalization_sha = lines[-3].removeprefix(N_PREFIX)
-        target_sha = lines[-2].removeprefix(T_PREFIX)
-        if (
-            review_id is None
-            or not _OID.fullmatch(normalization_sha)
-            or not _OID.fullmatch(target_sha)
-        ):
-            return None
-        matches.append(
-            RequestedSameAccountReview(
-                review_id,
-                fields["Manifest-SHA256"],
-                lines[-5].removeprefix(CONTEXT_PREFIX),
-                normalization_sha,
-                target_sha,
+            candidate is not None
+            and (
+                candidate.issue_number,
+                candidate.change,
+                candidate.pull_request,
+                candidate.parent_sha,
+                candidate.accepted_request_id,
+                candidate.accepted_digest,
+                candidate.reviewed_revision,
             )
-        )
+            == expected
+            and (observe_history or candidate.default_revision == target.default_revision)
+        ):
+            matches.append(candidate)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -316,6 +363,7 @@ def _native_same_account_subject(
     read: GitHubRead,
     read_review_graphql: GraphQLRead,
     before_write: bool,
+    observed_carrier_sha: str | None = None,
 ) -> ProspectiveApprovalSubject | None:
     repo = target.repository
 
@@ -333,11 +381,16 @@ def _native_same_account_subject(
         )
 
     request = _receipt_request(
-        pages(f"issues/{target.issue}/comments?sort=created&direction=asc"), target, audit
+        pages(f"issues/{target.issue}/comments?sort=created&direction=asc"),
+        target,
+        audit,
+        observe_history=observed_carrier_sha is not None and not before_write,
     )
     if request is None:
         return None
     n, t = request.normalization_sha, request.target_sha
+    target = replace(target, default_revision=request.default_revision)
+    expected_head = target.parent if before_write else (observed_carrier_sha or t)
     if (normalization_sha is not None and normalization_sha != n) or (
         target_sha is not None and target_sha != t
     ):
@@ -347,7 +400,7 @@ def _native_same_account_subject(
     if (
         _id(pr.get("number")) != target.pull_request
         or not _native_owner_id(pr.get("user"), target)
-        or _map(pr.get("head")).get("sha") != (target.parent if before_write else t)
+        or _map(pr.get("head")).get("sha") != expected_head
     ):
         return None
     all_reviews = pages(f"pulls/{target.pull_request}/reviews")
@@ -414,13 +467,14 @@ def read_native_observed_prospective_approval(
     *,
     target: CurrentCorrectionTarget,
     audit: AcceptedAudit,
-    normalization_sha: str,
-    target_sha: str,
+    normalization_sha: str | None = None,
+    target_sha: str | None = None,
+    observed_carrier_sha: str | None = None,
     token: str,
     read: GitHubRead,
     read_review_graphql: GraphQLRead | None = None,
 ) -> ReservedProspectiveApproval | None:
-    """Postapply proof from the same exact Human decision, never another approval or wake."""
+    """Read the same native approval; the materialization owner must prove any descendants."""
     try:
         subject = _native_same_account_subject(
             target=target,
@@ -430,6 +484,7 @@ def read_native_observed_prospective_approval(
             token=token,
             read=read,
             before_write=False,
+            observed_carrier_sha=observed_carrier_sha,
             read_review_graphql=_read_graphql_review
             if read_review_graphql is None
             else read_review_graphql,
@@ -438,7 +493,12 @@ def read_native_observed_prospective_approval(
             None
             if subject is None
             else read_observed_reserved_prospective_approval(
-                subject=subject, token=token, read=read
+                subject=subject,
+                token=token,
+                read=read,
+                observed_heads=None
+                if observed_carrier_sha is None
+                else (target.default_revision, observed_carrier_sha),
             )
         )
     except (OSError, RuntimeError, TypeError, ValueError):

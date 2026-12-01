@@ -2989,6 +2989,73 @@ def prove_materialization(
         return MaterializationProof("CONTRADICTORY", reason=str(error))
 
 
+def _proof_forward_correction_objects(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    normalization_revision: str,
+    authored_revision: str,
+    reviewed_trees: tuple[str, str] | None = None,
+) -> None:
+    """Prove immutable detached N and T; this neither inspects nor updates any ref."""
+    normalization, parents = _proof_commit(repository, token, normalization_revision)
+    if parents != (request.base_sha, current_revision) or normalization.get(
+        "message"
+    ) != _reconciliation_message(request.change):
+        raise RuntimeError("forward correction normalization identity contradicts")
+    _base_tree, overlay = _import_only_implementation_overlay(
+        request,
+        repository=repository,
+        token=token,
+        carrier_head=request.base_sha,
+        current_revision=current_revision,
+    )
+    _proof_tree_overlay(
+        repository,
+        token,
+        parent=request.base_sha,
+        revision=normalization_revision,
+        elements=overlay,
+    )
+    authored, parents = _proof_commit(repository, token, authored_revision)
+    if parents != (normalization_revision,) or authored.get("message") != request.message:
+        raise RuntimeError("forward correction authored identity contradicts")
+    normal_tree = _as_mapping(normalization.get("tree"))
+    authored_tree = _as_mapping(authored.get("tree"))
+    if reviewed_trees is not None and (
+        normal_tree is None
+        or authored_tree is None
+        or (normal_tree.get("sha"), authored_tree.get("sha")) != reviewed_trees
+    ):
+        raise RuntimeError("forward correction reviewed tree identity contradicts")
+    _tree, entries = _revision_tree_snapshot(repository, token, normalization_revision)
+    elements: list[dict[str, object]] = []
+    for file in request.files:
+        entry = entries.get(file.path)
+        if (None if entry is None else entry.get("sha")) != file.expected_sha or (
+            entry is not None
+            and (entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"})
+        ):
+            raise RuntimeError("forward correction prospective preimage contradicts")
+        elements.append(
+            {
+                "path": file.path,
+                "mode": "100644" if entry is None else entry["mode"],
+                "type": "blob",
+                "sha": file.blob_sha,
+            }
+        )
+    _proof_tree_overlay(
+        repository,
+        token,
+        parent=normalization_revision,
+        revision=authored_revision,
+        elements=elements,
+    )
+
+
 def prove_forward_correction_materialization(
     payload: Mapping[str, object],
     source: WorkerRequest,
@@ -3000,6 +3067,8 @@ def prove_forward_correction_materialization(
     normalization_revision: str,
     authored_revision: str,
     reviewed_trees: tuple[str, str] | None = None,
+    reviewed_default_revision: str | None = None,
+    live_carrier_revision: str | None = None,
 ) -> MaterializationProof:
     """Verify only the physical consequence of a separately reviewed operation.
 
@@ -3010,6 +3079,8 @@ def prove_forward_correction_materialization(
     """
     try:
         request = parse_materialization_payload(payload, source)
+        reviewed_default = reviewed_default_revision or current_revision
+        observed_carrier = live_carrier_revision or authored_revision
         if (
             source.role != "executor"
             or source.action != _IMPLEMENTATION_ACTION
@@ -3021,17 +3092,23 @@ def prove_forward_correction_materialization(
                 _valid_sha(revision)
                 for revision in (
                     request.base_sha,
+                    reviewed_default,
                     current_revision,
+                    observed_carrier,
                     normalization_revision,
                     authored_revision,
                 )
             )
-            or len({request.base_sha, current_revision, normalization_revision, authored_revision})
+            or len({request.base_sha, reviewed_default, normalization_revision, authored_revision})
             != 4
         ):
             raise RuntimeError("forward correction lacks a distinct reviewed nested intent")
         if reviewed_trees is not None and not all(_valid_sha(tree) for tree in reviewed_trees):
             raise RuntimeError("forward correction reviewed trees are unavailable")
+        # Same immutable correction, even if the current qualified PR has
+        # already delivered a later save. No write may rely on this history.
+        _proof_ancestry(repository, token, reviewed_default, current_revision)
+        _proof_ancestry(repository, token, authored_revision, observed_carrier)
         proof = prove_materialization(
             payload,
             source,
@@ -3051,66 +3128,21 @@ def prove_forward_correction_materialization(
         if (
             proof.target is None
             or proof.witness is None
-            or proof.target.revision != authored_revision
+            or proof.target.revision != observed_carrier
             or proof.witness.revision != authored_revision
             or proof.witness.revisions.mutation_preimage != normalization_revision
             or proof.target.pr_number != request.pr_number
             or proof.target.branch != request.branch
         ):
             raise RuntimeError("forward correction target or witness differs from reviewed intent")
-        normalization, parents = _proof_commit(repository, token, normalization_revision)
-        if parents != (request.base_sha, current_revision) or normalization.get(
-            "message"
-        ) != _reconciliation_message(request.change):
-            raise RuntimeError("forward correction normalization identity contradicts")
-        _base_tree, overlay = _import_only_implementation_overlay(
+        _proof_forward_correction_objects(
             request,
             repository=repository,
             token=token,
-            carrier_head=request.base_sha,
-            current_revision=current_revision,
-        )
-        _proof_tree_overlay(
-            repository,
-            token,
-            parent=request.base_sha,
-            revision=normalization_revision,
-            elements=overlay,
-        )
-        authored, parents = _proof_commit(repository, token, authored_revision)
-        if parents != (normalization_revision,) or authored.get("message") != request.message:
-            raise RuntimeError("forward correction authored identity contradicts")
-        normal_tree = _as_mapping(normalization.get("tree"))
-        authored_tree = _as_mapping(authored.get("tree"))
-        if reviewed_trees is not None and (
-            normal_tree is None
-            or authored_tree is None
-            or (normal_tree.get("sha"), authored_tree.get("sha")) != reviewed_trees
-        ):
-            raise RuntimeError("forward correction reviewed tree identity contradicts")
-        _tree, entries = _revision_tree_snapshot(repository, token, normalization_revision)
-        elements: list[dict[str, object]] = []
-        for file in request.files:
-            entry = entries.get(file.path)
-            if (None if entry is None else entry.get("sha")) != file.expected_sha or (
-                entry is not None
-                and (entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"})
-            ):
-                raise RuntimeError("forward correction prospective preimage contradicts")
-            elements.append(
-                {
-                    "path": file.path,
-                    "mode": "100644" if entry is None else entry["mode"],
-                    "type": "blob",
-                    "sha": file.blob_sha,
-                }
-            )
-        _proof_tree_overlay(
-            repository,
-            token,
-            parent=normalization_revision,
-            revision=authored_revision,
-            elements=elements,
+            current_revision=reviewed_default,
+            normalization_revision=normalization_revision,
+            authored_revision=authored_revision,
+            reviewed_trees=reviewed_trees,
         )
         pr = _as_mapping(_github_json(repository, token, f"pulls/{request.pr_number}"))
         base = None if pr is None else _as_mapping(pr.get("base"))
@@ -3130,12 +3162,12 @@ def prove_forward_correction_materialization(
                 repository=repository,
                 branch=request.branch,
                 default_branch=default_branch,
-                revision=authored_revision,
+                revision=observed_carrier,
                 issue_number=source.issue_number,
                 change=request.change,
                 require_openspec_title=False,
             )
-            or _ref_head_sha(repository, token, request.branch) != authored_revision
+            or _ref_head_sha(repository, token, request.branch) != observed_carrier
             or _ref_head_sha(repository, token, default_branch) != current_revision
         ):
             raise RuntimeError("forward correction carrier or default moved during readback")

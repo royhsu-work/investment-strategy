@@ -43,6 +43,7 @@ from investment_strategy.scheduled_agent_application_carrier import (
 )
 from investment_strategy.scheduled_agent_application_materialization import (
     MaterializationProof,
+    MaterializationRequest,
     find_materialization_payload,
     materialization_requires_validation,
     observe_materialization_target,
@@ -7107,21 +7108,8 @@ def _read_prospective_forward_correction_witness(
             or owner.get("type") != "User"
         ):
             return None
-        authored = _fresh_branch_head(repository, token, original.branch)
-        if authored is None or authored in (original.base_sha, current_revision):
-            return None
-        commit = _as_mapping(_github_json(repository, token, f"git/commits/{authored}"))
-        parents = None if commit is None else commit.get("parents")
-        if (
-            commit is None
-            or commit.get("sha") != authored
-            or not isinstance(parents, list)
-            or len(parents) != 1
-            or (parent := _as_mapping(parents[0])) is None
-            or not isinstance(normalization := parent.get("sha"), str)
-            or _SHA.fullmatch(normalization) is None
-            or normalization in (authored, original.base_sha, current_revision)
-        ):
+        live_head = _fresh_branch_head(repository, token, original.branch)
+        if live_head is None or live_head in (original.base_sha, current_revision):
             return None
         target = CurrentCorrectionTarget(
             repository,
@@ -7150,8 +7138,7 @@ def _read_prospective_forward_correction_witness(
         qualified = read_native_observed_prospective_approval(
             target=target,
             audit=audit,
-            normalization_sha=normalization,
-            target_sha=authored,
+            observed_carrier_sha=live_head,
             token=token,
             read=_github_json,
         )
@@ -7162,6 +7149,7 @@ def _read_prospective_forward_correction_witness(
             source=source,
             original_payload=original_payload,
             approval=qualified,
+            live_carrier_revision=live_head,
             repository=repository,
             token=token,
             current_revision=current_revision,
@@ -7171,12 +7159,44 @@ def _read_prospective_forward_correction_witness(
         return None
 
 
+def _qualified_prospective_original(
+    record: ApplicationDecisionRecord,
+    source: WorkerRequest,
+    original_payload: Mapping[str, object],
+    approval: ReservedProspectiveApproval,
+) -> MaterializationRequest | None:
+    audit, manifest = approval.subject.audit, approval.subject.review.manifest
+    original = find_materialization_payload(original_payload, source)
+    batch = parse_effect_batch(record.raw_worker_result, source, authorized_change=record.change)
+    if (
+        original is None
+        or not _implementation_development_save(batch, include_task_markers=False)
+        or len(batch.effects) != 1
+        or _effect_payload(
+            {"kind": batch.effects[0].kind, "payload_json": batch.effects[0].payload_json}
+        )
+        != original_payload
+        or len(original.files) != 1
+        or (original.files[0].path, original.files[0].expected_sha, original.files[0].blob_sha)
+        != (manifest.path, manifest.preimage, manifest.postimage)
+        or original.base_sha != manifest.parent
+        or original.pr_number != manifest.pull_request
+        or f"refs/heads/{original.branch}" != manifest.ref
+        or original.message != audit.original_git_message
+        or manifest.message == original.message
+        or manifest.message.splitlines()[0] == original.message.splitlines()[0]
+    ):
+        return None
+    return original
+
+
 def _qualified_nested_forward_correction_witness(
     *,
     record: ApplicationDecisionRecord,
     source: WorkerRequest,
     original_payload: Mapping[str, object],
     approval: ReservedProspectiveApproval,
+    live_carrier_revision: str,
     repository: str,
     token: str,
     current_revision: str,
@@ -7203,52 +7223,13 @@ def _qualified_nested_forward_correction_witness(
         or (source.role, source.action) != ("executor", "implement-change")
         or manifest.repository != repository
         or manifest.issue != source.issue_number
-        or manifest.default_revision != current_revision
     ):
         return None
-    original = find_materialization_payload(original_payload, source)
-    batch = parse_effect_batch(record.raw_worker_result, source, authorized_change=record.change)
-    if (
-        original is None
-        or not _implementation_development_save(batch, include_task_markers=False)
-        or len(batch.effects) != 1
-        or _effect_payload(
-            {"kind": batch.effects[0].kind, "payload_json": batch.effects[0].payload_json}
-        )
-        != original_payload
-        or len(original.files) != 1
-        or (original.files[0].path, original.files[0].expected_sha, original.files[0].blob_sha)
-        != (manifest.path, manifest.preimage, manifest.postimage)
-        or original.base_sha != manifest.parent
-        or original.pr_number != manifest.pull_request
-        or f"refs/heads/{original.branch}" != manifest.ref
-        or original.message != audit.original_git_message
-        or manifest.message == original.message
-        or manifest.message.splitlines()[0] == original.message.splitlines()[0]
-    ):
+    original = _qualified_prospective_original(record, source, original_payload, approval)
+    if original is None:
         return None
-    # Actual visible T and its actual sole parent N, not predicted commit IDs.
-    authored = _fresh_branch_head(repository, token, original.branch)
-    if (
-        _SHA.fullmatch(intended_normalization) is None
-        or _SHA.fullmatch(intended_authored) is None
-        or authored != intended_authored
-        or authored in (manifest.parent, current_revision)
-    ):
-        return None
-    commit = _as_mapping(_github_json(repository, token, f"git/commits/{authored}"))
-    parents = None if commit is None else commit.get("parents")
-    if (
-        commit is None
-        or commit.get("sha") != authored
-        or commit.get("message") != manifest.message
-        or not isinstance(parents, list)
-        or len(parents) != 1
-        or (parent := _as_mapping(parents[0])) is None
-        or not isinstance(normalization := parent.get("sha"), str)
-        or normalization != intended_normalization
-    ):
-        return None
+    # The approval binds fixed N/T; live W is verified separately against T.
+    normalization, authored = intended_normalization, intended_authored
     payload = {
         **original_payload,
         "base_sha": manifest.parent,
@@ -7271,6 +7252,8 @@ def _qualified_nested_forward_correction_witness(
         normalization_revision=normalization,
         authored_revision=authored,
         reviewed_trees=(manifest.import_tree, manifest.target_tree),
+        reviewed_default_revision=manifest.default_revision,
+        live_carrier_revision=live_carrier_revision,
     )
     if proof.disposition != "COMPLETE" or proof.target is None or proof.witness is None:
         return None
@@ -8644,6 +8627,87 @@ def main() -> int:
             raise
 
 
+def _apply_native_reserved_forward_correction(
+    event: Mapping[str, object],
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    default_branch: str,
+) -> int:
+    from investment_strategy.scheduled_agent_forward_correction_evidence import (
+        read_native_correction_label_approval,
+    )
+    from investment_strategy.scheduled_agent_forward_correction_native_apply import (
+        apply_approved_forward_correction,
+    )
+    from investment_strategy.scheduled_agent_forward_correction_same_account_review import (
+        read_native_observed_prospective_approval,
+    )
+
+    def read_current() -> tuple[ReservedProspectiveApproval, ApplicationDecisionRecord] | None:
+        return read_native_correction_label_approval(
+            event,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            read=_github_json,
+        )
+
+    current = read_current()
+    if current is None:
+        print("NO_WRITE: reserved-prospective-human-approval-unqualified")
+        return 1
+    approval, record = current
+    subject = approval.subject
+    source = WorkerRequest(record.issue_number, record.role, record.action)
+    payloads = _materialization_effects(record.raw_worker_result, source, change=record.change)
+    if (
+        len(payloads) != 1
+        or _qualified_prospective_original(record, source, payloads[0], approval) is None
+    ):
+        print("NO_WRITE: prospective-original-audit-unqualified")
+        return 1
+
+    def requalify() -> ReservedProspectiveApproval | None:
+        return approval if read_current() == current else None
+
+    def observe() -> MaterializationProof | None:
+        observed = read_native_observed_prospective_approval(
+            target=subject.target,
+            audit=subject.audit,
+            normalization_sha=subject.normalization_sha,
+            target_sha=subject.target_sha,
+            token=token,
+            read=_github_json,
+        )
+        if observed != approval:
+            return None
+        witness = _qualified_nested_forward_correction_witness(
+            record=record,
+            source=source,
+            original_payload=payloads[0],
+            approval=approval,
+            live_carrier_revision=subject.target_sha,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+        )
+        return None if witness is None else witness.materialization
+
+    result = apply_approved_forward_correction(
+        approval,
+        token=token,
+        read_repository=lambda repo: _github_json(repo, token, ""),
+        requalify=requalify,
+        observe=observe,
+    )
+    print(f"PROSPECTIVE_CORRECTION: {result}")
+    return 0
+
+
 def _main_unprotected(context: ApplicationExceptionContext) -> int:
     """Apply one worker result after fresh repository authorization."""
 
@@ -8673,6 +8737,27 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     event = _as_mapping(_load_json(args.event_path))
     if event is None:
         raise RuntimeError("GitHub event payload must be an object")
+    if os.environ.get("GITHUB_EVENT_NAME") == "issues":
+        from investment_strategy.human_authority import APPROVAL_LABEL
+
+        label = _as_mapping(event.get("label"))
+        if (
+            event.get("action") != "labeled"
+            or label is None
+            or label.get("name") != APPROVAL_LABEL
+            or args.validation_passed
+            or os.environ.get("GITHUB_WORKFLOW_SHA") != args.revision
+        ):
+            print("NO_WRITE: reserved-prospective-label-event-unqualified")
+            return 1
+        context.stage = "prospective-forward-correction-human-approval"
+        return _apply_native_reserved_forward_correction(
+            event,
+            repository=repository,
+            token=token,
+            current_revision=args.revision,
+            default_branch=args.default_branch,
+        )
     event_comment = _as_mapping(event.get("comment"))
     body = None if event_comment is None else event_comment.get("body")
     if not isinstance(body, str):

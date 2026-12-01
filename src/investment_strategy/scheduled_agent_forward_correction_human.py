@@ -410,13 +410,17 @@ def read_observed_reserved_prospective_approval(
     subject: ProspectiveApprovalSubject,
     token: str,
     read: GitHubRead,
+    observed_heads: tuple[str, str] | None = None,
 ) -> ReservedProspectiveApproval | None:
-    """Read the same approval at fixed T from native timeline, without forging a webhook.
+    """Read the same approval from native timeline, without forging a webhook.
 
-    The subject still requires actual bound review and fixed N/T, not a guess from the
-    visible branch. Never call this read-only path to authorize a write.
+    The subject still requires bound review and fixed N/T. Observed heads only
+    pin the live snapshot: the materialization owner must prove descendant
+    ancestry separately. Never use this read-only path to authorize a write.
     """
-    return _read_reserved_prospective_approval(subject=subject, token=token, read=read, event=None)
+    return _read_reserved_prospective_approval(
+        subject=subject, token=token, read=read, event=None, observed_heads=observed_heads
+    )
 
 
 def _read_reserved_prospective_approval(
@@ -425,6 +429,7 @@ def _read_reserved_prospective_approval(
     token: str,
     read: GitHubRead,
     event: Mapping[str, object] | None,
+    observed_heads: tuple[str, str] | None = None,
 ) -> ReservedProspectiveApproval | None:
     target = subject.target
 
@@ -441,12 +446,22 @@ def _read_reserved_prospective_approval(
             malformed_error="reserved approval history malformed",
         )
 
+    default_sha, carrier_sha = (
+        observed_heads
+        if event is None and observed_heads is not None
+        else (target.default_revision, subject.target_sha if event is None else target.parent)
+    )
     try:
-        if _mapping(_mapping(get(f"git/ref/heads/{target.default_branch}")).get("object")).get(
-            "sha"
-        ) != target.default_revision or _mapping(
-            _mapping(get("git/ref/" + target.ref.removeprefix("refs/"))).get("object")
-        ).get("sha") != (subject.target_sha if event is None else target.parent):
+        if (
+            _mapping(_mapping(get(f"git/ref/heads/{target.default_branch}")).get("object")).get(
+                "sha"
+            )
+            != default_sha
+            or _mapping(
+                _mapping(get("git/ref/" + target.ref.removeprefix("refs/"))).get("object")
+            ).get("sha")
+            != carrier_sha
+        ):
             return None
         comments = pages(f"issues/{target.issue}/comments?sort=created&direction=asc")
         selected = _reserved_comments(
@@ -489,3 +504,30 @@ def _read_reserved_prospective_approval(
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
+
+
+def apply_reserved_prospective_approval(
+    event: Mapping[str, object],
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    read: GitHubRead,
+    subject: ProspectiveApprovalSubject | None = None,
+    apply: Callable[[ReservedProspectiveApproval], int] | None = None,
+) -> int:
+    """Only the existing serialized Application may hand off verified authority."""
+    if subject is None or (subject.target.repository, subject.target.default_revision) != (
+        repository,
+        current_revision,
+    ):
+        print("NO_WRITE: trusted-reviewed-prospective-subject-unavailable")
+        return 1
+    approved = read_reserved_prospective_approval(event, subject=subject, token=token, read=read)
+    if approved is None:
+        print("NO_WRITE: reserved-prospective-human-approval-unqualified")
+        return 1
+    if apply is None:
+        print("NO_WRITE: existing-nested-application-executor-unavailable")
+        return 1
+    return apply(approved)

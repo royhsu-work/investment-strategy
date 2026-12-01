@@ -228,6 +228,12 @@ class NativeQualityObligation:
     carrier_revision: str
     carrier_base: str
     forward_correction_comment_id: int | None = None
+    quality_not_before: str | None = None
+
+    @property
+    def quality_boundary(self) -> str:
+        """Native Quality may have a later source than the accepted save order."""
+        return self.accepted_at if self.quality_not_before is None else self.quality_not_before
 
 
 @dataclass(frozen=True)
@@ -4379,6 +4385,7 @@ def _saved_development_quality_obligation(
         return None
     payload = json.loads(original.effects[0].payload_json)
     correction_id = None
+    quality_not_before = None
     if prospective_only:
         # The existing Application owns complete independent Source/PR/readback
         # qualification. Its proof is not a substitute for the old Effect.
@@ -4414,8 +4421,7 @@ def _saved_development_quality_obligation(
             or witness is None
             or target.pr_number != correction.repair_pr
             or target.branch != original_request.branch
-            or (target.revision, witness.revision)
-            != (correction.repair_head, correction.repair_head)
+            or witness.revision != correction.repair_head
             or witness.desired_blobs
             != tuple((file.path, file.blob_sha) for file in original_request.files)
             or witness.revisions.current_default != current_revision
@@ -4431,7 +4437,7 @@ def _saved_development_quality_obligation(
             != 4
         ):
             return None
-        accepted_at = qualified_at
+        quality_not_before = qualified_at
     else:
         proof = prove_materialization(
             payload,
@@ -4474,6 +4480,7 @@ def _saved_development_quality_obligation(
         target.revision,
         witness.revisions.carrier_base,
         forward_correction_comment_id=correction_id,
+        quality_not_before=quality_not_before,
     )
 
 
@@ -9246,7 +9253,7 @@ def _historical_development_verdict(
                 comment.get("created_at") if isinstance(comment, Mapping) else None
             )
             created = _quality_time(run.get("created_at"))
-            accepted = _quality_time(obligation.accepted_at)
+            accepted = _quality_time(obligation.quality_boundary)
             if (
                 row is None
                 or row[:2] != (run_id, number)
@@ -9300,7 +9307,7 @@ def _historical_development_verdict(
         token,
         attempts=combined,
         boundary=boundary,
-        accepted_at=obligation.accepted_at,
+        accepted_at=obligation.quality_boundary,
         read=read,
     )
 
@@ -9453,7 +9460,7 @@ def _settled_development_prefix(
                         branch=old.branch,
                         workflow_blob=blob,
                         obligation_id=gate,
-                        accepted_at=old.accepted_at,
+                        accepted_at=old.quality_boundary,
                         current_revision=record.authorization_revision,
                         default_branch=old.default_branch,
                         request_comment_id=receipt.dispatch_request_comment_id,
@@ -9473,7 +9480,7 @@ def _settled_development_prefix(
                             token,
                             attempts=historical_observation.attempts,
                             boundary=boundary,
-                            accepted_at=old.accepted_at,
+                            accepted_at=old.quality_boundary,
                             read=read,
                         )
                     ):
@@ -9612,8 +9619,22 @@ def _settled_development_prefix(
                     carrier_branch = materialization.branch
                     carrier_base = materialization.base_sha
             else:
+                # A separately qualified physical correction may have a
+                # verdict while the different old operation still conflicts.
+                # Never promote the old Application proof or state here.
+                correction_from_unresolved = (
+                    completion.state == "INVALID"
+                    and obligation.forward_correction_comment_id is not None
+                    and isinstance(completion.recovery_artifact, ApplicationExceptionArtifact)
+                    and completion.recovery_artifact.document.get("mutation_status")
+                    == "UNKNOWN_REQUIRES_FRESH_RECONCILIATION"
+                    and completion.accepted_proof is not None
+                    and completion.accepted_proof.continuation == "REJECT"
+                    and completion.accepted_record == record
+                    and completion.accepted_decision_sha256 == digest
+                )
                 if (
-                    completion.state != "RESUMABLE"
+                    (completion.state != "RESUMABLE" and not correction_from_unresolved)
                     or _quality_time(obligation.accepted_at) != stamp
                     or obligation.revision in seen_revisions
                 ):
@@ -9988,7 +10009,7 @@ def _current_development_completion(
             branch=obligation.branch,
             workflow_blob=obligation.workflow_blob,
             obligation_id=obligation.obligation_id,
-            accepted_at=obligation.accepted_at,
+            accepted_at=obligation.quality_boundary,
             current_revision=current_revision,
             default_branch=obligation.default_branch,
             request_comment_id=dispatch_request_id,
@@ -10017,7 +10038,7 @@ def _current_development_completion(
             token,
             attempts=observation.attempts,
             boundary=boundary,
-            accepted_at=obligation.accepted_at,
+            accepted_at=obligation.quality_boundary,
             read=read,
         ):
             return indeterminate("completion-causal-verdict-time")
@@ -11617,7 +11638,7 @@ def main() -> int:
                         branch=obligation.branch,
                         workflow_blob=obligation.workflow_blob,
                         obligation_id=obligation.obligation_id,
-                        accepted_at=obligation.accepted_at,
+                        accepted_at=obligation.quality_boundary,
                         current_revision=args.revision,
                         default_branch=obligation.default_branch,
                         request_comment_id=identity[1],
