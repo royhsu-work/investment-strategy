@@ -48,6 +48,7 @@ class FormalLifecycleEvent:
     successor: tuple[str, str] | None
     terminal: bool
     valid: bool
+    legacy_resolve_research: bool = False
 
 
 def _field_values(body: str, key: str) -> tuple[str, ...]:
@@ -214,7 +215,7 @@ def parse_formal_result(
     valid_comment_id = (
         isinstance(comment_id, int) and not isinstance(comment_id, bool) and comment_id > 0
     )
-    valid = (
+    identity_valid = (
         valid_comment_id
         and marker == _expected_marker(action)
         and issue_number is not None
@@ -227,7 +228,6 @@ def parse_formal_result(
         and _valid_sha(default_branch_revision)
         and parsed_correlation is not None
         and correlation_valid
-        and transition_valid
     )
     return FormalLifecycleEvent(
         comment_id=cast(int | None, comment_id) if valid_comment_id else None,
@@ -243,5 +243,13 @@ def parse_formal_result(
         application_correlation=correlation,
         successor=successor,
         terminal=terminal,
-        valid=valid,
+        valid=identity_valid and transition_valid,
+        legacy_resolve_research=(
+            identity_valid
+            and successor_shape_valid
+            and action == Action.RESOLVE_QUESTION.value
+            and role == role_for(Action.RESOLVE_QUESTION).value
+            and result is ResultKind.RESEARCH_REQUIRED
+            and successor == ("lead", "explore-change")
+        ),
     )

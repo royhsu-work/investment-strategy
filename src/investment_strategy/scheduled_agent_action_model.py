@@ -334,7 +334,7 @@ TRANSITIONS: Mapping[Action, Mapping[ResultKind, Action | None]] = MappingProxyT
                 ResultKind.READY_FOR_OPENSPEC_REVIEW: Action.REVIEW_OPENSPEC,
                 ResultKind.LIFECYCLE_READY: Action.FINALIZE_CHANGE,
                 ResultKind.READY: Action.IMPLEMENT_CHANGE,
-                ResultKind.RESEARCH_REQUIRED: Action.EXPLORE_CHANGE,
+                ResultKind.RESEARCH_REQUIRED: Action.RESOLVE_QUESTION,
                 ResultKind.HUMAN_DECISION_REQUIRED: Action.RESOLVE_QUESTION,
                 ResultKind.NO_GO: None,
                 ResultKind.BLOCKED: Action.RESOLVE_QUESTION,

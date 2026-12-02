@@ -103,6 +103,7 @@ from investment_strategy.scheduled_agent_effects import (
     persist_native_application_evidence_comment,
 )
 from investment_strategy.scheduled_agent_formal_qualification import (
+    bind_consumed_resolve_research_ancestry,
     build_qualification_input,
     qualify_current_formal_consequence,
 )
@@ -868,6 +869,10 @@ def _pending_application_correlation(
                 qualification,
                 authorization_ancestry=tuple(ancestry),
             )
+    qualification = bind_consumed_resolve_research_ancestry(
+        qualification,
+        lambda before, after: _authorization_revision_is_ancestor(repository, token, before, after),
+    )
     if not qualify_current_formal_consequence(qualification).qualified:
         return None
     return candidate.application_correlation
@@ -3466,6 +3471,10 @@ def _qualified_committed_implementation_result(
             qualification,
             authorization_ancestry=((latest.default_branch_revision, current_revision),),
         )
+    qualification = bind_consumed_resolve_research_ancestry(
+        qualification,
+        lambda before, after: _authorization_revision_is_ancestor(repository, token, before, after),
+    )
     decision = qualify_current_formal_consequence(qualification)
     event = decision.event
     if (

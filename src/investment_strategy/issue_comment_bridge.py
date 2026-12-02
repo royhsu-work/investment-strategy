@@ -117,6 +117,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
     CurrentFrontier,
     QualificationInput,
     _routing_admission_event,
+    bind_consumed_resolve_research_ancestry,
     bind_initial_source_admission,
     build_qualification_input,
     derive_current_frontier,
@@ -5481,6 +5482,22 @@ def _authorization_ancestry(
     return ((authorization_revision, current_revision),)
 
 
+def _observe_consumed_resolve_research_ancestry(
+    qualification: QualificationInput,
+    *,
+    repository: str,
+    token: str,
+    read: GitHubReader,
+) -> QualificationInput:
+    def is_ancestor(before: str, after: str) -> bool:
+        observed = _authorization_ancestry(
+            repository, token, authorization_revision=before, current_revision=after, read=read
+        )
+        return observed is not None
+
+    return bind_consumed_resolve_research_ancestry(qualification, is_ancestor)
+
+
 def _observe_initial_source_admission(
     qualification: QualificationInput,
     comments: tuple[Mapping[str, object], ...],
@@ -5757,6 +5774,9 @@ def _formal_consequence(
     )
     qualification = _observe_initial_source_admission(
         qualification, issue_comments, repository=repository, token=token, read=read
+    )
+    qualification = _observe_consumed_resolve_research_ancestry(
+        qualification, repository=repository, token=token, read=read
     )
     decision = qualify_current_formal_consequence(qualification)
     if not decision.qualified or decision.event is None:
@@ -6660,6 +6680,9 @@ def _derive_frontier(
         qualification = replace(qualification, authorization_ancestry=ancestry)
     qualification = _observe_initial_source_admission(
         qualification, issue_comments, repository=repository, token=token, read=read
+    )
+    qualification = _observe_consumed_resolve_research_ancestry(
+        qualification, repository=repository, token=token, read=read
     )
     frontier = derive_current_frontier(qualification)
     return frontier, frontier is not None

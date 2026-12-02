@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
@@ -472,6 +472,76 @@ def _recovery_order_key(
     return "", 10**30
 
 
+def _restore_consumed_resolve_research(
+    events: list[FormalLifecycleEvent],
+    comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[IssueLifecycleEvent, ...],
+    actions_event_ids: set[int],
+    current_revision: str | None,
+) -> None:
+    """Recognize a previous Resolve-to-Explore interval without reviving its transition."""
+
+    explore = ("lead", "explore-change")
+    for index, (event, consumer) in enumerate(zip(events[:-1], events[1:], strict=True)):
+        if (
+            not event.legacy_resolve_research
+            or event.change == "unset"
+            or event.default_branch_revision in {None, current_revision}
+            or not consumer.valid
+            or (consumer.role, consumer.action) != explore
+            or (consumer.issue_number, consumer.change) != (event.issue_number, event.change)
+        ):
+            continue
+        correlation = _CORRELATION.fullmatch(event.application_correlation or "")
+        result_order = _comment_order_key(event, lifecycle)
+        interval = _event_interval(event, consumer, lifecycle)
+        if correlation is None or result_order is None or interval is None:
+            continue
+        route = tuple(
+            item
+            for item in interval
+            if item.event in {"labeled", "unlabeled"}
+            and item.label is not None
+            and item.label.startswith(_ACTION_LABEL_PREFIX)
+        )
+        if (
+            not _interval_binds_successor(interval, explore, False)
+            or tuple((item.event, item.label) for item in route[:2])
+            != (("unlabeled", "action:resolve-question"), ("labeled", "action:explore-change"))
+            or any(item.event_id not in actions_event_ids for item in route[:2])
+        ):
+            continue
+        accepted = [
+            (comment, parse_application_decision(comment.get("body")))
+            for comment in comments
+            if _is_github_actions_comment(comment)
+            and isinstance(comment.get("body"), str)
+            and _marker(cast(str, comment["body"])) == "APPLICATION_DECISION"
+            and _field(cast(str, comment["body"]), "Request-Comment") == correlation.group(1)
+        ]
+        if len(accepted) != 1:
+            continue
+        accept_comment, record = accepted[0]
+        accept_id = accept_comment.get("id")
+        decisions = [
+            _lifecycle_order_key(item)
+            for item in lifecycle
+            if item.event == "commented" and item.event_id == accept_id and item.valid
+        ]
+        if (
+            record is None
+            or record.disposition != "ACCEPTED"
+            or (record.issue_number, record.change, record.role, record.action, record.result_kind)
+            != (event.issue_number, event.change, event.role, event.action, event.result_kind)
+            or record.authorization_revision != correlation.group(7)
+            or record.authorization_revision != event.default_branch_revision
+            or len(decisions) != 1
+            or decisions[0] >= result_order
+        ):
+            continue
+        events[index] = replace(event, valid=True)
+
+
 def build_qualification_input(
     *,
     issue_number: int,
@@ -495,11 +565,19 @@ def build_qualification_input(
     """Reconstruct one complete current/pending qualification input."""
 
     lifecycle: list[IssueLifecycleEvent] = []
+    actions_event_ids: set[int] = set()
     for raw_event in lifecycle_events:
         if isinstance(raw_event, Mapping):
             lifecycle_event = _issue_lifecycle_event_from_payload(raw_event)
             if lifecycle_event is not None:
                 lifecycle.append(lifecycle_event)
+                actor = raw_event.get("actor")
+                if (
+                    lifecycle_event.event_id is not None
+                    and isinstance(actor, Mapping)
+                    and actor.get("login") == "github-actions[bot]"
+                ):
+                    actions_event_ids.add(lifecycle_event.event_id)
         else:
             lifecycle.append(IssueLifecycleEvent(None, None, None, None, False))
     lifecycle_tuple = tuple(sorted(lifecycle, key=_lifecycle_order_key))
@@ -544,6 +622,9 @@ def build_qualification_input(
         if event.application_correlation not in formal_correlations
     )
     events.sort(key=lambda item: _formal_order_key(item, lifecycle_tuple))
+    _restore_consumed_resolve_research(
+        events, comment_snapshot, lifecycle_tuple, actions_event_ids, current_revision
+    )
     recovery_events = [
         replace(
             event,
@@ -1200,7 +1281,7 @@ def _qualify_administrative_recovery_predecessor(
     ):
         return _indeterminate("administrative-recovery-evidence-stale", recovery)
     if (
-        not formal_event.valid
+        not _formal_event_authorized(qualification, formal_event)
         or recovery.target is None
         or formal_event.issue_number != qualification.issue_number
         or formal_event.change != qualification.change
@@ -1268,6 +1349,39 @@ def _one_time_322_handoff_interval(
     )
 
 
+def bind_consumed_resolve_research_ancestry(
+    qualification: QualificationInput,
+    is_ancestor: Callable[[str, str], bool],
+) -> QualificationInput:
+    """Observe only otherwise-bound historical producers via the caller's existing reader."""
+
+    current = qualification.current_revision
+    if current is None:
+        return qualification
+    ancestry = qualification.authorization_ancestry
+    revisions = {
+        event.default_branch_revision
+        for event in qualification.events
+        if event.valid
+        and event.legacy_resolve_research
+        and (event.issue_number, event.change) == (qualification.issue_number, qualification.change)
+        and event.default_branch_revision is not None
+    }
+    for revision in sorted(revisions):
+        if (revision, current) not in ancestry and is_ancestor(revision, current):
+            ancestry = (*ancestry, (revision, current))
+    return replace(qualification, authorization_ancestry=ancestry)
+
+
+def _formal_event_authorized(
+    qualification: QualificationInput, event: FormalLifecycleEvent
+) -> bool:
+    if not event.valid or not event.legacy_resolve_research:
+        return event.valid
+    producer_ancestry = (event.default_branch_revision, qualification.current_revision)
+    return producer_ancestry in qualification.authorization_ancestry
+
+
 def qualify_current_formal_consequence(
     qualification: QualificationInput,
 ) -> QualificationDecision:
@@ -1322,7 +1436,7 @@ def qualify_current_formal_consequence(
 
     latest = qualification.events[-1]
     if (
-        not latest.valid
+        not _formal_event_authorized(qualification, latest)
         or latest.issue_number != qualification.issue_number
         or latest.change != qualification.change
     ):
@@ -1351,7 +1465,7 @@ def qualify_current_formal_consequence(
         ):
             break
         if (
-            not event.valid
+            not _formal_event_authorized(qualification, event)
             or event.issue_number != qualification.issue_number
             or event.change != qualification.change
         ):
