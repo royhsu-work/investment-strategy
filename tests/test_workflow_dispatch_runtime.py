@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
+import json
+import sys
+from datetime import date
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request
 
 import pytest
 
+import investment_strategy.issue_comment_bridge as bridge
 import investment_strategy.scheduled_agent_runtime as runtime
-from investment_strategy.scheduled_agent_action_model import Action, WorkflowDependencies
+from investment_strategy.scheduled_agent_action_model import (
+    Action,
+    ActionObservation,
+    ActionSource,
+    BoundedActionResult,
+    ResultKind,
+    TypedResult,
+    WorkflowDependencies,
+    plan_action_application,
+)
+from investment_strategy.scheduled_agent_checkin import checkin_title
+from investment_strategy.scheduled_agent_effects import render_application_decision_body
 from investment_strategy.scheduled_agent_runtime import (
     GitHubIssueObservation,
     acquire_dispatch_preflight,
@@ -1282,3 +1300,239 @@ def test_canonical_change_ignores_markdown_prose_examples() -> None:
     assert observation is not None
     assert observation.authoritative is True
     assert observation.change == "simplify-scheduled-agent-control-plane"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("runnable", ("AUTHORIZE", 138, "resolve-question", None)),
+        ("unknown-inventory", ("FAIL_CLOSED", None, None, "observations-unqualified")),
+        ("unchanged-human-wait", ("AUTHORIZE", 140, "explore-change", None)),
+    ],
+)
+def test_native_dispatch_keeps_independent_work_runnable_during_exact_human_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+    expected: tuple[str, int | None, str | None, str | None],
+) -> None:
+    """A's wait does not consume selection; older C still depends on A."""
+    repository = "owner/repo"
+    revision = "cb8f9ec12d826e0d71897a4c73ece961d00df59e"
+    change = "human-wait-test"
+    waiting = case != "runnable"
+
+    def timestamp(second: int) -> str:
+        return f"2026-09-18T02:00:{second:02d}Z"
+
+    def comment(
+        number: int, comment_id: int, second: int, body: str, *, actions: bool = False
+    ) -> dict[str, object]:
+        return {
+            "id": comment_id,
+            "body": body,
+            "issue_url": f"https://api.github.com/repos/{repository}/issues/{number}",
+            "created_at": timestamp(second),
+            "updated_at": timestamp(second),
+            "user": {"login": "github-actions[bot]" if actions else "owner"},
+            "performed_via_github_app": {
+                "slug": "github-actions" if actions else "chatgpt-codex-connector"
+            },
+            **({} if actions else {"author_association": "OWNER"}),
+        }
+
+    def formal(
+        identifier: int, second: int, request: int, role: str, action: str, kind: str
+    ) -> dict[str, object]:
+        return comment(
+            138,
+            identifier,
+            second,
+            "\n".join(
+                (
+                    "ACTION_RESULT",
+                    f"Workflow: #138\nChange: {change}\nAction: {action}\nRole: {role}",
+                    f"Result: {kind.upper().replace('-', '_')}",
+                    f"Revision: {revision}\nDefault-Branch-Revision: {revision}",
+                    f"Application-Correlation: application:{request}:138:{change}:"
+                    f"{role}:{action}:{kind}:{revision}",
+                    "Repository-derived successor: Lead / resolve-question",
+                )
+            ),
+            actions=True,
+        )
+
+    question = (
+        "Preserve the open gate or end this proposal. Preservation keeps the existing "
+        "review obligation but takes longer; closure is faster but loses the current "
+        "scope. No Lead-owned resolution remains. Recommend preserving the gate."
+    )
+    result = BoundedActionResult(
+        138, change, Action.RESOLVE_QUESTION, TypedResult(ResultKind.HUMAN_DECISION_REQUIRED)
+    )
+    source = ActionSource(138, change, Action.RESOLVE_QUESTION, revision)
+    decision = plan_action_application(
+        source, result, ActionObservation(138, change, Action.RESOLVE_QUESTION, revision)
+    )
+    assert decision.accepted and decision.successor is Action.RESOLVE_QUESTION
+    raw = json.dumps(
+        {
+            "issue_number": 138,
+            "change": change,
+            "action": "resolve-question",
+            "role": "lead",
+            "result_kind": "human-decision-required",
+            "result_content": question,
+            "requested_effects": [],
+        }
+    )
+    raw_request = comment(142, 90, 15, "WORKER_RESULT\n" + raw)
+    accepted = comment(
+        138,
+        95,
+        17,
+        render_application_decision_body(
+            request_comment_id=90,
+            request_body=str(raw_request["body"]),
+            authorization_revision=revision,
+            decision=decision,
+            disposition="ACCEPTED",
+            raw_worker_result=raw,
+            reason="application accepted",
+        ),
+        actions=True,
+    )
+    waiting_result = formal(100, 20, 90, "lead", "resolve-question", "human-decision-required")
+    waiting_result["body"] = str(waiting_result["body"]) + "\nEvidence: " + question
+    dispatch = comment(142, 987, 40, f"DISPATCH_REQUEST\nRequested-At: {timestamp(40)}")
+    shard = {
+        "number": 142,
+        "title": checkin_title(date(2026, 9, 18)),
+        "state": "open",
+        "labels": [],
+    }
+    event = {"action": "created", "issue": shard, "comment": dispatch}
+    issues = {
+        number: {
+            "number": number,
+            "title": "Workflow fixture",
+            "state": "open",
+            "labels": [{"name": f"action:{action}"}],
+            "body": body,
+            "created_at": f"2026-09-17T00:00:{order:02d}Z",
+            "updated_at": timestamp(20 if waiting else 12) if number == 138 else timestamp(0),
+            "closed_at": None,
+        }
+        for number, action, body, order in (
+            (138, "resolve-question", f"Change: {change}", 0),
+            (139, "explore-change", "Change: unset", 1),
+            (140, "explore-change", None if case == "unknown-inventory" else "Change: unset", 2),
+        )
+    }
+    comments = {
+        138: [
+            formal(80, 10, 70, "executor", "implement-change", "spec-blocker"),
+            *([accepted, waiting_result] if waiting else []),
+        ],
+        139: [comment(139, 1111, 1, "Blocked by: #138")],
+        140: [],
+        142: [*([raw_request] if waiting else []), dispatch],
+    }
+    timeline = [
+        {"id": 80, "event": "commented", "created_at": timestamp(10)},
+        {
+            "id": 998,
+            "event": "unlabeled",
+            "created_at": timestamp(11),
+            "label": {"name": "action:implement-change"},
+        },
+        {
+            "id": 999,
+            "event": "labeled",
+            "created_at": timestamp(12),
+            "label": {"name": "action:resolve-question"},
+        },
+        *(
+            [
+                {"id": identifier, "event": "commented", "created_at": timestamp(second)}
+                for identifier, second in ((95, 17), (100, 20))
+            ]
+            if waiting
+            else []
+        ),
+    ]
+
+    responses = {
+        "": {"default_branch": "main"},
+        "/git/ref/heads/main": {"object": {"sha": revision}},
+        "/issues": list(issues.values()),
+        "/issues/comments": [raw_request, *comments[138]] if waiting else [],
+        "/issues/142": shard,
+        "/issues/comments/90": raw_request,
+        "/issues/comments/95": accepted,
+        "/issues/comments/100": waiting_result,
+        "/issues/comments/987": dispatch,
+        **{f"/issues/{number}": issue for number, issue in issues.items()},
+        **{f"/issues/{number}/comments": rows for number, rows in comments.items()},
+        **{
+            f"/issues/{number}/timeline": (
+                timeline
+                if number == 138
+                else [
+                    {
+                        "id": 1001,
+                        "event": "labeled",
+                        "created_at": issues[140]["created_at"],
+                        "label": {"name": "action:explore-change"},
+                    }
+                ]
+                if number == 140
+                else []
+            )
+            for number in issues
+        },
+    }
+
+    def get(request: Request, timeout: int = 30) -> BytesIO:
+        url = urlsplit(request.full_url)
+        prefix = f"/repos/{repository}"
+        assert request.get_method() == "GET" and url.netloc == "api.github.com"
+        assert url.path.startswith(prefix)
+        path = url.path.removeprefix(prefix)
+        assert path in responses, f"unexpected GitHub GET: {path}"
+        return BytesIO(json.dumps(responses[path]).encode())
+
+    monkeypatch.setattr(bridge, "urlopen", get)
+    monkeypatch.setattr(runtime, "urlopen", get)
+    monkeypatch.setenv("GITHUB_REPOSITORY", repository)
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+    event_file, output, artifact_file = (
+        tmp_path / name for name in ("event.json", "out", "result")
+    )
+    event_file.write_text(json.dumps(event), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bridge",
+            "--event-path",
+            str(event_file),
+            "--revision",
+            revision,
+            "--github-output",
+            str(output),
+            "--result-payload",
+            str(artifact_file),
+        ],
+    )
+    assert bridge.main() == 0
+    artifact = bridge.parse_dispatch_result_document(artifact_file.read_text(encoding="utf-8"))
+    assert artifact is not None and artifact.request_comment_id == 987
+    assert artifact.default_branch_revision == revision
+    assert artifact.application_continuation is None and artifact.qualified_carrier is None
+    assert (
+        artifact.disposition,
+        artifact.issue_number,
+        artifact.action,
+        artifact.reason,
+    ) == expected

@@ -195,6 +195,7 @@ class AuthoritativeObservations:
     provenance: ObservationProvenance | str = ObservationProvenance.QUALIFIED
     human_authorized: bool = True
     dependencies: WorkflowDependencies | None = ()
+    settled_human_waits: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,7 +334,7 @@ TRANSITIONS: Mapping[Action, Mapping[ResultKind, Action | None]] = MappingProxyT
                 ResultKind.READY_FOR_OPENSPEC_REVIEW: Action.REVIEW_OPENSPEC,
                 ResultKind.LIFECYCLE_READY: Action.FINALIZE_CHANGE,
                 ResultKind.READY: Action.IMPLEMENT_CHANGE,
-                ResultKind.RESEARCH_REQUIRED: Action.EXPLORE_CHANGE,
+                ResultKind.RESEARCH_REQUIRED: Action.RESOLVE_QUESTION,
                 ResultKind.HUMAN_DECISION_REQUIRED: Action.RESOLVE_QUESTION,
                 ResultKind.NO_GO: None,
                 ResultKind.BLOCKED: Action.RESOLVE_QUESTION,
@@ -580,7 +581,18 @@ def select_work(observations: AuthoritativeObservations) -> SelectionDecision:
         sorter.prepare()
     except CycleError:
         return _selection(SelectionDisposition.FAIL_CLOSED, "dependency-cycle")
-    ready = (set(sorter.get_ready()) & routed) - externally_suspended
+    waits = observations.settled_human_waits
+    legal_wait_scopes = {
+        issue.issue_number for issue, action in formal if action is Action.RESOLVE_QUESTION
+    }
+    legal_wait_scopes.update(
+        issue.issue_number for issue, action in preactivation if action is Action.EXPLORE_CHANGE
+    )
+    if not isinstance(waits, frozenset) or any(
+        type(number) is not int or number not in legal_wait_scopes for number in waits
+    ):
+        return _selection(SelectionDisposition.FAIL_CLOSED, "human-wait-observation-invalid")
+    ready = ((set(sorter.get_ready()) & routed) - externally_suspended) - waits
 
     # A queued prerequisite inherits the existing formal-first policy of the
     # formal work it unblocks. No incident identity, urgency or new queue.
@@ -606,6 +618,8 @@ def select_work(observations: AuthoritativeObservations) -> SelectionDecision:
                 runnable, key=lambda pair: (pair[0].created_order, pair[0].issue_number)
             )
             return _selection(SelectionDisposition.AUTHORIZE, reason, issue.issue_number, action)
+    if waits:
+        return _selection(SelectionDisposition.NO_WORK, "human-question-awaiting-new-evidence")
     return _selection(
         SelectionDisposition.NO_WORK, "dependencies-unsatisfied" if routed else "no-routed-work"
     )

@@ -9,19 +9,22 @@ import json
 import sys
 from collections.abc import Sequence
 from dataclasses import FrozenInstanceError, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, cast
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 import pytest
 
+import investment_strategy.issue_comment_bridge as dispatch_bridge
 import investment_strategy.scheduled_agent_application_bridge as bridge
 import investment_strategy.scheduled_agent_carrier as carrier
+import investment_strategy.scheduled_agent_effects as effects
 import investment_strategy.scheduled_agent_runtime as runtime
 from investment_strategy.scheduled_agent_action_model import (
     ApplicationRejection,
@@ -51,6 +54,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
     QualificationDecision,
     QualificationInput,
 )
+from investment_strategy.scheduled_agent_formal_result import parse_formal_result
 from investment_strategy.scheduled_agent_runtime import (
     GitHubIssueObservation,
     WorkerRequest,
@@ -4209,27 +4213,27 @@ def test_unbound_first_activation_result_matches_accepted_revision_after_main_ad
         default_branch="main",
         request_comment_id=accepted.request_comment_id,
     )
-    persisted_result = bridge._application_owned_worker_result(
-        raw_result,
-        source=source,
-        change="unset",
-        current_revision=accepted_revision,
-        result_revision=accepted_revision,
-        request_comment_id=accepted.request_comment_id,
-    )
     current_worker_result = bridge.parse_worker_result(
         current_result,
         source,
         authorized_change="unset",
     )
     assert current_worker_result.result_content == semantic_result["result_content"]
-    persisted_worker_result = bridge.parse_worker_result(
-        persisted_result,
-        source,
-        authorized_change="unset",
-    )
+    # Frozen old writer bytes, not an oracle computed by the new renderer.
     comment = {
-        "body": persisted_worker_result.result_content,
+        "body": (
+            "ACTION_RESULT\n"
+            "Workflow: #322\n"
+            "Change: unset\n"
+            "Role: lead\n"
+            "Action: propose-change\n"
+            "Result: READY_FOR_OPENSPEC_REVIEW\n"
+            f"Revision: {accepted_revision}\n"
+            f"Default-Branch-Revision: {accepted_revision}\n"
+            "Evidence: ACTION_RESULT Workflow: #322 Change: unset Action: propose-change "
+            "Role: lead Result: READY_FOR_OPENSPEC_REVIEW "
+            f"Revision: {accepted_revision} Default-Branch-Revision: {accepted_revision}"
+        ),
         "user": {"login": "github-actions[bot]"},
         "performed_via_github_app": {"slug": "github-actions"},
     }
@@ -8618,3 +8622,691 @@ def test_development_phase_a_requalifies_native_source_and_shared_frontier(
         assert seen == (
             ["native-source"] if case == "missing-source" else ["native-source", "shared-frontier"]
         )
+
+
+@pytest.mark.parametrize(
+    "lost_formal_response", [False, True, "stale", "blocked", "no-go", "human-decision-required"]
+)
+def test_unset_propose_research_return_is_a_qualified_new_explore_occurrence(
+    monkeypatch: pytest.MonkeyPatch,
+    lost_formal_response: bool | str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = WorkerRequest(138, "lead", "propose-change")
+    sibling_outcomes = {
+        "blocked": ("open", "propose-change"),
+        "no-go": ("closed", None),
+        "human-decision-required": ("open", "resolve-question"),
+    }
+    sibling = sibling_outcomes.get(str(lost_formal_response))
+    result_kind = "research-required" if sibling is None else str(lost_formal_response)
+    expected_state, expected_action = ("open", "explore-change") if sibling is None else sibling
+    expected_labels = [] if expected_action is None else [f"action:{expected_action}"]
+    current_revision = _REVISION
+    lose_next_formal = lost_formal_response is True
+    worker = _worker_result(action=source.action, result_kind=result_kind)
+    body = "WORKER_RESULT\n" + json.dumps(worker)
+    request = bridge.canonicalize_raw_worker_result(
+        body=body,
+        source=source,
+        authorized_change="unset",
+        repository=_REPOSITORY,
+        current_revision=_REVISION,
+    )
+    preflight = _preflight(action=source.action)
+    plan = plan_application(
+        event=_event(body),
+        request=request,
+        preflight=preflight,
+        repository=_REPOSITORY,
+        current_revision=_REVISION,
+        allow_raw_result_transport=True,
+        raw_shard_qualified=True,
+    )
+    assert plan.should_apply
+    issue: dict[str, object] = {
+        "number": 138,
+        "title": "Research return",
+        "state": "open",
+        "body": "Change: unset",
+        "created_at": "2026-09-03T00:00:00Z",
+        "closed_at": None,
+        "labels": [{"name": "action:propose-change"}],
+    }
+    ingress = {
+        **_connector_comment(102, body),
+        "created_at": "2026-09-03T01:00:00Z",
+        "updated_at": "2026-09-03T01:00:00Z",
+        "issue_url": f"https://api.github.com/repos/{_REPOSITORY}/issues/142",
+    }
+    comments: list[dict[str, object]] = []
+    timeline: list[dict[str, object]] = [
+        {
+            "id": 40,
+            "event": "labeled",
+            "created_at": "2026-09-03T00:01:00Z",
+            "label": {"name": "action:propose-change"},
+        }
+    ]
+
+    shard: dict[str, object] = {
+        **cast(dict[str, object], _event(body)["issue"]),
+        "body": (
+            "<!-- scheduled-agent-runtime-checkin -->\nTimezone: Asia/Taipei\n"
+            "Local date: 2026-09-03\nPurpose: repository-owned scheduled-agent wake transport.\n"
+        ),
+        "created_at": "2026-09-03T00:00:00Z",
+        "closed_at": None,
+    }
+
+    def stamp(second: int) -> str:
+        return f"2026-09-03T00:30:{second:02d}Z"
+
+    dispatch = {
+        **_connector_comment(99, f"DISPATCH_REQUEST\nRequested-At: {stamp(3)}\n"),
+        "created_at": stamp(3),
+        "updated_at": stamp(3),
+        "issue_url": ingress["issue_url"],
+    }
+    run_view = {
+        "id": 901,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "head_branch": "main",
+        "event": "issue_comment",
+        "path": ".github/workflows/scheduled-agent-bridge.yml",
+        "repository": {"full_name": _REPOSITORY},
+        "head_repository": {"full_name": _REPOSITORY},
+        "status": "completed",
+        "conclusion": "success",
+        "display_title": dispatch_bridge.render_dispatch_run_name(99),
+        "created_at": stamp(4),
+        "updated_at": stamp(12),
+    }
+    job = {
+        "name": "bridge",
+        "id": 902,
+        "run_id": 901,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": stamp(5),
+        "completed_at": stamp(11),
+        "steps": [
+            {
+                "name": name,
+                "started_at": stamp(second),
+                "status": "completed",
+                "conclusion": "success",
+            }
+            for second, name in enumerate(
+                (
+                    "Check out authoritative default branch",
+                    "Record exact checked-out default-branch revision",
+                    "Plan exact correlated machine dispatch decision",
+                    "Upload exact run-scoped machine dispatch result",
+                ),
+                6,
+            )
+        ],
+    }
+    native_bytes = json.dumps(
+        {
+            "schema": "scheduled-agent-dispatch-result/v1",
+            "request_comment_id": 99,
+            "default_branch_revision": _REVISION,
+            "disposition": "AUTHORIZE",
+            "issue_number": 138,
+            "action": "propose-change",
+        }
+    ).encode()
+    artifact = {
+        "id": 903,
+        "name": "dispatch-result.json",
+        "created_at": stamp(10),
+        "expired": False,
+        "digest": "sha256:" + hashlib.sha256(native_bytes).hexdigest(),
+        "workflow_run": {"id": 901, "head_sha": _REVISION},
+    }
+    if lost_formal_response == "stale":
+        # An ABA retains current Action/Change but admits a new occurrence
+        # after this native planner finished and before the WORKER_RESULT.
+        timeline.extend(
+            [
+                {
+                    "id": 41,
+                    "event": "unlabeled",
+                    "created_at": stamp(15),
+                    "label": {"name": "action:propose-change"},
+                },
+                {
+                    "id": 42,
+                    "event": "labeled",
+                    "created_at": stamp(16),
+                    "label": {"name": "action:propose-change"},
+                },
+            ]
+        )
+
+    def read(
+        repository: str,
+        _token: str,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: object = None,
+        **_kwargs: object,
+    ) -> object:
+        nonlocal lose_next_formal
+        assert repository == _REPOSITORY
+        if path == "":
+            return {"full_name": _REPOSITORY, "default_branch": "main"}
+        if path.startswith("issues?"):
+            return [shard, issue]
+        if path == "issues/142":
+            return shard
+        if path.startswith("issues/142/comments"):
+            return [dispatch, ingress]
+        endpoint = path.split("?", 1)[0]
+        if endpoint == "issues/comments/99":
+            return dispatch
+        if endpoint == "actions/workflows/scheduled-agent-bridge.yml/runs":
+            return {"total_count": 1, "workflow_runs": [run_view]}
+        if endpoint in {"actions/runs/901", "actions/runs/901/attempts/1"}:
+            return run_view
+        if endpoint == "actions/runs/901/attempts/1/jobs":
+            return {"total_count": 1, "jobs": [job]}
+        if endpoint == "actions/runs/901/artifacts":
+            return {"total_count": 1, "artifacts": [artifact]}
+        if path.startswith("compare/"):
+            assert path == f"compare/{_REVISION}...{current_revision}"
+            return {
+                "status": "ahead",
+                "ahead_by": 1,
+                "behind_by": 0,
+                "base_commit": {"sha": _REVISION},
+            }
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": current_revision}}
+        if path == "issues/138":
+            if method == "PATCH":
+                assert isinstance(payload, dict)
+                labels = payload["labels"]
+                assert labels == expected_labels
+                assert payload.get("state", "open") == expected_state
+                if expected_state == "closed":
+                    issue["state"] = "closed"
+                    issue["closed_at"] = "2026-09-03T02:02:00Z"
+                issue["labels"] = [{"name": label} for label in labels]
+                timeline.extend(
+                    [
+                        {
+                            "id": 301,
+                            "event": "unlabeled",
+                            "created_at": "2026-09-03T02:01:00Z",
+                            "label": {"name": "action:propose-change"},
+                        },
+                        {
+                            "id": 302,
+                            "created_at": "2026-09-03T02:02:00Z",
+                            **(
+                                {"event": "closed"}
+                                if expected_action is None
+                                else {
+                                    "event": "labeled",
+                                    "label": {"name": f"action:{expected_action}"},
+                                }
+                            ),
+                        },
+                    ]
+                )
+            return json.loads(json.dumps(issue))
+        if path.startswith("issues/138/comments?"):
+            return list(comments)
+        if path.startswith("issues/138/timeline"):
+            return list(timeline)
+        if path.startswith("issues/comments?"):
+            return [dispatch, ingress, *comments]
+        if path == "issues/comments/102":
+            return ingress
+        if path == "issues/138/comments" and method == "POST":
+            assert isinstance(payload, dict)
+            comment_id = 201 + len(comments)
+            timestamp = f"2026-09-03T02:00:0{len(comments)}Z"
+            comment = {
+                "id": comment_id,
+                "body": payload["body"],
+                "created_at": timestamp,
+                "updated_at": timestamp,
+                "issue_url": f"https://api.github.com/repos/{_REPOSITORY}/issues/138",
+                "user": {"login": "github-actions[bot]"},
+                "performed_via_github_app": {"slug": "github-actions"},
+            }
+            comments.append(comment)
+            timeline.append({"id": comment_id, "event": "commented", "created_at": timestamp})
+            if lose_next_formal and str(comment["body"]).startswith("ACTION_RESULT\n"):
+                lose_next_formal = False
+                raise OSError("response lost after durable formal POST")
+            return comment
+        if path.startswith("issues/comments/"):
+            return next(item for item in comments if str(item["id"]) == path.split("/")[-1])
+        raise AssertionError(f"unexpected GitHub call: {method} {path}")
+
+    monkeypatch.setattr(effects, "_github_json", read)
+
+    # Native HTTP and process ingress only are faked. Both invocations
+    # execute the public Application entrypoint and its ownership checks.
+    event_path = tmp_path / "event.json"
+    event_path.write_text(
+        json.dumps({"action": "created", "issue": shard, "comment": ingress}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_REPOSITORY", _REPOSITORY)
+    monkeypatch.setenv("GITHUB_TOKEN", _REVISION)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.setattr(bridge, "_github_json", read)
+    monkeypatch.setattr(dispatch_bridge, "read_github_artifact_bytes", lambda *_: native_bytes)
+    merge_port = importlib.import_module("investment_strategy.scheduled_agent_merge_acceptance")
+    monkeypatch.setattr(merge_port, "_github_json", read)
+    monkeypatch.setattr(runtime, "_current_default_branch_revision", lambda *_: current_revision)
+    monkeypatch.setattr(runtime, "_github_issue_pages", lambda *_: [[issue]])
+    monkeypatch.setattr(
+        runtime,
+        "_github_issue_comment_pages",
+        lambda _repo, _token, n: comments if n == 138 else [ingress],
+    )
+    monkeypatch.setattr(runtime, "_github_issue_timeline_pages", lambda *_: timeline)
+
+    def run(attempt: int) -> int:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "application",
+                "--event-path",
+                str(event_path),
+                "--revision",
+                current_revision,
+                "--default-branch",
+                "main",
+                "--run-attempt",
+                str(attempt),
+            ],
+        )
+        return bridge.main()
+
+    if lost_formal_response == "stale":
+        with pytest.raises(ValueError, match="did not select the current occurrence"):
+            run(1)
+        assert not comments
+        assert issue["labels"] == [{"name": "action:propose-change"}]
+        return
+    if lost_formal_response is True:
+        assert run(1) == 1
+        unknown = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert unknown["failure_evidence"]["mutation_status"] == "unknown"
+        assert unknown["failure_evidence"]["unfinished_boundary"] == "effect-postcondition"
+        assert issue["labels"] == [{"name": "action:propose-change"}]
+        saved_comments = list(comments)
+        assert len(saved_comments) == 2
+        accepted = bridge.parse_application_decision(saved_comments[0]["body"])
+        assert accepted is not None and accepted.disposition == "ACCEPTED"
+        assert str(saved_comments[1]["body"]).startswith("ACTION_RESULT\n")
+        assert read(_REPOSITORY, _REVISION, "issues/comments/202") == saved_comments[1]
+
+        current_revision = "a" * 40
+        run(2)
+        assert comments == saved_comments, "retry re-posted an already committed formal result"
+        assert issue["labels"] == [{"name": "action:propose-change"}]
+        return
+    assert run(1) == 0
+    assert issue["body"] == "Change: unset"
+    if sibling is not None:
+        assert issue["state"] == expected_state
+        assert issue["labels"] == [{"name": label} for label in expected_labels]
+        assert len(comments) == 2
+        formal_body = cast(str, comments[1]["body"])
+        assert formal_body.startswith("ACTION_RESULT\n")
+        assert f"Result: {result_kind.upper().replace('-', '_')}" in formal_body.splitlines()
+        assert "Application-Correlation:" not in formal_body
+        assert "Repository-derived successor:" not in formal_body
+        return
+    assert issue["labels"] == [{"name": "action:explore-change"}]
+    assert len(comments) == 2
+    assert str(comments[0]["body"]).startswith("APPLICATION_DECISION\n")
+    assert "Disposition: ACCEPTED" in str(comments[0]["body"])
+    formal = parse_formal_result(comments[1], current_revision=_REVISION)
+    assert formal is not None and formal.valid
+    assert formal.successor == ("lead", "explore-change")
+    completion = dispatch_bridge.qualify_application_completion(
+        _REPOSITORY,
+        _REVISION,
+        source=WorkerRequest(138, "lead", "explore-change"),
+        current_revision=_REVISION,
+        read=read,
+        now=datetime(2026, 9, 3, 3, tzinfo=UTC),
+    )
+    assert completion.state == "NONE", completion
+
+
+def test_application_advances_only_independent_explore_during_exact_human_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Application must reselect from the observed work, not replay a dispatch receipt."""
+    shard = {
+        **cast(dict[str, object], _event("")["issue"]),
+        "created_at": "2026-09-03T00:00:00Z",
+        "closed_at": None,
+    }
+
+    def timing(second: int) -> str:
+        return f"2026-09-03T02:00:{second:02d}Z"
+
+    def make_comment(
+        number: int, identifier: int, second: int, body: str, *, bot: bool = False
+    ) -> dict[str, object]:
+        return {
+            **_connector_comment(identifier, body),
+            **(
+                {
+                    "user": {"login": "github-actions[bot]"},
+                    "performed_via_github_app": {"slug": "github-actions"},
+                }
+                if bot
+                else {"author_association": "OWNER"}
+            ),
+            "issue_url": f"https://api.github.com/repos/{_REPOSITORY}/issues/{number}",
+            "created_at": timing(second),
+            "updated_at": timing(second),
+        }
+
+    issues: dict[int, dict[str, object]] = {
+        number: {
+            "number": number,
+            "title": f"Workflow {number}",
+            "state": "open",
+            "labels": [{"name": f"action:{action}"}],
+            "body": f"Change: {change}",
+            "created_at": f"2026-09-02T00:00:0{number - 138}Z",
+            "updated_at": timing(12),
+            "closed_at": None,
+        }
+        for number, action, change in (
+            (138, "resolve-question", _CHANGE),
+            (139, "explore-change", "unset"),
+            (140, "explore-change", "unset"),
+        )
+    }
+    issues[142] = shard
+    handoff = (
+        f"ACTION_RESULT\nWorkflow: #138\nChange: {_CHANGE}\nAction: implement-change\n"
+        "Role: executor\nResult: SPEC_BLOCKER\n"
+        f"Revision: {_REVISION}\nDefault-Branch-Revision: {_REVISION}\n"
+        f"Application-Correlation: application:70:138:{_CHANGE}:executor:implement-change:"
+        f"spec-blocker:{_REVISION}\nRepository-derived successor: Lead / resolve-question"
+    )
+    comments: dict[int, list[dict[str, object]]] = {
+        138: [make_comment(138, 80, 10, handoff, bot=True)],
+        139: [make_comment(139, 81, 11, "Blocked by: #138")],
+        140: [],
+        142: [],
+    }
+    timeline: dict[int, list[dict[str, object]]] = {
+        138: [
+            {"id": 80, "event": "commented", "created_at": timing(10)},
+            {
+                "id": 82,
+                "event": "unlabeled",
+                "created_at": timing(11),
+                "label": {"name": "action:implement-change"},
+            },
+            {
+                "id": 83,
+                "event": "labeled",
+                "created_at": timing(12),
+                "label": {"name": "action:resolve-question"},
+            },
+        ],
+        139: [],
+        140: [],
+        142: [],
+    }
+    writes: list[tuple[str, str]] = []
+    route_reads: list[str] = []
+    current_second = 15
+    extra_read_rows: dict[str, object] = {}
+
+    def http(request: Request, timeout: int = 30) -> BytesIO:
+        url = urlsplit(request.full_url)
+        prefix = f"/repos/{_REPOSITORY}"
+        assert url.netloc == "api.github.com" and url.path.startswith(prefix)
+        path = url.path.removeprefix(prefix)
+        method = request.get_method()
+        rows = [row for issue_comments in comments.values() for row in issue_comments]
+        if method == "GET":
+            reads: dict[str, object] = {
+                "": {"full_name": _REPOSITORY, "default_branch": "main"},
+                "/git/ref/heads/main": {"object": {"sha": _REVISION}},
+                "/issues": list(issues.values()),
+                "/issues/comments": rows,
+                **{f"/issues/{number}": item for number, item in issues.items()},
+                **{f"/issues/{number}/comments": items for number, items in comments.items()},
+                **{f"/issues/{number}/timeline": events for number, events in timeline.items()},
+                **{f"/issues/comments/{row['id']}": row for row in rows},
+            }
+            reads.update(extra_read_rows)
+            assert path in reads, f"unexpected GitHub GET: {path}"
+            if path == "/issues/140" and ("PATCH", path) in writes:
+                route_reads.append(path)
+            return BytesIO(json.dumps(reads[path]).encode())
+
+        writes.append((method, path))
+        number = int(path.split("/")[2])
+        assert number == (138 if current_second < 30 else 140), (method, path)
+        assert isinstance(request.data, bytes)
+        payload = json.loads(request.data)
+        post_time = timing(current_second + len(writes))
+        if method == "POST" and path.endswith("/comments"):
+            identifier = 200 + len(writes)
+            result = make_comment(
+                number, identifier, current_second + len(writes), payload["body"], bot=True
+            )
+            comments[number].append(result)
+            timeline[number].append(
+                {"id": identifier, "event": "commented", "created_at": post_time}
+            )
+        else:
+            assert method == "PATCH" and path == "/issues/140"
+            assert payload["labels"] == ["action:propose-change"]
+            issues[number]["labels"] = [{"name": label} for label in payload["labels"]]
+            result = issues[number]
+        return BytesIO(json.dumps(result).encode())
+
+    ports = (
+        bridge,
+        runtime,
+        effects,
+        dispatch_bridge,
+        importlib.import_module("investment_strategy.scheduled_agent_merge_acceptance"),
+    )
+    for port in ports:
+        monkeypatch.setattr(port, "urlopen", http)
+    monkeypatch.setenv("GITHUB_REPOSITORY", _REPOSITORY)
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    event_path = tmp_path / "event.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "application",
+            "--event-path",
+            str(event_path),
+            "--revision",
+            _REVISION,
+            "--default-branch",
+            "main",
+        ],
+    )
+
+    def apply(worker: dict[str, object], identifier: int) -> tuple[int, str]:
+        number = cast(int, worker["issue_number"])
+        source = WorkerRequest(number, "lead", cast(str, worker["action"]))
+        body = "WORKER_RESULT\n" + json.dumps(worker)
+        bridge.canonicalize_raw_worker_result(
+            body=body,
+            source=source,
+            authorized_change=cast(str, worker["change"]),
+            repository=_REPOSITORY,
+            current_revision=_REVISION,
+        )
+        comment = make_comment(142, identifier, current_second, body)
+        comments[142].append(comment)
+        event_path.write_text(
+            json.dumps(
+                {
+                    "action": "created",
+                    "issue": shard,
+                    "comment": comment,
+                    "repository": {"full_name": _REPOSITORY},
+                }
+            ),
+            encoding="utf-8",
+        )
+        code = bridge.main()
+        captured = capsys.readouterr()
+        return code, captured.out + captured.err
+
+    # Establish the wait using the actual fresh Application, not imagined ACCEPT bytes.
+    question = {
+        **_worker_result(action="resolve-question", result_kind="human-decision-required"),
+        "change": _CHANGE,
+        "result_content": (
+            "Preserve the open gate or end this proposal. Preservation keeps the existing "
+            "review obligation but takes longer; closure is faster but loses the current "
+            "scope. No Lead-owned resolution remains. Recommend preserving the gate."
+        ),
+    }
+    assert apply(question, 90)[0] == 0
+    accepted = bridge.parse_application_decision(str(comments[138][1]["body"]))
+    wait = parse_formal_result(comments[138][2], current_revision=_REVISION)
+    assert accepted is not None and accepted.disposition == "ACCEPTED"
+    assert accepted.request_comment_id == 90 and accepted.issue_number == 138
+    assert wait is not None and wait.valid and wait.result_kind == "human-decision-required"
+    assert wait.successor == ("lead", "resolve-question")
+    before = {
+        n: json.dumps((issues[n], comments[n], timeline[n]), sort_keys=True) for n in (138, 139)
+    }
+
+    from investment_strategy import scheduled_agent_carrier as native_carrier
+
+    dispatch = make_comment(142, 92, 30, f"DISPATCH_REQUEST\nRequested-At: {timing(30)}")
+    comments[142].append(dispatch)
+    historical_result = json.dumps(
+        {
+            "schema": "scheduled-agent-dispatch-result/v1",
+            "request_comment_id": 92,
+            "disposition": "AUTHORIZE",
+            "default_branch_revision": _REVISION,
+            "issue_number": 140,
+            "action": "explore-change",
+        }
+    ).encode()
+    import hashlib
+
+    digest = "sha256:" + hashlib.sha256(historical_result).hexdigest()
+    historical_run = {
+        "id": 70,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "head_branch": "main",
+        "event": "issue_comment",
+        "path": ".github/workflows/scheduled-agent-bridge.yml",
+        "repository": {"full_name": _REPOSITORY},
+        "head_repository": {"full_name": _REPOSITORY},
+        "status": "completed",
+        "conclusion": "success",
+        "display_title": dispatch_bridge.render_dispatch_run_name(92),
+        "created_at": timing(31),
+        "run_started_at": timing(31),
+        "updated_at": timing(36),
+    }
+    job = {
+        "id": 71,
+        "name": "bridge",
+        "run_id": 70,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": timing(32),
+        "completed_at": timing(35),
+        "steps": [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in (
+                "Check out authoritative default branch",
+                "Record exact checked-out default-branch revision",
+                "Plan exact correlated machine dispatch decision",
+                "Upload exact run-scoped machine dispatch result",
+            )
+        ],
+    }
+    artifact = {
+        "id": 72,
+        "name": "dispatch-result.json",
+        "expired": False,
+        "digest": digest,
+        "workflow_run": {"id": 70, "head_sha": _REVISION},
+        "created_at": timing(34),
+    }
+    extra_read_rows.update(
+        {
+            "/actions/workflows/scheduled-agent-bridge.yml/runs": {
+                "total_count": 1,
+                "workflow_runs": [historical_run],
+            },
+            "/actions/runs/70": historical_run,
+            "/actions/runs/70/attempts/1": {**historical_run, "updated_at": timing(37)},
+            "/actions/runs/70/attempts/1/jobs": {"total_count": 1, "jobs": [job]},
+            "/actions/runs/70/artifacts": {"total_count": 1, "artifacts": [artifact]},
+        }
+    )
+
+    class ArtifactPort:
+        def open(self, request: Request, timeout: int = 30) -> BytesIO:
+            assert request.get_method() == "GET"
+            assert urlsplit(request.full_url).path.endswith("/actions/artifacts/72/zip")
+            return BytesIO(historical_result)
+
+    monkeypatch.setattr(native_carrier, "build_opener", lambda *_handlers: ArtifactPort())
+
+    current_second = 40
+    writes.clear()
+    independent = {**_worker_result(), "issue_number": 140}
+    code, report = apply(independent, 91)
+    assert code == 0, report
+    assert json.loads(report.splitlines()[-1])["applied"] is True
+    assert writes == [
+        ("POST", "/issues/140/comments"),
+        ("POST", "/issues/140/comments"),
+        ("PATCH", "/issues/140"),
+    ]
+    assert route_reads
+    decision, formal_row = comments[140]
+    accepted = bridge.parse_application_decision(str(decision["body"]))
+    assert accepted is not None and accepted.disposition == "ACCEPTED"
+    assert accepted.request_comment_id == 91 and accepted.issue_number == 140
+    result = parse_formal_result(formal_row, current_revision=_REVISION)
+    assert result is not None and result.valid and result.result_kind == "proposal-ready"
+    assert result.successor == ("lead", "propose-change")
+    assert result.application_correlation == (
+        f"application:91:140:unset:lead:explore-change:proposal-ready:{_REVISION}"
+    )
+    assert issues[140]["labels"] == [{"name": "action:propose-change"}]
+    assert {
+        n: json.dumps((issues[n], comments[n], timeline[n]), sort_keys=True) for n in (138, 139)
+    } == before

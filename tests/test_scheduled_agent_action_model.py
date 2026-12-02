@@ -137,6 +137,20 @@ def test_select_work_derives_role_from_one_formal_action() -> None:
     assert decision.role is Role.REVIEWER
 
 
+def test_formal_resolve_research_keeps_same_change_and_action() -> None:
+    revision = "a" * 40
+    change = "simplify-scheduled-agent-control-plane"
+    action = Action.RESOLVE_QUESTION
+    decision = plan_action_application(
+        ActionSource(138, change, action, revision),
+        BoundedActionResult(138, change, action, TypedResult(ResultKind.RESEARCH_REQUIRED)),
+        ActionObservation(138, change, action, revision),
+    )
+    assert decision.accepted
+    assert decision.successor is Action.RESOLVE_QUESTION
+    assert decision.successor_role is Role.LEAD
+
+
 def test_accepted_intent_reconciles_only_its_derived_successor_frontier() -> None:
     revision = "a" * 40
     source = ActionSource(

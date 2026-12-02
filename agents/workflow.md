@@ -99,7 +99,7 @@ configuration remains outside repository workflow authority.
 | `resolve-question` | `ready-for-openspec-review` | `review-openspec` |
 | `resolve-question` | `lifecycle-ready` | `finalize-change` |
 | `resolve-question` | `ready` | `implement-change` |
-| `resolve-question` | `research-required` | `explore-change` |
+| `resolve-question` | `research-required` | `resolve-question` |
 | `resolve-question` | `human-decision-required` | `resolve-question` |
 | `resolve-question` | `no-go` | `terminal` |
 | `resolve-question` | `blocked` | `resolve-question` |

@@ -50,8 +50,11 @@ from investment_strategy.scheduled_agent_application_bridge import (
     _qualified_accepted_original_effects,
     _qualified_forward_correction_witness,
     _qualified_physical_original_accepted_effects,
+    _qualify_new_raw_result_shard,
+    _verified_zero_original_accepted_effects,
     application_artifact_stage,
     application_continuation_correlation,
+    canonicalize_raw_worker_result,
     classify_accepted_read_only_effects,
     classify_application_exception_recovery,
     classify_post_effect_result_recovery,
@@ -113,6 +116,8 @@ from investment_strategy.scheduled_agent_effects import (
 from investment_strategy.scheduled_agent_formal_qualification import (
     CurrentFrontier,
     QualificationInput,
+    _routing_admission_event,
+    bind_consumed_resolve_research_ancestry,
     bind_initial_source_admission,
     build_qualification_input,
     derive_current_frontier,
@@ -219,6 +224,33 @@ class DevelopmentDispatchSource:
     artifact_id: int
     artifact_digest: str
     authorization_revision: str
+
+
+@dataclass(frozen=True)
+class LeadExploreIngressScope:
+    """Invocation-local attribution only. Never a current selection or receipt write."""
+
+    repository: str
+    source: WorkerRequest
+    request_comment_id: int
+    runtime_issue_number: int
+    request_body_sha256: str
+    created_at: str
+    receipt: DevelopmentDispatchSource
+
+    def matches_comment(self, comment: Mapping[str, object]) -> bool:
+        """Apply the scope only to the unmodified row in the complete inventory."""
+        body = comment.get("body")
+        return (
+            _positive_int(comment.get("id")) == self.request_comment_id
+            and comment.get("issue_url")
+            == github_repository_api_url(self.repository, f"issues/{self.runtime_issue_number}")
+            and comment.get("created_at") == self.created_at
+            and comment.get("updated_at") == self.created_at
+            and _trusted_connector_comment(comment, self.repository.split("/", 1)[0])
+            and isinstance(body, str)
+            and hashlib.sha256(body.encode()).hexdigest() == self.request_body_sha256
+        )
 
 
 @dataclass(frozen=True)
@@ -1897,6 +1929,8 @@ def _completion_source(
     ):
         role, action = decision.selected_routing
         return WorkerRequest(decision.selected_issue_id, role, action)
+    if decision.reason == "human-question-awaiting-new-evidence":
+        return None
     candidate = pending_continuation_candidate(preflight)
     if candidate is None or candidate.routing is None:
         return None
@@ -3716,19 +3750,117 @@ def qualify_development_dispatch_source(
     default_branch: str,
     read: GitHubReader = _github_json,
     expected_source: Mapping[str, object] | None = None,
+    ordinary_unset_propose: bool = False,
 ) -> DevelopmentDispatchSource | None:
     """Qualify the original native dispatch for one physical development ingress.
 
     Comment IDs are identities, not timestamps. A second ingress cannot reuse
     the same dispatch. The original shard can be closed after its ingress.
     """
+    expected_action = (
+        ("lead", "propose-change") if ordinary_unset_propose else ("executor", "implement-change")
+    )
+    if (source.role, source.action) != expected_action:
+        return None
+    qualified = _qualify_native_dispatch_ingress(
+        repository,
+        token,
+        source=source,
+        request_comment_id=request_comment_id,
+        current_revision=current_revision,
+        default_branch=default_branch,
+        read=read,
+        expected_source=expected_source,
+    )
+    return None if qualified is None else qualified[0]
+
+
+def qualify_lead_explore_ingress_scope(
+    repository: str,
+    token: str,
+    *,
+    event: Mapping[str, object],
+    current_revision: str,
+    default_branch: str,
+    read: GitHubReader = _github_json,
+) -> LeadExploreIngressScope | None:
+    """Attribute only the exact created native ingress using its prior machine receipt.
+
+    The receipt identifies where this transport belongs. It does not select
+    an Action today and cannot stand in for any fresh effect authorization.
+    """
+    event_issue, event_comment, event_repo = (
+        event.get("issue"),
+        event.get("comment"),
+        event.get("repository"),
+    )
+    if (
+        event.get("action") != "created"
+        or not isinstance(event_repo, Mapping)
+        or event_repo.get("full_name") != repository
+        or not isinstance(event_issue, Mapping)
+        or not is_runtime_checkin_issue(event_issue)
+        or not isinstance(event_comment, Mapping)
+    ):
+        return None
+    request_id = _positive_int(event_comment.get("id"))
+    shard = _positive_int(event_issue.get("number"))
+    body, created_at = event_comment.get("body"), event_comment.get("created_at")
+    if (
+        request_id is None
+        or shard is None
+        or event_comment.get("issue_url")
+        != github_repository_api_url(repository, f"issues/{shard}")
+        or not isinstance(body, str)
+        or not body.startswith("WORKER_RESULT\n")
+        or not isinstance(created_at, str)
+    ):
+        return None
+    qualified = _qualify_native_dispatch_ingress(
+        repository,
+        token,
+        source=None,
+        request_comment_id=request_id,
+        current_revision=current_revision,
+        default_branch=default_branch,
+        read=read,
+        expected_event_comment=event_comment,
+        expected_event_issue=event_issue,
+    )
+    if qualified is None:
+        return None
+    receipt, observed_source = qualified
+    return LeadExploreIngressScope(
+        repository,
+        observed_source,
+        request_id,
+        shard,
+        hashlib.sha256(body.encode()).hexdigest(),
+        created_at,
+        receipt,
+    )
+
+
+def _qualify_native_dispatch_ingress(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest | None,
+    request_comment_id: int,
+    current_revision: str,
+    default_branch: str,
+    read: GitHubReader,
+    expected_source: Mapping[str, object] | None = None,
+    expected_event_comment: Mapping[str, object] | None = None,
+    expected_event_issue: Mapping[str, object] | None = None,
+) -> tuple[DevelopmentDispatchSource, WorkerRequest] | None:
+    """Read exact historical ownership without current selection or writes."""
     owner = repository.split("/", 1)[0]
     prefix = github_repository_api_url(repository, "issues/")
     if (
         _positive_int(request_comment_id) is None
         or _SHA.fullmatch(current_revision) is None
         or not default_branch
-        or (source.role, source.action) != ("executor", "implement-change")
     ):
         return None
 
@@ -3745,6 +3877,10 @@ def qualify_development_dispatch_source(
             or ingress.get("id") != request_comment_id
             or not _trusted_connector_comment(ingress, owner)
             or ingress.get("updated_at") != ingress.get("created_at")
+            or (
+                expected_event_comment is not None
+                and not same_comment(ingress, expected_event_comment)
+            )
         ):
             return None
         body, issue_url = ingress.get("body"), ingress.get("issue_url")
@@ -3767,6 +3903,17 @@ def qualify_development_dispatch_source(
             or not is_runtime_checkin_issue(issue)
         ):
             return None
+        if expected_event_comment is not None:
+            if expected_event_issue is None:
+                return None
+            _qualify_new_raw_result_shard(
+                event_issue=expected_event_issue,
+                event_comment=expected_event_comment,
+                observed_comment=ingress,
+                observed_issue=issue,
+                repository=repository,
+                token=token,
+            )
         comments = _paged_list(
             repository,
             token,
@@ -3978,10 +4125,33 @@ def qualify_development_dispatch_source(
             result.request_comment_id != dispatch_id
             or result.default_branch_revision != current_revision
             or result.disposition != "AUTHORIZE"
-            or (result.issue_number, result.role, result.action)
-            != (source.issue_number, source.role, source.action)
+            or result.issue_number is None
+            or result.role is None
+            or result.action is None
         ):
             return None
+        observed_source = WorkerRequest(result.issue_number, result.role, result.action)
+        if source is not None:
+            if observed_source != source:
+                return None
+        else:
+            # Restrict this passive proof to independently corroborated
+            # unset Explore. An identity-free payload might instead be
+            # delayed work from an earlier dispatch to another Issue.
+            if expected_event_comment is None or (observed_source.role, observed_source.action) != (
+                "lead",
+                "explore-change",
+            ):
+                return None
+            projected = canonicalize_raw_worker_result(
+                body=body,
+                source=observed_source,
+                authorized_change="unset",
+                repository=repository,
+                current_revision=current_revision,
+            )
+            if _claimed_source(projected.raw_worker_result) != observed_source:
+                return None
         current_run = read(repository, token, f"actions/runs/{run_id}")
         if (
             not isinstance(current_run, Mapping)
@@ -3998,7 +4168,7 @@ def qualify_development_dispatch_source(
         )
         if expected_source is not None and asdict(qualified) != expected_source:
             return None
-        return qualified
+        return qualified, observed_source
     except (OSError, RuntimeError, TypeError, ValueError, LookupError):
         return None
 
@@ -5312,6 +5482,22 @@ def _authorization_ancestry(
     return ((authorization_revision, current_revision),)
 
 
+def _observe_consumed_resolve_research_ancestry(
+    qualification: QualificationInput,
+    *,
+    repository: str,
+    token: str,
+    read: GitHubReader,
+) -> QualificationInput:
+    def is_ancestor(before: str, after: str) -> bool:
+        observed = _authorization_ancestry(
+            repository, token, authorization_revision=before, current_revision=after, read=read
+        )
+        return observed is not None
+
+    return bind_consumed_resolve_research_ancestry(qualification, is_ancestor)
+
+
 def _observe_initial_source_admission(
     qualification: QualificationInput,
     comments: tuple[Mapping[str, object], ...],
@@ -5589,6 +5775,9 @@ def _formal_consequence(
     qualification = _observe_initial_source_admission(
         qualification, issue_comments, repository=repository, token=token, read=read
     )
+    qualification = _observe_consumed_resolve_research_ancestry(
+        qualification, repository=repository, token=token, read=read
+    )
     decision = qualify_current_formal_consequence(qualification)
     if not decision.qualified or decision.event is None:
         return False
@@ -5670,6 +5859,7 @@ def _accepted_application_state(
     recent_comments: tuple[Mapping[str, object], ...] = (),
     current_dispatch_request_comment_id: int | None = None,
     historical_correction: HistoricalCorrectionObservation | None = None,
+    historical_formal: FormalLifecycleEvent | None = None,
 ) -> ApplicationCompletion:
     worker = _application_worker_for_record(record, source)
     if worker is None or record.disposition != "ACCEPTED":
@@ -5691,6 +5881,32 @@ def _accepted_application_state(
             "INVALID",
             "application-completion-stale",
             request_comment_id=record.request_comment_id,
+        )
+    if historical_formal is not None:
+        # This branch consumes a native event from the already-qualified
+        # historical interval; it cannot grant any Application continuation.
+        if _fresh_completion_postconditions(
+            record.raw_worker_result,
+            source=source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            accepted_authorization_revision=record.authorization_revision,
+            authorized_change=record.change,
+            request_comment_id=record.request_comment_id,
+            observed_application_correlation=historical_formal.application_correlation,
+            accepted_record=record,
+            read=read,
+        ):
+            return ApplicationCompletion(
+                "COMPLETE",
+                "application-completion-complete",
+                record.request_comment_id,
+            )
+        return ApplicationCompletion(
+            "INVALID",
+            "application-completion-historical-consequence-unproven",
+            record.request_comment_id,
         )
     try:
         decoded_intent = json.loads(record.raw_worker_result)
@@ -6465,6 +6681,9 @@ def _derive_frontier(
     qualification = _observe_initial_source_admission(
         qualification, issue_comments, repository=repository, token=token, read=read
     )
+    qualification = _observe_consumed_resolve_research_ancestry(
+        qualification, repository=repository, token=token, read=read
+    )
     frontier = derive_current_frontier(qualification)
     return frontier, frontier is not None
 
@@ -6518,7 +6737,24 @@ def derive_unanswered_human_wait(
         )
     except (HTTPError, OSError, RuntimeError, ValueError, json.JSONDecodeError):
         return False
-    if not qualified or frontier is None or not isinstance(frontier.event, FormalLifecycleEvent):
+    return qualified and _unchanged_formal_question(
+        frontier,
+        current_revision=current_revision,
+        issue=issue,
+        comments=comments,
+        lifecycle=lifecycle,
+    )
+
+
+def _unchanged_formal_question(
+    frontier: CurrentFrontier | None,
+    *,
+    current_revision: str,
+    issue: Mapping[str, object],
+    comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[Mapping[str, object], ...],
+) -> bool:
+    if frontier is None or not isinstance(frontier.event, FormalLifecycleEvent):
         return False
     event = frontier.event
     if (
@@ -6559,6 +6795,403 @@ def derive_unanswered_human_wait(
         for item in lifecycle
         if not isinstance(item.get("created_at"), str) or cast(str, item["created_at"]) >= since
     )
+
+
+def _settled_prior_question(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    current_revision: str,
+    current_issue: Mapping[str, object],
+    comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[Mapping[str, object], ...],
+    original_at: datetime,
+    next_ingress_at: datetime,
+    read: GitHubReader,
+) -> bool:
+    """Verify one earlier zero-effect question at its exact next-ingress cut."""
+    if record.result_kind != "human-decision-required" or original_at >= next_ingress_at:
+        return False
+    ancestry = _authorization_ancestry(
+        repository,
+        token,
+        authorization_revision=record.authorization_revision,
+        current_revision=current_revision,
+        read=read,
+    )
+    if ancestry is None:
+        return False
+
+    def before_cut(
+        rows: tuple[Mapping[str, object], ...],
+    ) -> tuple[Mapping[str, object], ...] | None:
+        historical = []
+        for row in rows:
+            observed_at = _quality_time(row.get("created_at"))
+            if observed_at is None or observed_at == next_ingress_at:
+                return None
+            if observed_at < next_ingress_at:
+                historical.append(row)
+        return tuple(historical)
+
+    prefix = before_cut(comments)
+    timeline = before_cut(lifecycle)
+    if prefix is None or timeline is None:
+        return False
+    if any(
+        row.get("created_at") != row.get("updated_at")
+        and is_github_actions_comment(row)
+        and isinstance(body := row.get("body"), str)
+        and body.partition("\n")[0] in (*_FORMAL_RESULT_MARKERS, "APPLICATION_DECISION")
+        for row in prefix
+    ):
+        return False
+    frontier, qualified = _derive_frontier(
+        repository=repository,
+        token=token,
+        source=source,
+        current_issue=current_issue,
+        issue_comments=prefix,
+        lifecycle_events=timeline,
+        current_revision=current_revision,
+        read=read,
+    )
+    if (
+        not qualified
+        or frontier is None
+        or not isinstance(frontier.event, FormalLifecycleEvent)
+        or frontier.event.successor != (source.role, source.action)
+        or _frontier_application_decisions(_application_decisions(prefix), frontier) != (record,)
+        or _accepted_decision_sha256(record, prefix) is None
+    ):
+        return False
+    accepted = [
+        row
+        for row in prefix
+        if is_github_actions_comment(row) and parse_application_decision(row.get("body")) == record
+    ]
+    result = [row for row in prefix if row.get("id") == frontier.event.comment_id]
+    if (
+        len(accepted) != 1
+        or len(result) != 1
+        or any(row.get("created_at") != row.get("updated_at") for row in (*accepted, *result))
+    ):
+        return False
+    accepted_at = _quality_time(accepted[0].get("created_at"))
+    result_at = _quality_time(result[0].get("created_at"))
+    if (
+        accepted_at is None
+        or result_at is None
+        or not original_at < accepted_at < result_at < next_ingress_at
+    ):
+        return False
+    worker = _application_worker_for_record(record, source)
+    return (
+        worker is not None
+        and _verified_zero_original_accepted_effects(
+            record=record, source=source, repository=repository, token=token, read=read
+        )
+        and _formal_consequence(
+            repository=repository,
+            token=token,
+            source=source,
+            record=record,
+            worker=worker,
+            issue_comments=prefix,
+            lifecycle_events=timeline,
+            current_issue=current_issue,
+            current_revision=current_revision,
+            read=read,
+            mode="current",
+            authorization_ancestry=ancestry,
+        )
+    )
+
+
+def qualify_settled_formal_human_wait(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    current_revision: str,
+    comments: tuple[Mapping[str, object], ...],
+    own_event: Mapping[str, object] | None,
+    default_branch: str,
+    read: GitHubReader = _github_json,
+) -> bool | None:
+    """Positive passive wait fact; None is unresolved authority, not a wait."""
+    try:
+        issue = read(repository, token, f"issues/{source.issue_number}")
+        if not isinstance(issue, Mapping):
+            return None
+        lifecycle = _paged_list(
+            repository, token, f"issues/{source.issue_number}/timeline", read=read
+        )
+        frontier, qualified = _derive_frontier(
+            repository=repository,
+            token=token,
+            source=source,
+            current_issue=issue,
+            issue_comments=comments,
+            lifecycle_events=lifecycle,
+            current_revision=current_revision,
+            read=read,
+        )
+        if not qualified:
+            return None
+        if not _unchanged_formal_question(
+            frontier,
+            current_revision=current_revision,
+            issue=issue,
+            comments=comments,
+            lifecycle=lifecycle,
+        ):
+            return False
+        if frontier is None or not isinstance(frontier.event, FormalLifecycleEvent):
+            return None
+        decisions = _application_decisions(comments)
+        holders = _frontier_application_decisions(decisions, frontier)
+        if len(holders) != 1:
+            return None
+        record = holders[0]
+        if (
+            record.disposition != "ACCEPTED"
+            or _accepted_decision_sha256(record, comments) is None
+            or record.authorization_revision != current_revision
+            or _application_worker_for_record(record, source) is None
+        ):
+            return None
+        accepted = [
+            row
+            for row in comments
+            if is_github_actions_comment(row)
+            and parse_application_decision(row.get("body")) == record
+        ]
+        formal = [row for row in comments if row.get("id") == frontier.event.comment_id]
+        original = read(repository, token, f"issues/comments/{record.request_comment_id}")
+        if (
+            len(accepted) != 1
+            or len(formal) != 1
+            or not isinstance(original, Mapping)
+            or not github_original_request_matches(original, record, repository)
+        ):
+            return None
+        causal = (original, accepted[0], formal[0])
+        if any(row.get("created_at") != row.get("updated_at") for row in causal):
+            return None
+        original_at, accepted_at, formal_at = (
+            _quality_time(row.get("created_at")) for row in causal
+        )
+        if (
+            original_at is None
+            or accepted_at is None
+            or formal_at is None
+            or not original_at < accepted_at < formal_at
+        ):
+            return None
+        own_scope = (
+            None
+            if own_event is None
+            else qualify_lead_explore_ingress_scope(
+                repository,
+                token,
+                event=own_event,
+                current_revision=current_revision,
+                default_branch=default_branch,
+                read=read,
+            )
+        )
+        if own_scope is not None:
+            own_at = _quality_time(own_scope.created_at)
+            if own_at is None or own_at <= formal_at:
+                return None
+        # Validate the immutable ingress of each prior same-scope question
+        # before using it to establish a historical cut or widen the lookback.
+        originals = {record.request_comment_id: original}
+        prior: list[tuple[datetime, ApplicationDecisionRecord]] = []
+        for item in decisions:
+            if (
+                item == record
+                or item.disposition != "ACCEPTED"
+                or (item.issue_number, item.change, item.role, item.action)
+                != (record.issue_number, record.change, record.role, record.action)
+            ):
+                continue
+            old = read(repository, token, f"issues/comments/{item.request_comment_id}")
+            if (
+                not isinstance(old, Mapping)
+                or not github_original_request_matches(old, item, repository)
+                or old.get("created_at") != old.get("updated_at")
+                or item.request_comment_id in originals
+            ):
+                return None
+            old_at = _quality_time(old.get("created_at"))
+            if old_at is None or old_at >= original_at:
+                return None
+            originals[item.request_comment_id] = old
+            prior.append((old_at, item))
+        if len({stamp for stamp, _ in prior}) != len(prior):
+            return None
+        prior.sort(key=lambda item: item[0])
+        earliest = min(original_at, *(stamp for stamp, _ in prior)) if prior else original_at
+        # The repository comment API is strict on updated_at > since.
+        # An unchanged oldest original must still be part of the inventory.
+        try:
+            before_oldest = earliest.astimezone(UTC) - timedelta(seconds=1)
+        except (OverflowError, ValueError):
+            return None
+        since = (
+            min(datetime.now(UTC) - timedelta(days=30), before_oldest)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+        recent = _paged_list(
+            repository,
+            token,
+            f"issues/comments?{urlencode({'sort': 'created', 'direction': 'asc', 'since': since})}",
+            read=read,
+        )
+        if any(
+            [row for row in recent if row.get("id") == request_id] != [raw]
+            for request_id, raw in originals.items()
+        ):
+            return None
+        # Each original has agreed with a unique complete global row. The
+        # typed zero-effects owner only needs these already-bound exact bytes.
+        observed_originals = {
+            f"issues/comments/{request_id}": raw for request_id, raw in originals.items()
+        }
+
+        def read_bound_original(repo: str, auth: str, path: str) -> object | None:
+            if repo == repository and path in observed_originals:
+                return observed_originals[path]
+            return read(repo, auth, path)
+
+        ingress = _observe_application_ingress(
+            repository,
+            token,
+            source=source,
+            issue_comments=comments,
+            recent=recent,
+            decisions=decisions,
+            read=read,
+            own_scope=own_scope,
+            settlement_since=earliest,
+        )
+        if (
+            isinstance(ingress, ApplicationCompletion)
+            or -1 in ingress.invalid_request_ids
+            or record.request_comment_id in ingress.conflicting_decision_ids
+        ):
+            return None
+        if set(originals).intersection(
+            ingress.invalid_request_ids | ingress.conflicting_decision_ids
+        ):
+            return None
+        for index, (old_at, item) in enumerate(prior):
+            next_at = original_at if index + 1 == len(prior) else prior[index + 1][0]
+            if not _settled_prior_question(
+                repository,
+                token,
+                source=source,
+                record=item,
+                current_revision=current_revision,
+                current_issue=issue,
+                comments=comments,
+                lifecycle=lifecycle,
+                original_at=old_at,
+                next_ingress_at=next_at,
+                read=read_bound_original,
+            ):
+                return None
+        older_owners = {item.request_comment_id for _, item in prior}
+        # Do not hide any applicable accepted recovery. A different accepted
+        # occurrence for this route remains with the existing owner.
+        for row in comments:
+            if not is_github_actions_comment(row):
+                continue
+            candidate_record = parse_application_decision(row.get("body"))
+            if (
+                candidate_record is None
+                or candidate_record == record
+                or candidate_record.issue_number != record.issue_number
+                or candidate_record.disposition != "ACCEPTED"
+            ):
+                continue
+            stamp = _quality_time(row.get("created_at"))
+            if (
+                stamp is None
+                or stamp >= original_at
+                or candidate_record.request_comment_id not in older_owners
+                and (candidate_record.change, candidate_record.role, candidate_record.action)
+                == (record.change, record.role, record.action)
+            ):
+                return None
+        if (
+            any(
+                request_id != record.request_comment_id
+                and _belongs_to_current_frontier(
+                    request_id,
+                    frontier,
+                    occurrence_created_at=ingress.ingress_created_at.get(request_id),
+                )
+                for request_id in set(ingress.candidates) | ingress.invalid_request_ids
+            )
+            or record.request_comment_id in ingress.invalid_request_ids
+        ):
+            return None
+        if prior:
+            # More than the now-known accepted originals in these old
+            # intervals can carry work. A different raw of this scope is
+            # cleared only by the existing terminal pre-accept classifier,
+            # not by its timestamp or by the next known formal result.
+            for request_id in ingress.invalid_request_ids:
+                stamp = _quality_time(ingress.ingress_created_at.get(request_id))
+                if stamp is None or stamp >= earliest:
+                    return None
+            for request_id, candidate in ingress.candidates.items():
+                if request_id in originals:
+                    continue
+                stamp = _quality_time(candidate.created_at)
+                if stamp is None:
+                    return None
+                if stamp >= earliest:
+                    state = _preaccept_application_state(repository, token, request_id, read=read)
+                    if state is None or state.state != "REJECTED":
+                        return None
+        for request_id in ingress.unbound_request_ids:
+            state = _preaccept_application_state(repository, token, request_id, read=read)
+            if state is None or state.state != "REJECTED":
+                return None
+        worker = _application_worker_for_record(record, source)
+        if worker is None or not _verified_zero_original_accepted_effects(
+            record=record,
+            source=source,
+            repository=repository,
+            token=token,
+            read=read_bound_original,
+        ):
+            return None
+        if not _formal_consequence(
+            repository=repository,
+            token=token,
+            source=source,
+            record=record,
+            worker=worker,
+            issue_comments=comments,
+            lifecycle_events=lifecycle,
+            current_issue=issue,
+            current_revision=current_revision,
+            read=read,
+            mode="current",
+            authorization_ancestry=(),
+        ):
+            return None
+        return True
+    except (HTTPError, OSError, RuntimeError, TypeError, ValueError, LookupError):
+        return None
 
 
 def apply_derived_human_wait(
@@ -7053,6 +7686,303 @@ def _development_planning_boundary(
     ):
         return None
     return boundary
+
+
+def _ordinary_propose_planning_boundary(
+    repository: str,
+    token: str,
+    *,
+    receipt: DevelopmentDispatchSource,
+    frontier: CurrentFrontier,
+    issue_comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+) -> datetime | None:
+    """Bind the exact planning step after the current lifecycle anchor, with no ties."""
+    planning = _development_planning_boundary(repository, token, receipt=receipt, read=read)
+    qualification = build_qualification_input(
+        issue_number=frontier.issue_number,
+        change=frontier.change,
+        state="open",
+        current_routing=frontier.current_routing,
+        comments=issue_comments,
+        current_revision=receipt.authorization_revision,
+        lifecycle_events=lifecycle,
+    )
+    admission = _routing_admission_event(qualification.lifecycle_events, frontier.current_routing)
+    if planning is None or admission is None:
+        return None
+    anchors = [admission.created_at]
+    anchors.extend(
+        item.created_at for item in qualification.lifecycle_events if item.event == "reopened"
+    )
+    if frontier.event is not None:
+        event_id = _frontier_comment_id(frontier)
+        predecessors = [row for row in issue_comments if row.get("id") == event_id]
+        if len(predecessors) != 1:
+            return None
+        anchors.append(_comment_time(predecessors[0]))
+    return (
+        planning
+        if all(
+            (stamp := _quality_time(value)) is not None and stamp < planning for value in anchors
+        )
+        else None
+    )
+
+
+@dataclass(frozen=True)
+class _OrdinaryProposeAcceptance:
+    record: ApplicationDecisionRecord
+    body: str
+    created_at: datetime
+
+
+def _ordinary_propose_acceptances(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    comments: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+) -> dict[int, _OrdinaryProposeAcceptance] | None:
+    """Exact same-scope ACCEPT inventory; malformed scopes cannot be discarded."""
+    accepted: dict[int, _OrdinaryProposeAcceptance] = {}
+    seen_requests: set[int] = set()
+    issue_url = github_repository_api_url(repository, f"issues/{source.issue_number}")
+    native_keys = ("id", "body", "issue_url", "created_at", "updated_at")
+    for row in comments:
+        body = row.get("body")
+        if not is_github_actions_comment(row):
+            continue
+        if not isinstance(body, str):
+            return None
+        if body.splitlines()[:1] != ["APPLICATION_DECISION"]:
+            continue
+        record = parse_application_decision(body)
+        if record is None or record.issue_number != source.issue_number:
+            return None
+        if record.disposition != "ACCEPTED":
+            continue
+        claimed = WorkerRequest(record.issue_number, record.role, record.action)
+        if (
+            _application_worker_for_record(record, claimed) is None
+            or record.request_comment_id in seen_requests
+        ):
+            return None
+        seen_requests.add(record.request_comment_id)
+        comment_id = _positive_int(row.get("id"))
+        stamp = _quality_time(row.get("created_at"))
+        if comment_id is None or stamp is None:
+            return None
+        direct = read(repository, token, f"issues/comments/{comment_id}")
+        if (
+            not isinstance(direct, Mapping)
+            or not is_github_actions_comment(direct)
+            or any(direct.get(key) != row.get(key) for key in native_keys)
+            or direct.get("issue_url") != issue_url
+            or direct.get("created_at") != direct.get("updated_at")
+        ):
+            return None
+
+        accepted[record.request_comment_id] = _OrdinaryProposeAcceptance(record, body, stamp)
+    return accepted
+
+
+def _ordinary_propose_original_precedes_acceptance(
+    repository: str,
+    token: str,
+    *,
+    accepted: _OrdinaryProposeAcceptance,
+    read: GitHubReader,
+) -> bool:
+    """Use exact canonical Original only when the current/effect proof needs it."""
+    record = accepted.record
+    try:
+        original = read(repository, token, f"issues/comments/{record.request_comment_id}")
+    except HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise
+    if (
+        not isinstance(original, Mapping)
+        or original.get("created_at") != original.get("updated_at")
+        or (began := _quality_time(original.get("created_at"))) is None
+        or began >= accepted.created_at
+    ):
+        return False
+
+    def read_original(_repository: str, _token: str, _path: str) -> Mapping[str, object]:
+        return original
+
+    try:
+        return (
+            _qualified_physical_original_accepted_effects(
+                record=record,
+                source=WorkerRequest(record.issue_number, record.role, record.action),
+                repository=repository,
+                token=token,
+                read=read_original,
+            )
+            is not None
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _ordinary_propose_prefix_consumed(
+    repository: str,
+    token: str,
+    *,
+    accepted: _OrdinaryProposeAcceptance,
+    boundary: FormalLifecycleEvent | None,
+    comments: tuple[Mapping[str, object], ...],
+    issue: Mapping[str, object],
+    lifecycle: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    read: GitHubReader,
+    allow_current_boundary: bool = False,
+) -> bool:
+    """Identify a settled prior intent in an already-qualified causal chain."""
+    record = accepted.record
+    if boundary is None:
+        return False
+    boundary_time = [
+        _quality_time(row.get("created_at"))
+        for row in comments
+        if row.get("id") == boundary.comment_id
+    ]
+    if len(boundary_time) != 1 or (bound := boundary_time[0]) is None:
+        return False
+    matching = []
+    for row in comments:
+        event = parse_formal_result(row, current_revision=current_revision)
+        if event is None or not event.valid or event.default_branch_revision is None:
+            continue
+        fields = _application_correlation_fields(event.application_correlation or "")
+        if fields is not None and fields[1] == str(record.request_comment_id):
+            matching.append((row, event, fields[7]))
+    if len(matching) != 1:
+        return False
+    row, event, revision = matching[0]
+    at = _quality_time(row.get("created_at"))
+    if (
+        at is None
+        or not accepted.created_at < at
+        or not (at < bound or (allow_current_boundary and event == boundary))
+        or (event.issue_number, event.change, event.role, event.action, event.result_kind)
+        != (record.issue_number, record.change, record.role, record.action, record.result_kind)
+        or event.revision != revision
+        or event.default_branch_revision != revision
+        or row.get("created_at") != row.get("updated_at")
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=record.authorization_revision,
+            current_revision=revision,
+            read=read,
+        )
+        is None
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return False
+    direct = read(repository, token, f"issues/comments/{event.comment_id}")
+    native_formal = bool(
+        isinstance(direct, Mapping)
+        and is_github_actions_comment(direct)
+        and direct.get("issue_url")
+        == github_repository_api_url(repository, f"issues/{record.issue_number}")
+        and all(
+            direct.get(key) == row.get(key)
+            for key in ("id", "body", "issue_url", "created_at", "updated_at")
+        )
+    )
+
+    if not native_formal:
+        return False
+    return (
+        _accepted_application_state(
+            repository=repository,
+            token=token,
+            source=WorkerRequest(record.issue_number, record.role, record.action),
+            record=record,
+            issue_comments=comments,
+            lifecycle_events=lifecycle,
+            current_issue=issue,
+            current_revision=current_revision,
+            read=read,
+            historical_formal=event,
+        ).state
+        == "COMPLETE"
+    )
+
+
+def _ordinary_propose_current_accepted_owner(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    request_comment_id: int,
+    issue: Mapping[str, object],
+    issue_comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    qualified_boundary: FormalLifecycleEvent,
+    read: GitHubReader,
+) -> tuple[ApplicationDecisionRecord, datetime] | None:
+    """An exact accepted owner may finish only without a competing unresolved owner."""
+    accepted = _ordinary_propose_acceptances(
+        repository, token, source=source, comments=issue_comments, read=read
+    )
+    if accepted is None or (current := accepted.pop(request_comment_id, None)) is None:
+        return None
+    if not _ordinary_propose_original_precedes_acceptance(
+        repository,
+        token,
+        accepted=current,
+        read=read,
+    ):
+        return None
+    for other in accepted.values():
+        if other.created_at >= current.created_at:
+            return None
+        if _ordinary_propose_prefix_consumed(
+            repository,
+            token,
+            accepted=other,
+            boundary=qualified_boundary,
+            comments=issue_comments,
+            issue=issue,
+            lifecycle=lifecycle,
+            current_revision=current_revision,
+            read=read,
+        ):
+            continue
+        if not _ordinary_propose_original_precedes_acceptance(
+            repository,
+            token,
+            accepted=other,
+            read=read,
+        ) or _accepted_application_state(
+            repository=repository,
+            token=token,
+            source=WorkerRequest(other.record.issue_number, other.record.role, other.record.action),
+            record=other.record,
+            issue_comments=issue_comments,
+            lifecycle_events=lifecycle,
+            current_issue=issue,
+            current_revision=current_revision,
+            read=read,
+        ).state not in {"COMPLETE", "ABORTED"}:
+            return None
+    return current.record, current.created_at
 
 
 def development_predecessor_evidence(
@@ -10334,96 +11264,55 @@ def _application_correlation_fields(correlation: str) -> tuple[str, ...] | None:
     return fields if len(fields) == 8 and fields[0] == "application" else None
 
 
-def qualify_application_completion(
+@dataclass(frozen=True)
+class _ObservedApplicationIngress:
+    candidates: dict[int, _IngressCandidate]
+    invalid_request_ids: set[int]
+    ingress_created_at: dict[int, str | None]
+    unbound_request_ids: set[int]
+    conflicting_decision_ids: set[int]
+
+
+def _observe_application_ingress(
     repository: str,
     token: str,
     *,
     source: WorkerRequest,
-    current_revision: str,
-    read: GitHubReader = _github_json,
+    issue_comments: tuple[Mapping[str, object], ...],
+    recent: tuple[Mapping[str, object], ...],
+    decisions: tuple[ApplicationDecisionRecord, ...],
+    read: GitHubReader,
+    runtime_comments: tuple[Mapping[str, object], ...] = (),
     current_dispatch_request_comment_id: int | None = None,
     current_dispatch_issue_number: int | None = None,
     phase_a_request_comment_id: int | None = None,
-    now: datetime | None = None,
-) -> ApplicationCompletion:
-    """Return one exhaustive consequence disposition from durable evidence."""
-
-    current_time = datetime.now(UTC) if now is None else now.astimezone(UTC)
+    own_scope: LeadExploreIngressScope | None = None,
+    settlement_since: datetime | None = None,
+    ordinary_propose_accepted_body: str | None = None,
+) -> _ObservedApplicationIngress | ApplicationCompletion:
+    """Classify transport scope only; do not rank or reconcile accepted effects."""
     owner = repository.split("/", 1)[0]
-    since = (current_time - timedelta(days=30)).isoformat(timespec="seconds").replace("+00:00", "Z")
-    issue_comments = _paged_list(
-        repository,
-        token,
-        f"issues/{source.issue_number}/comments?sort=created&direction=asc",
-        read=read,
-    )
-    # Recovery lineage can cross midnight and Runtime shards. Keep the global
-    # observation window open from the current ACCEPTED intent, even when the
-    # intent is older than the ordinary 30-day ingress lookback.
-    for comment in issue_comments:
-        if not is_github_actions_comment(comment):
-            continue
-        record = parse_application_decision(comment.get("body"))
-        if (
-            record is not None
-            and record.disposition == "ACCEPTED"
-            and (record.issue_number, record.role, record.action)
-            == (source.issue_number, source.role, source.action)
-        ):
-            observed_at = _comment_time(comment)
-            if observed_at is not None:
-                since = min(since, observed_at)
-    recent = _paged_list(
-        repository,
-        token,
-        f"issues/comments?{urlencode({'sort': 'created', 'direction': 'asc', 'since': since})}",
-        read=read,
-    )
-    runtime_comments = recent
-    if current_dispatch_request_comment_id is not None:
-        runtime_issue_number = _positive_int(current_dispatch_issue_number)
-        current_request_id = _positive_int(current_dispatch_request_comment_id)
-        if runtime_issue_number is None or current_request_id is None:
-            return ApplicationCompletion(
-                "INVALID",
-                "application-completion-carrier-history-unavailable",
-            )
-        try:
-            runtime_comments = _runtime_shard_comments(
-                repository,
-                token,
-                runtime_shard_issue_number=runtime_issue_number,
-                source_issue_number=source.issue_number,
-                source_issue_comments=issue_comments,
-                read=read,
-            )
-        except (HTTPError, OSError, RuntimeError, ValueError, json.JSONDecodeError):
-            return ApplicationCompletion(
-                "INVALID",
-                "application-completion-carrier-history-unavailable",
-            )
-        current_request_comments = []
-        for comment in runtime_comments:
-            body = comment.get("body")
+    if settlement_since is not None:
+        local_url = github_repository_api_url(repository, f"issues/{source.issue_number}")
+        local_machine_rows = (
+            *issue_comments,
+            *(row for row in recent if row.get("issue_url") == local_url),
+        )
+        for row in local_machine_rows:
+            body = row.get("body")
             if (
-                _positive_int(comment.get("id")) == current_request_id
-                and isinstance(body, str)
-                and parse_dispatch_request(body) is not None
+                not is_github_actions_comment(row)
+                or not isinstance(body, str)
+                or body.splitlines()[:1] != ["APPLICATION_DECISION"]
+                or parse_application_decision(body) is not None
             ):
-                current_request_comments.append(comment)
-        if len(current_request_comments) != 1:
-            return ApplicationCompletion(
-                "INVALID",
-                "application-completion-carrier-history-incomplete",
-            )
-    decisions = _application_decisions(issue_comments)
-    relevant_decisions = [
-        record
-        for record in decisions
-        if record.issue_number == source.issue_number
-        and record.role == source.role
-        and record.action == source.action
-    ]
+                continue
+            created = _quality_time(row.get("created_at"))
+            updated = _quality_time(row.get("updated_at"))
+            if created is None or updated is None or max(created, updated) >= settlement_since:
+                return ApplicationCompletion(
+                    "INVALID", "application-scope-decision-wire-unqualified"
+                )
     candidates: dict[int, _IngressCandidate] = {}
     invalid_request_ids: set[int] = set()
     ingress_created_at: dict[int, str | None] = {}
@@ -10434,11 +11323,19 @@ def qualify_application_completion(
     # current-source acceptance. Do not recreate an authorization envelope.
     observed_decisions: dict[int, list[tuple[ApplicationDecisionRecord, bool]]] = {}
     conflicting_decision_ids: set[int] = set()
+    own_global_accepts: list[Mapping[str, object]] = []
     for comment in recent:
         if not is_github_actions_comment(comment):
             continue
         record = parse_application_decision(comment.get("body"))
-        if record is not None:
+        if record is None:
+            continue
+        if (
+            ordinary_propose_accepted_body is not None
+            and record.request_comment_id == phase_a_request_comment_id
+        ):
+            own_global_accepts.append(comment)
+        else:
             observed_decisions.setdefault(record.request_comment_id, []).append(
                 (
                     record,
@@ -10447,6 +11344,13 @@ def qualify_application_completion(
                     == github_repository_api_url(repository, f"issues/{record.issue_number}"),
                 )
             )
+    if ordinary_propose_accepted_body is not None and (
+        len(own_global_accepts) != 1
+        or own_global_accepts[0].get("body") != ordinary_propose_accepted_body
+        or own_global_accepts[0].get("issue_url")
+        != github_repository_api_url(repository, f"issues/{source.issue_number}")
+    ):
+        return ApplicationCompletion("INVALID", "ordinary Propose ACCEPT inventory is inconsistent")
     # Phase A has independently qualified its native dispatch source. Exclude
     # only that in-flight ingress, not other live or unqualified transports.
     if phase_a_request_comment_id is not None:
@@ -10487,7 +11391,23 @@ def qualify_application_completion(
         ):
             return ApplicationCompletion("INVALID", "application-completion-phase-a-source-invalid")
 
+    if own_scope is not None:
+        own_id = own_scope.request_comment_id
+        own_rows = tuple(row for row in recent if _positive_int(row.get("id")) == own_id)
+        if (
+            own_scope.repository != repository
+            or own_scope.source.issue_number == source.issue_number
+            or len(own_rows) != 1
+            or not own_scope.matches_comment(own_rows[0])
+            or own_id in observed_decisions
+            or any(record.request_comment_id == own_id for record in decisions)
+            or any(row.get("id") == own_id for row in issue_comments)
+        ):
+            return ApplicationCompletion("INVALID", "application-scope-current-raw-unqualified")
+
     for comment in (*recent, *issue_comments):
+        if own_scope is not None and own_scope.matches_comment(comment):
+            continue
         if (
             phase_a_request_comment_id is not None
             and comment.get("id") == phase_a_request_comment_id
@@ -10614,6 +11534,166 @@ def qualify_application_completion(
         elif comment_id not in invalid_request_ids:
             candidates[comment_id] = candidate
 
+    return _ObservedApplicationIngress(
+        candidates,
+        invalid_request_ids,
+        ingress_created_at,
+        unbound_request_ids,
+        conflicting_decision_ids,
+    )
+
+
+def qualify_application_completion(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    current_revision: str,
+    read: GitHubReader = _github_json,
+    current_dispatch_request_comment_id: int | None = None,
+    current_dispatch_issue_number: int | None = None,
+    phase_a_request_comment_id: int | None = None,
+    ordinary_propose_receipt: DevelopmentDispatchSource | None = None,
+    ordinary_propose_accepted_body: str | None = None,
+    now: datetime | None = None,
+) -> ApplicationCompletion:
+    """Return one exhaustive consequence disposition from durable evidence."""
+
+    if ordinary_propose_accepted_body is not None and ordinary_propose_receipt is None:
+        return ApplicationCompletion("INVALID", "ordinary Propose acceptance proof is unbound")
+    current_time = datetime.now(UTC) if now is None else now.astimezone(UTC)
+    owner = repository.split("/", 1)[0]
+    since = (current_time - timedelta(days=30)).isoformat(timespec="seconds").replace("+00:00", "Z")
+    issue_comments = _paged_list(
+        repository,
+        token,
+        f"issues/{source.issue_number}/comments?sort=created&direction=asc",
+        read=read,
+    )
+    # Recovery lineage can cross midnight and Runtime shards. Keep the global
+    # observation window open from the current ACCEPTED intent, even when the
+    # intent is older than the ordinary 30-day ingress lookback.
+    for comment in issue_comments:
+        if not is_github_actions_comment(comment):
+            continue
+        record = parse_application_decision(comment.get("body"))
+        if (
+            record is not None
+            and record.disposition == "ACCEPTED"
+            and (record.issue_number, record.role, record.action)
+            == (source.issue_number, source.role, source.action)
+        ):
+            observed_at = _comment_time(comment)
+            if observed_at is not None:
+                since = min(since, observed_at)
+    recent = _paged_list(
+        repository,
+        token,
+        f"issues/comments?{urlencode({'sort': 'created', 'direction': 'asc', 'since': since})}",
+        read=read,
+    )
+    runtime_comments = recent
+    if current_dispatch_request_comment_id is not None:
+        runtime_issue_number = _positive_int(current_dispatch_issue_number)
+        current_request_id = _positive_int(current_dispatch_request_comment_id)
+        if runtime_issue_number is None or current_request_id is None:
+            return ApplicationCompletion(
+                "INVALID",
+                "application-completion-carrier-history-unavailable",
+            )
+        try:
+            runtime_comments = _runtime_shard_comments(
+                repository,
+                token,
+                runtime_shard_issue_number=runtime_issue_number,
+                source_issue_number=source.issue_number,
+                source_issue_comments=issue_comments,
+                read=read,
+            )
+        except (HTTPError, OSError, RuntimeError, ValueError, json.JSONDecodeError):
+            return ApplicationCompletion(
+                "INVALID",
+                "application-completion-carrier-history-unavailable",
+            )
+        current_request_comments = []
+        for comment in runtime_comments:
+            body = comment.get("body")
+            if (
+                _positive_int(comment.get("id")) == current_request_id
+                and isinstance(body, str)
+                and parse_dispatch_request(body) is not None
+            ):
+                current_request_comments.append(comment)
+        if len(current_request_comments) != 1:
+            return ApplicationCompletion(
+                "INVALID",
+                "application-completion-carrier-history-incomplete",
+            )
+    scoped_accepts = None
+    if ordinary_propose_receipt is not None:
+        if (
+            (source.role, source.action) != ("lead", "propose-change")
+            or phase_a_request_comment_id is None
+            or ordinary_propose_receipt.dispatch_request_comment_id
+            != current_dispatch_request_comment_id
+            or ordinary_propose_receipt.authorization_revision != current_revision
+        ):
+            return ApplicationCompletion("INVALID", "ordinary Propose authority scope is invalid")
+        scoped_accepts = _ordinary_propose_acceptances(
+            repository,
+            token,
+            source=source,
+            comments=issue_comments,
+            read=read,
+        )
+        if scoped_accepts is None:
+            return ApplicationCompletion("INVALID", "ordinary Propose ACCEPT inventory is unknown")
+        own_accept = scoped_accepts.pop(phase_a_request_comment_id, None)
+        if (None if own_accept is None else own_accept.body) != ordinary_propose_accepted_body:
+            return ApplicationCompletion("INVALID", "ordinary Propose ACCEPT ownership is unknown")
+
+        if own_accept is not None and not _ordinary_propose_original_precedes_acceptance(
+            repository,
+            token,
+            accepted=own_accept,
+            read=read,
+        ):
+            return ApplicationCompletion("INVALID", "ordinary Propose original is unknown")
+
+    decisions = _application_decisions(issue_comments)
+    if ordinary_propose_accepted_body is not None:
+        decisions = tuple(
+            item for item in decisions if item.request_comment_id != phase_a_request_comment_id
+        )
+    relevant_decisions = [
+        record
+        for record in decisions
+        if record.issue_number == source.issue_number
+        and record.role == source.role
+        and record.action == source.action
+    ]
+    observed = _observe_application_ingress(
+        repository,
+        token,
+        source=source,
+        issue_comments=issue_comments,
+        recent=recent,
+        decisions=decisions,
+        read=read,
+        runtime_comments=runtime_comments,
+        current_dispatch_request_comment_id=current_dispatch_request_comment_id,
+        current_dispatch_issue_number=current_dispatch_issue_number,
+        phase_a_request_comment_id=phase_a_request_comment_id,
+        ordinary_propose_accepted_body=ordinary_propose_accepted_body,
+    )
+    if isinstance(observed, ApplicationCompletion):
+        return observed
+    candidates = observed.candidates
+    invalid_request_ids = observed.invalid_request_ids
+    ingress_created_at = observed.ingress_created_at
+    unbound_request_ids = observed.unbound_request_ids
+    conflicting_decision_ids = observed.conflicting_decision_ids
+
     # Absence of ingress is meaningful only relative to a qualified current
     # occurrence. All candidates, including the empty set, share that proof.
     issue = read(repository, token, f"issues/{source.issue_number}")
@@ -10672,6 +11752,68 @@ def qualify_application_completion(
         current_revision=current_revision,
         read=read,
     )
+    if ordinary_propose_receipt is not None:
+        planning = (
+            _ordinary_propose_planning_boundary(
+                repository,
+                token,
+                receipt=ordinary_propose_receipt,
+                frontier=frontier,
+                issue_comments=issue_comments,
+                lifecycle=lifecycle,
+                read=read,
+            )
+            if frontier_qualified and frontier is not None and frontier.change == "unset"
+            else None
+        )
+        if planning is None:
+            return ApplicationCompletion(
+                "INVALID",
+                "ordinary Propose dispatch did not select the current occurrence",
+            )
+        boundary_event = None if frontier is None else frontier.event
+        if scoped_accepts is None or any(
+            other.created_at >= planning
+            or (
+                not _ordinary_propose_prefix_consumed(
+                    repository,
+                    token,
+                    accepted=other,
+                    boundary=boundary_event
+                    if isinstance(boundary_event, FormalLifecycleEvent)
+                    else None,
+                    comments=issue_comments,
+                    issue=issue,
+                    lifecycle=lifecycle,
+                    current_revision=current_revision,
+                    read=read,
+                    allow_current_boundary=True,
+                )
+                and (
+                    not _ordinary_propose_original_precedes_acceptance(
+                        repository,
+                        token,
+                        accepted=other,
+                        read=read,
+                    )
+                    or accepted_state(
+                        other.record,
+                        WorkerRequest(
+                            other.record.issue_number,
+                            other.record.role,
+                            other.record.action,
+                        ),
+                    ).state
+                    not in {"COMPLETE", "ABORTED"}
+                )
+            )
+            for other in scoped_accepts.values()
+        ):
+            return ApplicationCompletion(
+                "INVALID",
+                "ordinary Propose ingress has an unsettled or competing predecessor",
+            )
+
     if not frontier_qualified:
         # A durable ACCEPTED intent is the source of truth for its immutable
         # application job.  A legacy/unqualified ACTION_RESULT may leave the
@@ -10714,7 +11856,10 @@ def qualify_application_completion(
         if not is_github_actions_comment(comment):
             continue
         record = parse_application_decision(comment.get("body"))
-        if record is None:
+        if record is None or (
+            ordinary_propose_accepted_body is not None
+            and record.request_comment_id == phase_a_request_comment_id
+        ):
             continue
         qualified_decision_events.setdefault(record.request_comment_id, []).append(
             (record, _comment_time(comment))
@@ -11987,12 +13132,6 @@ def main() -> int:
                 disposition="FAIL_CLOSED",
                 reason=completion.reason,
             )
-        decision = apply_derived_human_wait(
-            decision,
-            repository=repository,
-            token=token,
-            current_revision=args.revision,
-        )
         plan = plan_dispatch_decision(
             event=event,
             default_branch_revision=args.revision,
