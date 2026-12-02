@@ -624,6 +624,11 @@ def test_native_rollover_rerun_uses_complete_readback_without_creating_twice(
             },
         }
 
+    def json_bytes(request: Request) -> bytes:
+        raw = request.data
+        assert isinstance(raw, bytes)
+        return raw
+
     def github(request: Request, timeout: int = 30) -> BytesIO:
         del timeout
         url = urlsplit(request.full_url)
@@ -632,7 +637,7 @@ def test_native_rollover_rerun_uses_complete_readback_without_creating_twice(
         observed.append((method, url.path))
         if url.path == "/graphql":
             assert method == "POST"
-            query = json.loads(request.data or b"{}")["query"]
+            query = json.loads(json_bytes(request))["query"]
             assert "repository" in query and "issues" in query
             rows = [graphql_node(row) for row in [old, current, *created_duplicates]]
             if alternate == "unknown":
@@ -663,7 +668,7 @@ def test_native_rollover_rerun_uses_complete_readback_without_creating_twice(
             mutations.append((method, path))
         if (method, path) == ("POST", "/issues"):
             # Model the successful duplicate effect the real transport would risk.
-            assert json.loads(request.data or b"{}") == {
+            assert json.loads(json_bytes(request)) == {
                 "title": checkin_title(today),
                 "body": checkin_body(today),
             }
@@ -671,7 +676,7 @@ def test_native_rollover_rerun_uses_complete_readback_without_creating_twice(
             created_duplicates.append(duplicate)
             return BytesIO(json.dumps(duplicate).encode())
         if (method, path) == ("PATCH", "/issues/521"):
-            assert json.loads(request.data or b"{}") == {
+            assert json.loads(json_bytes(request)) == {
                 "state": "closed",
                 "state_reason": "completed",
             }
