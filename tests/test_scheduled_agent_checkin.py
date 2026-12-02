@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 from datetime import date
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request
 
 import pytest
 
@@ -543,3 +546,176 @@ def test_native_comment_handoff_and_cron_share_one_idempotent_checkin_owner(
     assert checkin.main() == 0
     assert creations["count"] == 1
     assert retired == [301]
+
+
+@pytest.mark.parametrize(
+    "alternate",
+    ["complete", "incomplete", "duplicate", "conflicting", "unknown"],
+)
+def test_native_rollover_rerun_uses_complete_readback_without_creating_twice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, alternate: str
+) -> None:
+    """The first attempt already created today's shard; this event is a rerun."""
+    repository = "royhsu-work/investment-strategy"
+    today = date(2026, 12, 3)
+    yesterday = date(2026, 12, 2)
+    old = dict(
+        _issue(521, yesterday),
+        node_id="I_old",
+        locked=False,
+        body=checkin_body(yesterday),
+        created_at="2026-12-01T16:00:02Z",
+    )
+    current = dict(
+        _issue(522, today),
+        node_id="I_current",
+        locked=False,
+        body=checkin_body(today),
+        created_at="2026-12-02T16:21:21Z",
+    )
+    comment = {
+        "id": 7351687698,
+        "body": checkin.rollover_request_body(today, 521),
+        "user": {"login": "royhsu-work"},
+        "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+        "issue_url": f"https://api.github.com/repos/{repository}/issues/521",
+        "created_at": "2026-12-02T16:15:52Z",
+        "updated_at": "2026-12-02T16:15:52Z",
+    }
+    event_path = tmp_path / "same-rollover-event.json"
+    event_path.write_text(
+        json.dumps(
+            {
+                "action": "created",
+                "repository": {"full_name": repository},
+                "sender": {"login": "royhsu-work"},
+                "issue": old,
+                "comment": comment,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    monkeypatch.setenv("GITHUB_ACTOR", "royhsu-work")
+    monkeypatch.setenv("GITHUB_REPOSITORY", repository)
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-only")
+    monkeypatch.setenv("GITHUB_RUN_ID", "46924624533")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setattr(checkin, "taipei_day", lambda: today)
+    monkeypatch.setattr(checkin.time, "sleep", lambda _seconds: None)
+    observed: list[tuple[str, str]] = []
+    mutations: list[tuple[str, str]] = []
+    created_duplicates: list[dict[str, object]] = []
+
+    def graphql_node(issue: dict[str, object]) -> dict[str, object]:
+        return {
+            "id": issue["node_id"],
+            "number": issue["number"],
+            "title": issue["title"],
+            "body": issue["body"],
+            "state": str(issue["state"]).upper(),
+            "locked": issue["locked"],
+            "createdAt": issue["created_at"],
+            "labels": {
+                "nodes": [],
+                "totalCount": 0,
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            },
+        }
+
+    def github(request: Request, timeout: int = 30) -> BytesIO:
+        del timeout
+        url = urlsplit(request.full_url)
+        assert url.netloc == "api.github.com"
+        method = request.get_method()
+        observed.append((method, url.path))
+        if url.path == "/graphql":
+            assert method == "POST"
+            query = json.loads(request.data or b"{}")["query"]
+            assert "repository" in query and "issues" in query
+            rows = [graphql_node(row) for row in [old, current, *created_duplicates]]
+            if alternate == "unknown":
+                value: object = {"errors": [{"message": "inventory unavailable"}], "data": None}
+            else:
+                if alternate == "duplicate":
+                    rows.append(dict(rows[-1], number=523, id="I_duplicate"))
+                if alternate == "conflicting":
+                    rows[-1]["id"] = "I_conflicting"
+                value = {
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": repository,
+                            "issues": {
+                                "totalCount": len(rows) + (1 if alternate == "incomplete" else 0),
+                                "nodes": rows,
+                                "pageInfo": {"hasNextPage": False, "endCursor": "last"},
+                            },
+                        }
+                    }
+                }
+            return BytesIO(json.dumps(value).encode())
+
+        prefix = f"/repos/{repository}"
+        assert url.path.startswith(prefix)
+        path = url.path.removeprefix(prefix)
+        if method != "GET":
+            mutations.append((method, path))
+        if (method, path) == ("POST", "/issues"):
+            # Model the successful duplicate effect the real transport would risk.
+            assert json.loads(request.data or b"{}") == {
+                "title": checkin_title(today),
+                "body": checkin_body(today),
+            }
+            duplicate = dict(current, number=524, node_id="I_repeat")
+            created_duplicates.append(duplicate)
+            return BytesIO(json.dumps(duplicate).encode())
+        if (method, path) == ("PATCH", "/issues/521"):
+            assert json.loads(request.data or b"{}") == {
+                "state": "closed",
+                "state_reason": "completed",
+            }
+            assert old["state"] == "open"
+            old["state"] = "closed"
+
+        if path == "/issues":
+            assert url.query.startswith("state=all")
+            value = [old]  # Deliberately stale for this entire rerun.
+        elif path in {"/issues/comments/7351687698", "/issues/521/comments"}:
+            value = comment if "/comments/" in path else [comment]
+        elif path == "/issues/521":
+            value = old
+        elif path == "/issues/522":
+            value = current
+        else:
+            raise AssertionError(f"unexpected Check-in API request: {method} {path}")
+        return BytesIO(json.dumps(value).encode())
+
+    monkeypatch.setattr(checkin, "urlopen", github)
+    try:
+        result = checkin.main()
+    except RuntimeError:
+        # A safe refusal may be an explicit no-op or a failed workflow. The
+        # observable safety contract is not issuing any mutating request.
+        assert not mutations, f"ambiguous rerun mutated Issues: {mutations}"
+        if alternate == "complete":
+            raise
+    else:
+        if alternate == "complete":
+            assert result == 0
+            assert mutations == [("PATCH", "/issues/521")]
+            assert old["state"] == "closed" and current["state"] == "open"
+            patch_index = observed.index(("PATCH", f"/repos/{repository}/issues/521"))
+            for number in (521, 522):
+                direct = ("GET", f"/repos/{repository}/issues/{number}")
+                assert direct in observed[:patch_index]
+                assert direct in observed[patch_index + 1 :]
+            assert ("POST", "/graphql") in observed[:patch_index]
+
+            monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+            assert checkin.main() == 0
+            assert mutations == [("PATCH", "/issues/521")]
+        else:
+            assert not mutations
+    if alternate != "complete":
+        assert ("POST", "/graphql") in observed
