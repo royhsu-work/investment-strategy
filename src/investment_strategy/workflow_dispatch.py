@@ -95,6 +95,7 @@ class DispatchPreflight:
     enumeration: EnumerationEvidence
     human_authorized: bool = True
     dependencies: WorkflowDependencies | None = ()
+    settled_human_waits: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,7 @@ def _model_observations(preflight: DispatchPreflight) -> AuthoritativeObservatio
         provenance=provenance,
         human_authorized=preflight.human_authorized,
         dependencies=preflight.dependencies,
+        settled_human_waits=preflight.settled_human_waits,
     )
 
 

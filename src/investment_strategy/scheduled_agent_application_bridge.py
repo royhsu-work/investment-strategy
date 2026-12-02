@@ -78,6 +78,7 @@ from investment_strategy.scheduled_agent_effect_contract import (
     consequence_spec_for,
 )
 from investment_strategy.scheduled_agent_effects import (
+    _ORDINARY_UNSET_PROPOSE_RESULTS,
     GITHUB_MUTATION_KIND,
     ApplicationDecisionRecord,
     ApplyResult,
@@ -140,6 +141,7 @@ from investment_strategy.scheduled_agent_worker import (
     parse_worker_result,
 )
 from investment_strategy.workflow_dispatch import (
+    DispatchDecision,
     DispatchPreflight,
     ObservationProvenance,
     classify_dispatch,
@@ -885,6 +887,7 @@ def plan_application(
     accepted_request_comment_id: int | None = None,
     allow_raw_result_transport: bool = False,
     raw_shard_qualified: bool = False,
+    _same_snapshot_dispatch: DispatchDecision | None = None,
 ) -> ApplicationPlan:
     """Freshly derive the only legal source Issue/Action/Role from the repository."""
 
@@ -963,7 +966,11 @@ def plan_application(
         )
 
     claimed = _claimed_source(request.raw_worker_result)
-    decision = classify_dispatch(preflight)
+    decision = (
+        _same_snapshot_dispatch
+        if raw_matches and _same_snapshot_dispatch is not None
+        else classify_dispatch(preflight)
+    )
     if (
         decision.disposition != "AUTHORIZE"
         or decision.selected_issue_id is None
@@ -1595,6 +1602,25 @@ def _materialization_effects(
     return tuple(effects)
 
 
+def _is_first_activation(
+    materialization: MaterializationRequest | None,
+    *,
+    source: WorkerRequest,
+    change: str,
+    result_kind: str,
+) -> bool:
+    """Classify the intermediate first-activation projection, not its authority."""
+    if materialization is None or materialization.expected_change != "unset":
+        return False
+    if (
+        (source.role, source.action) != ("lead", "propose-change")
+        or change != "unset"
+        or result_kind != _FIRST_ACTIVATION_RESULT
+    ):
+        raise RuntimeError("EFFECT_REQUEST first materialization is not activation-ready")
+    return True
+
+
 def _fresh_branch_head(
     repository: str,
     token: str,
@@ -2130,6 +2156,7 @@ def _application_owned_worker_result(
     current_revision: str,
     result_revision: str | None = None,
     request_comment_id: int | None = None,
+    historical_unbound_first_activation: bool = False,
 ) -> str:
     """Bind worker effects and project a formal result only for formal delivery."""
 
@@ -2192,10 +2219,32 @@ def _application_owned_worker_result(
         f"Revision: {result_revision}",
         f"Default-Branch-Revision: {current_revision}",
     ]
-    first_activation = (
-        source.role == "lead" and source.action == "propose-change" and change == "unset"
-    )
-    if request_comment_id is not None and not first_activation:
+    first_activation = historical_unbound_first_activation
+    legacy_projection = False
+    if not first_activation and (source.role, source.action, change) == (
+        "lead",
+        "propose-change",
+        "unset",
+    ):
+        result_kind = worker_result.typed_result.result.kind.value
+        materializations = _materialization_effects(raw_worker_result, source, change=change)
+        if len(materializations) > 1:
+            raise RuntimeError("EFFECT_REQUEST contains ambiguous materialization effects")
+        if materializations:
+            materialization = find_materialization_payload(materializations[0], source)
+            if materialization is None:
+                raise RuntimeError("EFFECT_REQUEST materialization payload is invalid")
+            first_activation = _is_first_activation(
+                materialization,
+                source=source,
+                change=change,
+                result_kind=result_kind,
+            )
+        # This behavior cycle changes only the measured ordinary research
+        # return. Preserve the deployed projection of sibling results until
+        # their own scoped verification in the same implementation stage.
+        legacy_projection = result_kind not in _ORDINARY_UNSET_PROPOSE_RESULTS
+    if request_comment_id is not None and not (first_activation or legacy_projection):
         body_lines.append(
             "Application-Correlation: "
             + formal_application_correlation(
@@ -2206,7 +2255,7 @@ def _application_owned_worker_result(
                 request_comment_id=request_comment_id,
             )
         )
-    if not first_activation:
+    if not (first_activation or legacy_projection):
         try:
             successor = next_action(
                 worker_result.typed_result.action,
@@ -4079,6 +4128,7 @@ def _unbound_first_activation_result_matches(
             # checked independently below against the original authorization.
             result_revision=current_revision,
             request_comment_id=request_comment_id,
+            historical_unbound_first_activation=True,
         )
         expected_current = parse_worker_result(
             current_projection,
@@ -4092,6 +4142,7 @@ def _unbound_first_activation_result_matches(
             current_revision=accepted_intent.authorization_revision,
             result_revision=accepted_intent.authorization_revision,
             request_comment_id=request_comment_id,
+            historical_unbound_first_activation=True,
         )
         accepted_result = parse_worker_result(
             accepted_projection,
@@ -6117,6 +6168,10 @@ def _retain_completed_accepted_formal_effect(
     decoded["requested_effects"] = updated
     decoded["result_content"] = original_body
     return json.dumps(decoded, sort_keys=True, separators=(",", ":")), original_correlation
+
+
+class _OrdinaryProposeGuard(TypedDict, total=False):
+    ordinary_publication_guard: Callable[[str], bool]
 
 
 def _accepted_recovery_boundary(
@@ -8797,6 +8852,16 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     # immutable request comment id before consulting frontier qualification.
     # Semantic-only payloads, edited envelopes, and deleted envelopes use the
     # complete fresh-Issue fallback below.
+    def fresh_raw_preflight() -> DispatchPreflight:
+        if not body.startswith("WORKER_RESULT\n") or _as_mapping(event.get("repository")) is None:
+            return acquire_current_github_preflight(repository, token)
+        return acquire_current_github_preflight(
+            repository,
+            token,
+            own_wait_ingress_event=event,
+            own_wait_ingress_default_branch=args.default_branch,
+        )
+
     preflight: DispatchPreflight | None = None
     if continuation is not None:
         if event_comment_id is None:
@@ -8858,7 +8923,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         # A rerun is a Phase-B continuation boundary.  Resolve the immutable
         # decision before planning so a successor frontier cannot rebind the
         # old request to a new semantic Action/correlation.
-        preflight = acquire_current_github_preflight(repository, token)
+        preflight = fresh_raw_preflight()
         accepted_intent = _find_application_decision_from_current_frontier(
             repository=repository,
             token=token,
@@ -8907,6 +8972,8 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         _write_validation_outputs(None)
         return 0
     raw_transport = False
+    raw_selection: DispatchDecision | None = None
+
     fresh_raw_mutated = False
     if accepted_intent is None and body.startswith("WORKER_RESULT"):
         # The real issue_comment.created Actions entrypoint owns this
@@ -8916,8 +8983,9 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         if fresh_raw_mutated:
             raise ValueError("WORKER_RESULT current comment was mutated before ACCEPT")
         if preflight is None:
-            preflight = acquire_current_github_preflight(repository, token)
+            preflight = fresh_raw_preflight()
         decision = classify_dispatch(preflight)
+        raw_selection = decision
         if (
             decision.disposition != "AUTHORIZE"
             or decision.selected_issue_id is None
@@ -8969,6 +9037,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         ),
         allow_raw_result_transport=raw_transport,
         raw_shard_qualified=raw_transport and not fresh_raw_mutated,
+        **({"_same_snapshot_dispatch": raw_selection} if raw_selection is not None else {}),
     )
     if not plan.should_apply:
         _write_validation_outputs(None)
@@ -9081,13 +9150,12 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         parsed_materialization = find_materialization_payload(materialization, plan.source)
         if parsed_materialization is None:
             raise RuntimeError("EFFECT_REQUEST materialization payload is invalid")
-        first_activation = parsed_materialization.expected_change == "unset"
-        if first_activation and (
-            plan.source != WorkerRequest(plan.source.issue_number, "lead", "propose-change")
-            or worker_result.change != "unset"
-            or worker_result.typed_result.result.kind.value != _FIRST_ACTIVATION_RESULT
-        ):
-            raise RuntimeError("EFFECT_REQUEST first materialization is not activation-ready")
+        first_activation = _is_first_activation(
+            parsed_materialization,
+            source=plan.source,
+            change=worker_result.change,
+            result_kind=worker_result.typed_result.result.kind.value,
+        )
         requires_validation = materialization_requires_validation(
             parsed_materialization, plan.source
         )
@@ -9489,6 +9557,71 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     ):
         raise ValueError("WORKER_RESULT comment changed before Phase-A ACCEPT")
     settled_reconciliation_base = None
+    ordinary_publication: _OrdinaryProposeGuard = {}
+    if (
+        accepted_intent is None
+        and (plan.source.role, plan.source.action, effective_change)
+        == ("lead", "propose-change", "unset")
+        and worker_result.typed_result.result.kind.value in _ORDINARY_UNSET_PROPOSE_RESULTS
+        and materialization is None
+    ):
+        from investment_strategy import issue_comment_bridge as ordinary_dispatch
+
+        event_issue = _as_mapping(event.get("issue"))
+        ingress_shard = _positive_int(None if event_issue is None else event_issue.get("number"))
+        if (
+            ingress_shard is None
+            or plan.request_comment_id != event_comment_id
+            or request.authorization_revision != args.revision
+        ):
+            raise ValueError("ordinary Propose ingress is not currently authorized")
+        ordinary_receipt = ordinary_dispatch.qualify_development_dispatch_source(
+            repository,
+            token,
+            source=plan.source,
+            request_comment_id=plan.request_comment_id,
+            current_revision=args.revision,
+            default_branch=args.default_branch,
+            ordinary_unset_propose=True,
+            read=_github_json,
+        )
+        if ordinary_receipt is None:
+            raise ValueError("ordinary Propose ingress lacks exact native dispatch authority")
+        ingress_id = plan.request_comment_id
+        original_source = plan.source
+
+        def observe_ordinary_publication(
+            accepted_body: str | None,
+        ) -> ordinary_dispatch.ApplicationCompletion:
+            return ordinary_dispatch.qualify_application_completion(
+                repository,
+                token,
+                source=original_source,
+                current_revision=args.revision,
+                current_dispatch_request_comment_id=ordinary_receipt.dispatch_request_comment_id,
+                current_dispatch_issue_number=ingress_shard,
+                phase_a_request_comment_id=ingress_id,
+                ordinary_propose_receipt=ordinary_receipt,
+                ordinary_propose_accepted_body=accepted_body,
+                read=_github_json,
+            )
+
+        initial_ownership = observe_ordinary_publication(None)
+        if initial_ownership.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
+            raise ValueError(initial_ownership.reason)
+
+        def guard_publication(accepted_body: str) -> bool:
+            if observe_ordinary_publication(accepted_body) != initial_ownership:
+                return False
+            # The owner proof spans several GETs; sample HEAD last.
+            ref = _as_mapping(
+                _github_json(repository, token, f"git/ref/heads/{args.default_branch}")
+            )
+            ref_object = None if ref is None else _as_mapping(ref.get("object"))
+            return ref_object is not None and ref_object.get("sha") == args.revision
+
+        ordinary_publication["ordinary_publication_guard"] = guard_publication
+
     if physical_only and accepted_intent is None:
         from dataclasses import asdict
 
@@ -9565,6 +9698,8 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             reconcile_only: bool
             proven_empty_original_effects: bool
             settled_reconciliation_base: str
+            own_wait_ingress_event: Mapping[str, object]
+            own_wait_ingress_default_branch: str
 
         options: _ApplyOptions = {}
         if accepted_intent is not None:
@@ -9575,6 +9710,11 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 options["proven_empty_original_effects"] = True
         if settled_reconciliation_base is not None:
             options["settled_reconciliation_base"] = settled_reconciliation_base
+        if raw_transport and preflight.settled_human_waits:
+            # Re-prove current state and self attribution immediately before
+            # effect authority; this never reuses raw_selection.
+            options["own_wait_ingress_event"] = event
+            options["own_wait_ingress_default_branch"] = args.default_branch
         batch, result = run_guarded_effect_application(
             application_worker_result,
             source=plan.source,
@@ -9604,6 +9744,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             application_request_body=application_request_body,
             authorization_revision=request.authorization_revision,
             authorized_change=plan.change,
+            **ordinary_publication,
             uncertain_effect_index=uncertain_effect_index,
             accepted_correction_observer=accepted_correction_observer,
             **options,

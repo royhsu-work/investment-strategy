@@ -114,6 +114,7 @@ from investment_strategy.workflow_dispatch import (
 
 _FORMAL_RESULT_MARKERS = frozenset({"ACTION_RESULT", "REVIEW_RESULT", "MERGE_RESULT"})
 _FORMAL_CHECKPOINT_MARKER = "SLICE_CHECKPOINT"
+_ORDINARY_UNSET_PROPOSE_RESULTS = frozenset({"research-required"})
 
 
 def formal_application_correlation(
@@ -1820,6 +1821,7 @@ def persist_native_application_evidence_comment(
     errors: tuple[str, str, str, str],
     read: Callable[..., object | None],
     list_comments: Callable[[str, str, str], tuple[Mapping[str, object], ...]],
+    on_created: Callable[[], None] | None = None,
 ) -> int:
     """Single native comment lookup/write/fresh-proof owner for Application evidence.
 
@@ -1862,6 +1864,8 @@ def persist_native_application_evidence_comment(
         or not is_github_actions_comment(observed)
     ):
         raise RuntimeError(errors[3])
+    if on_created is not None:
+        on_created()
     return comment_id
 
 
@@ -1995,6 +1999,7 @@ class GitHubEffectAdapter:
         pending_application_correlation: str | None = None,
         authorization_revision: str | None = None,
         accepted_intent: bool = False,
+        ordinary_publication_guard: Callable[[str], bool] | None = None,
         physical_marker_save: bool = False,
         settled_reconciliation_base: str | None = None,
         accepted_correction_observer: (
@@ -2022,6 +2027,8 @@ class GitHubEffectAdapter:
             accepted_correction_observer if accepted_intent else None
         )
         self._last_rejection: ApplicationRejection | None = None
+        self._new_accept_body: str | None = None
+        self._ordinary_publication_guard = ordinary_publication_guard
         self._comment_ids: dict[StagedEffect, int] = {}
         self._routing_targets: dict[StagedEffect, str] = {}
         self._created_pr_numbers: dict[StagedEffect, int] = {}
@@ -2431,7 +2438,7 @@ class GitHubEffectAdapter:
 
     def _formal_correlation(self) -> str | None:
         if (
-            self.authorized_change == "unset"
+            (self.authorized_change == "unset" and not self._ordinary_unset_propose_result())
             or self.current_revision is None
             or self.expected_result_kind is None
             or self.request_comment_id is None
@@ -3552,13 +3559,14 @@ class GitHubEffectAdapter:
     def _formal_transition_is_qualified(
         self, effect: StagedEffect, *, terminal_postcondition: bool = False
     ) -> bool:
-        if self.authorized_change == "unset":
+        if self.authorized_change == "unset" and not self._ordinary_unset_propose_result():
             return not terminal_postcondition
         payload = _effect_payload(effect)
         current = self._current_issue()
         observation = None if current is None else normalize_github_issue(current)
         if (
             payload is None
+            or current is None
             or observation is None
             or not observation.authoritative
             or observation.issue_number != self.source.issue_number
@@ -3590,9 +3598,10 @@ class GitHubEffectAdapter:
                 return False
         elif not at_source_frontier and not at_accepted_successor_frontier:
             return False
-        formal_comments = self._formal_comments(require_complete=terminal_postcondition)
+        require_complete = terminal_postcondition or self._ordinary_unset_propose_result()
+        formal_comments = self._formal_comments(require_complete=require_complete)
         lifecycle_events = (
-            self._formal_lifecycle_events(require_complete=terminal_postcondition)
+            self._formal_lifecycle_events(require_complete=require_complete)
             if formal_comments
             else ()
         )
@@ -3665,7 +3674,43 @@ class GitHubEffectAdapter:
                     qualification_input,
                     authorization_ancestry=tuple(ancestry),
                 )
+        if self._ordinary_unset_propose_result():
+            from investment_strategy.issue_comment_bridge import (
+                _observe_initial_source_admission,
+            )
+
+            qualification_input = _observe_initial_source_admission(
+                qualification_input,
+                formal_comments,
+                repository=self.repository,
+                token=self.token,
+                read=_github_json,
+            )
         qualified = qualify_current_formal_consequence(qualification_input)
+        if self._ordinary_unset_propose_result():
+            from investment_strategy.issue_comment_bridge import (
+                _ordinary_propose_current_accepted_owner,
+            )
+
+            if (
+                not qualified.qualified
+                or not isinstance(qualified.event, FormalLifecycleEvent)
+                or self.request_comment_id is None
+                or _ordinary_propose_current_accepted_owner(
+                    self.repository,
+                    self.token,
+                    source=self.source,
+                    request_comment_id=self.request_comment_id,
+                    issue=current,
+                    issue_comments=formal_comments,
+                    lifecycle=lifecycle_events,
+                    current_revision=self.current_revision,
+                    qualified_boundary=qualified.event,
+                    read=_github_json,
+                )
+                is None
+            ):
+                return False
         if not terminal_postcondition:
             return qualified.qualified
         # A closed Issue is attributable to this accepted request only when
@@ -3728,6 +3773,12 @@ class GitHubEffectAdapter:
             qualified = self._qualified_delivery_evidence is None or (
                 self._delivery_carrier_matches() and self._delivery_gates_are_current()
             )
+            if qualified and payload is not None and isinstance(payload.get("body"), str):
+                body = self._application_bound_comment_body(cast(str, payload["body"]))
+                if self._ordinary_unset_propose_formal(body):
+                    qualified = self._ordinary_unset_propose_correlated(body) and (
+                        not self.accepted_intent or self.observe_postcondition(effect)
+                    )
             if not qualified:
                 self._last_rejection = ApplicationRejection(
                     ApplicationRejectionKind.EFFECT_PRECONDITION_UNSATISFIED,
@@ -4101,6 +4152,41 @@ class GitHubEffectAdapter:
             raise RuntimeError("issue-comment recovery listing changed during read")
         return match
 
+    def _ordinary_unset_propose_result(self) -> bool:
+        return (self.source.role, self.source.action, self.authorized_change) == (
+            "lead",
+            "propose-change",
+            "unset",
+        ) and self.expected_result_kind in _ORDINARY_UNSET_PROPOSE_RESULTS
+
+    def _ordinary_unset_propose_formal(self, body: str) -> bool:
+        header = body.splitlines()[:1]
+        return (
+            self._ordinary_unset_propose_result()
+            and bool(header)
+            and header[0].removeprefix("## ").strip() == "ACTION_RESULT"
+        )
+
+    def _ordinary_unset_propose_correlated(self, body: str) -> bool:
+        revision = self.current_revision
+        kind = self.expected_result_kind
+        request_id = self.request_comment_id
+        if revision is None or kind is None or request_id is None:
+            return False
+        expected = self.pending_application_correlation or formal_application_correlation(
+            self.source,
+            change=self.authorized_change,
+            result_kind=kind,
+            current_revision=revision,
+            request_comment_id=request_id,
+        )
+        return [
+            line for line in body.splitlines() if line.startswith("Application-Correlation:")
+        ] == [f"Application-Correlation: {expected}"]
+
+    def _new_accept_read_back(self, body: str) -> None:
+        self._new_accept_body = body
+
     def _persist_application_evidence_comment(
         self,
         *,
@@ -4121,6 +4207,11 @@ class GitHubEffectAdapter:
             ),
             read=_github_json,
             list_comments=_paged_github_list,
+            on_created=(
+                (lambda: self._new_accept_read_back(body))
+                if marker == APPLICATION_DECISION_MARKER and "\nDisposition: ACCEPTED\n" in body
+                else None
+            ),
         )
         return True
 
@@ -4212,10 +4303,27 @@ class GitHubEffectAdapter:
             if marker in _FORMAL_RESULT_MARKERS and not self._formal_consequence_ready():
                 raise RuntimeError("formal result consequence is not successor-ready")
             body = self._application_bound_comment_body(body)
+            scoped = self._ordinary_unset_propose_formal(body)
+            if scoped and not self._ordinary_unset_propose_correlated(body):
+                raise RuntimeError("ordinary Propose formal identity is not qualified")
             existing = self._existing_issue_comment(body)
+            # Requalify after the lookup, including an existing match: the
+            # following successor is still a separate potential mutation.
+            if (
+                scoped
+                and not self.accepted_intent
+                and (
+                    self._new_accept_body is None
+                    or self._ordinary_publication_guard is None
+                    or not self._ordinary_publication_guard(self._new_accept_body)
+                )
+            ):
+                raise RuntimeError("ordinary Propose fresh publication is unproven")
             if existing is not None:
                 self._comment_ids[effect] = existing
                 return
+            if scoped and self.accepted_intent:
+                raise RuntimeError("accepted ordinary Propose formal publication is unproven")
             response = _github_json(
                 self.repository,
                 self.token,
@@ -4431,6 +4539,11 @@ class GitHubEffectAdapter:
         if payload is None:
             return None
         bound_body = self._application_bound_comment_body(cast(str, payload["body"]))
+        if self._ordinary_unset_propose_formal(bound_body) and (
+            not self._ordinary_unset_propose_correlated(bound_body)
+            or (self.accepted_intent and self.pending_application_correlation is None)
+        ):
+            return None
         comment_id = self._comment_ids.get(effect)
         if comment_id is None:
             # A later invocation has no process-local write receipt.

@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -770,6 +770,7 @@ def run_effect_application(
     authorization_revision: str | None = None,
     authorized_change: str | None = None,
     accepted_intent: bool = False,
+    ordinary_publication_guard: Callable[[str], bool] | None = None,
     reconcile_only: bool = False,
     uncertain_effect_index: int | None = None,
     proven_empty_original_effects: bool = False,
@@ -778,6 +779,8 @@ def run_effect_application(
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
+    own_wait_ingress_event: Mapping[str, object] | None = None,
+    own_wait_ingress_default_branch: str = "main",
 ) -> tuple[EffectBatch, ApplyResult]:
     """Apply through shared effect guards plus an optional mutation-adjacent guard."""
 
@@ -811,6 +814,7 @@ def run_effect_application(
             and _implementation_development_save(batch, include_task_markers=False)
             else None
         ),
+        ordinary_publication_guard=ordinary_publication_guard,
         accepted_correction_observer=accepted_correction_observer,
     )
 
@@ -849,7 +853,16 @@ def run_effect_application(
     try:
         result = apply_effect_batch(
             batch,
-            fresh_preflight=lambda: acquire_current_github_preflight(repository, token),
+            fresh_preflight=(
+                (lambda: acquire_current_github_preflight(repository, token))
+                if own_wait_ingress_event is None
+                else lambda: acquire_current_github_preflight(
+                    repository,
+                    token,
+                    own_wait_ingress_event=own_wait_ingress_event,
+                    own_wait_ingress_default_branch=own_wait_ingress_default_branch,
+                )
+            ),
             effect_guard=adapter.guard,
             apply_effect=apply_with_fresh_guard,
             observe_postcondition=adapter.observe_postcondition,
@@ -898,6 +911,7 @@ def run_guarded_effect_application(
     authorization_revision: str | None = None,
     authorized_change: str | None = None,
     accepted_intent: bool = False,
+    ordinary_publication_guard: Callable[[str], bool] | None = None,
     reconcile_only: bool = False,
     uncertain_effect_index: int | None = None,
     proven_empty_original_effects: bool = False,
@@ -906,6 +920,8 @@ def run_guarded_effect_application(
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
+    own_wait_ingress_event: Mapping[str, object] | None = None,
+    own_wait_ingress_default_branch: str = "main",
 ) -> tuple[EffectBatch, ApplyResult]:
     """Reject stale merge acceptance before and immediately adjacent to merge application."""
 
@@ -934,6 +950,14 @@ def run_guarded_effect_application(
                 rejection=rejections[-1] if rejections else None,
             )
 
+    class _WaitIngressOptions(TypedDict, total=False):
+        own_wait_ingress_event: Mapping[str, object]
+        own_wait_ingress_default_branch: str
+
+    own_ingress: _WaitIngressOptions = {}
+    if own_wait_ingress_event is not None:
+        own_ingress["own_wait_ingress_event"] = own_wait_ingress_event
+        own_ingress["own_wait_ingress_default_branch"] = own_wait_ingress_default_branch
     applied_batch, result = run_effect_application(
         raw_worker_result,
         source=source,
@@ -951,12 +975,14 @@ def run_guarded_effect_application(
         authorization_revision=authorization_revision,
         authorized_change=authorized_change,
         accepted_intent=accepted_intent,
+        ordinary_publication_guard=ordinary_publication_guard,
         reconcile_only=reconcile_only,
         uncertain_effect_index=uncertain_effect_index,
         proven_empty_original_effects=proven_empty_original_effects,
         original_322_recovery=original_322_recovery,
         settled_reconciliation_base=settled_reconciliation_base,
         accepted_correction_observer=accepted_correction_observer,
+        **own_ingress,
         pre_apply_guard=lambda effect: _merge_effect_allows(
             effect,
             source=source,

@@ -24,7 +24,10 @@ from investment_strategy.scheduled_agent_formal_qualification import (
     build_qualification_input,
     qualify_current_formal_consequence,
 )
-from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+from investment_strategy.scheduled_agent_formal_result import (
+    FormalLifecycleEvent,
+    parse_formal_result,
+)
 from investment_strategy.workflow_dispatch import (
     DispatchPreflight,
     EnumerationEvidence,
@@ -103,6 +106,7 @@ def acquire_dispatch_preflight(
     exhausted: bool,
     human_authorized: bool = True,
     dependencies: WorkflowDependencies | None = (),
+    settled_human_waits: frozenset[int] = frozenset(),
 ) -> DispatchPreflight:
     """Build one current-state preflight from fresh GitHub observations."""
 
@@ -136,6 +140,7 @@ def acquire_dispatch_preflight(
         ),
         human_authorized=human_authorized,
         dependencies=dependencies,
+        settled_human_waits=settled_human_waits,
     )
 
 
@@ -697,6 +702,8 @@ def acquire_current_github_preflight(
     token: str,
     *,
     repository_root: object | None = None,
+    own_wait_ingress_event: Mapping[str, object] | None = None,
+    own_wait_ingress_default_branch: str = "main",
 ) -> DispatchPreflight:
     """Reconstruct dependencies and current executable workflow eligibility."""
 
@@ -754,12 +761,58 @@ def acquire_current_github_preflight(
         suspended=frozenset(number for number, _ in outstanding),
         comments_by_issue=comments_by_issue,
     )
+    settled_human_waits: set[int] = set()
+    if current_revision is not None and all(
+        item.authoritative
+        and not item.routing_debt
+        and item.current_state_provenance is ObservationProvenance.QUALIFIED
+        for item in observations
+    ):
+        refreshed = []
+        suspended = {number for number, _ in outstanding}
+        for item in observations:
+            comments = comments_by_issue.get(item.issue_number, ())
+            if (
+                item.state == "open"
+                and item.routing == ("lead", "resolve-question")
+                and item.issue_number not in suspended
+                and any(
+                    (event := parse_formal_result(row, current_revision=current_revision))
+                    is not None
+                    and event.valid
+                    and (event.role, event.action, event.result_kind)
+                    == ("lead", "resolve-question", "human-decision-required")
+                    for row in comments
+                )
+            ):
+                from investment_strategy.issue_comment_bridge import (
+                    qualify_settled_formal_human_wait,
+                )
+
+                held = qualify_settled_formal_human_wait(
+                    repository,
+                    token,
+                    source=WorkerRequest(item.issue_number, "lead", "resolve-question"),
+                    current_revision=current_revision,
+                    comments=comments,
+                    own_event=own_wait_ingress_event,
+                    default_branch=own_wait_ingress_default_branch,
+                )
+                if held is True:
+                    settled_human_waits.add(item.issue_number)
+                elif held is None:
+                    item = replace(
+                        item, current_state_provenance=ObservationProvenance.INDETERMINATE
+                    )
+            refreshed.append(item)
+        observations = tuple(refreshed)
     return acquire_dispatch_preflight(
         observations=observations,
         source_total_count=len(observations),
         incomplete_results=False,
         exhausted=True,
         dependencies=outstanding,
+        settled_human_waits=frozenset(settled_human_waits),
     )
 
 

@@ -1474,7 +1474,23 @@ def test_native_dispatch_keeps_independent_work_runnable_during_exact_human_wait
         "/issues/comments/987": dispatch,
         **{f"/issues/{number}": issue for number, issue in issues.items()},
         **{f"/issues/{number}/comments": rows for number, rows in comments.items()},
-        **{f"/issues/{number}/timeline": timeline if number == 138 else [] for number in issues},
+        **{
+            f"/issues/{number}/timeline": (
+                timeline
+                if number == 138
+                else [
+                    {
+                        "id": 1001,
+                        "event": "labeled",
+                        "created_at": issues[140]["created_at"],
+                        "label": {"name": "action:explore-change"},
+                    }
+                ]
+                if number == 140
+                else []
+            )
+            for number in issues
+        },
     }
 
     def get(request: Request, timeout: int = 30) -> BytesIO:

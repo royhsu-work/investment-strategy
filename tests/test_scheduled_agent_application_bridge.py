@@ -4213,27 +4213,27 @@ def test_unbound_first_activation_result_matches_accepted_revision_after_main_ad
         default_branch="main",
         request_comment_id=accepted.request_comment_id,
     )
-    persisted_result = bridge._application_owned_worker_result(
-        raw_result,
-        source=source,
-        change="unset",
-        current_revision=accepted_revision,
-        result_revision=accepted_revision,
-        request_comment_id=accepted.request_comment_id,
-    )
     current_worker_result = bridge.parse_worker_result(
         current_result,
         source,
         authorized_change="unset",
     )
     assert current_worker_result.result_content == semantic_result["result_content"]
-    persisted_worker_result = bridge.parse_worker_result(
-        persisted_result,
-        source,
-        authorized_change="unset",
-    )
+    # Frozen old writer bytes, not an oracle computed by the new renderer.
     comment = {
-        "body": persisted_worker_result.result_content,
+        "body": (
+            "ACTION_RESULT\n"
+            "Workflow: #322\n"
+            "Change: unset\n"
+            "Role: lead\n"
+            "Action: propose-change\n"
+            "Result: READY_FOR_OPENSPEC_REVIEW\n"
+            f"Revision: {accepted_revision}\n"
+            f"Default-Branch-Revision: {accepted_revision}\n"
+            "Evidence: ACTION_RESULT Workflow: #322 Change: unset Action: propose-change "
+            "Role: lead Result: READY_FOR_OPENSPEC_REVIEW "
+            f"Revision: {accepted_revision} Default-Branch-Revision: {accepted_revision}"
+        ),
         "user": {"login": "github-actions[bot]"},
         "performed_via_github_app": {"slug": "github-actions"},
     }
@@ -9077,6 +9077,7 @@ def test_application_advances_only_independent_explore_during_exact_human_wait(
     writes: list[tuple[str, str]] = []
     route_reads: list[str] = []
     current_second = 15
+    extra_read_rows: dict[str, object] = {}
 
     def http(request: Request, timeout: int = 30) -> BytesIO:
         url = urlsplit(request.full_url)
@@ -9096,6 +9097,7 @@ def test_application_advances_only_independent_explore_during_exact_human_wait(
                 **{f"/issues/{number}/timeline": events for number, events in timeline.items()},
                 **{f"/issues/comments/{row['id']}": row for row in rows},
             }
+            reads.update(extra_read_rows)
             assert path in reads, f"unexpected GitHub GET: {path}"
             if path == "/issues/140" and ("PATCH", path) in writes:
                 route_reads.append(path)
@@ -9165,7 +9167,15 @@ def test_application_advances_only_independent_explore_during_exact_human_wait(
         comment = make_comment(142, identifier, current_second, body)
         comments[142].append(comment)
         event_path.write_text(
-            json.dumps({"action": "created", "issue": shard, "comment": comment}), encoding="utf-8"
+            json.dumps(
+                {
+                    "action": "created",
+                    "issue": shard,
+                    "comment": comment,
+                    "repository": {"full_name": _REPOSITORY},
+                }
+            ),
+            encoding="utf-8",
         )
         code = bridge.main()
         captured = capsys.readouterr()
@@ -9191,6 +9201,88 @@ def test_application_advances_only_independent_explore_during_exact_human_wait(
     before = {
         n: json.dumps((issues[n], comments[n], timeline[n]), sort_keys=True) for n in (138, 139)
     }
+
+    from investment_strategy import scheduled_agent_carrier as native_carrier
+
+    dispatch = make_comment(142, 92, 30, f"DISPATCH_REQUEST\nRequested-At: {timing(30)}")
+    comments[142].append(dispatch)
+    historical_result = json.dumps(
+        {
+            "schema": "scheduled-agent-dispatch-result/v1",
+            "request_comment_id": 92,
+            "disposition": "AUTHORIZE",
+            "default_branch_revision": _REVISION,
+            "issue_number": 140,
+            "action": "explore-change",
+        }
+    ).encode()
+    import hashlib
+
+    digest = "sha256:" + hashlib.sha256(historical_result).hexdigest()
+    historical_run = {
+        "id": 70,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "head_branch": "main",
+        "event": "issue_comment",
+        "path": ".github/workflows/scheduled-agent-bridge.yml",
+        "repository": {"full_name": _REPOSITORY},
+        "head_repository": {"full_name": _REPOSITORY},
+        "status": "completed",
+        "conclusion": "success",
+        "display_title": dispatch_bridge.render_dispatch_run_name(92),
+        "created_at": timing(31),
+        "run_started_at": timing(31),
+        "updated_at": timing(36),
+    }
+    job = {
+        "id": 71,
+        "name": "bridge",
+        "run_id": 70,
+        "run_attempt": 1,
+        "head_sha": _REVISION,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": timing(32),
+        "completed_at": timing(35),
+        "steps": [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in (
+                "Check out authoritative default branch",
+                "Record exact checked-out default-branch revision",
+                "Plan exact correlated machine dispatch decision",
+                "Upload exact run-scoped machine dispatch result",
+            )
+        ],
+    }
+    artifact = {
+        "id": 72,
+        "name": "dispatch-result.json",
+        "expired": False,
+        "digest": digest,
+        "workflow_run": {"id": 70, "head_sha": _REVISION},
+        "created_at": timing(34),
+    }
+    extra_read_rows.update(
+        {
+            "/actions/workflows/scheduled-agent-bridge.yml/runs": {
+                "total_count": 1,
+                "workflow_runs": [historical_run],
+            },
+            "/actions/runs/70": historical_run,
+            "/actions/runs/70/attempts/1": {**historical_run, "updated_at": timing(37)},
+            "/actions/runs/70/attempts/1/jobs": {"total_count": 1, "jobs": [job]},
+            "/actions/runs/70/artifacts": {"total_count": 1, "artifacts": [artifact]},
+        }
+    )
+
+    class ArtifactPort:
+        def open(self, request: Request, timeout: int = 30) -> BytesIO:
+            assert request.get_method() == "GET"
+            assert urlsplit(request.full_url).path.endswith("/actions/artifacts/72/zip")
+            return BytesIO(historical_result)
+
+    monkeypatch.setattr(native_carrier, "build_opener", lambda *_handlers: ArtifactPort())
 
     current_second = 40
     writes.clear()
