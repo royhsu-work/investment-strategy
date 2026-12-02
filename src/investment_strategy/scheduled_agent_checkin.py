@@ -817,27 +817,56 @@ def _rerun_inventory(repository: str, token: str) -> tuple[Mapping[str, object],
         cursor = end
 
 
+def _same_rerun_issue_fields(
+    alternate: Mapping[str, object], observed: Mapping[str, object]
+) -> bool:
+    observed_labels = _label_names(observed.get("labels"))
+    alternate_labels = _label_names(alternate.get("labels"))
+    return (
+        "pull_request" not in observed
+        and type(observed.get("locked")) is bool
+        and all(
+            alternate[key] == observed.get(key)
+            for key in ("number", "node_id", "title", "body", "state", "locked")
+        )
+        and observed_labels is not None
+        and alternate_labels is not None
+        and sorted(observed_labels) == sorted(alternate_labels)
+    )
+
+
 def _require_same_rerun_shard(
     alternate: Mapping[str, object], direct: Mapping[str, object]
 ) -> None:
     day = parse_checkin_day(alternate)
-    direct_labels = _label_names(direct.get("labels"))
-    alternate_labels = _label_names(alternate.get("labels"))
     if (
         day is None
         or parse_checkin_day(direct) != day
-        or any(
-            alternate.get(key) != direct.get(key)
-            for key in ("number", "node_id", "title", "body", "state")
-        )
+        or not _same_rerun_issue_fields(alternate, direct)
         or direct.get("body") != checkin_body(day)
         or direct.get("locked") is not False
-        or alternate.get("locked") is not False
-        or direct_labels is None
-        or alternate_labels is None
-        or sorted(direct_labels) != sorted(alternate_labels)
     ):
         raise RuntimeError("GitHub Check-in rerun Issue identity or state disagrees")
+
+
+def _require_rerun_inventory_overlap(
+    primary: Sequence[Mapping[str, object]], alternate: Sequence[Mapping[str, object]]
+) -> None:
+    by_number = {row["number"]: row for row in alternate if _looks_like_runtime_issue(row)}
+    seen: set[int] = set()
+    for observed in primary:
+        number = _issue_number(observed.get("number"))
+        if not _looks_like_runtime_issue(observed) and number not in by_number:
+            continue
+        row = by_number.get(number)
+        if (
+            number is None
+            or number in seen
+            or row is None
+            or not _same_rerun_issue_fields(row, observed)
+        ):
+            raise RuntimeError("GitHub Check-in REST and GraphQL Runtime inventories disagree")
+        seen.add(number)
 
 
 def _observe_rerun_rollover(
@@ -935,7 +964,7 @@ def main() -> int:
             print(json.dumps({"event": "rollover-request-ignored"}, sort_keys=True))
             return 0
 
-    _, plan = _fresh_rollover(repository, token, today)
+    primary_issues, plan = _fresh_rollover(repository, token, today)
     _require_plan(plan)
 
     observe: Callable[[], tuple[tuple[Mapping[str, object], ...], RolloverPlan]] | None = None
@@ -950,6 +979,7 @@ def main() -> int:
             issues, alternate_plan = _observe_rerun_rollover(
                 repository, token, today, recovery_source, {}
             )
+            _require_rerun_inventory_overlap(primary_issues, issues)
             if alternate_plan.retire_issue_numbers != plan.retire_issue_numbers:
                 raise RuntimeError("Check-in rerun retirement inventory disagrees")
             plan = alternate_plan

@@ -550,7 +550,7 @@ def test_native_comment_handoff_and_cron_share_one_idempotent_checkin_owner(
 
 @pytest.mark.parametrize(
     "alternate",
-    ["complete", "incomplete", "duplicate", "conflicting", "unknown"],
+    ["complete", "incomplete", "duplicate", "conflicting", "rest-conflicting", "unknown"],
 )
 def test_native_rollover_rerun_uses_complete_readback_without_creating_twice(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, alternate: str
@@ -685,7 +685,11 @@ def test_native_rollover_rerun_uses_complete_readback_without_creating_twice(
 
         if path == "/issues":
             assert url.query.startswith("state=all")
-            value = [old]  # Deliberately stale for this entire rerun.
+            # The current Issue is omitted, but an observed contradiction is not absence.
+            primary_old = (
+                dict(old, node_id="I_conflicting_REST") if alternate == "rest-conflicting" else old
+            )
+            value = [primary_old]
         elif path in {"/issues/comments/7351687698", "/issues/521/comments"}:
             value = comment if "/comments/" in path else [comment]
         elif path == "/issues/521":
