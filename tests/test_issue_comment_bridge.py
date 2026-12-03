@@ -13358,6 +13358,7 @@ def _assert_saved_development_frontier(
             "read_github_artifact_bytes",
             lambda _repo, _token, path: artifacts[int(path.split("/")[-2])],
         )
+
         def observe_native_plan(*args: Any, **kwargs: Any) -> bridge.NativeQualityObservation:
             nonlocal inside_quality_plan
             inside_quality_plan = True
