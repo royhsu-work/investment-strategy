@@ -2666,7 +2666,10 @@ def _quality_dispatch_requests(
         if (
             not isinstance(issue, Mapping)
             or issue.get("number") != issue_id
-            or not is_runtime_checkin_issue(issue)
+            or (
+                not is_runtime_checkin_issue(issue)
+                and not _work_issue_identity(issue, repository, issue_id)
+            )
         ):
             return None
         requests[source_id] = cast(str, comment["created_at"])
@@ -3725,6 +3728,7 @@ def qualify_development_dispatch_source(
     expected_source: Mapping[str, object] | None = None,
     historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
     work_origin: QualifiedWorkCommentOrigin | None = None,
+    accepted_record: ApplicationDecisionRecord | None = None,
 ) -> DevelopmentDispatchSource | None:
     """Qualify exact native Dispatch evidence for one worker ingress.
 
@@ -3779,7 +3783,16 @@ def qualify_development_dispatch_source(
             if (
                 not isinstance(issue, Mapping)
                 or issue.get("number") != shard
-                or not is_runtime_checkin_issue(issue)
+                or (
+                    not is_runtime_checkin_issue(issue)
+                    and not (
+                        expected_source is not None
+                        and accepted_record is not None
+                        and body.startswith("WORKER_RESULT\n")
+                        and github_original_request_matches(ingress, accepted_record, repository)
+                        and _work_issue_identity(issue, repository, shard)
+                    )
+                )
             ):
                 return None
         elif (
@@ -7030,6 +7043,7 @@ def _development_acceptance_source(
         read=read,
         expected_source=stored,
         historical_runs=historical_runs,
+        accepted_record=record,
     )
     return qualified if qualified is not None and asdict(qualified) == stored else None
 
@@ -11373,6 +11387,19 @@ def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
     return _dispatch_event_identity(event)
 
 
+def _work_issue_identity(
+    issue: Mapping[str, object], repository: str, issue_number: int
+) -> bool:
+    """Identify a real repository Issue without projecting its current route into history."""
+    return (
+        "pull_request" not in issue
+        and issue.get("repository_url") == github_repository_api_url(repository, "")
+        and issue.get("number") == issue_number
+        and _positive_int(issue.get("id")) is not None
+        and not _looks_like_runtime_issue(issue)
+    )
+
+
 def qualify_work_comment_origin(
     event: Mapping[str, object],
     repository: str,
@@ -11393,16 +11420,12 @@ def qualify_work_comment_origin(
     event_repo = event.get("repository")
     sender = event.get("sender")
     issue_url = github_repository_api_url(repository, f"issues/{issue_number}")
-    repository_url = issue_url.rsplit("/issues/", 1)[0]
 
     def work_issue(issue: Mapping[str, object]) -> bool:
         if (
-            "pull_request" in issue
-            or issue.get("repository_url") != repository_url
-            or issue.get("number") != issue_number
+            not _work_issue_identity(issue, repository, issue_number)
             or issue.get("state") != "open"
             or issue.get("locked") is not False
-            or _looks_like_runtime_issue(issue)
         ):
             return False
         observation = normalize_github_issue(issue)
@@ -12030,12 +12053,16 @@ def main() -> int:
         continuation_body = None
         quality_call = None
         if (
-            not work_origin
-            and completion.quality_obligation is not None
+            completion.quality_obligation is not None
             and (
                 completion.state == "RESUMABLE"
+                and (
+                    not work_origin
+                    or completion.quality_obligation.forward_correction_comment_id is None
+                )
                 or (
-                    completion.state == "INVALID"
+                    not work_origin
+                    and completion.state == "INVALID"
                     and completion.quality_obligation.forward_correction_comment_id is not None
                 )
             )

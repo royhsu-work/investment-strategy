@@ -9513,17 +9513,19 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     context.stage = "application-effect-and-postcondition"
     # A new raw comment cannot become an accepted intent from a source
     # that lost qualification while Phase A prepared its effects.
+    work_receipt = None
+    work_frontier = None
     if raw_work_transport:
         from investment_strategy import issue_comment_bridge as native_dispatch
 
-        if materialization is not None:
+        if materialization is not None and (not physical_only or marker_only):
             raise ValueError("work-Issue materialization is not source-qualified")
         origin = native_dispatch.qualify_work_comment_origin(
             event, repository, token, raw_worker=True, read=_github_json
         )
         if origin is None or origin.comment_id != plan.request_comment_id:
             raise ValueError("WORKER_RESULT lost its work-Issue origin before Phase-A ACCEPT")
-        receipt = native_dispatch.qualify_development_dispatch_source(
+        work_receipt = native_dispatch.qualify_development_dispatch_source(
             repository,
             token,
             source=plan.source,
@@ -9533,19 +9535,19 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             read=_github_json,
             work_origin=origin,
         )
-        if receipt is None:
+        if work_receipt is None:
             raise ValueError("WORKER_RESULT has no exact prior native work-Issue Dispatch")
-        frontier = native_dispatch.qualify_application_completion(
+        work_frontier = native_dispatch.qualify_application_completion(
             repository,
             token,
             source=plan.source,
             current_revision=args.revision,
-            current_dispatch_request_comment_id=receipt.dispatch_request_comment_id,
+            current_dispatch_request_comment_id=work_receipt.dispatch_request_comment_id,
             current_dispatch_issue_number=origin.issue_number,
             phase_a_request_comment_id=plan.request_comment_id,
             read=_github_json,
         )
-        if frontier.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
+        if work_frontier.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
             raise ValueError("work-Issue ingress has an unsettled or competing predecessor")
     elif (
         raw_transport
@@ -9565,27 +9567,31 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         )
         if ingress_shard is None or plan.request_comment_id != event_comment_id:
             raise ValueError("development ingress identity is unavailable")
-        receipt = development_dispatch.qualify_development_dispatch_source(
-            repository,
-            token,
-            source=plan.source,
-            request_comment_id=plan.request_comment_id,
-            current_revision=args.revision,
-            default_branch=args.default_branch,
-        )
-        if receipt is None:
-            raise ValueError("development ingress lacks exact native dispatch authority")
-        frontier = development_dispatch.qualify_application_completion(
-            repository,
-            token,
-            source=plan.source,
-            current_revision=args.revision,
-            current_dispatch_request_comment_id=receipt.dispatch_request_comment_id,
-            current_dispatch_issue_number=ingress_shard,
-            phase_a_request_comment_id=plan.request_comment_id,
-        )
-        if frontier.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
-            raise ValueError("development ingress has an unsettled or competing predecessor")
+        if work_receipt is not None and work_frontier is not None:
+            receipt, frontier = work_receipt, work_frontier
+        else:
+            legacy_receipt = development_dispatch.qualify_development_dispatch_source(
+                repository,
+                token,
+                source=plan.source,
+                request_comment_id=plan.request_comment_id,
+                current_revision=args.revision,
+                default_branch=args.default_branch,
+            )
+            if legacy_receipt is None:
+                raise ValueError("development ingress lacks exact native dispatch authority")
+            receipt = legacy_receipt
+            frontier = development_dispatch.qualify_application_completion(
+                repository,
+                token,
+                source=plan.source,
+                current_revision=args.revision,
+                current_dispatch_request_comment_id=receipt.dispatch_request_comment_id,
+                current_dispatch_issue_number=ingress_shard,
+                phase_a_request_comment_id=plan.request_comment_id,
+            )
+            if frontier.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
+                raise ValueError("development ingress has an unsettled or competing predecessor")
         if marker_only and (
             frontier.settled_quality_obligation is None
             or frontier.quality_observation is None
