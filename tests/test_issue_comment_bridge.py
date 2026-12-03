@@ -12957,7 +12957,7 @@ def _assert_saved_development_frontier(
             ),
         ]
         native_prefix = bridge._settled_development_prefix
-        native_receipt = bridge.qualify_development_dispatch_source
+        native_dispatch_qualifier = bridge.qualify_development_dispatch_source
 
         def observe_prefix(
             *args: Any, **kwargs: Any
@@ -12974,7 +12974,7 @@ def _assert_saved_development_frontier(
         def observe_receipt(*args: Any, **kwargs: Any) -> bridge.DevelopmentDispatchSource | None:
             if prefix_group is not None:
                 prefix_group[2].append(kwargs["request_comment_id"])
-            return native_receipt(*args, **kwargs)
+            return native_dispatch_qualifier(*args, **kwargs)
 
         monkeypatch.setattr(bridge, "_settled_development_prefix", observe_prefix)
         monkeypatch.setattr(bridge, "qualify_development_dispatch_source", observe_receipt)
@@ -12989,7 +12989,10 @@ def _assert_saved_development_frontier(
                 page = int(query["page"][0])
                 rows = counted_rows[100 * (page - 1) : 100 * page]
                 if prefix_group is not None:
-                    prefix_group[1 if inside_quality_plan else 0].append(path)
+                    if inside_quality_plan:
+                        prefix_group[1].append(path)
+                    else:
+                        prefix_group[0].append(path)
                     if page == 11 and historical_inventory == "late-duplicate":
                         rows = [{**native_rows[0], "id": 9999}]
                     elif page == 11 and historical_inventory == "incomplete":
