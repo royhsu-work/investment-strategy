@@ -885,6 +885,7 @@ def plan_application(
     accepted_request_comment_id: int | None = None,
     allow_raw_result_transport: bool = False,
     raw_shard_qualified: bool = False,
+    raw_work_origin_qualified: bool = False,
 ) -> ApplicationPlan:
     """Freshly derive the only legal source Issue/Action/Role from the repository."""
 
@@ -905,7 +906,18 @@ def plan_application(
     event_comment = _as_mapping(event.get("comment"))
     if event.get("action") != "created" or issue is None or event_comment is None:
         return ApplicationPlan(False)
-    if "pull_request" in issue or not is_runtime_checkin_issue(issue):
+    work_transport = not is_runtime_checkin_issue(issue)
+    accepted_work_transport = (
+        work_transport
+        and allow_accepted_request_mutation
+        and accepted_intent is not None
+        and accepted_intent.disposition == "ACCEPTED"
+    )
+    if "pull_request" in issue or (
+        work_transport
+        and not accepted_work_transport
+        and not (allow_raw_result_transport and raw_work_origin_qualified)
+    ):
         return ApplicationPlan(False)
 
     body = event_comment.get("body")
@@ -915,7 +927,8 @@ def plan_application(
         and body.startswith("WORKER_RESULT\n")
         and body[len("WORKER_RESULT\n") :].removesuffix("\n") == request.raw_worker_result
     )
-    if raw_matches and not raw_shard_qualified:
+    raw_origin_qualified = raw_work_origin_qualified if work_transport else raw_shard_qualified
+    if raw_matches and not raw_origin_qualified:
         raise ValueError("new WORKER_RESULT has no verified current-shard source")
     if not isinstance(body, str) or (
         not allow_accepted_request_mutation
@@ -924,7 +937,7 @@ def plan_application(
     ):
         raise ValueError("EFFECT_REQUEST event body does not match parsed request")
     repository_owner = repository.split("/", 1)[0]
-    if not _trusted_connector_comment(event_comment, repository_owner):
+    if not work_transport and not _trusted_connector_comment(event_comment, repository_owner):
         raise ValueError("EFFECT_REQUEST must originate from the configured ChatGPT connector")
     event_comment_id = _positive_int(event_comment.get("id"))
     if event_comment_id is None:
@@ -8907,14 +8920,31 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         _write_validation_outputs(None)
         return 0
     raw_transport = False
+    raw_work_transport = False
     fresh_raw_mutated = False
     if accepted_intent is None and body.startswith("WORKER_RESULT"):
         # The real issue_comment.created Actions entrypoint owns this
         # canonicalization, before Phase A. Its original event is retained as
         # the only durable request/comment identity.
-        fresh_raw_mutated = _fresh_event_observation(event, body, repository, token)
-        if fresh_raw_mutated:
-            raise ValueError("WORKER_RESULT current comment was mutated before ACCEPT")
+        event_issue = _as_mapping(event.get("issue"))
+        if event_issue is not None and not is_runtime_checkin_issue(event_issue):
+            from investment_strategy import issue_comment_bridge as native_dispatch
+
+            if (
+                os.environ.get("GITHUB_EVENT_NAME") != "issue_comment"
+                or os.environ.get("GITHUB_ACTOR") != repository.split("/", 1)[0]
+            ):
+                raise ValueError("WORKER_RESULT requires a trusted native work-Issue event")
+            origin = native_dispatch.qualify_work_comment_origin(
+                event, repository, token, raw_worker=True, read=_github_json
+            )
+            if origin is None:
+                raise ValueError("WORKER_RESULT has no qualified work-Issue origin")
+            raw_work_transport = True
+        else:
+            fresh_raw_mutated = _fresh_event_observation(event, body, repository, token)
+            if fresh_raw_mutated:
+                raise ValueError("WORKER_RESULT current comment was mutated before ACCEPT")
         if preflight is None:
             preflight = acquire_current_github_preflight(repository, token)
         decision = classify_dispatch(preflight)
@@ -8968,7 +8998,8 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             None if continuation is None else continuation.original_request_comment_id
         ),
         allow_raw_result_transport=raw_transport,
-        raw_shard_qualified=raw_transport and not fresh_raw_mutated,
+        raw_shard_qualified=raw_transport and not raw_work_transport and not fresh_raw_mutated,
+        raw_work_origin_qualified=raw_work_transport,
     )
     if not plan.should_apply:
         _write_validation_outputs(None)
@@ -9482,7 +9513,41 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     context.stage = "application-effect-and-postcondition"
     # A new raw comment cannot become an accepted intent from a source
     # that lost qualification while Phase A prepared its effects.
-    if (
+    if raw_work_transport:
+        from investment_strategy import issue_comment_bridge as native_dispatch
+
+        if materialization is not None:
+            raise ValueError("work-Issue materialization is not source-qualified")
+        origin = native_dispatch.qualify_work_comment_origin(
+            event, repository, token, raw_worker=True, read=_github_json
+        )
+        if origin is None or origin.comment_id != plan.request_comment_id:
+            raise ValueError("WORKER_RESULT lost its work-Issue origin before Phase-A ACCEPT")
+        receipt = native_dispatch.qualify_development_dispatch_source(
+            repository,
+            token,
+            source=plan.source,
+            request_comment_id=plan.request_comment_id,
+            current_revision=args.revision,
+            default_branch=args.default_branch,
+            read=_github_json,
+            work_origin=origin,
+        )
+        if receipt is None:
+            raise ValueError("WORKER_RESULT has no exact prior native work-Issue Dispatch")
+        frontier = native_dispatch.qualify_application_completion(
+            repository,
+            token,
+            source=plan.source,
+            current_revision=args.revision,
+            current_dispatch_request_comment_id=receipt.dispatch_request_comment_id,
+            current_dispatch_issue_number=origin.issue_number,
+            phase_a_request_comment_id=plan.request_comment_id,
+            read=_github_json,
+        )
+        if frontier.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
+            raise ValueError("work-Issue ingress has an unsettled or competing predecessor")
+    elif (
         raw_transport
         and accepted_intent is None
         and _fresh_event_observation(event, body, repository, token)

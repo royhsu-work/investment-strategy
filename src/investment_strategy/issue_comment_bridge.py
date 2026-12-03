@@ -209,6 +209,13 @@ class BridgePlan:
 
 
 @dataclass(frozen=True)
+class QualifiedWorkCommentOrigin:
+    issue_number: int
+    comment_id: int
+    original_comment: Mapping[str, object]
+
+
+@dataclass(frozen=True)
 class DevelopmentDispatchSource:
     """One native authorization bound to its actual ingress boundary."""
 
@@ -3717,19 +3724,21 @@ def qualify_development_dispatch_source(
     read: GitHubReader = _github_json,
     expected_source: Mapping[str, object] | None = None,
     historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
+    work_origin: QualifiedWorkCommentOrigin | None = None,
 ) -> DevelopmentDispatchSource | None:
-    """Qualify the original native dispatch for one physical development ingress.
+    """Qualify exact native Dispatch evidence for one worker ingress.
 
     Comment IDs are identities, not timestamps. A second ingress cannot reuse
     the same dispatch. The original shard can be closed after its ingress.
     """
     owner = repository.split("/", 1)[0]
     prefix = github_repository_api_url(repository, "issues/")
+    development_source = (source.role, source.action) == ("executor", "implement-change")
     if (
         _positive_int(request_comment_id) is None
         or _SHA.fullmatch(current_revision) is None
         or not default_branch
-        or (source.role, source.action) != ("executor", "implement-change")
+        or (work_origin is None and not development_source)
     ):
         return None
 
@@ -3740,7 +3749,11 @@ def qualify_development_dispatch_source(
         )
 
     try:
-        ingress = read(repository, token, f"issues/comments/{request_comment_id}")
+        ingress = (
+            read(repository, token, f"issues/comments/{request_comment_id}")
+            if work_origin is None
+            else work_origin.original_comment
+        )
         if (
             not isinstance(ingress, Mapping)
             or ingress.get("id") != request_comment_id
@@ -3761,11 +3774,18 @@ def qualify_development_dispatch_source(
         shard = _positive_int_string(issue_url.removeprefix(prefix))
         if shard is None:
             return None
-        issue = read(repository, token, f"issues/{shard}")
-        if (
-            not isinstance(issue, Mapping)
-            or issue.get("number") != shard
-            or not is_runtime_checkin_issue(issue)
+        if work_origin is None:
+            issue = read(repository, token, f"issues/{shard}")
+            if (
+                not isinstance(issue, Mapping)
+                or issue.get("number") != shard
+                or not is_runtime_checkin_issue(issue)
+            ):
+                return None
+        elif (
+            work_origin.issue_number != shard
+            or work_origin.comment_id != request_comment_id
+            or not body.startswith("WORKER_RESULT\n")
         ):
             return None
         comments = _paged_list(
@@ -11314,7 +11334,9 @@ def parse_dispatch_result_document(raw: bytes | str) -> MachineDispatchDecision:
     )
 
 
-def _dispatch_event_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
+def _dispatch_event_identity(
+    event: Mapping[str, object], *, raw_worker: bool = False
+) -> tuple[int, int] | None:
     if event.get("action") != "created":
         return None
     issue = event.get("issue")
@@ -11334,7 +11356,11 @@ def _dispatch_event_identity(event: Mapping[str, object]) -> tuple[int, int] | N
         or isinstance(comment_id, bool)
         or comment_id <= 0
         or not isinstance(body, str)
-        or parse_dispatch_request(body) is None
+        or (
+            not body.startswith("WORKER_RESULT\n")
+            if raw_worker
+            else parse_dispatch_request(body) is None
+        )
     ):
         return None
     return issue_number, comment_id
@@ -11347,15 +11373,16 @@ def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
     return _dispatch_event_identity(event)
 
 
-def _qualified_work_dispatch_origin(
+def qualify_work_comment_origin(
     event: Mapping[str, object],
     repository: str,
     token: str,
     *,
+    raw_worker: bool = False,
     read: GitHubReader = _github_json,
-) -> tuple[int, int] | None:
+) -> QualifiedWorkCommentOrigin | None:
     """Bind native work-Issue transport without selecting or authorizing work."""
-    identity = _dispatch_event_identity(event)
+    identity = _dispatch_event_identity(event, raw_worker=raw_worker)
     if identity is None:
         return None
     issue_number, comment_id = identity
@@ -11421,7 +11448,7 @@ def _qualified_work_dispatch_origin(
         or not work_issue(current_issue)
     ):
         return None
-    return identity
+    return QualifiedWorkCommentOrigin(issue_number, comment_id, original)
 
 
 def plan_dispatch_decision(
@@ -11958,10 +11985,12 @@ def main() -> int:
         and os.environ.get("GITHUB_ACTOR") == repository.split("/", 1)[0]
     ):
         try:
-            identity = _qualified_work_dispatch_origin(event, repository, token)
+            origin = qualify_work_comment_origin(event, repository, token)
         except (OSError, RuntimeError, TypeError, ValueError):
-            identity = None
-        work_origin = identity is not None
+            origin = None
+        if origin is not None:
+            identity = origin.issue_number, origin.comment_id
+            work_origin = True
     if identity is None:
         plan = BridgePlan(False)
     else:
