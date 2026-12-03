@@ -3716,6 +3716,7 @@ def qualify_development_dispatch_source(
     default_branch: str,
     read: GitHubReader = _github_json,
     expected_source: Mapping[str, object] | None = None,
+    historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
 ) -> DevelopmentDispatchSource | None:
     """Qualify the original native dispatch for one physical development ingress.
 
@@ -3812,8 +3813,12 @@ def qualify_development_dispatch_source(
         observed = read(repository, token, f"issues/comments/{dispatch_id}")
         if not isinstance(observed, Mapping) or not same_comment(dispatch, observed):
             return None
-        runs = _complete_workflow_runs(
-            repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+        runs = (
+            historical_runs()
+            if historical_runs is not None
+            else _complete_workflow_runs(
+                repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+            )
         )
         if runs is None:
             return None
@@ -6985,6 +6990,7 @@ def _development_acceptance_source(
     record: ApplicationDecisionRecord,
     default_branch: str,
     read: GitHubReader,
+    historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
 ) -> DevelopmentDispatchSource | None:
     document = json.loads(record.raw_worker_result)
     stored = document.get("_native_development_dispatch") if isinstance(document, dict) else None
@@ -7003,6 +7009,7 @@ def _development_acceptance_source(
         default_branch=default_branch,
         read=read,
         expected_source=stored,
+        historical_runs=historical_runs,
     )
     return qualified if qualified is not None and asdict(qualified) == stored else None
 
@@ -9528,6 +9535,16 @@ def _settled_development_prefix(
     """Fold physical saves independently of completed coordination ownership."""
     ordinal = 0
     read_gate = "prefix-proof-read"
+    historical_inventory: tuple[Mapping[str, object], ...] | None = None
+
+    def read_historical_runs() -> tuple[Mapping[str, object], ...] | None:
+        # This fold shares only the counted inventory, never per-source proof.
+        nonlocal historical_inventory
+        if historical_inventory is None:
+            historical_inventory = _complete_workflow_runs(
+                repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+            )
+        return historical_inventory
 
     def reject(gate: str) -> None:
         # Statically assigned gate and sorted ordinal only, never source data.
@@ -9588,6 +9605,7 @@ def _settled_development_prefix(
                         current_revision=record.authorization_revision,
                         default_branch=old.default_branch,
                         read=read,
+                        historical_runs=read_historical_runs,
                     )
                     if receipt is None or receipt.dispatch_request_comment_id in seen_dispatch:
                         reject("coordination-dispatch-source")
@@ -9882,6 +9900,7 @@ def _settled_development_prefix(
                 record=record,
                 default_branch=default_branch,
                 read=read,
+                historical_runs=read_historical_runs,
             )
             if receipt is None or receipt.dispatch_request_comment_id in seen_dispatch:
                 reject("accepted-dispatch-source")
