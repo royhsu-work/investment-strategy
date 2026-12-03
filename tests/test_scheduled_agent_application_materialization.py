@@ -5605,6 +5605,540 @@ def test_development_save_uses_actual_ingress_application_and_git_carrier(
     assert proof_git.mutations == written
 
 
+def test_work_origin_physical_save_feeds_exact_native_quality_readback(
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    from io import BytesIO
+    from urllib.parse import parse_qs, urlsplit
+    from urllib.request import Request
+
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy import scheduled_agent_application_carrier as app_carrier
+    from investment_strategy import scheduled_agent_carrier as carrier
+    from investment_strategy import scheduled_agent_effects as effects
+    from investment_strategy import scheduled_agent_merge_acceptance as acceptance
+    from investment_strategy import scheduled_agent_runtime as runtime
+
+    repository = proof_git.repository
+    repo_url = f"https://api.github.com/repos/{repository}"
+    owner = repository.split("/", 1)[0]
+    proof_git.source = WorkerRequest(322, "executor", "implement-change")
+    proof_git.routing = "implement-change"
+    proof_git.path = "tests/test_partial_work.py"
+    proof_git.desired = proof_git.blob("def test_work():\n    assert False\n")
+    quality_file = ".github/workflows/quality.yml"
+    quality_definition = (Path(__file__).resolve().parents[1] / quality_file).read_text()
+    tasks_path = f"openspec/changes/{_CHANGE}/tasks.md"
+    proof_git.main = proof_git.commit(
+        {proof_git.path: "def test_work():\n    assert True\n", quality_file: quality_definition},
+        "Default work",
+        (proof_git.base,),
+    )
+    proof_git.authorization = proof_git.main
+    proof_git.base = proof_git.commit(
+        {
+            f"openspec/changes/{_CHANGE}/proposal.md": "Approved proposal",
+            tasks_path: "## 1. Work\n\n- [ ] 1.1 Work\n",
+        },
+        "Approved work",
+        (proof_git.main,),
+    )
+    cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = proof_git.main
+    proof_git.set_head(proof_git.base)
+    proof_git.allow_writes = True
+
+    def at(second: int) -> str:
+        return f"2026-09-03T03:00:{second:02d}Z"
+
+    def comment(
+        issue: int, identifier: int, second: int, body: str, *, bot: bool = False
+    ) -> dict[str, object]:
+        return {
+            "id": identifier,
+            "body": body,
+            "created_at": at(second),
+            "updated_at": at(second),
+            "issue_url": f"{repo_url}/issues/{issue}",
+            "user": {"login": "github-actions[bot]" if bot else owner},
+            "performed_via_github_app": {
+                "slug": "github-actions" if bot else "chatgpt-codex-connector"
+            },
+        }
+
+    selected = {
+        "number": 322,
+        "title": "Formal Explore: approved implementation",
+        "state": "open",
+        "body": f"Change: {_CHANGE}",
+        "labels": [{"name": "action:implement-change"}],
+        "created_at": at(0),
+        "updated_at": at(4),
+    }
+    origin = {
+        "id": 10440,
+        "number": 140,
+        "repository_url": repo_url,
+        "title": "Formal Explore: independent work origin",
+        "body": "Change: unset",
+        "state": "open",
+        "locked": False,
+        "labels": [{"name": "action:explore-change"}],
+        "created_at": at(1),
+        "updated_at": at(20),
+    }
+    review = comment(
+        322,
+        95,
+        2,
+        (
+            f"REVIEW_RESULT\nWorkflow: #322\nChange: {_CHANGE}\nAction: review-openspec\n"
+            "Role: reviewer\nResult: PASS\n"
+            f"Revision: {proof_git.base}\nDefault-Branch-Revision: {proof_git.main}\n"
+            f"Application-Correlation: application:94:322:{_CHANGE}:reviewer:review-openspec:"
+            f"pass:{proof_git.main}\nRepository-derived successor: Executor / implement-change"
+        ),
+        bot=True,
+    )
+    original = comment(140, 101, 5, f"DISPATCH_REQUEST\nRequested-At: {at(5)}")
+    body = "WORKER_RESULT\n" + json.dumps(
+        {
+            "result_kind": "more-implementation-required",
+            "evidence_ref": "test-only-candidate",
+            "result_content": "Save partial test work",
+            "requested_effects": [
+                {"kind": "github-mutation", "payload_json": json.dumps(proof_git.payload())}
+            ],
+        }
+    )
+    worker = comment(140, 102, 20, body)
+    comments = {322: [review], 140: [original, worker]}
+    timeline = [
+        {"id": 95, "event": "commented", "created_at": at(2)},
+        {
+            "id": 96,
+            "event": "unlabeled",
+            "created_at": at(3),
+            "label": {"name": "action:review-openspec"},
+        },
+        {
+            "id": 97,
+            "event": "labeled",
+            "created_at": at(4),
+            "label": {"name": "action:implement-change"},
+        },
+    ]
+    result = json.dumps(
+        {
+            "schema": "scheduled-agent-dispatch-result/v1",
+            "request_comment_id": 101,
+            "default_branch_revision": proof_git.main,
+            "disposition": "AUTHORIZE",
+            "issue_number": 322,
+            "action": "implement-change",
+        }
+    ).encode()
+    run = {
+        "id": 70,
+        "run_attempt": 1,
+        "head_sha": proof_git.main,
+        "head_branch": "main",
+        "event": "issue_comment",
+        "path": ".github/workflows/scheduled-agent-bridge.yml",
+        "repository": {"full_name": repository},
+        "head_repository": {"full_name": repository},
+        "status": "completed",
+        "conclusion": "success",
+        "display_title": dispatch.render_dispatch_run_name(101),
+        "created_at": at(6),
+        "run_started_at": at(6),
+        "updated_at": at(15),
+    }
+    job = {
+        "id": 71,
+        "name": "bridge",
+        "run_id": 70,
+        "run_attempt": 1,
+        "head_sha": proof_git.main,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": at(7),
+        "completed_at": at(14),
+        "steps": [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in (
+                "Check out authoritative default branch",
+                "Record exact checked-out default-branch revision",
+                "Plan exact correlated machine dispatch decision",
+                "Upload exact run-scoped machine dispatch result",
+            )
+        ],
+    }
+    artifact = {
+        "id": 72,
+        "name": "dispatch-result.json",
+        "expired": False,
+        "digest": "sha256:" + hashlib.sha256(result).hexdigest(),
+        "workflow_run": {"id": 70, "head_sha": proof_git.main},
+        "created_at": at(12),
+    }
+    runs = [run]
+    quality_run: dict[str, object] | None = None
+    quality_job: dict[str, object] | None = None
+    app_runs: list[dict[str, object]] = []
+    app_jobs: list[dict[str, object]] = []
+    current_jobs: list[dict[str, object]] = []
+    checkout_log = ""
+    writes: list[tuple[str, str]] = []
+
+    def read(repo: str, token: str, path: str) -> object:
+        url = urlsplit(path)
+        endpoint = url.path
+        issue_comments = [row for values in comments.values() for row in values]
+        bridge_runs = {"total_count": len(runs), "workflow_runs": runs}
+        quality_rows = [quality_run] if parse_qs(url.query).get("event") == ["push"] else []
+        reads: dict[str, object] = {
+            "": {"full_name": repository, "default_branch": "main", "node_id": "test-repo"},
+            "issues": [selected, origin],
+            "issues/322": selected,
+            "issues/140": origin,
+            "issues/comments": issue_comments,
+            "issues/322/timeline": timeline,
+            "issues/140/timeline": [],
+            **{f"issues/{number}/comments": list(rows) for number, rows in comments.items()},
+            **{f"issues/comments/{row['id']}": row for row in issue_comments},
+            "actions/runs": bridge_runs,
+            "actions/workflows/scheduled-agent-bridge.yml/runs": bridge_runs,
+            "actions/workflows/scheduled-agent-application.yml/runs": {
+                "total_count": len(app_runs),
+                "workflow_runs": app_runs,
+            },
+            "actions/runs/74": app_runs[-1] if app_runs else None,
+            "actions/runs/74/attempts/1": app_runs[-1] if app_runs else None,
+            "actions/runs/74/attempts/1/jobs": {"total_count": len(app_jobs), "jobs": app_jobs},
+            "actions/runs/70": run,
+            "actions/runs/70/attempts/1": run,
+            "actions/runs/70/attempts/1/jobs": {"total_count": 1, "jobs": [job]},
+            "actions/runs/70/artifacts": {"total_count": 1, "artifacts": [artifact]},
+            "actions/artifacts/72": artifact,
+            "actions/runs/73": runs[-1],
+            "actions/runs/73/attempts/1": runs[-1],
+            "actions/runs/73/attempts/1/jobs": {
+                "total_count": len(current_jobs),
+                "jobs": current_jobs,
+            },
+            "actions/runs/73/artifacts": {"total_count": 0, "artifacts": []},
+            "actions/workflows/quality.yml/runs": {
+                "total_count": len(quality_rows),
+                "workflow_runs": quality_rows,
+            },
+            "actions/runs/90/attempts/1": quality_run,
+            "actions/runs/90/attempts/1/jobs": {"total_count": 1, "jobs": [quality_job]},
+        }
+        if endpoint in reads:
+            return reads[endpoint]
+        if endpoint == "pulls/324/files":
+            return proof_git.comparison(proof_git.main, proof_git.head)["files"]
+        observed = proof_git.api(repo, token, path)
+        if endpoint.startswith("contents/") and isinstance(observed, dict):
+            return {**observed, "path": endpoint.removeprefix("contents/")}
+        return observed
+
+    def http(req: Request, *, timeout: int = 30) -> BytesIO:
+        assert timeout > 0 and req.full_url.startswith(repo_url)
+        path = req.full_url.removeprefix(repo_url).removeprefix("/")
+        method = req.get_method()
+        if method == "GET" and path == "actions/jobs/89/logs":
+            return BytesIO(checkout_log.encode())
+        if method == "GET":
+            return BytesIO(json.dumps(read(repository, _TOKEN, path)).encode())
+        assert isinstance(req.data, bytes)
+        payload = json.loads(req.data)
+        writes.append((method, path))
+        if method == "POST" and path == "issues/322/comments":
+            assert payload["body"].startswith("APPLICATION_DECISION\n")
+            decision = comment(322, 200, 22, payload["body"], bot=True)
+            comments[322].append(decision)
+            return BytesIO(json.dumps(decision).encode())
+        assert method == "POST" and path in ("git/trees", "git/commits")
+        observed = proof_git.api(repository, _TOKEN, path, method=method, payload=payload)
+        return BytesIO(json.dumps(observed).encode())
+
+    class ArtifactPort:
+        def open(self, req: Request, timeout: int = 30) -> BytesIO:
+            assert timeout > 0 and req.get_method() == "GET"
+            assert req.full_url == f"{repo_url}/actions/artifacts/72/zip"
+            return BytesIO(result)
+
+    for module in (
+        application_bridge,
+        app_carrier,
+        validation_resource,
+        effects,
+        runtime,
+        acceptance,
+        dispatch,
+    ):
+        monkeypatch.setattr(module, "urlopen", http)
+    monkeypatch.setattr(carrier, "build_opener", lambda *_handlers: ArtifactPort())
+    monkeypatch.setenv("GITHUB_REPOSITORY", repository)
+    monkeypatch.setenv("GITHUB_TOKEN", _TOKEN)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("GITHUB_ACTOR", owner)
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "action": "created",
+                "issue": origin,
+                "comment": worker,
+                "repository": {"full_name": repository, "default_branch": "main"},
+                "sender": worker["user"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "application",
+            "--event-path",
+            str(event),
+            "--revision",
+            proof_git.main,
+            "--default-branch",
+            "main",
+        ],
+    )
+    assert application_bridge.main() == 0
+    assert writes[0] == ("POST", "issues/322/comments")
+    assert len(comments[322]) == 2 and comments[140] == [original, worker]
+    record = effects.parse_application_decision(str(comments[322][-1]["body"]))
+    assert record is not None and record.disposition == "ACCEPTED"
+    assert record.request_comment_id == 102
+    assert record.request_body_sha256 == hashlib.sha256(body.encode()).hexdigest()
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert values["carrier_required"] == "true"
+    plan = carrier.parse_carrier_plan_document(
+        json.loads(base64.b64decode(values["carrier_plan_b64"]))
+    )
+    assert plan.force is False and plan.expected["ref_sha"] == proof_git.base
+    assert plan.requested["commit_parents"] == [proof_git.base]
+
+    # The real Carrier submits one CAS through the bounded fake GitHub connector.
+    saved = cast(str, plan.requested["sha"])
+    carrier_bytes = base64.b64decode(values["carrier_plan_b64"])
+    qualified = carrier.QualifiedCarrierPlan(
+        102, 74, 1, 75, "sha256:" + hashlib.sha256(carrier_bytes).hexdigest(), plan
+    )
+
+    class CASPort:
+        def open(self, req: Request, timeout: int = 30) -> BytesIO:
+            assert timeout > 0 and req.get_method() == "POST"
+            assert req.full_url == "https://api.github.com/graphql"
+            assert isinstance(req.data, bytes)
+            request = json.loads(req.data)
+            assert "updateRefs" in request["query"]
+            assert request["variables"]["input"] == {
+                "repositoryId": "test-repo",
+                "clientMutationId": plan.plan_id,
+                "refUpdates": [
+                    {
+                        "name": f"refs/heads/{proof_git.branch}",
+                        "beforeOid": proof_git.base,
+                        "afterOid": saved,
+                        "force": False,
+                    }
+                ],
+            }
+            assert proof_git.head == proof_git.base
+            writes.append(("POST", "graphql"))
+            proof_git.set_head(saved)
+            payload = {"data": {"updateRefs": {"clientMutationId": plan.plan_id}}}
+            return BytesIO(json.dumps(payload).encode())
+
+    def guard(_plan: carrier.QualifiedCarrierPlan) -> carrier.CarrierQualification:
+        observed = _prove_payload_git(proof_git, proof_git.payload(), accepted_intent=True)
+        if observed.disposition == "COMPLETE":
+            return "COMPLETE"
+        assert observed.disposition == "INCOMPLETE", observed
+        return "ELIGIBLE"
+
+    monkeypatch.setattr(carrier, "build_opener", lambda *_handlers: CASPort())
+    assert (
+        carrier.consume_qualified_ref_cas(
+            qualified,
+            qualify=guard,
+            read_repository=lambda repo: read(repo, _TOKEN, ""),
+            token=_TOKEN,
+        )
+        == "executed-complete"
+    )
+    assert writes.count(("POST", "graphql")) == 1
+    assert proof_git.entries(saved)[proof_git.path]["sha"] == proof_git.desired
+    assert proof_git.entries(saved)[tasks_path] == proof_git.entries(proof_git.base)[tasks_path]
+    physical = _prove_payload_git(proof_git, proof_git.payload(), accepted_intent=True)
+    assert physical.disposition == "COMPLETE"
+    assert physical.witness is not None and physical.witness.revision == saved
+    assert selected["labels"] == [{"name": "action:implement-change"}]
+
+    later = comment(140, 103, 40, f"DISPATCH_REQUEST\nRequested-At: {at(40)}")
+    comments[140].append(later)
+    runs.append(
+        {
+            **run,
+            "id": 73,
+            "display_title": dispatch.render_dispatch_run_name(103),
+            "status": "in_progress",
+            "conclusion": None,
+            "created_at": at(41),
+            "run_started_at": at(41),
+            "updated_at": at(42),
+        }
+    )
+    quality_run = {
+        **run,
+        "id": 90,
+        "event": "push",
+        "path": quality_file,
+        "head_sha": saved,
+        "head_branch": proof_git.branch,
+        "created_at": at(30),
+        "run_started_at": at(30),
+        "updated_at": at(36),
+    }
+    quality_job = {
+        **job,
+        "id": 89,
+        "name": "quality",
+        "run_id": 90,
+        "run_attempt": 1,
+        "head_sha": saved,
+        "started_at": at(31),
+        "completed_at": at(35),
+        "steps": [
+            {"name": name, "number": n, "status": "completed", "conclusion": "success"}
+            for n, name in enumerate(
+                (
+                    "Set up job",
+                    "Run actions/checkout@v4",
+                    "Prove exact quality checkout",
+                    "Run astral-sh/setup-uv@v6",
+                    "Run actions/setup-python@v5",
+                    "Ruff lint",
+                    "Ruff format check",
+                    "Mypy",
+                    "Run tests",
+                ),
+                1,
+            )
+        ],
+    }
+
+    app_runs.append(
+        {
+            **run,
+            "id": 74,
+            "path": ".github/workflows/scheduled-agent-application.yml",
+            "display_title": dispatch.render_application_run_name(102),
+            "created_at": at(21),
+            "run_started_at": at(21),
+            "updated_at": at(28),
+        }
+    )
+    app_jobs.append(
+        {
+            **job,
+            "name": "apply",
+            "id": 76,
+            "run_id": 74,
+            "started_at": at(21),
+            "completed_at": at(27),
+        }
+    )
+    current_jobs.append(
+        {
+            **job,
+            "id": 77,
+            "run_id": 73,
+            "status": "in_progress",
+            "conclusion": None,
+            "started_at": at(41),
+            "completed_at": None,
+            "steps": [
+                {
+                    "name": "Plan exact correlated machine dispatch decision",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "started_at": at(42),
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(carrier, "build_opener", lambda *_handlers: ArtifactPort())
+    monkeypatch.setenv("GITHUB_RUN_ID", "73")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_WORKFLOW_SHA", proof_git.main)
+    event.write_text(
+        json.dumps(
+            {
+                "action": "created",
+                "issue": origin,
+                "comment": later,
+                "repository": {"full_name": repository, "default_branch": "main"},
+                "sender": later["user"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fresh_dispatch(checkout: str, name: str) -> dict[str, object]:
+        nonlocal checkout_log
+        checkout_log = "\n".join(
+            (
+                "##[group]Run actual_sha=$(git rev-parse HEAD)",
+                "##[endgroup]",
+                f"quality_repository={repository}",
+                f"quality_target_sha={saved}",
+                f"quality_checkout_sha={checkout}",
+                f"quality_definition_sha={saved}",
+                "quality_run_id=90",
+                "quality_run_attempt=1",
+                "##[group]Run astral-sh/setup-uv@v6",
+            )
+        )
+        result_path = tmp_path / name
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "bridge",
+                "--event-path",
+                str(event),
+                "--revision",
+                proof_git.main,
+                "--github-output",
+                str(output),
+                "--result-payload",
+                str(result_path),
+            ],
+        )
+        assert dispatch.main() == 0
+        return cast(dict[str, object], json.loads(result_path.read_text()))
+
+    before = list(writes)
+    # A successful Actions row with a different checkout cannot settle W.
+    assert fresh_dispatch(proof_git.base, "wrong-checkout.json")["disposition"] != "AUTHORIZE"
+    observed = fresh_dispatch(saved, "exact-checkout.json")
+    assert (observed["request_comment_id"], observed["disposition"]) == (103, "AUTHORIZE")
+    assert (observed["issue_number"], observed["action"]) == (322, "implement-change")
+    assert writes == before
+
+
 def test_workflow_file_implementation_delegates_git_objects_to_existing_carrier(
     proof_git: _ProofGitRepository,
     monkeypatch: pytest.MonkeyPatch,
