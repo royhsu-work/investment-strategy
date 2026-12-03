@@ -11,7 +11,7 @@ from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request
@@ -12115,6 +12115,36 @@ def test_native_historical_dispatch_rerun_does_not_settle_unknown_current_attemp
     )
 
 
+@pytest.mark.parametrize("phase_a", [False, True])
+def test_historical_dispatch_receipts_share_one_counted_inventory(
+    monkeypatch: pytest.MonkeyPatch, phase_a: bool
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch,
+        phase_a,
+        "pass",
+        "COMPLETE",
+        non_delivery="historical-rerun",
+        delivery="reviewed-correction",
+        historical_inventory="metered",
+    )
+
+
+@pytest.mark.parametrize("fault", ["late-duplicate", "incomplete"])
+def test_counted_historical_dispatch_inventory_rejects_late_page_fault(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    _assert_saved_development_frontier(
+        monkeypatch,
+        False,
+        "pass",
+        "FAIL_CLOSED",
+        non_delivery="historical-rerun",
+        delivery="reviewed-correction",
+        historical_inventory=fault,
+    )
+
+
 def _assert_saved_development_frontier(
     monkeypatch: pytest.MonkeyPatch,
     phase_a: bool,
@@ -12124,6 +12154,7 @@ def _assert_saved_development_frontier(
     *,
     non_delivery: str | None = None,
     delivery: str | None = None,
+    historical_inventory: str | None = None,
 ) -> None:
     """Both ingress and dispatch consume the same saved-work qualification."""
     from dataclasses import asdict
@@ -12912,9 +12943,58 @@ def _assert_saved_development_frontier(
             }
         )
 
+    bridge_inventory_path = "actions/workflows/scheduled-agent-bridge.yml/runs"
+    counted_rows: list[dict[str, object]] = []
+    prefix_groups: list[tuple[list[str], list[str], list[int], list[str]]] = []
+    prefix_group: tuple[list[str], list[str], list[int], list[str]] | None = None
+    inside_quality_plan = False
+    if historical_inventory is not None:
+        counted_rows = [
+            *native_rows,
+            *(
+                {**native_rows[0], "id": n, "display_title": f"Unrelated fixture run {n}"}
+                for n in range(2000, 2000 + 1001 - len(native_rows))
+            ),
+        ]
+        native_prefix = bridge._settled_development_prefix
+        native_receipt = bridge.qualify_development_dispatch_source
+
+        def observe_prefix(
+            *args: Any, **kwargs: Any
+        ) -> tuple[bridge.ApplicationDecisionRecord, bridge.ApplicationCompletion] | None:
+            nonlocal prefix_group
+            assert prefix_group is None
+            prefix_group = ([], [], [], [])
+            prefix_groups.append(prefix_group)
+            try:
+                return native_prefix(*args, **kwargs)
+            finally:
+                prefix_group = None
+
+        def observe_receipt(*args: Any, **kwargs: Any) -> bridge.DevelopmentDispatchSource | None:
+            if prefix_group is not None:
+                prefix_group[2].append(kwargs["request_comment_id"])
+            return native_receipt(*args, **kwargs)
+
+        monkeypatch.setattr(bridge, "_settled_development_prefix", observe_prefix)
+        monkeypatch.setattr(bridge, "qualify_development_dispatch_source", observe_receipt)
+
     def read(_repo: str, _token: str, path: str) -> object:
         if delivery is not None:
             url = urlsplit(path)
+            if prefix_group is not None:
+                prefix_group[3].append(path)
+            if counted_rows and url.path == bridge_inventory_path:
+                query = parse_qs(url.query)
+                page = int(query["page"][0])
+                rows = counted_rows[100 * (page - 1) : 100 * page]
+                if prefix_group is not None:
+                    prefix_group[1 if inside_quality_plan else 0].append(path)
+                    if page == 11 and historical_inventory == "late-duplicate":
+                        rows = [{**native_rows[0], "id": 9999}]
+                    elif page == 11 and historical_inventory == "incomplete":
+                        rows = []
+                return {"total_count": len(counted_rows), "workflow_runs": rows}
             if url.path == "actions/workflows/quality.yml/runs":
                 rows = [ordinary] if parse_qs(url.query)["event"] == ["push"] else []
                 return {"total_count": len(rows), "workflow_runs": rows}
@@ -13278,11 +13358,15 @@ def _assert_saved_development_frontier(
             "read_github_artifact_bytes",
             lambda _repo, _token, path: artifacts[int(path.split("/")[-2])],
         )
-        monkeypatch.setattr(
-            bridge,
-            "plan_native_quality_verification",
-            lambda *a, **kw: native_plan(*a, **kw, log_read=native_log_read),
-        )
+        def observe_native_plan(*args: Any, **kwargs: Any) -> bridge.NativeQualityObservation:
+            nonlocal inside_quality_plan
+            inside_quality_plan = True
+            try:
+                return native_plan(*args, **kwargs, log_read=native_log_read)
+            finally:
+                inside_quality_plan = False
+
+        monkeypatch.setattr(bridge, "plan_native_quality_verification", observe_native_plan)
     if invalidated:
         monkeypatch.setattr(
             bridge,
@@ -13426,6 +13510,30 @@ def _assert_saved_development_frontier(
                 assert result["dispatch"] == asdict(current_receipt)
                 quality = result["quality"]
                 assert isinstance(quality, dict) and quality["request_comment_id"] == 654
+        if historical_inventory == "metered":
+            assert len(prefix_groups) == (2 if phase_a else 1)
+            per_inventory = [
+                f"{bridge_inventory_path}?event=issue_comment&per_page=100&page=1",
+                *(f"{bridge_inventory_path}?per_page=100&page={page}" for page in range(1, 12)),
+            ]
+            for dispatch_inventory, quality_inventory, receipts, reads in prefix_groups:
+                assert receipts == [654, 800]
+                assert {
+                    "issues/comments/654",
+                    "issues/comments/601",
+                    "actions/runs/60/attempts/1/jobs",
+                    "actions/artifacts/62",
+                    "issues/comments/800",
+                    "issues/comments/701",
+                    "actions/runs/70/attempts/1/jobs",
+                    "actions/runs/70/artifacts?per_page=100",
+                }.issubset(reads)
+                # Keep distinct Quality before/after reads independent of this history.
+                assert sorted(quality_inventory) == sorted(per_inventory * 2)
+                assert sorted(dispatch_inventory) == sorted(per_inventory), (
+                    f"historical inventory GETs: {len(dispatch_inventory)}; "
+                    f"expected {len(per_inventory)} for settled receipts {receipts}"
+                )
         return
     if expected == "COMPLETE":
         assert completion.quality_obligation is None
