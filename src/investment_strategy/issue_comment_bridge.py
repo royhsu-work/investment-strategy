@@ -11314,14 +11314,14 @@ def parse_dispatch_result_document(raw: bytes | str) -> MachineDispatchDecision:
     )
 
 
-def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
+def _dispatch_event_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
     if event.get("action") != "created":
         return None
     issue = event.get("issue")
     comment = event.get("comment")
     if not isinstance(issue, Mapping) or not isinstance(comment, Mapping):
         return None
-    if "pull_request" in issue or not is_runtime_checkin_issue(cast(Mapping[str, object], issue)):
+    if "pull_request" in issue:
         return None
     issue_number = issue.get("number")
     comment_id = comment.get("id")
@@ -11340,6 +11340,90 @@ def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
     return issue_number, comment_id
 
 
+def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
+    issue = event.get("issue")
+    if not isinstance(issue, Mapping) or not is_runtime_checkin_issue(issue):
+        return None
+    return _dispatch_event_identity(event)
+
+
+def _qualified_work_dispatch_origin(
+    event: Mapping[str, object],
+    repository: str,
+    token: str,
+    *,
+    read: GitHubReader = _github_json,
+) -> tuple[int, int] | None:
+    """Bind native work-Issue transport without selecting or authorizing work."""
+    identity = _dispatch_event_identity(event)
+    if identity is None:
+        return None
+    issue_number, comment_id = identity
+    owner = repository.split("/", 1)[0]
+    event_issue = _require_mapping(event.get("issue"), "dispatch event Issue")
+    comment = _require_mapping(event.get("comment"), "dispatch event comment")
+    actor = comment.get("user")
+    event_repo = event.get("repository")
+    sender = event.get("sender")
+    issue_url = github_repository_api_url(repository, f"issues/{issue_number}")
+    repository_url = issue_url.rsplit("/issues/", 1)[0]
+
+    def work_issue(issue: Mapping[str, object]) -> bool:
+        if (
+            "pull_request" in issue
+            or issue.get("repository_url") != repository_url
+            or issue.get("number") != issue_number
+            or issue.get("state") != "open"
+            or issue.get("locked") is not False
+            or _looks_like_runtime_issue(issue)
+        ):
+            return False
+        observation = normalize_github_issue(issue)
+        return (
+            observation is not None
+            and observation.authoritative
+            and observation.routing is not None
+        )
+
+    issue_id = _positive_int(event_issue.get("id"))
+    created = comment.get("created_at")
+    if (
+        issue_id is None
+        or not work_issue(event_issue)
+        or not isinstance(event_repo, Mapping)
+        or event_repo.get("full_name") != repository
+        or not isinstance(sender, Mapping)
+        or sender.get("login") != owner
+        or not isinstance(actor, Mapping)
+        or actor.get("login") != owner
+        or (
+            "performed_via_github_app" in comment and not _trusted_connector_comment(comment, owner)
+        )
+        or comment.get("issue_url") != issue_url
+        or _quality_time(created) is None
+        or comment.get("updated_at") != created
+    ):
+        return None
+    original = read(repository, token, f"issues/comments/{comment_id}")
+    if (
+        not isinstance(original, Mapping)
+        or not _trusted_connector_comment(original, owner)
+        or any(
+            original.get(key) != comment.get(key)
+            for key in ("id", "issue_url", "body", "created_at", "updated_at")
+        )
+    ):
+        return None
+    current_issue = read(repository, token, f"issues/{issue_number}")
+    if (
+        not isinstance(current_issue, Mapping)
+        or _positive_int(current_issue.get("id")) != issue_id
+        or not work_issue(current_issue)
+    ):
+        return None
+    return identity
+
+
 def plan_dispatch_decision(
     *,
     event: Mapping[str, object],
@@ -11352,6 +11436,25 @@ def plan_dispatch_decision(
     identity = _request_identity(event)
     if identity is None:
         return BridgePlan(False)
+    return _plan_dispatch_from_origin(
+        identity,
+        default_branch_revision=default_branch_revision,
+        decision=decision,
+        application_continuation=application_continuation,
+        qualified_carrier=qualified_carrier,
+        quality_call=quality_call,
+    )
+
+
+def _plan_dispatch_from_origin(
+    identity: tuple[int, int],
+    *,
+    default_branch_revision: str,
+    decision: DispatchDecision,
+    application_continuation: str | None,
+    qualified_carrier: QualifiedCarrierPlan | None,
+    quality_call: dict[str, str] | None,
+) -> BridgePlan:
     issue_number, request_comment_id = identity
     if quality_call is not None and (
         decision.disposition != "NO_WORK"
@@ -11844,11 +11947,24 @@ def main() -> int:
         _write_outputs(args.github_output, BridgePlan(False), repair_admission=True)
         return 0
     identity = _request_identity(event)
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    token = os.environ.get("GITHUB_TOKEN")
+    work_origin = False
+    if (
+        identity is None
+        and repository
+        and token
+        and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+        and os.environ.get("GITHUB_ACTOR") == repository.split("/", 1)[0]
+    ):
+        try:
+            identity = _qualified_work_dispatch_origin(event, repository, token)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            identity = None
+        work_origin = identity is not None
     if identity is None:
         plan = BridgePlan(False)
     else:
-        repository = os.environ.get("GITHUB_REPOSITORY")
-        token = os.environ.get("GITHUB_TOKEN")
         if not repository or not token:
             raise RuntimeError("GITHUB_REPOSITORY and GITHUB_TOKEN are required")
         preflight = acquire_current_github_preflight(repository, token)
@@ -11885,7 +12001,8 @@ def main() -> int:
         continuation_body = None
         quality_call = None
         if (
-            completion.quality_obligation is not None
+            not work_origin
+            and completion.quality_obligation is not None
             and (
                 completion.state == "RESUMABLE"
                 or (
@@ -11978,7 +12095,8 @@ def main() -> int:
                 print("native_quality_refusal=" + diagnostic, file=sys.stderr)
         elif completion.state in {"RESUMABLE", "INVALID", "AMBIGUOUS"}:
             if (
-                completion.reason
+                not work_origin
+                and completion.reason
                 in {
                     "application-completion-rerun-limit",
                     "application-completion-continuation-required",
@@ -12012,12 +12130,22 @@ def main() -> int:
             token=token,
             current_revision=args.revision,
         )
-        plan = plan_dispatch_decision(
-            event=event,
+        qualified_carrier = completion.qualified_carrier
+        if work_origin and (qualified_carrier is not None or decision.reason == "no-routed-work"):
+            decision = replace(
+                decision,
+                selected_issue_id=None,
+                selected_routing=None,
+                disposition="FAIL_CLOSED",
+                reason="work-origin-legacy-transport-not-authorized",
+            )
+            qualified_carrier = None
+        plan = _plan_dispatch_from_origin(
+            identity,
             default_branch_revision=args.revision,
             decision=decision,
             application_continuation=continuation_body,
-            qualified_carrier=completion.qualified_carrier,
+            qualified_carrier=qualified_carrier,
             quality_call=quality_call,
         )
     _write_outputs(args.github_output, plan)
