@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from email.message import Message
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 from io import BufferedReader, BytesIO
 from math import isfinite
 from typing import Any, Literal, cast
@@ -320,12 +320,38 @@ def github_read_bytes_with_retry(
         raise ValueError("GitHub transient retry only supports GET")
     waited = 0.0
     rate_retries = 0
+    delay: float | None
     for attempt in range(3):
         try:
             with open_request(request, timeout=30) as response:
-                return cast(bytes, response.read())
+                try:
+                    return cast(bytes, response.read())
+                except IncompleteRead:
+                    # Retire the truncated response before asking for a whole
+                    # response from the same repository REST resource.
+                    parts = (_github_rest_request_path(request.full_url) or "").split("/", 4)
+                    status = getattr(response, "status", None)
+                    if (
+                        len(parts) < 4
+                        or parts[1] != "repos"
+                        or _REPOSITORY.fullmatch("/".join(parts[2:4])) is None
+                        or getattr(response, "url", None) != request.full_url
+                        or not isinstance(status, int)
+                        or not 200 <= status < 300
+                    ):
+                        raise
+                    delay = 0.25 * (2**attempt)
+                    retry = attempt < 2 and delay <= _GITHUB_GET_WAIT_BUDGET - waited
+                    disposition = "retry" if retry else "exhausted"
+                    with suppress(OSError, ValueError):
+                        print(
+                            f"github_get_body=incomplete disposition={disposition} "
+                            f"attempt={attempt + 1}",
+                            file=sys.stderr,
+                        )
+                    if not retry:
+                        raise
         except HTTPError as exc:
-            delay: float | None
             if exc.code in {500, 502, 503, 504}:
                 delay = 0.25 * (2**attempt)
                 retry = attempt < 2 and delay <= _GITHUB_GET_WAIT_BUDGET - waited
@@ -358,8 +384,8 @@ def github_read_bytes_with_retry(
                 raise
             with suppress(OSError, ValueError):
                 exc.close()
-            wait(delay)
-            waited += delay
+        wait(delay)
+        waited += delay
     raise RuntimeError("GitHub GET retry exhausted without a response")
 
 
