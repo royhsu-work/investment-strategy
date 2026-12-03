@@ -11387,9 +11387,7 @@ def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
     return _dispatch_event_identity(event)
 
 
-def _work_issue_identity(
-    issue: Mapping[str, object], repository: str, issue_number: int
-) -> bool:
+def _work_issue_identity(issue: Mapping[str, object], repository: str, issue_number: int) -> bool:
     """Identify a real repository Issue without projecting its current route into history."""
     return (
         "pull_request" not in issue
