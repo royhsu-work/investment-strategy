@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from email.message import Message
-from http.client import HTTPResponse
+from http.client import HTTPResponse, IncompleteRead
 from io import BytesIO
-from socket import socketpair
+from socket import SHUT_WR, socketpair
 from urllib.error import HTTPError
 from urllib.request import Request
 
@@ -245,3 +246,156 @@ def test_github_read_checks_complete_native_403_body_before_retry(
             assert transport.read() == b'{"observed":"fresh"}'
             assert transport.calls == [("GET", 0), ("GET", 14)]
             assert transport.delays == [14]
+
+
+class _ObservedResponse(HTTPResponse):
+    # urllib.request sets url on the actual HTTPResponse it returns.
+    url: str
+    failure: IncompleteRead | None = None
+
+    def read(self, amt: int | None = None, /) -> bytes:
+        try:
+            return super().read(amt)
+        except IncompleteRead as exc:
+            self.failure = exc
+            raise
+
+
+def _framed_response(
+    stack: ExitStack, body: bytes, *, missing: int = 0, url: str = _URL, status: int = 200
+) -> _ObservedResponse:
+    client, server = socketpair()
+    stack.enter_context(client)
+    stack.enter_context(server)
+    client.settimeout(1)
+    server.sendall(
+        f"HTTP/1.1 {status} Fixture\r\nContent-Length: {len(body) + missing}\r\n\r\n".encode()
+        + body
+    )
+    server.shutdown(SHUT_WR)
+    response = _ObservedResponse(client)
+    stack.callback(response.close)
+    response.begin()
+    response.url = url
+    return response
+
+
+def test_github_read_retries_incomplete_success_bodies_and_returns_only_fresh_bytes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    partial = b"partial-body-private"
+    whole = b'{"observed":"whole fresh response"}'
+    request = Request(_URL, headers={"Authorization": "Bearer request-private"})
+    calls: list[tuple[str, str]] = []
+    delays: list[float] = []
+    with ExitStack() as stack:
+        responses = [
+            _framed_response(stack, partial, missing=7),
+            _framed_response(stack, partial, missing=6),
+            _framed_response(stack, whole),
+        ]
+
+        def open_get(actual: Request, *, timeout: float) -> HTTPResponse:
+            assert timeout == 30
+            offset = len(calls)
+            assert all(response.closed for response in responses[:offset])
+            calls.append((actual.get_method(), actual.full_url))
+            return responses[offset]
+
+        assert (
+            carrier.github_read_bytes_with_retry(request, open_request=open_get, wait=delays.append)
+            == whole
+        )
+        assert all(response.closed for response in responses)
+        assert responses[0].failure is not None and responses[0].failure.partial == partial
+        assert responses[1].failure is not None and responses[1].failure.partial == partial
+
+    assert calls == [("GET", _URL)] * 3
+    assert delays == [0.25, 0.5]
+    diagnostics = capsys.readouterr().err
+    assert not any(
+        secret in diagnostics
+        for secret in ("partial-body-private", "query-private", "request-private")
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_url", "response_url", "status", "rate_wait", "attempts", "expected_delays"),
+    [
+        pytest.param(_URL, _URL, 200, False, 3, [0.25, 0.5], id="three-attempt-ceiling"),
+        pytest.param(_URL, _URL, 200, True, 2, [180], id="remaining-budget-exhausted"),
+        pytest.param(
+            _URL,
+            "https://api.github.com/repos/other/repo/issues",
+            200,
+            False,
+            1,
+            [],
+            id="effective-url-changed",
+        ),
+        pytest.param(
+            "https://api.github.com/rate_limit",
+            "https://api.github.com/rate_limit",
+            200,
+            False,
+            1,
+            [],
+            id="outside-repository-rest",
+        ),
+        pytest.param(_URL, _URL, 404, False, 1, [], id="not-a-success-response"),
+    ],
+)
+def test_github_read_preserves_terminal_incomplete_read_and_does_not_expand_scope(
+    request_url: str,
+    response_url: str,
+    status: int,
+    rate_wait: bool,
+    attempts: int,
+    expected_delays: list[float],
+) -> None:
+    request = Request(request_url, method="GET")  # noqa: S310 - socketpair-only fixture
+    calls: list[tuple[str, str]] = []
+    delays: list[float] = []
+    with ExitStack() as stack:
+        responses = [
+            _framed_response(stack, b"partial", missing=3, url=response_url, status=status)
+            for _ in range(3)
+        ]
+        rate_error = _error(429, {"Retry-After": "180"})
+
+        def open_get(actual: Request, *, timeout: float) -> HTTPResponse:
+            assert timeout == 30
+            offset = len(calls)
+            calls.append((actual.get_method(), actual.full_url))
+            if rate_wait and offset == 0:
+                raise rate_error
+            return responses[offset - int(rate_wait)]
+
+        with pytest.raises(IncompleteRead) as failure:
+            carrier.github_read_bytes_with_retry(request, open_request=open_get, wait=delays.append)
+
+        assert failure.value is responses[attempts - 1 - int(rate_wait)].failure
+        assert failure.value.partial == b"partial"
+        assert failure.value.expected == 3
+
+    assert calls == [("GET", request_url)] * attempts
+    assert delays == expected_delays
+
+
+def test_github_read_does_not_retry_incomplete_read_from_opener() -> None:
+    failure = IncompleteRead(b"partial", 3)
+    attempts: list[str] = []
+    delays: list[float] = []
+
+    def fail_before_response(actual: Request, *, timeout: float) -> HTTPResponse:
+        assert timeout == 30
+        attempts.append(actual.get_method())
+        raise failure
+
+    with pytest.raises(IncompleteRead) as observed:
+        carrier.github_read_bytes_with_retry(
+            Request(_URL), open_request=fail_before_response, wait=delays.append
+        )
+
+    assert observed.value is failure
+    assert attempts == ["GET"] and not delays
