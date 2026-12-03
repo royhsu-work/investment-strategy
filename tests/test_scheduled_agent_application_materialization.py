@@ -5606,7 +5606,7 @@ def test_development_save_uses_actual_ingress_application_and_git_carrier(
 
 
 def test_work_origin_physical_save_feeds_exact_native_quality_readback(
-    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import sys
     from io import BytesIO
@@ -5620,6 +5620,7 @@ def test_work_origin_physical_save_feeds_exact_native_quality_readback(
     from investment_strategy import scheduled_agent_merge_acceptance as acceptance
     from investment_strategy import scheduled_agent_runtime as runtime
 
+    proof_git = _ProofGitRepository(tmp_path / "proof-git")
     repository = proof_git.repository
     repo_url = f"https://api.github.com/repos/{repository}"
     owner = repository.split("/", 1)[0]
