@@ -1251,6 +1251,140 @@ def test_bridge_preserves_pre_dispatch_repair_evidence_without_authorizing_actio
     assert "private-credential" not in out.err
 
 
+@pytest.mark.parametrize("origin", ["work-issue", "pull-request"])
+def test_native_dispatch_from_work_origin_without_runtime_shard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, origin: str
+) -> None:
+    from investment_strategy import scheduled_agent_runtime as runtime
+
+    repository = "owner/repo"
+    api = f"https://api.github.com/repos/{repository}"
+    requested = "2026-09-03T03:45:00Z"
+
+    def issue(number: int, created: str) -> dict[str, object]:
+        return {
+            "id": number + 10000,
+            "number": number,
+            "repository_url": api,
+            "title": f"Formal Explore: issue {number}",
+            "body": "Change: unset",
+            "state": "open",
+            "locked": False,
+            "created_at": created,
+            "updated_at": created,
+            "labels": [{"name": "action:explore-change"}],
+        }
+
+    selected = issue(138, "2026-09-03T03:43:00Z")
+    origin_issue = issue(140, "2026-09-03T03:44:00Z")
+    origin_issue["updated_at"] = requested
+    request_comment = {
+        **_trusted_connector_comment(987, REQUEST_BODY),
+        "issue_url": f"{api}/issues/140",
+        "author_association": "OWNER",
+        "created_at": requested,
+        "updated_at": requested,
+    }
+    event_issue = dict(origin_issue)
+    if origin == "pull-request":
+        event_issue["pull_request"] = {"url": f"{api}/pulls/140"}
+    event = {
+        "action": "created",
+        "issue": event_issue,
+        "comment": request_comment,
+        "repository": {"full_name": repository, "default_branch": "main"},
+        "sender": request_comment["user"],
+    }
+    responses = {
+        "": {"default_branch": "main"},
+        "/git/ref/heads/main": {"object": {"sha": REVISION}},
+        "/issues": [selected, origin_issue],
+        "/issues/138": selected,
+        "/issues/140": origin_issue,
+        "/issues/comments": [request_comment],
+        "/issues/comments/987": request_comment,
+        "/issues/138/comments": [],
+        "/issues/140/comments": [request_comment],
+        "/issues/138/timeline": [
+            {
+                "id": 1001,
+                "event": "labeled",
+                "created_at": selected["created_at"],
+                "label": {"name": "action:explore-change"},
+            }
+        ],
+        "/issues/140/timeline": [
+            {
+                "id": 1002,
+                "event": "labeled",
+                "created_at": origin_issue["created_at"],
+                "label": {"name": "action:explore-change"},
+            },
+            {
+                "id": 987,
+                "event": "commented",
+                "created_at": requested,
+                "actor": request_comment["user"],
+                "performed_via_github_app": request_comment["performed_via_github_app"],
+            },
+        ],
+    }
+    paths: list[str] = []
+
+    def get(request: Request, *, timeout: int = 30) -> BytesIO:
+        assert timeout > 0 and request.get_method() == "GET"
+        url = urlsplit(request.full_url)
+        prefix = f"/repos/{repository}"
+        assert url.netloc == "api.github.com" and url.path.startswith(prefix)
+        path = url.path.removeprefix(prefix)
+        paths.append(path)
+        assert path in responses, f"unexpected GitHub GET: {path}"
+        return BytesIO(json.dumps(responses[path]).encode())
+
+    monkeypatch.setattr(bridge, "urlopen", get)
+    monkeypatch.setattr(runtime, "urlopen", get)
+    monkeypatch.setenv("GITHUB_REPOSITORY", repository)
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("GITHUB_ACTOR", "owner")
+    event_path, output, artifact = (
+        tmp_path / name for name in ("event.json", "out", "dispatch-result.json")
+    )
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bridge",
+            "--event-path",
+            str(event_path),
+            "--revision",
+            REVISION,
+            "--github-output",
+            str(output),
+            "--result-payload",
+            str(artifact),
+        ],
+    )
+
+    assert bridge.main() == 0
+    if origin == "pull-request":
+        assert not artifact.exists()
+        assert not paths
+        return
+    assert artifact.is_file(), "qualified work-Issue ingress must emit a Dispatch result"
+    result = bridge.parse_dispatch_result_document(artifact.read_bytes())
+    assert result.request_comment_id == 987
+    assert result.default_branch_revision == REVISION
+    assert (result.disposition, result.issue_number, result.role, result.action) == (
+        "AUTHORIZE",
+        138,
+        "lead",
+        "explore-change",
+    )
+    assert "/issues/comments/987" in paths and "/issues/140" in paths
+
+
 def test_request_and_run_name_parsers_require_exact_identity() -> None:
     request = bridge.parse_dispatch_request(REQUEST_BODY)
     assert request is not None
