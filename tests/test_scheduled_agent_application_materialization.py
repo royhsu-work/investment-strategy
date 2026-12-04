@@ -6117,6 +6117,8 @@ def test_separate_forward_correction_git_witness_does_not_launder_original_unkno
         "authorized",
         "nested-forward",
         "nested-complete-manifest",
+        "nested-complete-manifest-cas",
+        "nested-complete-manifest-mismatch",
         "nested-default-workflow",
         "nested-default-workflow-added",
         "nested-default-workflow-unrelated",
@@ -6151,7 +6153,12 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     )
 
     nested = case.startswith("nested-")
-    multiple = case == "nested-complete-manifest"
+    cas = case in {"nested-complete-manifest-cas", "nested-complete-manifest-mismatch"}
+    mismatch = case == "nested-complete-manifest-mismatch"
+    multiple = cas or case == "nested-complete-manifest"
+    reviewed_second_content = (
+        "second independently reviewed content" if mismatch else "second accepted content"
+    )
     second_path = "tests/test_second_correction.py"
     workflow_path = (
         ".github/workflows/unrelated-maintenance.yml"
@@ -6240,7 +6247,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     )
     authored_changes = {proof_git.path: "accepted content"}
     if multiple:
-        authored_changes[second_path] = "second accepted content"
+        authored_changes[second_path] = reviewed_second_content
     head = proof_git.commit(authored_changes, corrected_message, (normalization,))
     intended_head = head
     if case == "nested-wrong-target":
@@ -6262,13 +6269,13 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             "docs: later default change",
             (reviewed_main,),
         )
-    proof_git.set_head(visible_head)
+    proof_git.set_head(proof_git.base if cas else visible_head)
     if nested:
 
         def validation_read(repo: str, token: str, path: str, **kwargs: object) -> object:
             if path.startswith("pulls/324/files?"):
                 base = cast(dict[str, object], proof_git.prs[0]["base"])["sha"]
-                return proof_git.comparison(cast(str, base), visible_head)["files"]
+                return proof_git.comparison(cast(str, base), proof_git.head)["files"]
             return proof_git.api(repo, token, path, **kwargs)
 
         monkeypatch.setattr(validation_resource, "_github_json", validation_read)
@@ -6435,7 +6442,11 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             # with the production singleton reader that this regression exercises.
             for field in ("path", "preimage", "postimage"):
                 del manifest_document[field]
-            manifest_document["files"] = payload["files"]
+            accepted_files = cast(list[dict[str, object]], payload["files"])
+            manifest_document["files"] = [
+                accepted_files[0],
+                {**accepted_files[1], "blob_sha": proof_git.blob(reviewed_second_content)},
+            ]
         manifest_json = json.dumps(
             manifest_document, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )
@@ -6481,7 +6492,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
                 "pullRequest": {
                     "number": 324,
                     "repository": {"nameWithOwner": proof_git.repository},
-                    "headRefOid": head,
+                    "headRefOid": proof_git.head,
                     "headRefName": proof_git.branch,
                 },
             }
@@ -6593,6 +6604,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             if path == "":
                 return {
                     "full_name": proof_git.repository,
+                    "node_id": "fixture-repo-node",
                     "owner": owner_user,
                     "default_branch": "main",
                 }
@@ -6627,6 +6639,104 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
                 carrier_head=proof_git.base,
                 current_revision=proof_git.main,
             )
+    if cas:
+        from io import BytesIO
+        from urllib.request import Request
+
+        from investment_strategy import scheduled_agent_carrier as carrier
+        from investment_strategy.scheduled_agent_forward_correction_human import (
+            ReservedProspectiveApproval,
+        )
+        from investment_strategy.scheduled_agent_forward_correction_native_apply import (
+            apply_approved_forward_correction,
+        )
+        from investment_strategy.scheduled_agent_forward_correction_same_account_review import (
+            read_native_reserved_prospective_approval,
+        )
+
+        immutable = materialization.parse_materialization_payload(payload, source).files
+        accepted = replace(audit, files=immutable)
+        event = {
+            "action": "labeled",
+            "label": approval_label,
+            "issue": {"number": source.issue_number},
+            "repository": {"full_name": proof_git.repository, "default_branch": "main"},
+            "sender": owner_user,
+        }
+
+        def requalify(evidence: AcceptedAudit = accepted) -> ReservedProspectiveApproval | None:
+            return read_native_reserved_prospective_approval(
+                event, target=scope.target, audit=evidence, token=_TOKEN, read=native
+            )
+
+        def readback() -> materialization.MaterializationProof | None:
+            observed = application_bridge._qualified_forward_correction_witness(
+                record=record,
+                source=source,
+                original_payload=payload,
+                repository=proof_git.repository,
+                token=_TOKEN,
+                current_revision=proof_git.main,
+                default_branch="main",
+                prospective_only=True,
+            )
+            return None if observed is None else observed.materialization
+
+        class Transport:
+            def open(self, request: Request, *, timeout: int) -> BytesIO:
+                assert isinstance(request.data, bytes)
+                doc = json.loads(request.data)["variables"]["input"]
+                assert doc["refUpdates"] == [
+                    {
+                        "name": scope.target.ref,
+                        "beforeOid": proof_git.base,
+                        "afterOid": head,
+                        "force": False,
+                    }
+                ]
+                assert proof_git.git("merge-base", proof_git.base, head) == proof_git.base
+                proof_git.git("update-ref", scope.target.ref, head, proof_git.base)
+                proof_git.mutations.append(scope.target.ref)
+                proof_git.head = head
+                cast(dict[str, object], proof_git.prs[0]["head"])["sha"] = head
+                cast(dict[str, object], review_graphql["pullRequest"])["headRefOid"] = head
+                return BytesIO(
+                    json.dumps(
+                        {"data": {"updateRefs": {"clientMutationId": doc["clientMutationId"]}}}
+                    ).encode()
+                )
+
+        monkeypatch.setattr(carrier, "build_opener", lambda _: Transport())
+        approved = requalify()
+        if mismatch:
+            alternate_scope = (
+                immutable[0],
+                replace(immutable[1], blob_sha=proof_git.blob(reviewed_second_content)),
+            )
+            # Same real review and label would qualify for the independently
+            # reviewed scope; the actual immutable ACCEPT names different bytes.
+            assert requalify(replace(accepted, files=alternate_scope)) is not None
+            assert approved is None
+            assert proof_git.mutations == []
+            assert proof_git.git("rev-parse", scope.target.ref) == proof_git.base
+            # Even a matching visible tree cannot launder that missing authority.
+            proof_git.set_head(head)
+            cast(dict[str, object], review_graphql["pullRequest"])["headRefOid"] = head
+        else:
+            assert approved is not None
+            assert (
+                apply_approved_forward_correction(
+                    approved,
+                    token=_TOKEN,
+                    read_repository=lambda repo: native(repo, _TOKEN, ""),
+                    requalify=requalify,
+                    observe=readback,
+                )
+                == "executed-complete"
+            )
+            assert proof_git.mutations == [scope.target.ref]
+            assert proof_git.git("rev-parse", scope.target.ref) == head
+            assert readback() is not None
     original = _prove_payload_git(proof_git, payload, accepted_intent=True)
     assert original.disposition != "COMPLETE"
     correction = application_bridge._qualified_forward_correction_witness(
@@ -6642,6 +6752,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         expected_corrected = case in {
             "nested-forward",
             "nested-complete-manifest",
+            "nested-complete-manifest-cas",
             "nested-default-workflow",
             "nested-descendant",
             "nested-descendant-new-default",
@@ -6864,7 +6975,9 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         )
     else:
         assert correction is None
-    assert proof_git.mutations == []
+    assert proof_git.mutations == (
+        [f"refs/heads/{proof_git.branch}"] if case == "nested-complete-manifest-cas" else []
+    )
 
 
 def test_partial_manifest_blob_match_is_not_a_complete_materialization_witness(

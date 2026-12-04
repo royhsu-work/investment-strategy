@@ -7,12 +7,14 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Protocol, TypedDict, cast
 
 import pytest
 
 from investment_strategy import issue_comment_bridge as bridge
+from investment_strategy import scheduled_agent_forward_correction_review as independent
 from investment_strategy import scheduled_agent_forward_correction_same_account_review as same
 from investment_strategy.scheduled_agent_forward_correction_human import (
     approved_prospective_comment_body,
@@ -169,6 +171,119 @@ def test_review_source_does_not_assume_undocumented_app_attribution() -> None:
         candidate({**rest, "performed_via_github_app": {"slug": "chatgpt-codex-connector"}}, gql)
         is not None
     )
+
+
+def test_legacy_scalar_review_keeps_its_existing_body_budget() -> None:
+    old = replace(MANIFEST, message="test: " + "x" * 12_000)
+    body = BODY.replace(MANIFEST.sha256, old.sha256).replace(MANIFEST_JSON, old.canonical_json)
+    rest, graph = reviews()
+    assert (
+        same.observe_same_account_manifest_review(
+            SCOPE.target,
+            same_review={**rest, "body": body},
+            native_review={**graph, "body": body},
+            expected_review_id=SCOPE.review.review_id,
+            expected_manifest_digest=old.sha256,
+            expected_context_digest=CONTEXT,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("reader", ["same-account", "other-account", "graphql-transport"])
+def test_native_review_accepts_complete_scope_beyond_legacy_singleton_budget(
+    reader: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A complete 80-file replacement is well within the existing accepted
+    # Worker/issue-comment envelope, but exceeds the old singleton review limit.
+    document = asdict(MANIFEST)
+    for field in ("path", "preimage", "postimage"):
+        del document[field]
+    files = [
+        {"path": f"tests/test_correction_{i:03}.py", "expected_sha": "a" * 40, "blob_sha": "b" * 40}
+        for i in range(80)
+    ]
+    document["files"] = files
+    raw = json.dumps(document, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    body = f"FORWARD_CORRECTION_MANIFEST_REVIEW\nManifest-SHA256: {digest}\nManifest-JSON: {raw}"
+    assert 12_000 < len(body) < 16_000
+    rest, graph = reviews()
+
+    if reader == "other-account":
+        graph.update(
+            state="APPROVED",
+            body=body,
+            author={"__typename": "User", "databaseId": 321, "login": "fixture-reviewer"},
+        )
+        pr = {
+            "number": PID,
+            "repository": {"nameWithOwner": REPO},
+            "author": {"__typename": "User", "databaseId": OWNER["id"], "login": OWNER["login"]},
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": SCOPE.target.default_branch,
+            "headRefOid": SCOPE.target.parent,
+            "headRefName": SCOPE.target.ref.removeprefix("refs/heads/"),
+            "reviews": {
+                "nodes": [graph],
+                "totalCount": 1,
+                "pageInfo": {"hasNextPage": False},
+            },
+        }
+        result = independent.verify_independent_manifest_review(
+            pr,
+            independent.ManifestReviewExpectation(
+                SCOPE.target,
+                SCOPE.review.review_id,
+                SCOPE.target.parent,
+                digest,
+                SCOPE.audit.created_at,
+            ),
+            designation=independent.IndependentReviewerDesignation(
+                321, "fixture-reviewer", OWNER["id"]
+            ),
+        )
+    else:
+        same_body = "\n".join(
+            (
+                body,
+                f"Independent-Context-SHA256: {CONTEXT}",
+                f"Normalization-Commit: {SCOPE.normalization_sha}",
+                f"Target-Commit: {SCOPE.target_sha}",
+            )
+        )
+        rest["body"] = graph["body"] = same_body
+        if reader == "graphql-transport":
+
+            class NativeResponse(BytesIO):
+                def geturl(self) -> str:
+                    return "https://api.github.com/graphql"
+
+            # JSON may escape ASCII without changing the authoritative body.
+            # Exercise the transport's actual bounded reader, not its output.
+            marker = "unchanged-native-review-envelope-marker"
+            graph["body"] = marker
+            wrapped = json.dumps({"data": {"node": graph}}, separators=(",", ":"))
+            escaped = "".join(f"\\u{ord(char):04x}" for char in same_body)
+            response = wrapped.replace(marker, escaped).encode()
+            assert len(response) > 64_000
+            monkeypatch.setattr(same, "urlopen", lambda *_, **_kw: NativeResponse(response))
+            observed_graph = same._read_graphql_review("fixture", NODE)
+            assert isinstance(observed_graph, dict)
+            graph = observed_graph
+        observed = same.observe_same_account_manifest_review(
+            SCOPE.target,
+            same_review=rest,
+            native_review=graph,
+            expected_review_id=SCOPE.review.review_id,
+            expected_manifest_digest=digest,
+            expected_context_digest=CONTEXT,
+        )
+        result = None if observed is None else observed.review
+    assert result is not None
+    assert result.manifest.sha256 == digest
+    assert json.loads(result.manifest.canonical_json)["files"] == files
 
 
 @pytest.mark.parametrize(
@@ -356,6 +471,7 @@ def test_existing_native_apply_and_later_observation_reuse_the_same_direct_attes
                 request_comment_id=44,
                 accepted_sha256="7" * 64,
                 created_at="2026-12-01T01:06:00Z",
+                files=replacement_manifest.files,
             ),
             review=replace(
                 subject.review,

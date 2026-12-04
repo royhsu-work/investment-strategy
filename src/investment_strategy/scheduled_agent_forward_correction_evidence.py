@@ -15,6 +15,7 @@ from investment_strategy.scheduled_agent_application_carrier import (
     qualify_implementation_carrier,
 )
 from investment_strategy.scheduled_agent_application_materialization import (
+    MaterializationRequest,
     find_materialization_payload,
 )
 from investment_strategy.scheduled_agent_carrier import github_paginated_mappings
@@ -30,6 +31,7 @@ from investment_strategy.scheduled_agent_forward_correction_source import (
     CurrentCorrectionTarget,
     IndependentManifestReview,
     ProspectiveCorrectionSource,
+    valid_prospective_files,
     verify_prospective_source,
 )
 from investment_strategy.scheduled_agent_runtime import (
@@ -207,7 +209,7 @@ def _qualified_old_exception(
     target: CurrentCorrectionTarget,
     request: int,
     accepted_digest: str,
-) -> tuple[ApplicationExceptionArtifact, str] | None:
+) -> tuple[ApplicationExceptionArtifact, MaterializationRequest] | None:
     from investment_strategy.scheduled_agent_application_bridge import (
         ApplicationExceptionArtifact,
         RecoveryEvidenceNode,
@@ -257,22 +259,22 @@ def _qualified_old_exception(
         or fact.materialization_observation.carrier_plan is not None
     ):
         return None
-    message = original_physical_message(
+    original = _original_physical_request(
         record,
         WorkerRequest(target.issue, target.role, target.route),
         target,
         expected_effect=fact.effect,
     )
-    return None if message is None else (artifact, message)
+    return None if original is None else (artifact, original)
 
 
-def original_physical_message(
+def _original_physical_request(
     record: ApplicationDecisionRecord,
     source: WorkerRequest,
     target: CurrentCorrectionTarget,
     *,
     expected_effect: StagedEffect,
-) -> str | None:
+) -> MaterializationRequest | None:
     """Parse immutable accepted bytes and require the same native Original Effect."""
     try:
         batch = parse_effect_batch(
@@ -285,15 +287,20 @@ def original_physical_message(
         request = find_materialization_payload(
             _map(json.loads(expected_effect.payload_json)), source
         )
-        if request is None or (
-            request.issue_number,
-            request.change,
-            request.pr_number,
-            f"refs/heads/{request.branch}",
-            request.base_sha,
-        ) != (target.issue, target.change, target.pull_request, target.ref, target.parent):
+        if (
+            request is None
+            or not valid_prospective_files(request.files)
+            or (
+                request.issue_number,
+                request.change,
+                request.pr_number,
+                f"refs/heads/{request.branch}",
+                request.base_sha,
+            )
+            != (target.issue, target.change, target.pull_request, target.ref, target.parent)
+        ):
             return None
-        return request.message
+        return request
     except (TypeError, ValueError):
         return None
 
@@ -315,7 +322,7 @@ def _read_prospective_accepted_audit(
     )
     if historical is None:
         return None
-    exception, original_message = historical
+    exception, original = historical
     url = f"https://api.github.com/repos/{target.repository}/issues/{target.issue}"
     accepts = [
         row
@@ -356,7 +363,8 @@ def _read_prospective_accepted_audit(
         created_at,
         target.role,
         target.route,
-        original_message,
+        original.message,
+        original.files,
     ), exception
 
 

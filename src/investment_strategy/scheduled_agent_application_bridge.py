@@ -13,7 +13,7 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -116,6 +116,7 @@ from investment_strategy.scheduled_agent_forward_correction_human import (
 from investment_strategy.scheduled_agent_forward_correction_source import (
     AcceptedAudit,
     CurrentCorrectionTarget,
+    valid_prospective_files,
 )
 from investment_strategy.scheduled_agent_merge_acceptance import run_guarded_effect_application
 from investment_strategy.scheduled_agent_runtime import (
@@ -7048,9 +7049,7 @@ def _read_prospective_forward_correction_witness(
     if (
         original is None
         or original.pr_number is None
-        or len(original.files) != 1
-        or not original.files[0].path.startswith("tests/test_")
-        or not original.files[0].path.endswith(".py")
+        or not valid_prospective_files(original.files)
         or record.disposition != "ACCEPTED"
         or record.result_kind != "more-implementation-required"
         or (record.issue_number, record.role, record.action)
@@ -7140,6 +7139,7 @@ def _read_prospective_forward_correction_witness(
             source.role,
             source.action,
             original.message,
+            original.files,
         )
         qualified = read_native_observed_prospective_approval(
             target=target,
@@ -7189,9 +7189,8 @@ def _qualified_prospective_original(
             {"kind": batch.effects[0].kind, "payload_json": batch.effects[0].payload_json}
         )
         != original_payload
-        or len(original.files) != 1
-        or (original.files[0].path, original.files[0].expected_sha, original.files[0].blob_sha)
-        != (manifest.path, manifest.preimage, manifest.postimage)
+        or not valid_prospective_files(original.files)
+        or frozenset(original.files) != frozenset(manifest.files)
         or original.base_sha != manifest.parent
         or original.pr_number != manifest.pull_request
         or f"refs/heads/{original.branch}" != manifest.ref
@@ -7247,13 +7246,7 @@ def _qualified_nested_forward_correction_witness(
         **original_payload,
         "base_sha": manifest.parent,
         "message": manifest.message,
-        "files": [
-            {
-                "path": manifest.path,
-                "expected_sha": manifest.preimage,
-                "blob_sha": manifest.postimage,
-            }
-        ],
+        "files": [asdict(file) for file in manifest.files],
     }
     proof = prove_forward_correction_materialization(
         payload,
