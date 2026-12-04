@@ -6375,12 +6375,27 @@ def test_completed_application_blocks_a_previous_unreported_carrier_handoff(
 
 @pytest.mark.parametrize(
     "history",
-    ["none", "proved-non-emitting", "possibly-emitting", "incomplete-jobs", "late-rerun"],
+    [
+        "none",
+        "unproven-failed-skipped",
+        "possibly-emitting",
+        "incomplete-jobs",
+        "late-rerun",
+        "before-first-emission",
+        "before-first-emission-unavailable",
+        "uncounted-workflow-history",
+        "capped-duplicate-run",
+        "earlier-equivalent",
+        "earlier-unresolved",
+        "unknown-producer",
+        "rerun-during-readback",
+        "retained-a1-after-partial-a2",
+    ],
 )
 def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
     monkeypatch: pytest.MonkeyPatch, history: str
 ) -> None:
-    """Exact failed/skipped native A1 cannot have published the current Carrier."""
+    """The proven first possible emission, not a failed job, bounds relevance."""
     repo = "owner/repo"
     issue = 322
     change = "restore-no-work-idle-discovery"
@@ -6390,6 +6405,17 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
     path = f"openspec/changes/{change}/specs/workflow/spec.md"
     w, target = "a" * 40, "b" * 40
     message = "Amend the exact approved requirement"
+    chronological = history in {
+        "before-first-emission",
+        "before-first-emission-unavailable",
+        "uncounted-workflow-history",
+        "capped-duplicate-run",
+        "earlier-equivalent",
+        "earlier-unresolved",
+        "unknown-producer",
+        "rerun-during-readback",
+        "retained-a1-after-partial-a2",
+    }
     raw_worker = {
         "issue_number": issue,
         "role": "lead",
@@ -6439,6 +6465,39 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
     record = bridge.parse_application_decision(accepted_body)
     assert record is not None
     accepted_digest = hashlib.sha256(accepted_body.encode()).hexdigest()
+    issue_comments: tuple[dict[str, object], ...] = (worker, accepted)
+    if chronological:
+        # The first prior accepted authored message is provably different. A
+        # later equivalent or unresolvable prior ACCEPT must still veto the cut.
+        [effect] = cast(list[dict[str, str]], raw_worker["requested_effects"])
+
+        def prior(comment_id: int, prior_message: str | None) -> dict[str, object]:
+            previous_worker = {**worker, "id": comment_id - 10}
+            previous_result = raw_worker.copy()
+            payload = json.loads(effect["payload_json"])
+            payload["message"] = prior_message
+            previous_result["requested_effects"] = (
+                [] if prior_message is None else [{**effect, "payload_json": json.dumps(payload)}]
+            )
+            previous_worker["body"] = (
+                f"EFFECT_REQUEST\nAuthorization-Revision: {REVISION}\nWorker-Result-B64: "
+                + base64.b64encode(json.dumps(previous_result).encode()).decode()
+            )
+            previous = _application_decision_comment(previous_worker, comment_id=comment_id)
+            timestamp = f"2026-10-08T05:{30 + comment_id - 81:02}:00Z"
+            previous.update(
+                created_at=timestamp,
+                updated_at=timestamp,
+                issue_url=worker["issue_url"],
+            )
+            return previous
+
+        earlier: tuple[dict[str, object], ...] = (
+            prior(81, "Save an earlier and different change"),
+        )
+        if history in {"earlier-equivalent", "earlier-unresolved"}:
+            earlier += (prior(82, message if history == "earlier-equivalent" else None),)
+        issue_comments = (*earlier, worker, accepted)
     plan = carrier.make_carrier_plan(
         repository=repo,
         issue_number=issue,
@@ -6454,6 +6513,7 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
             "expected_head_sha": w,
             "pull_request_number": 353,
             "force": False,
+            **({"commit_message": message} if chronological else {}),
         },
         expected_postcondition={
             "ref": ref,
@@ -6502,8 +6562,9 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
     }
     prefix = "actions/workflows/scheduled-agent-bridge.yml/runs?"
     old_run_id = 555
-    rerun = history == "late-rerun"
-    potentially_emitting = history == "possibly-emitting"
+    retained = history == "retained-a1-after-partial-a2"
+    rerun = history == "late-rerun" or retained
+    potentially_emitting = history == "possibly-emitting" or chronological
     early_run: dict[str, object] = {
         "id": old_run_id,
         "workflow_id": 600,
@@ -6515,22 +6576,20 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
         "head_branch": "main",
         "status": "completed",
         "conclusion": "success" if potentially_emitting else "failure",
-        "head_sha": REVISION,
+        "head_sha": "f" * 40 if history == "unknown-producer" else REVISION,
         "run_attempt": 1,
         "created_at": "2026-10-08T05:40:01Z",
         "run_started_at": "2026-10-08T05:40:07Z",
         "updated_at": "2026-10-08T05:43:00Z",
     }
-    latest_run = (
-        {
-            **early_run,
-            "run_attempt": 2,
-            "run_started_at": "2026-10-08T05:53:00Z",
-            "updated_at": "2026-10-08T05:54:50Z",
-        }
-        if rerun
-        else early_run
-    )
+    late = {
+        **early_run,
+        "run_attempt": 2,
+        "conclusion": "failure",
+        "run_started_at": "2026-10-08T05:53:00Z",
+        "updated_at": "2026-10-08T05:54:50Z",
+    }
+    latest_run = late if rerun else early_run
     old_steps = [
         ("Check out authoritative default branch", "success"),
         ("Record exact checked-out default-branch revision", "success"),
@@ -6545,15 +6604,63 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
         ),
     ]
     paths: list[str] = []
+    old_dispatch = json.dumps(
+        {
+            "schema": bridge.DISPATCH_RESULT_SCHEMA,
+            "request_comment_id": old_id,
+            "default_branch_revision": REVISION,
+            "disposition": "NO_WORK",
+            "reason": "no-eligible-issue",
+        }
+    ).encode()
+
+    if retained:
+        old_dispatch = _carrier_dispatch_result_bytes(
+            carrier.QualifiedCarrierPlan(90, 777, 1, 999, digest, plan),
+            request_comment_id=old_id,
+        )
 
     def read(namespace: str, token: str, endpoint: str) -> object:
         paths.append(endpoint)
         if endpoint == "":
             return {"full_name": repo, "default_branch": "main"}
         if endpoint.startswith(prefix):
-            return {"total_count": 1, "workflow_runs": [latest_run]}
+            if history == "uncounted-workflow-history":
+                return {"workflow_runs": [latest_run]}
+            if history == "capped-duplicate-run":
+                query = parse_qs(urlsplit(endpoint).query)
+                page_number = int(query["page"][0])
+                rows = [
+                    latest_run,
+                    *(
+                        {
+                            "id": 10_000 + i,
+                            "display_title": f"unrelated {i}",
+                            "event": "issue_comment",
+                        }
+                        for i in range(999)
+                    ),
+                ]
+                if "event" not in query:
+                    rows.append({**latest_run, "id": 20_001})
+                return {
+                    "total_count": len(rows),
+                    "workflow_runs": rows[(page_number - 1) * 100 : page_number * 100],
+                }
+            observed = (
+                late
+                if history == "rerun-during-readback" and paths.count(endpoint) > 1
+                else latest_run
+            )
+            return {"total_count": 1, "workflow_runs": [observed]}
         if endpoint == f"actions/runs/{old_run_id}":
-            return latest_run
+            return late if history == "rerun-during-readback" else latest_run
+        if endpoint == f"contents/{WORKFLOW_PATH}?ref={REVISION}":
+            return {
+                "type": "file",
+                "path": str(WORKFLOW_PATH),
+                "sha": "f7f0cee6e03cfc14fb8f0c64c35bf2559d1e6252",
+            }
         if endpoint == f"actions/runs/{old_run_id}/attempts/1":
             return early_run
         if endpoint == f"actions/runs/{old_run_id}/attempts/2":
@@ -6599,6 +6706,19 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
         if endpoint == f"actions/runs/{old_run_id}/attempts/2/jobs":
             return None  # The terminal summary alone cannot settle a later attempt.
         if endpoint.startswith(f"actions/runs/{old_run_id}/artifacts"):
+            if history == "before-first-emission" or retained:
+                return {
+                    "total_count": 1,
+                    "artifacts": [
+                        {
+                            "id": 556,
+                            "name": "dispatch-result.json",
+                            "expired": False,
+                            "digest": "sha256:" + hashlib.sha256(old_dispatch).hexdigest(),
+                            "workflow_run": {"id": old_run_id, "head_sha": REVISION},
+                        }
+                    ],
+                }
             return None  # Earlier bytes cannot be read or assumed absent.
         if endpoint == "issues/comments/90":
             return worker
@@ -6630,6 +6750,8 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
 
     def read_artifact(_repository: str, _token: str, endpoint: str) -> bytes:
         paths.append(endpoint)
+        if endpoint == "actions/artifacts/556/zip":
+            return old_dispatch
         assert endpoint == "actions/artifacts/999/zip"
         return plan_bytes
 
@@ -6641,25 +6763,29 @@ def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
         read=read,
         record=record,
         accepted_decision_sha256=accepted_digest,
-        issue_comments=(worker, accepted),
+        issue_comments=issue_comments,
         recent_comments=(current,) if history == "none" else (early, current),
         current_dispatch_request_comment_id=100,
-        current_revision=REVISION,
+        current_revision="e" * 40 if history.startswith("before-first-emission") else REVISION,
     )
     assert "actions/artifacts/999/zip" in paths, "the current exact Carrier was read"
-    if history in {"none", "proved-non-emitting"}:
+    if history in {"none", "before-first-emission", "before-first-emission-unavailable"}:
         assert completion.state == "RESUMABLE", (
-            "a proven non-emitting Dispatch attempt cannot block the exact Carrier"
+            "a terminal A1 before the proven first possible emission cannot block the Carrier"
         )
         assert completion.reason == "application-completion-carrier-required"
         assert completion.qualified_carrier is not None
         assert completion.qualified_carrier.plan == plan
-        assert not any(
-            endpoint.startswith(f"actions/runs/{old_run_id}/artifacts") for endpoint in paths
-        )
     else:
         assert completion.state == "INVALID"
         assert completion.qualified_carrier is None
+    if retained:
+        assert completion.reason == "application-completion-carrier-outcome-missing"
+        assert "actions/artifacts/556/zip" in paths
+    if history == "before-first-emission-unavailable":
+        assert not any(f"runs/{old_run_id}/artifacts" in endpoint for endpoint in paths)
+        assert "actions/artifacts/556/zip" not in paths
+    assert not any(f"runs/{old_run_id}/attempts/" in endpoint for endpoint in paths)
 
 
 def test_completed_application_blocks_refused_carrier_outcome_without_retry(
