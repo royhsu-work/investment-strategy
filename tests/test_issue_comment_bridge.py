@@ -6373,6 +6373,295 @@ def test_completed_application_blocks_a_previous_unreported_carrier_handoff(
     assert completion.qualified_carrier is None
 
 
+@pytest.mark.parametrize(
+    "history",
+    ["none", "proved-non-emitting", "possibly-emitting", "incomplete-jobs", "late-rerun"],
+)
+def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
+    monkeypatch: pytest.MonkeyPatch, history: str
+) -> None:
+    """Exact failed/skipped native A1 cannot have published the current Carrier."""
+    repo = "owner/repo"
+    issue = 322
+    change = "restore-no-work-idle-discovery"
+    branch = f"agent/{change}"
+    ref = f"refs/heads/{branch}"
+    now = "2026-10-08T05:55:00Z"
+    path = f"openspec/changes/{change}/specs/workflow/spec.md"
+    w, target = "a" * 40, "b" * 40
+    message = "Amend the exact approved requirement"
+    raw_worker = {
+        "issue_number": issue,
+        "role": "lead",
+        "action": "resolve-question",
+        "change": change,
+        "result_kind": "ready-for-openspec-review",
+        "evidence_ref": "resolved-open-question",
+        "result_content": "Amend existing OpenSpec",
+        "requested_effects": [
+            {
+                "kind": "github-mutation",
+                "payload_json": json.dumps(
+                    {
+                        "operation": "application-materialize",
+                        "issue_number": issue,
+                        "expected_change": change,
+                        "change": change,
+                        "branch": branch,
+                        "base_sha": w,
+                        "message": message,
+                        "pr_number": 353,
+                        "files": [{"path": path, "blob_sha": "c" * 40, "expected_sha": "d" * 40}],
+                    }
+                ),
+            }
+        ],
+    }
+    worker = _effect_request_comment(
+        comment_id=90,
+        created_at="2026-10-08T05:50:00Z",
+        role="lead",
+        action="resolve-question",
+        result_kind="ready-for-openspec-review",
+        issue_number=issue,
+        change=change,
+    )
+    worker["body"] = (
+        f"EFFECT_REQUEST\nAuthorization-Revision: {REVISION}\nWorker-Result-B64: "
+        + base64.b64encode(json.dumps(raw_worker).encode()).decode()
+    )
+    worker["updated_at"] = worker["created_at"]
+    worker["issue_url"] = f"https://api.github.com/repos/{repo}/issues/{issue}"
+    accepted = _application_decision_comment(worker, comment_id=92)
+    accepted.update(created_at="2026-10-08T05:51:00Z", updated_at="2026-10-08T05:51:00Z")
+    accepted["issue_url"] = worker["issue_url"]
+    assert isinstance(accepted_body := accepted["body"], str)
+    record = bridge.parse_application_decision(accepted_body)
+    assert record is not None
+    accepted_digest = hashlib.sha256(accepted_body.encode()).hexdigest()
+    plan = carrier.make_carrier_plan(
+        repository=repo,
+        issue_number=issue,
+        change=change,
+        action=record.action,
+        authorization_revision=REVISION,
+        operation="pull-request-head-update",
+        target={"repository": repo, "pull_request_number": 353, "ref": ref},
+        expected={"ref": ref, "ref_sha": w},
+        requested={
+            "ref": ref,
+            "sha": target,
+            "expected_head_sha": w,
+            "pull_request_number": 353,
+            "force": False,
+        },
+        expected_postcondition={
+            "ref": ref,
+            "ref_sha": target,
+            "pull_request_number": 353,
+            "pull_request_head_sha": target,
+            "state": "open",
+            "merged": False,
+        },
+    )
+    plan_bytes = json.dumps(carrier.carrier_plan_document(plan)).encode()
+    digest = f"sha256:{hashlib.sha256(plan_bytes).hexdigest()}"
+    predecessor = _qualified_recovery_fixture(
+        artifact_id=997, accepted_decision_sha256=accepted_digest
+    )
+    recovery = replace(
+        predecessor,
+        document={
+            **predecessor.document,
+            "failure_evidence": {
+                "reason": "carrier_required",
+                "mutation_status": "not-complete",
+                "unfinished_boundary": "carrier-required",
+                "carrier_plan_id": plan.plan_id,
+                "completed_effect_indexes": [],
+                "completed_effect_sha256": [],
+            },
+        },
+    )
+    monkeypatch.setattr(bridge, "read_application_recovery_artifact", lambda *_a, **_kw: recovery)
+    base_read = _carrier_completion_reader(carrier_digest=digest)
+    old_id = 85
+    early = {
+        **_trusted_connector_comment(
+            old_id, "DISPATCH_REQUEST\nRequested-At: 2026-10-08T05:40:00Z"
+        ),
+        "issue_url": f"https://api.github.com/repos/{repo}/issues/399",
+        "created_at": "2026-10-08T05:40:00Z",
+        "updated_at": "2026-10-08T05:40:00Z",
+    }
+    current = {
+        **_trusted_connector_comment(100, f"DISPATCH_REQUEST\nRequested-At: {now}"),
+        "issue_url": early["issue_url"],
+        "created_at": now,
+        "updated_at": now,
+    }
+    prefix = "actions/workflows/scheduled-agent-bridge.yml/runs?"
+    old_run_id = 555
+    rerun = history == "late-rerun"
+    potentially_emitting = history == "possibly-emitting"
+    early_run: dict[str, object] = {
+        "id": old_run_id,
+        "workflow_id": 600,
+        "display_title": bridge.render_dispatch_run_name(old_id),
+        "path": str(WORKFLOW_PATH),
+        "event": "issue_comment",
+        "repository": {"full_name": repo},
+        "head_repository": {"full_name": repo},
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "success" if potentially_emitting else "failure",
+        "head_sha": REVISION,
+        "run_attempt": 1,
+        "created_at": "2026-10-08T05:40:01Z",
+        "run_started_at": "2026-10-08T05:40:07Z",
+        "updated_at": "2026-10-08T05:43:00Z",
+    }
+    latest_run = (
+        {
+            **early_run,
+            "run_attempt": 2,
+            "run_started_at": "2026-10-08T05:53:00Z",
+            "updated_at": "2026-10-08T05:54:50Z",
+        }
+        if rerun
+        else early_run
+    )
+    old_steps = [
+        ("Check out authoritative default branch", "success"),
+        ("Record exact checked-out default-branch revision", "success"),
+        (
+            "Plan exact correlated machine dispatch decision",
+            "success" if potentially_emitting else "failure",
+        ),
+        ("Upload qualified non-writing Runtime repair admission", "skipped"),
+        (
+            "Upload exact run-scoped machine dispatch result",
+            "success" if potentially_emitting else "skipped",
+        ),
+    ]
+    paths: list[str] = []
+
+    def read(namespace: str, token: str, endpoint: str) -> object:
+        paths.append(endpoint)
+        if endpoint == "":
+            return {"full_name": repo, "default_branch": "main"}
+        if endpoint.startswith(prefix):
+            return {"total_count": 1, "workflow_runs": [latest_run]}
+        if endpoint == f"actions/runs/{old_run_id}":
+            return latest_run
+        if endpoint == f"actions/runs/{old_run_id}/attempts/1":
+            return early_run
+        if endpoint == f"actions/runs/{old_run_id}/attempts/2":
+            return latest_run
+        if endpoint.partition("?")[0] == f"actions/runs/{old_run_id}/attempts/1/jobs":
+            return {
+                "total_count": 3 if history == "incomplete-jobs" else 2,
+                "jobs": [
+                    {
+                        "id": 552,
+                        "name": "bridge",
+                        "run_id": old_run_id,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "status": "completed",
+                        "conclusion": early_run["conclusion"],
+                        "started_at": "2026-10-08T05:40:10Z",
+                        "completed_at": "2026-10-08T05:42:55Z",
+                        "steps": [
+                            {
+                                "number": index,
+                                "name": name,
+                                "status": "completed",
+                                "conclusion": conclusion,
+                            }
+                            for index, (name, conclusion) in zip(
+                                (2, 5, 6, 7, 8), old_steps, strict=True
+                            )
+                        ],
+                    },
+                    {
+                        "id": 553,
+                        "name": "verify_quality",
+                        "run_id": old_run_id,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "status": "completed",
+                        "conclusion": "skipped",
+                        "steps": [],
+                    },
+                ],
+            }
+        if endpoint == f"actions/runs/{old_run_id}/attempts/2/jobs":
+            return None  # The terminal summary alone cannot settle a later attempt.
+        if endpoint.startswith(f"actions/runs/{old_run_id}/artifacts"):
+            return None  # Earlier bytes cannot be read or assumed absent.
+        if endpoint == "issues/comments/90":
+            return worker
+        if endpoint == "issues/comments/92":
+            return accepted
+        if endpoint.startswith("actions/workflows/scheduled-agent-application.yml/runs?"):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 777,
+                        "display_title": bridge.render_application_run_name(90),
+                        "path": ".github/workflows/scheduled-agent-application.yml",
+                        "event": "issue_comment",
+                        "repository": {"full_name": repo},
+                        "head_repository": {"full_name": repo},
+                        "head_branch": "main",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "created_at": "2026-10-08T05:50:05Z",
+                        "run_started_at": "2026-10-08T05:50:06Z",
+                        "updated_at": "2026-10-08T05:52:30Z",
+                    }
+                ],
+            }
+        return base_read(namespace, token, endpoint)
+
+    def read_artifact(_repository: str, _token: str, endpoint: str) -> bytes:
+        paths.append(endpoint)
+        assert endpoint == "actions/artifacts/999/zip"
+        return plan_bytes
+
+    monkeypatch.setattr(bridge, "read_github_artifact_bytes", read_artifact)
+    completion = bridge._application_job(
+        repo,
+        "token",
+        90,
+        read=read,
+        record=record,
+        accepted_decision_sha256=accepted_digest,
+        issue_comments=(worker, accepted),
+        recent_comments=(current,) if history == "none" else (early, current),
+        current_dispatch_request_comment_id=100,
+        current_revision=REVISION,
+    )
+    assert "actions/artifacts/999/zip" in paths, "the current exact Carrier was read"
+    if history in {"none", "proved-non-emitting"}:
+        assert completion.state == "RESUMABLE", (
+            "a proven non-emitting Dispatch attempt cannot block the exact Carrier"
+        )
+        assert completion.reason == "application-completion-carrier-required"
+        assert completion.qualified_carrier is not None
+        assert completion.qualified_carrier.plan == plan
+        assert not any(
+            endpoint.startswith(f"actions/runs/{old_run_id}/artifacts") for endpoint in paths
+        )
+    else:
+        assert completion.state == "INVALID"
+        assert completion.qualified_carrier is None
+
+
 def test_completed_application_blocks_refused_carrier_outcome_without_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
