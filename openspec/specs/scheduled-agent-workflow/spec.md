@@ -4758,3 +4758,55 @@ Application SHALL accept fresh formal READY or MORE_IMPLEMENTATION_REQUIRED publ
 - GIVEN a candidate has a requested-path conflict, stale carrier or preimage, unknown history, competing write, or unauthorized path or scope
 - WHEN the existing owner evaluates the physical-only save
 - THEN it makes no write and does not project the scope into a narrower authorized manifest
+
+### Requirement: Independent Maintenance publishes narrowly authorized Runtime repairs
+
+When a demonstrated repository Runtime failure blocks normal work or delivery of its necessary repair, the existing Independent Maintenance path SHALL be able to prepare and publish a non-routed repair through existing GitHub PR, check, review and release mechanisms, without requiring normal Check-in, Dispatch, scheduled Application, Carrier or accepted-work-history qualification. It SHALL NOT select or route work or obtain authority to mutate affected existing work, its PR or ref, accepted intents or historical evidence. Only the original owner MAY resume such work after deployment under its existing fresh authorization.
+
+Preparation SHALL use a current direct and verifiable Human source accepted by existing governance. Its bounded repository, purpose or fault class, allowed stages, exclusions and reserved powers SHALL remain traceable and revocable. In-scope draft, review, Test First when applicable, corrections and verification SHALL continue without Human continuation at every evidence transition. Before a consequential hosted preparation effect, fresh-read applicability and disposition of the existing source. Absent, conflicting, expired, withdrawn or unverifiable authority or materially changed intended scope or risk SHALL stop all hosted preparation effects no longer authorized, including writes following an already created Draft. This does not stop independently lawful local or read-only work. Connector attribution, reviews and checks MUST NOT supply Human authority. Existing approval and separate release boundaries remain; no new label, decision reference, approval, workflow state or publisher.
+
+Lead SHALL author material meaning, and an independent Reviewer SHALL review the exact semantic revision before implementation. Qualify native Quality and strict OpenSpec as applicable, genuine Test First for executable behavior or fixed before/after decisions for changed non-executable procedure, and independent exact implementation review. Evidence SHALL bind repository, PR, observed base, exact head, intended integration tree and native workflow definition, actual checkout, run, job and attempt as applicable; changed inputs SHALL requalify affected evidence. A candidate MUST NOT be the sole authority for a check it can weaken. Use an existing independently trusted exact verification source when necessary or do not release. An attributed comment MUST NOT be treated as GitHub APPROVED unless the underlying event qualifies. Acceptance of this contract SHALL include one observed same-grant hosted Draft-to-release-ready timeline, distinguishing necessary from duplicate Human interventions. Compare comparable observed N−1 evidence where available; otherwise report unknown/no measured improvement. The comparison is observational and SHALL NOT gate release or open a new incident. Offline qualification and the separate exact release decision SHALL NOT count as hosted preparation evidence.
+
+Only the existing separately authorized publisher MAY release, after fresh exact evidence of scope, authority, gates, base, head and intended tree, with competing default-ref writes excluded for that release by demonstrable existing controls or coordination. If this exclusion or required evidence cannot be established, do not release. Observe the actual merge and resulting default revision and tree and qualify applicable deployed checks. Unknown writes SHALL be reconciled read-only before considering a further write. Unmerged governance SHALL NOT govern or authorize its own preparation or publication.
+
+#### Scenario: Existing publisher can release even with normal Runtime unavailable
+
+- GIVEN a necessary non-routed Runtime repair under valid bounded authority
+- AND normal Check-in, Dispatch, Application, Carrier and accepted-history access are unavailable
+- WHEN independently reviewed meaning and exact candidate, applicable native verification and separate exact release authority qualify
+- THEN the existing publisher can publish and observe the reviewed tree without calling any unavailable component
+- AND no existing work PR, routing, accepted intent or historical evidence changes through publication
+
+#### Scenario: In-scope correction does not ask for repeated assent
+
+- GIVEN one valid direct preparation source covers drafting through release readiness but reserves release
+- WHEN independent review finds an in-scope issue and the correction changes head
+- THEN requalify affected evidence and continue with the same bounded scope
+- AND never infer merge authority
+
+#### Scenario: Revocation after Draft stops its next unauthorized write
+
+- GIVEN a valid direct source authorized an existing Draft and Human withdraws it before the next hosted write
+- WHEN the existing source is freshly checked at that boundary
+- THEN the now-unauthorized write and any other uncovered hosted effects do not occur
+- AND lawful local, read-only and unrelated authorized work remain available
+
+#### Scenario: Authority and review cannot be synthesized
+
+- GIVEN a connector-attributed source, revoked authority, materially expanded scope or failed independent semantic review
+- WHEN an affected preparation or release boundary is reached
+- THEN hold the affected operation and do not substitute a comment, check or candidate text for the missing qualification
+
+#### Scenario: Changed inputs or inconsistent release evidence block release
+
+- GIVEN previous evidence passes, but the base or head changed, candidate-only evidence could weaken its check, or a conflicting default-ref write cannot be excluded
+- WHEN current eligibility is evaluated
+- THEN requalify affected evidence through existing trusted means or do not publish
+- AND an unknown write response is reconciled read-only before any further write
+
+#### Scenario: Deployment does not authorize work recovery
+
+- GIVEN the reviewed tree and applicable deployed checks are observed on the default branch
+- WHEN a separate workflow's accepted operation remains unresolved
+- THEN only its original owner can qualify fresh authorized continuation and read back the effect
+- AND repair publication does not replay, rewrite or complete the work
