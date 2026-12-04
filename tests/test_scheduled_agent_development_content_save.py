@@ -24,9 +24,9 @@ from tests.test_scheduled_agent_application_materialization import (
 from tests.test_scheduled_agent_application_materialization import proof_git as proof_git
 
 
-@pytest.mark.parametrize("tree_mode", ["100644", "100755"], ids=["exact-tree", "mode-drift"])
+@pytest.mark.parametrize("case", ["exact-tree", "mode-drift", "post-construction-conflict"])
 def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_integration(
-    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, tree_mode: str
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """Saving an exact RED is not a PR merge or an import from current default."""
     proof_git.source = WorkerRequest(322, "executor", "implement-change")
@@ -73,14 +73,14 @@ def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_
     comments: list[dict[str, object]] = []
 
     def read(repository: str, token: str, path: str, **kwargs: object) -> object:
-        if path == "git/trees" and kwargs.get("method") == "POST" and tree_mode == "100755":
+        if path == "git/trees" and kwargs.get("method") == "POST" and case == "mode-drift":
             # Return a real Git tree with the same requested blob and a different mode.
             tree_payload = cast(dict[str, object], kwargs["payload"])
             entries = cast(list[dict[str, object]], tree_payload["tree"])
             kwargs["payload"] = {
                 **tree_payload,
                 "tree": [
-                    {**entry, "mode": tree_mode} if entry["path"] == proof_git.path else entry
+                    {**entry, "mode": "100755"} if entry["path"] == proof_git.path else entry
                     for entry in entries
                 ],
             }
@@ -103,7 +103,16 @@ def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_
         if path.startswith("issues/comments/"):
             comment_id = int(path.rsplit("/", 1)[1])
             return next(comment for comment in comments if comment["id"] == comment_id)
-        return proof_git.api(repository, token, path, **kwargs)
+        result = proof_git.api(repository, token, path, **kwargs)
+        if (
+            path == "git/commits"
+            and kwargs.get("method") == "POST"
+            and case == "post-construction-conflict"
+        ):
+            # GitHub finishes its mergeability calculation after building W.
+            # The accepted source, carrier head and default ref did not move.
+            proof_git.prs[0]["mergeable"] = False
+        return result
 
     for module in (application_bridge, carrier, effects, materialization, validation_resource):
         monkeypatch.setattr(module, "_github_json", read)
@@ -170,13 +179,20 @@ def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_
         )
 
     ref = f"refs/heads/{proof_git.branch}"
-    if tree_mode == "100755":
+    if case != "exact-tree":
         with pytest.raises(RuntimeError) as rejected:
             apply()
-        assert not isinstance(rejected.value, CarrierRequired), "Mode drift must not reach Carrier"
-        requested_entry = proof_git.entries(proof_git.created_objects["git/trees"])[proof_git.path]
-        assert requested_entry["mode"] == "100755"
-        assert requested_entry["sha"] == proof_git.desired
+        assert not isinstance(rejected.value, CarrierRequired), f"{case} must not reach Carrier"
+        if case == "mode-drift":
+            candidate_entry = proof_git.entries(proof_git.created_objects["git/trees"])[
+                proof_git.path
+            ]
+            assert candidate_entry["mode"] == "100755"
+            assert candidate_entry["sha"] == proof_git.desired
+        else:
+            assert proof_git.prs[0]["mergeable"] is False
+            assert "git/commits" in proof_git.created_objects
+            assert proof_git.main == d
         assert proof_git.git("rev-parse", ref) == p
         assert all(not path.startswith("git/refs") for path in proof_git.mutations)
         return
