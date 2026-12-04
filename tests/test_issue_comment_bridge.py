@@ -16921,3 +16921,439 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
         assert settled[0] == new
         assert settled[1].settled_development_records == (old, new)
         assert planned == [old.request_comment_id, new.request_comment_id]
+
+
+@pytest.mark.parametrize("reported_base", ["advanced", "unchanged", "complete"])
+def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reported_base: str
+) -> None:
+    """Only actual PR-base invalidation can displace the old, unwritten Carrier."""
+
+    from investment_strategy import scheduled_agent_application_materialization as materialization
+    from investment_strategy import scheduled_agent_validation_resource as resources
+
+    repo, token = "owner/repo", cast(str, "fixture")
+    issue = 322
+    change = "restore-no-work-idle-discovery"
+    source = bridge.WorkerRequest(issue, "lead", "resolve-question")
+    branch = f"agent/{change}"
+    ref = f"refs/heads/{branch}"
+    advanced, head, target = "a" * 40, "b" * 40, "c" * 40
+    path = f"openspec/changes/{change}/proposal.md"
+    preimage, replacement = "d" * 40, "e" * 40
+    pr_number = 353
+    worker_id, accepted_id, dispatch_id = 90, 92, 100
+    worker_time, accept_time, dispatch_time = [f"2026-09-03T03:{m}:00Z" for m in (40, 41, 45)]
+    materialize = {
+        "operation": "application-materialize",
+        "issue_number": issue,
+        "expected_change": change,
+        "change": change,
+        "branch": branch,
+        "base_sha": head,
+        "message": "Amend the existing proposal",
+        "pr_number": pr_number,
+        "files": [{"path": path, "blob_sha": replacement, "expected_sha": preimage}],
+    }
+    worker_json = {
+        "issue_number": issue,
+        "role": source.role,
+        "action": source.action,
+        "change": change,
+        "result_kind": "ready-for-openspec-review",
+        "evidence_ref": "resolved-open-question",
+        "result_content": "Amend the existing proposal",
+        "requested_effects": [{"kind": "github-mutation", "payload_json": json.dumps(materialize)}],
+    }
+    worker = {
+        **_trusted_connector_comment(
+            worker_id,
+            f"EFFECT_REQUEST\nAuthorization-Revision: {REVISION}\nWorker-Result-B64: "
+            + base64.b64encode(json.dumps(worker_json).encode()).decode(),
+        ),
+        "created_at": worker_time,
+        "updated_at": worker_time,
+        "issue_url": f"https://api.github.com/repos/{repo}/issues/142",
+    }
+    accepted = _application_decision_comment(worker, comment_id=accepted_id)
+    accepted.update(
+        created_at=accept_time,
+        updated_at=accept_time,
+        issue_url=f"https://api.github.com/repos/{repo}/issues/{issue}",
+    )
+    accepted_digest = hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest()
+    source_issue = {
+        **_current_source_issue(),
+        "number": issue,
+        "body": f"Change: {change}",
+        "labels": [{"name": f"action:{source.action}"}],
+    }
+    pr = {
+        "number": pr_number,
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "title": f"OpenSpec: {change}",
+        "body": f"Refs #{issue}\n\nChange: {change}",
+        "head": {"ref": branch, "sha": head, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "sha": REVISION, "repo": {"full_name": repo}},
+    }
+    old_plan = carrier.make_carrier_plan(
+        repository=repo,
+        issue_number=issue,
+        change=change,
+        action=source.action,
+        authorization_revision=REVISION,
+        operation="pull-request-head-update",
+        target={"repository": repo, "pull_request_number": pr_number, "ref": ref},
+        expected={"ref": ref, "ref_sha": head, "pull_request": carrier.carrier_pr_identity(pr)},
+        requested={
+            "ref": ref,
+            "sha": target,
+            "expected_head_sha": head,
+            "pull_request_number": pr_number,
+            "force": False,
+        },
+        expected_postcondition={
+            "ref": ref,
+            "ref_sha": target,
+            "pull_request_number": pr_number,
+            "pull_request_head_sha": target,
+            "state": "open",
+            "merged": False,
+        },
+    )
+
+    def encoded(value: object) -> bytes:
+        return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+    carrier_bytes = encoded(carrier.carrier_plan_document(old_plan))
+    artifact_names = {997: "application-recovery-evidence", 999: "carrier-plan.json"}
+    artifact_bytes = {999: carrier_bytes}
+
+    def digest(raw: bytes) -> str:
+        return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+    run = {
+        "id": 777,
+        "display_title": bridge.render_application_run_name(worker_id),
+        "path": ".github/workflows/scheduled-agent-application.yml",
+        "event": "issue_comment",
+        "repository": {"full_name": repo},
+        "head_repository": {"full_name": repo},
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 1,
+        "head_sha": REVISION,
+        "created_at": "2026-09-03T03:40:05Z",
+        "run_started_at": "2026-09-03T03:40:06Z",
+        "updated_at": "2026-09-03T03:42:30Z",
+    }
+    dispatch = {
+        **_trusted_connector_comment(
+            dispatch_id, f"DISPATCH_REQUEST\nRequested-At: {dispatch_time}"
+        ),
+        "issue_url": worker["issue_url"],
+        "created_at": dispatch_time,
+        "updated_at": dispatch_time,
+    }
+    pr_base = REVISION if reported_base == "unchanged" else advanced
+    live_head = target if reported_base == "complete" else head
+    live_pr = {
+        **pr,
+        "base": {"ref": "main", "sha": pr_base, "repo": {"full_name": repo}},
+        "head": {"ref": branch, "sha": live_head, "repo": {"full_name": repo}},
+    }
+    runtime_comments = [worker, dispatch]
+    parents = {advanced: REVISION, head: REVISION, target: head}
+    tree_ids = {REVISION: "4" * 40, advanced: "5" * 40, head: "6" * 40, target: "7" * 40}
+    trees = {
+        REVISION: {path: preimage, "README.md": "8" * 40},
+        advanced: {path: preimage, "README.md": "9" * 40},
+        head: {path: preimage, "README.md": "8" * 40, "src/work.py": "0" * 40},
+        target: {path: replacement, "README.md": "8" * 40, "src/work.py": "0" * 40},
+    }
+    paths: list[str] = []
+
+    def ancestry(revision: str) -> list[str]:
+        return [*ancestry(parents[revision]), revision] if revision in parents else [revision]
+
+    objects = {
+        tree_ids[rev]: {
+            "sha": tree_ids[rev],
+            "truncated": False,
+            "tree": [
+                {"mode": "100644", "type": "blob", "path": name, "sha": blob}
+                for name, blob in snapshot.items()
+            ],
+        }
+        for rev, snapshot in trees.items()
+    }
+    commits = {
+        rev: {
+            "sha": rev,
+            "tree": {"sha": tree_ids[rev]},
+            "parents": [{"sha": parent}],
+            "message": materialize["message"] if rev == target else "Other commit",
+        }
+        for rev, parent in parents.items()
+    }
+    reads = {
+        "": {"full_name": repo, "default_branch": "main"},
+        f"issues/{issue}": source_issue,
+        f"issues/{issue}/comments": [accepted],
+        "issues/142/comments": runtime_comments,
+        f"issues/{issue}/timeline": [],
+        "issues/142/timeline": [],
+        f"pulls/{pr_number}": live_pr,
+        "pulls": [live_pr],
+        f"pulls/{pr_number}/files": [{"filename": path}, {"filename": "src/work.py"}],
+        "git/ref/heads/main": {"object": {"sha": advanced}},
+        f"git/ref/heads/{branch}": {"object": {"sha": live_head}},
+        "actions/workflows/scheduled-agent-application.yml/runs": {
+            "total_count": 1,
+            "workflow_runs": [run],
+        },
+        "actions/runs/777": run,
+        "actions/runs/777/attempts/1/jobs": {
+            "total_count": 1,
+            "jobs": [
+                {
+                    "id": 888,
+                    "name": "apply",
+                    "run_id": 777,
+                    "run_attempt": 1,
+                    "head_sha": REVISION,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        {"name": step, "conclusion": "success"}
+                        for step in (
+                            "Upload exact application recovery evidence",
+                            "Upload exact external carrier plan",
+                        )
+                    ],
+                }
+            ],
+        },
+        **{f"git/commits/{sha}": info for sha, info in commits.items()},
+        **{f"git/trees/{sha}": info for sha, info in objects.items()},
+    }
+
+    def read(_repo: str, _token: str, endpoint: str, **kwargs: object) -> object:
+        assert kwargs.get("method", "GET") == "GET", endpoint
+        paths.append(endpoint)
+        route, _, query = endpoint.partition("?")
+        if route == "issues/comments":
+            return sorted((accepted, *runtime_comments), key=lambda c: cast(int, c["id"]))
+        if route.startswith("issues/comments/"):
+            by_id = {str(c["id"]): c for c in (accepted, *runtime_comments)}
+            return by_id[route.rsplit("/", 1)[1]]
+        if route == "actions/runs/777/artifacts":
+            return {
+                "total_count": len(artifact_bytes),
+                "artifacts": [
+                    {
+                        "id": aid,
+                        "name": artifact_names[aid],
+                        "expired": False,
+                        "digest": digest(raw),
+                        "workflow_run": {"id": 777, "head_sha": REVISION},
+                    }
+                    for aid, raw in artifact_bytes.items()
+                ],
+            }
+        if route.startswith("contents/"):
+            file = route.removeprefix("contents/")
+            blob = trees[parse_qs(query)["ref"][0]].get(file)
+            return {"type": "file", "sha": blob} if blob is not None else None
+        if route.startswith("compare/"):
+            left, right = route.removeprefix("compare/").split("...")
+            fork = next(rev for rev in reversed(ancestry(left)) if rev in ancestry(right))
+            ahead = [rev for rev in ancestry(right) if rev not in ancestry(left)]
+            behind = [rev for rev in ancestry(left) if rev not in ancestry(right)]
+            status = (
+                ("diverged" if behind else "ahead")
+                if ahead
+                else ("behind" if behind else "identical")
+            )
+            paths_changed = sorted(trees[fork].keys() | trees[right].keys())
+            return {
+                "status": status,
+                "base_commit": {"sha": left},
+                "merge_base_commit": {"sha": fork},
+                "ahead_by": len(ahead),
+                "behind_by": len(behind),
+                "total_commits": len(ahead),
+                "commits": [commits[rev] for rev in ahead],
+                "files": [
+                    {"filename": name, "status": "modified" if name in trees[fork] else "added"}
+                    for name in paths_changed
+                    if trees[fork].get(name) != trees[right].get(name)
+                ],
+            }
+        return reads[route]
+
+    def download(_repo: str, _token: str, route: str) -> bytes:
+        paths.append(route)
+        return artifact_bytes[int(route.split("/")[2])]
+
+    # Inject read adapters, not a precomputed admission, qualified Plan, or continuation.
+    qualify = bridge.qualify_application_completion
+    continuation_body = bridge._application_continuation_body
+    monkeypatch.setattr(
+        bridge, "qualify_application_completion", lambda *a, **kw: qualify(*a, read=read, **kw)
+    )
+    monkeypatch.setattr(
+        bridge, "_application_continuation_body", lambda **kw: continuation_body(read=read, **kw)
+    )
+    monkeypatch.setattr(bridge, "_github_json", read)
+    monkeypatch.setattr(application, "_github_json", read)
+    monkeypatch.setattr(materialization, "_github_json", read)
+    monkeypatch.setattr(resources, "_github_json", read)
+    monkeypatch.setattr(bridge, "read_github_artifact_bytes", download)
+    recovery_path = tmp_path / "recovery.json"
+    monkeypatch.setenv("GITHUB_RUN_ID", "777")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "application-outputs"))
+    assert application._write_application_recovery_evidence(
+        str(recovery_path),
+        result=application.ApplyResult(False, "carrier_required", carrier_plan=old_plan),
+        repository=repo,
+        token=token,
+        source=source,
+        request_comment_id=worker_id,
+        trigger_comment_id=worker_id,
+        authorization_revision=REVISION,
+        current_revision=REVISION,
+        run_attempt=1,
+        continuation=None,
+        predecessor=None,
+    )
+    artifact_bytes[997] = recovery_path.read_bytes()
+    recovery = json.loads(artifact_bytes[997])
+    proof = materialization.prove_materialization(
+        materialize,
+        source,
+        repository=repo,
+        token=token,
+        current_revision=advanced,
+        default_branch="main",
+        accepted_authorization_revision=REVISION,
+        allow_pending_continuation=True,
+        accepted_intent=True,
+    )
+    assert proof.disposition == ("COMPLETE" if reported_base == "complete" else "INCOMPLETE"), (
+        proof.reason,
+        paths,
+    )
+    if reported_base == "complete":
+        assert proof.witness is not None and proof.witness.revision == target
+        original_recovery = application.read_application_recovery_artifact(
+            repo,
+            "fixture",
+            run_id=777,
+            run_attempt=1,
+            job_id=888,
+            request_comment_id=worker_id,
+            accepted_decision_sha256=accepted_digest,
+            read=read,
+            artifact_reader=download,
+            strict_read=True,
+        )
+        assert original_recovery is not None
+        outcome = _carrier_outcome_fixture(
+            old_plan,
+            original_recovery,
+            carrier_artifact_id=999,
+            carrier_artifact_digest=digest(carrier_bytes),
+        )
+        runtime_comments.insert(
+            1,
+            {
+                **_trusted_connector_comment(98, carrier.render_carrier_outcome_report(outcome)),
+                "issue_url": worker["issue_url"],
+                "created_at": "2026-09-03T03:44:00Z",
+                "updated_at": "2026-09-03T03:44:00Z",
+            },
+        )
+    paths.clear()
+    preflight = acquire_dispatch_preflight(
+        observations=(
+            GitHubIssueObservation(
+                issue_number=issue,
+                state="open",
+                change=change,
+                routing=("lead", "resolve-question"),
+                created_order=1,
+                authoritative=True,
+                current_state_provenance=ObservationProvenance.INDETERMINATE,
+            ),
+        ),
+        source_total_count=1,
+        incomplete_results=False,
+        exhausted=True,
+    )
+    monkeypatch.setattr(bridge, "acquire_current_github_preflight", lambda *_args: preflight)
+    monkeypatch.setenv("GITHUB_REPOSITORY", repo)
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    event_path, output_path, result_path = (
+        tmp_path / "event.json",
+        tmp_path / "output",
+        tmp_path / "result.json",
+    )
+    event = _event(comment_id=dispatch_id, body=cast(str, dispatch["body"]))
+    event["comment"] = dispatch
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "issue-comment-bridge",
+            "--event-path",
+            str(event_path),
+            "--revision",
+            advanced,
+            "--github-output",
+            str(output_path),
+            "--result-payload",
+            str(result_path),
+        ],
+    )
+
+    assert bridge.main() == 0
+    result = bridge.parse_dispatch_result_document(result_path.read_bytes())
+    assert result.disposition == "FAIL_CLOSED", paths
+    assert result.issue_number is None and result.role is None and result.action is None
+    assert "actions/artifacts/997/zip" in paths and "actions/artifacts/999/zip" in paths, (
+        result.reason,
+        paths,
+    )
+    if reported_base == "unchanged":
+        assert result.reason == "application-completion-carrier-required"
+        assert result.qualified_carrier is not None and result.qualified_carrier.plan == old_plan
+        return
+    assert result.qualified_carrier is None, (
+        "recovery must not reissue an invalidated or completed Plan"
+    )
+    assert result.reason == "application-completion-continuation-required"
+    assert result.application_continuation is not None
+    continuation = application.parse_application_continuation_request(
+        result.application_continuation
+    )
+    assert continuation is not None
+    assert continuation == application.parse_application_continuation_request(
+        application.render_application_continuation_request(
+            repository=repo,
+            issue_number=issue,
+            original_request_comment_id=worker_id,
+            accepted_decision_sha256=accepted_digest,
+            predecessor_run_id=777,
+            predecessor_run_attempt=1,
+            predecessor_job_id=888,
+            predecessor_artifact_id=997,
+            predecessor_artifact_digest=digest(artifact_bytes[997]),
+            failure_evidence_sha256=cast(str, recovery["failure_evidence_sha256"]),
+            recovery_episode_sha256=cast(str, recovery["recovery_episode_sha256"]),
+        )
+    )
