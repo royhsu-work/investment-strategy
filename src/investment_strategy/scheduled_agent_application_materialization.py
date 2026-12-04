@@ -1537,6 +1537,7 @@ def _materialize_implementation_target(
         carrier_head=current_head,
     )
     normalized_parent = None
+    preserves_carrier_tree = False
     if decision.disposition == "RECONCILIATION_REQUIRED" and current_head != current_revision:
         base_tree_sha, tree_elements, imports_default = _reconciliation_overlay(
             request,
@@ -1563,6 +1564,7 @@ def _materialize_implementation_target(
             ),
         )
         parents = [current_head, current_revision] if imports_default else [current_head]
+        preserves_carrier_tree = not imports_default
         message = request.message
     elif (
         settled_reconciliation_base is not None
@@ -1724,6 +1726,10 @@ def _materialize_implementation_target(
             repository, token, parent=normalized_parent, revision=revision, elements=tree_elements
         )
         recheck_auth()
+    elif preserves_carrier_tree:
+        _proof_tree_overlay(
+            repository, token, parent=current_head, revision=revision, elements=tree_elements
+        )
     if _ref_head_sha(repository, token, request.branch) != current_head:
         raise RuntimeError("implementation carrier moved before carrier handoff")
     if _ref_head_sha(repository, token, default_branch) != current_revision:

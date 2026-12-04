@@ -174,6 +174,9 @@ def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_
         with pytest.raises(RuntimeError) as rejected:
             apply()
         assert not isinstance(rejected.value, CarrierRequired), "Mode drift must not reach Carrier"
+        requested_entry = proof_git.entries(proof_git.created_objects["git/trees"])[proof_git.path]
+        assert requested_entry["mode"] == "100755"
+        assert requested_entry["sha"] == proof_git.desired
         assert proof_git.git("rev-parse", ref) == p
         assert all(not path.startswith("git/refs") for path in proof_git.mutations)
         return
