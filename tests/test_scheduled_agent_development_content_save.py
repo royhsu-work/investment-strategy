@@ -24,8 +24,9 @@ from tests.test_scheduled_agent_application_materialization import (
 from tests.test_scheduled_agent_application_materialization import proof_git as proof_git
 
 
+@pytest.mark.parametrize("tree_mode", ["100644", "100755"], ids=["exact-tree", "mode-drift"])
 def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_integration(
-    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, tree_mode: str
 ) -> None:
     """Saving an exact RED is not a PR merge or an import from current default."""
     proof_git.source = WorkerRequest(322, "executor", "implement-change")
@@ -72,6 +73,17 @@ def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_
     comments: list[dict[str, object]] = []
 
     def read(repository: str, token: str, path: str, **kwargs: object) -> object:
+        if path == "git/trees" and kwargs.get("method") == "POST" and tree_mode == "100755":
+            # Return a real Git tree with the same requested blob and a different mode.
+            tree_payload = cast(dict[str, object], kwargs["payload"])
+            entries = cast(list[dict[str, object]], tree_payload["tree"])
+            kwargs["payload"] = {
+                **tree_payload,
+                "tree": [
+                    {**entry, "mode": tree_mode} if entry["path"] == proof_git.path else entry
+                    for entry in entries
+                ],
+            }
         if path.startswith("pulls/324/files"):
             return proof_git.comparison(fork, proof_git.head)["files"]
         if path.startswith("issues/322/comments?"):
@@ -143,7 +155,8 @@ def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_
         request_comment_id=request_id,
     )
     assert proof_git.git("rev-parse", f"refs/heads/{proof_git.branch}") == p
-    with pytest.raises(CarrierRequired) as required:
+
+    def apply() -> None:
         acceptance.run_guarded_effect_application(
             projected,
             source=proof_git.source,
@@ -155,8 +168,19 @@ def test_ordinary_development_save_preserves_the_carrier_across_unrelated_clean_
             authorization_revision=d,
             authorized_change=_CHANGE,
         )
-    plan = required.value.plan
+
     ref = f"refs/heads/{proof_git.branch}"
+    if tree_mode == "100755":
+        with pytest.raises(RuntimeError) as rejected:
+            apply()
+        assert not isinstance(rejected.value, CarrierRequired), "Mode drift must not reach Carrier"
+        assert proof_git.git("rev-parse", ref) == p
+        assert all(not path.startswith("git/refs") for path in proof_git.mutations)
+        return
+
+    with pytest.raises(CarrierRequired) as required:
+        apply()
+    plan = required.value.plan
     assert plan.expected["ref_sha"] == p
     assert plan.requested["commit_parents"] == [p]
     assert plan.requested["force"] is False and plan.force is False
