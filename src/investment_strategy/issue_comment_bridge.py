@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
+from types import MappingProxyType
 from typing import Literal, TypeVar, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -2280,15 +2281,18 @@ def _complete_workflow_runs(
     event: str = "issue_comment",
     head_sha: str | None = None,
     require_count: bool = False,
+    verify_event_count: bool = False,
 ) -> tuple[Mapping[str, object], ...] | None:
     """Read one complete workflow-run history with a single counted-page proof.
 
     Exact-head searches require counted pages and confirmed event and head
     metadata. At the search cap, use the unfiltered history (which is not
     capped) and reapply the filters. Preserve the legacy issue-comment reader
-    contract when no exact head is requested.
+    contract when no exact head is requested. Event-count verification also
+    requires counted pages and reconciles the fallback with the filtered count.
     """
 
+    counted = require_count or verify_event_count
     path = f"actions/workflows/{quote(workflow, safe='')}/runs"
 
     def page(number: int, *, filtered: bool) -> Mapping[str, object] | None:
@@ -2311,9 +2315,7 @@ def _complete_workflow_runs(
 
     if type(total_count) is int:
         reported_count = total_count
-        filtered = total_count < 1000 or (
-            head_sha is None and not require_count and total_count == 1000
-        )
+        filtered = total_count < 1000 or (head_sha is None and not counted and total_count == 1000)
         if not filtered:
             unfiltered_first = page(1, filtered=False)
             if unfiltered_first is None:
@@ -2332,7 +2334,10 @@ def _complete_workflow_runs(
             remaining = tuple(pool.map(lambda n: page(n, filtered=filtered), range(2, pages + 1)))
         runs: list[Mapping[str, object]] = []
         for index, payload in enumerate((first, *remaining)):
-            if payload is None or payload.get("total_count") != total_count:
+            if payload is None:
+                return None
+            page_count = payload.get("total_count")
+            if page_count != total_count or (verify_event_count and type(page_count) is not int):
                 return None
             rows = payload.get("workflow_runs")
             if not isinstance(rows, list) or len(rows) != min(100, total_count - index * 100):
@@ -2342,6 +2347,7 @@ def _complete_workflow_runs(
                     not isinstance(run, Mapping)
                     or type(run.get("id")) is not int
                     or (not filtered and not isinstance(run.get("event"), str))
+                    or (verify_event_count and filtered and run.get("event") != event)
                 ):
                     return None
                 if head_sha is not None:
@@ -2363,14 +2369,14 @@ def _complete_workflow_runs(
             for run in runs
             if run.get("event") == event and (head_sha is None or run.get("head_sha") == head_sha)
         )
-        if head_sha is not None and (
+        if (head_sha is not None or verify_event_count) and (
             len(matching) < reported_count
             or (reported_count > 1000 and len(matching) != reported_count)
         ):
             return None
         return matching
 
-    if head_sha is not None or require_count:
+    if head_sha is not None or counted:
         return None
     # Historical injected readers without total_count retain a bounded
     # short-page terminator; do not trust a filtered 1,000-result cap.
@@ -6007,6 +6013,7 @@ def _preaccept_application_state(
     request_comment_id: int,
     *,
     read: GitHubReader,
+    title_matches: tuple[Mapping[str, object], ...] | None = None,
 ) -> ApplicationCompletion | None:
     """Classify one ingress from fresh run/job terminal evidence.
 
@@ -6017,7 +6024,9 @@ def _preaccept_application_state(
     pre-ACCEPT non-mutation boundary.
     """
 
-    runs = _application_runs(repository, token, request_comment_id, read=read)
+    runs = title_matches
+    if runs is None:
+        runs = _application_runs(repository, token, request_comment_id, read=read)
     if runs is None:
         return ApplicationCompletion(
             "INVALID",
@@ -6105,6 +6114,58 @@ def _preaccept_application_state(
         "application-completion-preaccept-terminal-no-accept",
         request_comment_id=request_comment_id,
     )
+
+
+def _unbound_applications_are_terminal(
+    repository: str, token: str, request_ids: set[int], *, read: GitHubReader
+) -> bool:
+    """Reuse discovery only; each ingress still needs its own exact-attempt evidence."""
+
+    def terminal(request_id: int, runs: tuple[Mapping[str, object], ...] | None = None) -> bool:
+        state = _preaccept_application_state(
+            repository, token, request_id, read=read, title_matches=runs
+        )
+        return state is not None and state.state == "REJECTED"
+
+    # Under three candidates, two complete observations cannot save a scan.
+    if len(request_ids) <= 2:
+        return all(terminal(request_id) for request_id in request_ids)
+
+    titles = {render_application_run_name(request_id): request_id for request_id in request_ids}
+    fields = ("id", "display_title", "event", "head_sha", "run_attempt", "status", "conclusion")
+
+    def discover() -> dict[int, tuple[Mapping[str, object], ...]] | None:
+        inventory = _complete_workflow_runs(
+            repository, token, _APPLICATION_WORKFLOW, read=read, verify_event_count=True
+        )
+        if inventory is None:
+            return None
+        matched: dict[int, list[Mapping[str, object]]] = {
+            request_id: [] for request_id in request_ids
+        }
+        for run in inventory:
+            title = run.get("display_title")
+            if not isinstance(title, str) or not title:
+                return None
+            request_id = titles.get(title)
+            if request_id is not None:
+                if (
+                    run.get("event") != "issue_comment"
+                    or _positive_int(run.get("run_attempt")) is None
+                ):
+                    return None
+                matched[request_id].append(MappingProxyType({key: run.get(key) for key in fields}))
+        return {request_id: tuple(runs) for request_id, runs in matched.items()}
+
+    initial = discover()
+    if initial is None or not all(
+        terminal(request_id, rows) for request_id, rows in initial.items()
+    ):
+        return False
+    # Only a new complete discovery excludes a newly visible duplicate. A
+    # direct lookup of the first ID cannot. Reconfirm the attempt/status used
+    # for each job observation, without making unrelated rows own this source.
+    return discover() == initial
 
 
 def _accepted_decision_sha256(
@@ -11706,18 +11767,13 @@ def qualify_application_completion(
         for request_id, records in decisions_by_request.items()
         if any(record.disposition == "ACCEPTED" for record in records)
     }
-    for request_id in unbound_request_ids - accepted_request_ids:
-        state = _preaccept_application_state(
-            repository,
-            token,
-            request_id,
-            read=read,
+    if not _unbound_applications_are_terminal(
+        repository, token, unbound_request_ids - accepted_request_ids, read=read
+    ):
+        return ApplicationCompletion(
+            "INVALID",
+            "application-completion-unbound-transport-unresolved",
         )
-        if state is None or state.state != "REJECTED":
-            return ApplicationCompletion(
-                "INVALID",
-                "application-completion-unbound-transport-unresolved",
-            )
 
     # A successor wake observes the frontier's canonical correlation, not the
     # predecessor's old Role/Action labels.  Reconcile that exact accepted
