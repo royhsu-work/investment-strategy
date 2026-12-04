@@ -2080,6 +2080,16 @@ def _carrier_precondition_shape_matches(expected: object, observed: object) -> b
     return type(expected) is type(observed)
 
 
+@dataclass(frozen=True)
+class _CarrierBaseRefusal:
+    """One immutable exact observation, never authority to retry the old Plan."""
+
+    report: CarrierOutcomeReport
+    observed_pr: Mapping[str, object]
+    created_at: datetime
+    issue_url: str
+
+
 def _carrier_outcome_status(
     *,
     recent_comments: tuple[Mapping[str, object], ...],
@@ -2090,7 +2100,8 @@ def _carrier_outcome_status(
     accepted_decision_sha256: str,
     recovery_artifact: ApplicationRecoveryArtifact,
     qualified_carrier: QualifiedCarrierPlan,
-) -> tuple[Literal["NONE", "COMPLETE", "BLOCKED"], str | None]:
+    on_base_refusal: Callable[[_CarrierBaseRefusal], None] | None = None,
+) -> tuple[Literal["NONE", "COMPLETE", "BLOCKED", "BASE_REFUSED"], str | None]:
     """Bind trusted carrier reports to the exact accepted and artifact lineage."""
 
     if (
@@ -2133,7 +2144,7 @@ def _carrier_outcome_status(
         "Carrier-Artifact-ID": str(qualified_carrier.artifact_id),
         "Carrier-Artifact-Digest": qualified_carrier.artifact_digest,
     }
-    matching: list[CarrierOutcomeReport] = []
+    matching: list[tuple[CarrierOutcomeReport, Mapping[str, object]]] = []
     for comment in recent_comments:
         if not _trusted_connector_comment(comment, owner):
             continue
@@ -2202,12 +2213,40 @@ def _carrier_outcome_status(
         )
         if not observation_matches_status:
             return "BLOCKED", "application-completion-carrier-outcome-invalid"
-        matching.append(report)
+        matching.append((report, comment))
     if not matching:
         return "NONE", None
     if len(matching) != 1:
         return "BLOCKED", "application-completion-carrier-outcome-ambiguous"
-    report = matching[0]
+    report, comment = matching[0]
+    if (
+        on_base_refusal is not None
+        and report.operation == "pull-request-head-update"
+        and (report.outcome, report.mutation_status, report.precondition, report.failure_code)
+        == ("REFUSED", "NO_WRITE", "MISMATCH", "precondition-mismatch")
+        and report.unfinished_boundary == "precondition-read"
+        and report.observed_precondition_json is not None
+        and (created_at := _quality_time(comment.get("created_at"))) is not None
+        and comment.get("updated_at") == comment.get("created_at")
+        and _positive_int(comment.get("id")) is not None
+        and isinstance(issue_url := comment.get("issue_url"), str)
+    ):
+        expected = qualified_carrier.plan.expected
+        observed = json.loads(report.observed_precondition_json)
+        old_pr, new_pr = expected.get("pull_request"), observed.get("pull_request")
+        if isinstance(old_pr, Mapping) and isinstance(new_pr, Mapping):
+            old_base, new_base = old_pr.get("base"), new_pr.get("base")
+            if (
+                isinstance(old_base, Mapping)
+                and isinstance(new_base, Mapping)
+                and isinstance(sha := new_base.get("sha"), str)
+                and _SHA.fullmatch(sha)
+                and sha != old_base.get("sha")
+                and observed
+                == {**expected, "pull_request": {**old_pr, "base": {**old_base, "sha": sha}}}
+            ):
+                on_base_refusal(_CarrierBaseRefusal(report, new_pr, created_at, issue_url))
+                return "BASE_REFUSED", "application-completion-carrier-outcome-incomplete"
     if report.outcome != "COMPLETE" or report.postcondition != "COMPLETE":
         return "BLOCKED", "application-completion-carrier-outcome-incomplete"
     return "COMPLETE", None
@@ -4175,8 +4214,10 @@ def _prior_dispatch_handoff_reason(
     plan_id: str,
     read: GitHubReader,
     causal_history: _LeadCarrierHistory | None = None,
+    superseding_accept: ApplicationRecoveryArtifact | None = None,
+    settled_grant: tuple[QualifiedCarrierPlan, _CarrierBaseRefusal] | None = None,
 ) -> str | None:
-    """Do not repeat any earlier plan handoff without its exact durable outcome."""
+    """Do not repeat an old plan, or replace it while any possible grant is unresolved."""
 
     if current_dispatch_request_comment_id is None:
         return None
@@ -4200,21 +4241,26 @@ def _prior_dispatch_handoff_reason(
                 return "application-completion-carrier-prior-dispatch-ambiguous"
             prior_sources[comment_id] = comment
     if not prior_sources:
-        return None
+        return None if settled_grant is None else "application-completion-carrier-grant-unproven"
     # One read-only history observation for this handoff classification.
     # Never re-fetch the same full workflow history once per prior request;
     # the indexed snapshot is not shared across a later mutation boundary.
     all_runs = _complete_workflow_runs(
-        repository, token, _DISPATCH_WORKFLOW, read=read, require_count=causal_history is not None
+        repository,
+        token,
+        _DISPATCH_WORKFLOW,
+        read=read,
+        require_count=causal_history is not None or superseding_accept is not None,
     )
     if all_runs is None:
         return "application-completion-carrier-prior-dispatch-unavailable"
     # A row without a native title could represent an otherwise-hidden attempt.
-    # Preserve the original artifact scan rather than project that inventory.
-    if causal_history is not None and any(
+    if any(
         not isinstance(run.get("display_title"), str) or not run["display_title"]
         for run in all_runs
     ):
+        if superseding_accept is not None:
+            return "application-completion-carrier-prior-dispatch-unavailable"
         causal_history = None
     by_title: dict[str, list[Mapping[str, object]]] = {}
     for run in all_runs:
@@ -4223,6 +4269,7 @@ def _prior_dispatch_handoff_reason(
             by_title.setdefault(title, []).append(run)
     examined: dict[int, tuple[Mapping[str, object], Mapping[str, object]]] = {}
     excluded: set[int] = set()
+    settled_run_id = None
     for prior_comment_id in sorted(prior_sources, reverse=True):
         runs = by_title.get(render_dispatch_run_name(prior_comment_id), [])
         if not runs:
@@ -4280,9 +4327,58 @@ def _prior_dispatch_handoff_reason(
         if prior_result.request_comment_id != prior_comment_id:
             return "application-completion-carrier-prior-dispatch-artifact-unavailable"
         prior_carrier = prior_result.qualified_carrier
-        if prior_carrier is not None and prior_carrier.plan.plan_id == plan_id:
+        if prior_carrier is None:
+            continue
+        if superseding_accept is None:
+            if prior_carrier.plan.plan_id == plan_id:
+                return "application-completion-carrier-outcome-missing"
+            continue
+        prior_continuation = (
+            parse_application_continuation_request(prior_result.application_continuation)
+            if prior_result.application_continuation is not None
+            else None
+        )
+        if prior_carrier.plan.plan_id != plan_id:
+            if (
+                superseding_accept is not None
+                and prior_continuation is not None
+                and (
+                    prior_continuation.original_request_comment_id,
+                    prior_continuation.accepted_decision_sha256,
+                )
+                == (
+                    superseding_accept.request_comment_id,
+                    superseding_accept.accepted_decision_sha256,
+                )
+            ):
+                return "application-completion-carrier-grant-conflict"
+            continue
+        if settled_grant is None:
             return "application-completion-carrier-outcome-missing"
-    if excluded and causal_history is not None:
+        granted, refusal = settled_grant
+        branch = causal_history.default_branch if causal_history is not None else None
+        ended = (
+            _carrier_dispatch_a1_end(run, repository=repository, branch=branch, comment=source)
+            if branch is not None
+            else None
+        )
+        if (
+            settled_run_id is not None
+            or prior_carrier != granted
+            or prior_continuation is None
+            or prior_continuation.continuation_correlation
+            != refusal.report.continuation_correlation
+            or prior_result.default_branch_revision != run.get("head_sha")
+            or run.get("conclusion") != "success"
+            or ended is None
+            or ended >= refusal.created_at
+            or source.get("issue_url") != refusal.issue_url
+        ):
+            return "application-completion-carrier-grant-unproven"
+        settled_run_id = run_id
+    if settled_grant is not None and settled_run_id is None:
+        return "application-completion-carrier-grant-unproven"
+    if (excluded or superseding_accept is not None) and examined:
         try:
             # Re-observe counted discovery as well as latest attempt. An
             # exact run GET alone cannot exclude a newly visible duplicate.
@@ -4311,6 +4407,7 @@ def _prior_dispatch_handoff_reason(
                 [fresh] = observed
                 if (
                     checked_id in excluded
+                    and causal_history is not None
                     and _carrier_dispatch_a1_end(
                         fresh,
                         repository=repository,
@@ -4515,7 +4612,8 @@ def qualify_lead_carrier_continuation(
     on_admission: Callable[[Mapping[str, object] | None], None] | None = None,
 ) -> bool:
     """Independently requalify a scoped Lead continuation before any writes."""
-    if _lead_carrier_materialization(record) is None:
+    manifest = _lead_carrier_materialization(record)
+    if manifest is None or manifest.pr_number is None:
         return True
     evidence = recovery.document.get("failure_evidence")
     if not isinstance(evidence, Mapping) or _accepted_recovery_boundary(evidence) != "CARRIER":
@@ -4567,7 +4665,10 @@ def qualify_lead_carrier_continuation(
         )
         if carrier is None or carrier.plan.plan_id != evidence.get("carrier_plan_id"):
             return False
+        if carrier.plan.operation != "pull-request-head-update":
+            return True
         owner = repository.split("/", 1)[0]
+        refusals: list[_CarrierBaseRefusal] = []
         outcome, _reason = _carrier_outcome_status(
             recent_comments=runtime_comments,
             owner=owner,
@@ -4577,6 +4678,7 @@ def qualify_lead_carrier_continuation(
             accepted_decision_sha256=recovery.accepted_decision_sha256,
             recovery_artifact=recovery,
             qualified_carrier=carrier,
+            on_base_refusal=refusals.append,
         )
         if outcome == "BLOCKED":
             return False
@@ -4597,7 +4699,10 @@ def qualify_lead_carrier_continuation(
             if on_admission is not None:
                 on_admission(None)
             return True
-        if outcome != "NONE" or live != "PLAN_SUPERSEDED":
+        if outcome not in {"NONE", "BASE_REFUSED"} or live != "PLAN_SUPERSEDED":
+            return False
+        refusal = refusals[0] if refusals else None
+        if refusal is not None and refusal.observed_pr != observed_pr[0]:
             return False
         history = _lead_carrier_history(
             record,
@@ -4622,6 +4727,8 @@ def qualify_lead_carrier_continuation(
                 plan_id=carrier.plan.plan_id,
                 read=read,
                 causal_history=history,
+                superseding_accept=recovery,
+                settled_grant=None if refusal is None else (carrier, refusal),
             )
             is None
         )
@@ -5437,6 +5544,13 @@ def _application_job(
                 record.role,
                 record.action,
             )
+            manifest = _lead_carrier_materialization(record)
+            scoped = (
+                manifest is not None
+                and manifest.pr_number is not None
+                and qualified_carrier.plan.operation == "pull-request-head-update"
+            )
+            refusals: list[_CarrierBaseRefusal] = []
             outcome_state, outcome_reason = _carrier_outcome_status(
                 recent_comments=recent_comments,
                 owner=repository.split("/", 1)[0],
@@ -5446,6 +5560,7 @@ def _application_job(
                 accepted_decision_sha256=accepted_decision_sha256,
                 recovery_artifact=recovery_artifact,
                 qualified_carrier=qualified_carrier,
+                on_base_refusal=refusals.append if scoped else None,
             )
             if outcome_state == "BLOCKED":
                 return ApplicationCompletion(
@@ -5470,6 +5585,7 @@ def _application_job(
                 current_revision=current_revision,
                 issue_comments=issue_comments,
             )
+            observed_pr: list[Mapping[str, object]] = []
             live_disposition = _lead_carrier_live_disposition(
                 repository,
                 token,
@@ -5487,18 +5603,29 @@ def _application_job(
                     None,
                 ),
                 read=read,
+                observe_pr=observed_pr.append,
             )
-            if live_disposition == "BLOCKED":
-                return ApplicationCompletion(
-                    "INVALID",
-                    "application-completion-carrier-supersession-unqualified",
-                    request_comment_id=request_comment_id,
-                    recovery_artifact=recovery_artifact,
-                )
             if live_disposition == "COMPLETE":
                 return ApplicationCompletion(
                     "RESUMABLE",
                     "application-completion-continuation-required",
+                    request_comment_id=request_comment_id,
+                    recovery_artifact=recovery_artifact,
+                )
+            refusal = refusals[0] if refusals else None
+            if refusal is not None and (
+                live_disposition != "PLAN_SUPERSEDED" or refusal.observed_pr != observed_pr[0]
+            ):
+                return ApplicationCompletion(
+                    "INVALID",
+                    outcome_reason or "application-completion-carrier-outcome-incomplete",
+                    request_comment_id=request_comment_id,
+                    recovery_artifact=recovery_artifact,
+                )
+            if live_disposition == "BLOCKED":
+                return ApplicationCompletion(
+                    "INVALID",
+                    "application-completion-carrier-supersession-unqualified",
                     request_comment_id=request_comment_id,
                     recovery_artifact=recovery_artifact,
                 )
@@ -5533,6 +5660,10 @@ def _application_job(
                 plan_id=qualified_carrier.plan.plan_id,
                 read=read,
                 causal_history=history,
+                superseding_accept=(
+                    recovery_artifact if live_disposition == "PLAN_SUPERSEDED" else None
+                ),
+                settled_grant=None if refusal is None else (qualified_carrier, refusal),
             )
             if prior_handoff_reason is not None:
                 return ApplicationCompletion(

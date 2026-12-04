@@ -16923,7 +16923,18 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
         assert planned == [old.request_comment_id, new.request_comment_id]
 
 
-@pytest.mark.parametrize("reported_base", ["advanced", "unchanged", "complete"])
+@pytest.mark.parametrize(
+    "reported_base",
+    [
+        "advanced",
+        "unchanged",
+        "complete",
+        "exact-refusal",
+        "exact-refusal-complete",
+        "missing-report",
+        "replacement-complete",
+    ],
+)
 def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reported_base: str
 ) -> None:
@@ -16936,7 +16947,10 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
     issue = 322
     change = "restore-no-work-idle-discovery"
     source = bridge.WorkerRequest(issue, "lead", "resolve-question")
-    branch = f"agent/{change}"
+    replacement_create = reported_base == "replacement-complete"
+    effect_complete = reported_base in {"complete", "exact-refusal-complete"}
+    prior_grant = reported_base in {"exact-refusal", "exact-refusal-complete", "missing-report"}
+    branch = f"agent/{change}" + ("-supersedes-352" if replacement_create else "")
     ref = f"refs/heads/{branch}"
     advanced, head, target = "a" * 40, "b" * 40, "c" * 40
     path = f"openspec/changes/{change}/proposal.md"
@@ -16950,9 +16964,9 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
         "expected_change": change,
         "change": change,
         "branch": branch,
-        "base_sha": head,
+        "base_sha": REVISION if replacement_create else head,
         "message": "Amend the existing proposal",
-        "pr_number": pr_number,
+        "pr_number": None if replacement_create else pr_number,
         "files": [{"path": path, "blob_sha": replacement, "expected_sha": preimage}],
     }
     worker_json = {
@@ -17024,6 +17038,18 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
         },
     )
 
+    if replacement_create:
+        request = materialization.find_materialization_payload(materialize, source)
+        assert request is not None and request.pr_number is None
+        old_plan = materialization._new_carrier_pr_plan(
+            request,
+            source,
+            repository=repo,
+            default_branch="main",
+            authorization_revision=REVISION,
+            revision=target,
+        )
+
     def encoded(value: object) -> bytes:
         return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
@@ -17059,7 +17085,7 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
         "updated_at": dispatch_time,
     }
     pr_base = REVISION if reported_base == "unchanged" else advanced
-    live_head = target if reported_base == "complete" else head
+    live_head = target if effect_complete else head
     live_pr = {
         **pr,
         "base": {"ref": "main", "sha": pr_base, "repo": {"full_name": repo}},
@@ -17150,9 +17176,25 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
         if route.startswith("issues/comments/"):
             by_id = {str(c["id"]): c for c in (accepted, *runtime_comments)}
             return by_id[route.rsplit("/", 1)[1]]
+        if route in {"actions/runs/444/artifacts", "actions/runs/445/artifacts"}:
+            run_id = int(route.split("/")[2])
+            artifact_id = 996 if run_id == 444 else 995
+            run_head = REVISION if run_id == 444 else advanced
+            return {
+                "total_count": 1,
+                "artifacts": [
+                    {
+                        "id": artifact_id,
+                        "name": "dispatch-result.json",
+                        "expired": False,
+                        "digest": digest(artifact_bytes[artifact_id]),
+                        "workflow_run": {"id": run_id, "head_sha": run_head},
+                    }
+                ],
+            }
         if route == "actions/runs/777/artifacts":
             return {
-                "total_count": len(artifact_bytes),
+                "total_count": len(artifact_names),
                 "artifacts": [
                     {
                         "id": aid,
@@ -17162,6 +17204,7 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
                         "workflow_run": {"id": 777, "head_sha": REVISION},
                     }
                     for aid, raw in artifact_bytes.items()
+                    if aid in artifact_names
                 ],
             }
         if route.startswith("contents/"):
@@ -17232,23 +17275,25 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
     )
     artifact_bytes[997] = recovery_path.read_bytes()
     recovery = json.loads(artifact_bytes[997])
-    proof = materialization.prove_materialization(
-        materialize,
-        source,
-        repository=repo,
-        token=token,
-        current_revision=advanced,
-        default_branch="main",
-        accepted_authorization_revision=REVISION,
-        allow_pending_continuation=True,
-        accepted_intent=True,
-    )
-    assert proof.disposition == ("COMPLETE" if reported_base == "complete" else "INCOMPLETE"), (
-        proof.reason,
-        paths,
-    )
-    if reported_base == "complete":
-        assert proof.witness is not None and proof.witness.revision == target
+    if not replacement_create:
+        proof = materialization.prove_materialization(
+            materialize,
+            source,
+            repository=repo,
+            token=token,
+            current_revision=advanced,
+            default_branch="main",
+            accepted_authorization_revision=REVISION,
+            allow_pending_continuation=True,
+            accepted_intent=True,
+        )
+        assert proof.disposition == ("COMPLETE" if effect_complete else "INCOMPLETE"), (
+            proof.reason,
+            paths,
+        )
+        if effect_complete:
+            assert proof.witness is not None and proof.witness.revision == target
+    if effect_complete or prior_grant or replacement_create:
         original_recovery = application.read_application_recovery_artifact(
             repo,
             "fixture",
@@ -17268,15 +17313,83 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
             carrier_artifact_id=999,
             carrier_artifact_digest=digest(carrier_bytes),
         )
-        runtime_comments.insert(
-            1,
-            {
-                **_trusted_connector_comment(98, carrier.render_carrier_outcome_report(outcome)),
-                "issue_url": worker["issue_url"],
-                "created_at": "2026-09-03T03:44:00Z",
-                "updated_at": "2026-09-03T03:44:00Z",
-            },
+        old_continuation = application.render_application_continuation_request(
+            repository=repo,
+            issue_number=issue,
+            original_request_comment_id=worker_id,
+            accepted_decision_sha256=accepted_digest,
+            predecessor_run_id=777,
+            predecessor_run_attempt=1,
+            predecessor_job_id=888,
+            predecessor_artifact_id=997,
+            predecessor_artifact_digest=digest(artifact_bytes[997]),
+            failure_evidence_sha256=original_recovery.failure_evidence_sha256,
+            recovery_episode_sha256=original_recovery.recovery_episode_sha256,
         )
+        if prior_grant:
+            prior_time = "2026-09-03T03:43:00Z"
+            prior = {
+                **_trusted_connector_comment(97, f"DISPATCH_REQUEST\nRequested-At: {prior_time}"),
+                "issue_url": worker["issue_url"],
+                "created_at": prior_time,
+                "updated_at": prior_time,
+            }
+            runtime_comments.insert(1, prior)
+            old_dispatch = {
+                **run,
+                "id": 444,
+                "workflow_id": 441,
+                "display_title": bridge.render_dispatch_run_name(97),
+                "path": ".github/workflows/scheduled-agent-bridge.yml",
+                "created_at": prior_time,
+                "run_started_at": "2026-09-03T03:43:01Z",
+                "updated_at": "2026-09-03T03:43:40Z",
+            }
+            reads["actions/workflows/scheduled-agent-bridge.yml/runs"] = {
+                "total_count": 1,
+                "workflow_runs": [old_dispatch],
+            }
+            artifact_bytes[996] = bridge.render_dispatch_result_document(
+                request_comment_id=97,
+                default_branch_revision=REVISION,
+                decision=replace(
+                    _decision("FAIL_CLOSED"), reason="application-completion-carrier-required"
+                ),
+                application_continuation=old_continuation,
+                qualified_carrier=carrier.QualifiedCarrierPlan(
+                    worker_id, 777, 1, 999, digest(carrier_bytes), old_plan
+                ),
+            ).encode()
+            outcome = replace(
+                outcome,
+                outcome="REFUSED",
+                mutation_status="NO_WRITE",
+                precondition="MISMATCH",
+                observed_precondition_json=encoded(
+                    {
+                        **old_plan.expected,
+                        "pull_request": carrier.carrier_pr_identity(
+                            {**live_pr, "head": pr["head"]}
+                        ),
+                    }
+                ).decode(),
+                postcondition="INCOMPLETE",
+                unfinished_boundary="precondition-read",
+                failure_code="precondition-mismatch",
+                failure_summary="reported pull request base changed",
+            )
+        if reported_base != "missing-report":
+            runtime_comments.insert(
+                -1,
+                {
+                    **_trusted_connector_comment(
+                        98, carrier.render_carrier_outcome_report(outcome)
+                    ),
+                    "issue_url": worker["issue_url"],
+                    "created_at": "2026-09-03T03:44:00Z",
+                    "updated_at": "2026-09-03T03:44:00Z",
+                },
+            )
     paths.clear()
     preflight = acquire_dispatch_preflight(
         observations=(
@@ -17336,6 +17449,10 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
     assert result.qualified_carrier is None, (
         "recovery must not reissue an invalidated or completed Plan"
     )
+    if reported_base == "missing-report":
+        assert result.application_continuation is None
+        assert result.reason == "application-completion-carrier-outcome-missing"
+        return
     assert result.reason == "application-completion-continuation-required"
     assert result.application_continuation is not None
     continuation = application.parse_application_continuation_request(
@@ -17357,3 +17474,40 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
             recovery_episode_sha256=cast(str, recovery["recovery_episode_sha256"]),
         )
     )
+    if reported_base in {"exact-refusal", "exact-refusal-complete", "replacement-complete"}:
+        if prior_grant:
+            artifact_bytes[995] = result_path.read_bytes()
+            reads["actions/workflows/scheduled-agent-bridge.yml/runs"] = {
+                "total_count": 2,
+                "workflow_runs": [
+                    old_dispatch,
+                    {
+                        **old_dispatch,
+                        "id": 445,
+                        "display_title": bridge.render_dispatch_run_name(dispatch_id),
+                        "head_sha": advanced,
+                        "created_at": dispatch_time,
+                        "run_started_at": "2026-09-03T03:45:01Z",
+                        "updated_at": "2026-09-03T03:45:40Z",
+                    },
+                ],
+            }
+        runtime_comments.append(_trusted_connector_comment(101, result.application_continuation))
+        admission: list[Mapping[str, object] | None] = []
+        predecessor = application.qualify_application_continuation_predecessor(
+            repo,
+            token,
+            continuation,
+            transport_issue_number=142,
+            current_comment_id=101,
+            current_revision=advanced,
+            default_branch="main",
+            read=read,
+            artifact_reader=download,
+            on_lead_carrier_admission=admission.append,
+        )
+        assert predecessor is not None, "real Application must preserve the authorized continuation"
+        if replacement_create:
+            assert admission == []
+        else:
+            assert admission == [None if effect_complete else carrier.carrier_pr_identity(live_pr)]
