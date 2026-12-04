@@ -2735,6 +2735,177 @@ def test_native_minimal_history_needs_exact_machine_source_binding(
         assert completion.reason == "application-completion-preaccept-evidence-unknown"
 
 
+@pytest.mark.parametrize(
+    ("observation", "expected"),
+    [
+        ("stable", "NONE"),
+        ("at-cap", "NONE"),
+        ("under-cap", "NONE"),
+        ("late-unrelated", "NONE"),
+        ("late-duplicate", "INVALID"),
+        ("late-rerun", "INVALID"),
+        ("late-attempt-bool", "INVALID"),
+        ("late-attempt-float", "INVALID"),
+        ("late-page-count-float", "INVALID"),
+        ("missing", "INVALID"),
+        ("short-page", "INVALID"),
+        ("duplicate-id", "INVALID"),
+        ("uncounted", "INVALID"),
+        ("cap-event-count-mismatch", "INVALID"),
+        ("event-wrong", "INVALID"),
+        ("event-missing", "INVALID"),
+        ("unrelated-event-wrong", "INVALID"),
+    ],
+)
+def test_unbound_application_history_fold(observation: str, expected: str) -> None:
+    """Exercise the public reducer with a counted native-like, cap-crossing history."""
+    source = bridge.WorkerRequest(138, "lead", "explore-change")
+    comment_ids = tuple(range(654, 669))
+    requests: list[dict[str, object]] = []
+    for comment_id in comment_ids:
+        request = _effect_request_comment(
+            comment_id=comment_id,
+            created_at="2026-09-18T01:00:00Z",
+            authorization_revision=REVISION,
+        )
+        wire = str(request["body"]).splitlines()[-1].split(": ", 1)[1]
+        raw = json.loads(base64.b64decode(wire))
+        for field in ("issue_number", "role", "action", "change"):
+            del raw[field]
+        request["body"] = "WORKER_RESULT\n" + json.dumps(raw)
+        requests.append(request)
+
+    def row(run_id: int, request_id: int) -> dict[str, object]:
+        return {
+            "id": run_id,
+            "display_title": f"Scheduled Agent Application {request_id}",
+            "event": "issue_comment",
+            "head_sha": REVISION,
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+        }
+
+    run_ids = {9000 + index: comment_id for index, comment_id in enumerate(comment_ids)}
+    jobs: list[int] = []
+    direct: list[int] = []
+    pages: list[str] = []
+    later_run_id: int | None = None
+    below_cap = {"under-cap", "event-wrong", "event-missing", "unrelated-event-wrong"}
+    size = 99 if observation in below_cap else 1001
+
+    def observed_row(run_id: int, request_id: int) -> dict[str, object]:
+        run = row(run_id, request_id)
+        if run_id == later_run_id:
+            if observation == "late-rerun":
+                run.update(run_attempt=2, status="in_progress", conclusion=None)
+            elif observation == "late-attempt-bool":
+                run["run_attempt"] = True
+            elif observation == "late-attempt-float":
+                run["run_attempt"] = 1.0
+        return run
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        nonlocal later_run_id
+        if path.startswith("issues/comments?"):
+            return requests
+        if path.startswith("issues/138/comments?"):
+            return []
+        if path == "issues/138":
+            return _current_source_issue()
+        if path.startswith("issues/138/timeline?"):
+            return _preactivation_admission()
+        if path.startswith("actions/workflows/") and "/runs?" in path:
+            pages.append(path)
+            params = parse_qs(urlsplit(path).query)
+            page = int(params["page"][0])
+            rows = [
+                observed_row(run_id, comment_id)
+                for run_id, comment_id in run_ids.items()
+                if observation != "missing" or comment_id != comment_ids[-1]
+            ]
+            rows.extend(row(i, i + 100_000) for i in range(1, size + 1 - len(rows)))
+            if observation == "at-cap":
+                # The first correlated title is not in the capped filtered rows.
+                rows.append(rows.pop(0))
+            elif observation == "event-wrong":
+                rows[0]["event"] = "push"
+            elif observation == "event-missing":
+                rows[0].pop("event")
+            elif observation == "unrelated-event-wrong" and later_run_id is not None:
+                rows[-1]["event"] = "workflow_dispatch"
+            elif observation == "cap-event-count-mismatch" and "event" not in params:
+                rows[-1]["event"] = "push"
+            if observation == "late-duplicate" and later_run_id is not None:
+                rows.insert(0, row(10_000, run_ids[later_run_id]))
+            elif observation == "late-unrelated" and later_run_id is not None:
+                rows.insert(0, row(10_000, 109_000))
+            if observation == "duplicate-id":
+                rows[-1] = rows[-2]
+            if "event" in params:
+                assert params["event"] == ["issue_comment"]
+                page_rows = rows[:1000][(page - 1) * 100 : page * 100]
+            else:
+                page_rows = rows[(page - 1) * 100 : page * 100]
+            if observation == "short-page" and page == 11:
+                page_rows = []
+            if observation == "uncounted":
+                return {"workflow_runs": page_rows}
+            count: int | float = (
+                1000 if observation == "at-cap" and "event" in params else len(rows)
+            )
+            if observation == "late-page-count-float" and later_run_id is not None and page == 11:
+                count = float(count)
+            return {"total_count": count, "workflow_runs": page_rows}
+        run_path = path.split("/")
+        if run_path[:2] == ["actions", "runs"] and len(run_path) == 3:
+            run_id = int(run_path[2])
+            direct.append(run_id)
+            return observed_row(run_id, run_ids[run_id])
+        if run_path[:2] == ["actions", "runs"] and run_path[3:] == ["attempts", "1", "jobs"]:
+            run_id = int(run_path[2])
+            jobs.append(run_id)
+            if later_run_id is None:
+                # The later candidate has not had its first exact job observation.
+                # The other run's exact id still reports the unchanged failure
+                # when a separately visible run gains the same correlated title.
+                later_run_id = next(reversed([item for item in run_ids if item != run_id]))
+            return {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": run_id + 100,
+                        "name": "apply",
+                        "run_attempt": 1,
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ],
+            }
+        raise AssertionError(path)
+
+    completion = bridge.qualify_application_completion(
+        "owner/repo",
+        "token",
+        source=source,
+        current_revision=REVISION,
+        read=read,
+        now=datetime(2026, 9, 18, 2, 0, tzinfo=UTC),
+    )
+
+    assert completion.state == expected
+    if expected == "INVALID":
+        assert completion.reason == "application-completion-unbound-transport-unresolved"
+    if expected == "NONE":
+        assert sorted(jobs) == sorted(run_ids)
+        # Two counted inventories (one page each below the cap, or a
+        # filtered cap probe and 11 unfiltered pages each).
+        assert len(pages) == (2 if size < 1000 else 24), (
+            f"inventory calls={len(pages)}; run details={len(direct)}; jobs={len(jobs)}"
+        )
+        assert not direct
+
+
 def _completion_matrix_reader(
     requests: list[dict[str, object]],
     *,
