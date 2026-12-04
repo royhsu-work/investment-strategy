@@ -1052,6 +1052,7 @@ def _fresh_implementation_write_authorization(
     default_branch: str,
     current_revision: str,
     expected_head: str,
+    preserve_physical_test_save: bool = False,
 ) -> None:
     if _ref_head_sha(repository, token, default_branch) != current_revision:
         raise RuntimeError("implementation materialization default branch changed")
@@ -1066,6 +1067,13 @@ def _fresh_implementation_write_authorization(
     )
     if decision.head_sha != expected_head:
         raise RuntimeError("implementation carrier head changed before mutation")
+    if preserve_physical_test_save and (
+        decision.disposition != "RECONCILIATION_REQUIRED"
+        or not _physical_test_reconciliation_scope(
+            request, head=expected_head, reason=decision.reason
+        )
+    ):
+        raise RuntimeError("physical test save reconciliation authority changed")
 
 
 def _verify_implementation_manifest_freshness(
@@ -1120,6 +1128,11 @@ def _manifest_is_current(
     )
 
 
+_ConflictEntry = tuple[
+    str, tuple[object, object, object] | None, tuple[object, object, object] | None
+]
+
+
 def _reconciliation_overlay(
     request: MaterializationRequest,
     *,
@@ -1128,6 +1141,7 @@ def _reconciliation_overlay(
     current_revision: str,
     carrier_head: str,
     preserve_physical_test_save: bool = False,
+    observe_conflicts: Callable[[tuple[_ConflictEntry, ...]], None] | None = None,
 ) -> tuple[str, list[dict[str, object]], bool]:
     comparison = _as_mapping(
         cast(
@@ -1163,11 +1177,15 @@ def _reconciliation_overlay(
         current_revision,
     )
     manifest_paths = {file.path for file in request.files}
-    unresolved = any(
-        _tree_entry_identity(default_entries.get(path))
-        != _tree_entry_identity(carrier_entries.get(path))
-        for path in (default_changed & carrier_changed) - manifest_paths
+    conflicts = tuple(
+        (path, left, right)
+        for path in sorted((default_changed & carrier_changed) - manifest_paths)
+        if (left := _tree_entry_identity(default_entries.get(path)))
+        != (right := _tree_entry_identity(carrier_entries.get(path)))
     )
+    unresolved = bool(conflicts)
+    if observe_conflicts is not None:
+        observe_conflicts(conflicts)
     if unresolved and not (
         preserve_physical_test_save and not default_changed.intersection(manifest_paths)
     ):
@@ -1227,6 +1245,87 @@ def _reconciliation_overlay(
             }
         )
     return carrier_tree_sha, tree_elements, not unresolved
+
+
+def _physical_test_reconciliation_scope(
+    request: MaterializationRequest, *, head: str, reason: str
+) -> bool:
+    return (
+        request.base_sha == head
+        and reason
+        in {
+            "initial-carrier-requires-default-reconciliation",
+            "carrier-pr-base-is-stale",
+            "continuation-carrier-requires-default-reconciliation",
+        }
+        and bool(request.files)
+        and all(
+            file.expected_sha is not None
+            and PurePosixPath(file.path).parts[:1] == ("tests",)
+            and PurePosixPath(file.path).suffix == ".py"
+            for file in request.files
+        )
+    )
+
+
+def prove_repaired_initial_test_save(
+    request: MaterializationRequest,
+    source: WorkerRequest,
+    *,
+    repository: str,
+    token: str,
+    historical_revision: str,
+    current_revision: str,
+) -> bool:
+    """Reconstruct both sides of the same outside-manifest causal guard, read only."""
+    if historical_revision == current_revision:
+        return False
+    advanced = _proof_ancestry(repository, token, historical_revision, current_revision)
+    if (
+        "src/investment_strategy/scheduled_agent_application_materialization.py" not in advanced
+        or advanced.intersection(file.path for file in request.files)
+    ):
+        return False
+    decision = _qualified_implementation_decision(
+        request, source, repository=repository, token=token, current_revision=current_revision
+    )
+    parent = decision.head_sha
+    if (
+        decision.disposition != "RECONCILIATION_REQUIRED"
+        or parent is None
+        or not _physical_test_reconciliation_scope(request, head=parent, reason=decision.reason)
+    ):
+        return False
+    _verify_implementation_manifest_freshness(
+        request,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        carrier_head=parent,
+    )
+    # Both snapshots must select the identical manifest-only projection. Its
+    # non-import result is the typed witness for the old reconciliation refusal.
+    historical_conflicts: list[tuple[_ConflictEntry, ...]] = []
+    current_conflicts: list[tuple[_ConflictEntry, ...]] = []
+    historical = _reconciliation_overlay(
+        request,
+        repository=repository,
+        token=token,
+        current_revision=historical_revision,
+        carrier_head=parent,
+        preserve_physical_test_save=True,
+        observe_conflicts=historical_conflicts.append,
+    )
+    current = _reconciliation_overlay(
+        request,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        carrier_head=parent,
+        preserve_physical_test_save=True,
+        observe_conflicts=current_conflicts.append,
+    )
+    return historical == current and not current[2] and historical_conflicts == current_conflicts
 
 
 def _implementation_carrier_plan(
@@ -1545,22 +1644,9 @@ def _materialize_implementation_target(
             token=token,
             current_revision=current_revision,
             carrier_head=current_head,
-            preserve_physical_test_save=(
-                physical_development_save
-                and request.base_sha == current_head
-                and decision.reason
-                in {
-                    "initial-carrier-requires-default-reconciliation",
-                    "carrier-pr-base-is-stale",
-                    "continuation-carrier-requires-default-reconciliation",
-                }
-                and bool(request.files)
-                and all(
-                    file.expected_sha is not None
-                    and PurePosixPath(file.path).parts[:1] == ("tests",)
-                    and PurePosixPath(file.path).suffix == ".py"
-                    for file in request.files
-                )
+            preserve_physical_test_save=physical_development_save
+            and _physical_test_reconciliation_scope(
+                request, head=current_head, reason=decision.reason
             ),
         )
         parents = [current_head, current_revision] if imports_default else [current_head]
@@ -1653,6 +1739,7 @@ def _materialize_implementation_target(
             default_branch=default_branch,
             current_revision=current_revision,
             expected_head=current_head,
+            preserve_physical_test_save=preserves_carrier_tree,
         )
 
     tree_sha = base_tree_sha
@@ -1730,6 +1817,7 @@ def _materialize_implementation_target(
         _proof_tree_overlay(
             repository, token, parent=current_head, revision=revision, elements=tree_elements
         )
+        recheck_auth()
     if _ref_head_sha(repository, token, request.branch) != current_head:
         raise RuntimeError("implementation carrier moved before carrier handoff")
     if _ref_head_sha(repository, token, default_branch) != current_revision:
