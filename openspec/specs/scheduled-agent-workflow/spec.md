@@ -3965,6 +3965,8 @@ Accepted intent `I`, materialization/effect plan `P`, optional externally execut
 
 Before any later write, recovery SHALL use current repository truth and fresh authorization. Unknown or lost write outcomes SHALL be reconciled read-only first. A complete canonical proof SHALL skip duplicate mutation. A stale/expired `P` or existing `C` MAY receive a `PLAN_SUPERSEDED` disposition only after its invalidation and already-completed effects are proven; this ends that plan's execution authority without changing `I`. A replacement `P` or `C` MAY be created only when the same accepted intent remains current and the canonical proof plus exact current preimages, lineage, authorization, and non-conflict checks prove the operation remains safe. Same-path overlap or an unresolvable expected/observed preimage conflict SHALL remain fail-closed with its exact blocker and the existing governed correction path; no automatic overwrite, force update, semantic replay, or guessed payload is allowed.
 
+For an already accepted Lead artifact save on its existing PR, an actual change to the observed PR-base precondition from a proven disjoint default-branch advance MAY qualify that same immutable accepted effect for the existing supersession continuation. The existing owner SHALL qualify the exact old Plan and unique accepted/attempt lineage, prove its invalidation and the completed-effect frontier with read-only canonical evidence, and rule out unresolved or competing authority. A still-matching plan, an unknown effect, or a transport or Plan-ID change alone is not supersession. A complete exact effect SHALL be reconciled without a new plan or write. Only a known missing exact effect SHALL qualify the same-ACCEPT continuation, and Application SHALL independently requalify current authority and exact materialization preconditions before reconstructing only that effect through the existing Plan and non-force Carrier path. A new plan SHALL NOT change the accepted scope, replay its semantic Worker, introduce another ACCEPT, or perform a second effective write. Exact postcondition readback remains required.
+
 A `run_attempt > 1` value alone SHALL neither permanently block a safe continuation nor authorize rerunning its completed run/job. A continuation SHALL use the existing `APPLICATION_CONTINUATION` path and create a fresh run only after unique intent/current predecessor, current Issue/Change/Role/Action, exact evidence chain, fresh authorization, and a new qualified failure-evidence transition is proven. No new Action, ResultKind, retry registry, counter, queue, cursor, lease, or progress database is introduced.
 
 The existing `APPLICATION_CONTINUATION` correlation SHALL be extended to bind the accepted-decision digest, one exact predecessor run/job/attempt and artifact id/digest, the structured rejection-evidence digest, and a stable causal-episode fingerprint. The per-transition correlation SHALL be deterministic from qualified evidence, not an arbitrary nonce; identical evidence SHALL map to the same correlation and at most one next continuation/run. Each new run SHALL have exactly one evidence-linked predecessor in one linear chain. Duplicate, branching, missing, or ambiguous continuation/run/artifact links SHALL fail closed **for continuation or replay of that physical operation**. The stable episode fingerprint, which excludes run id, plan id, nonce, and date, SHALL preserve causal identity across distinct transition correlations without imposing a numeric attempt cap. Historical intent-only continuation comments do not qualify as new failure evidence. When a legacy attempt has only generic or incomplete failure evidence and a fresh canonical/safety proof cannot uniquely recover the remaining work and evidence chain, the owner SHALL return a specific evidence-incomplete blocker without emitting an **old-plan continuation**. This historical blocker SHALL NOT alone prohibit an independently authorized prospective correction with sufficient current final-state and material safety evidence.
@@ -4040,6 +4042,19 @@ A substantive recovery transition SHALL be eligible without a fixed numerical at
 - WHEN a later scheduled wake evaluates the accepted intent
 - THEN it performs no application rerun or semantic replay
 - AND it returns the existing evidence-bound fail-closed disposition
+
+#### Scenario: Changed exact PR base admits only the same accepted missing effect
+
+- GIVEN the unique qualified accepted Lead artifact save is still current on its existing PR, the actual PR base changed after a proved disjoint advance, the old exact Plan is invalid, and fresh canonical observations prove the effect is missing with no competing writer
+- WHEN the existing Bridge and Application qualify the same ACCEPT and causal transition
+- THEN the old Plan cannot write and only the existing continuation may replan the unchanged effect against exact fresh preimages
+- AND the existing Carrier performs one non-force effective head update with exact readback and no replay or duplicate ACCEPT
+
+#### Scenario: Already complete, unknown or competing outcomes never replan
+
+- GIVEN the old Plan is invalid after a disjoint advance and read-only observation either proves the same exact effect complete or cannot resolve its outcome or competing authority
+- WHEN the existing owner evaluates continuation
+- THEN established completion is consumed without a new Plan or write, while ambiguous/stale or competing evidence remains fail closed and is not a new authorization
 
 ### Requirement: Legacy Forward Correction is independently authorized and never replays accepted semantic work
 
@@ -4287,9 +4302,11 @@ An `APPLICATION_CARRIER_OUTCOME` comment is evidence only and SHALL use this exa
 
 The observed precondition is canonical JSON containing exactly the fields checked against the carrier plan, URL-safe base64 encoded without padding; use `none` only when the precondition was not observed or was unnecessary because the expected postcondition already held. The parser MUST decode and re-encode the value and require byte-for-byte equality with that canonical unpadded URL-safe encoding. Outcome is `COMPLETE|REFUSED|ERROR|UNKNOWN`; mutation status is `NO_WRITE|COMPLETED|UNKNOWN`; precondition is `MATCH|MISMATCH|UNKNOWN|NOT_REQUIRED`; postcondition is `COMPLETE|INCOMPLETE|UNKNOWN`. `COMPLETE` requires an exact complete postcondition and no failure. A mismatch/unknown precondition never authorizes a write. Failure summaries are one-line and redacted.
 
-The bridge SHALL match every report field to the exact accepted intent, continuation, application recovery artifact, carrier artifact, Plan-ID and operation. It releases one exact continuation only for one valid `COMPLETE` report whose observed precondition agrees with the qualified plan. It then reauthorizes and rechecks canonical postconditions. Other report outcomes do not continue or retry the same plan.
+The bridge SHALL match every report field to the exact accepted intent, continuation, application recovery artifact, carrier artifact, Plan-ID and operation. For an existing Plan it releases one exact continuation only for one valid `COMPLETE` report whose observed precondition agrees with that plan. It then reauthorizes and rechecks canonical postconditions. Other report outcomes do not continue or retry the same plan. The bounded same-ACCEPT supersession continuation defined by accepted-application rejection recovery does not retry the old Plan. It may use an exact report only as evidence, and requires independently qualified invalidation, completed-effect and causal proof through the same existing continuation owner.
 
 Before emitting another carrier handoff, the bridge SHALL inspect every earlier trusted `DISPATCH_REQUEST` comment on the runtime shard. A same-plan handoff without one exact durable outcome, an orphan request, an incomplete run, an ambiguous run, or an unreadable artifact fails closed. A later fail-closed dispatch cannot erase an older unresolved plan. The bridge never merges legacy application runs by shared accepted-decision hash or continuation correlation. The runtime shard is the issue from the current `DISPATCH_REQUEST` event. Evidence lookup SHALL paginate that issue's complete comment history without a `since` date or fixed recent-comment window; it SHALL use that complete history for continuation transports, carrier outcome reports, and prior dispatches. The repository-wide 30-day scan MAY remain for recent ingress discovery, but it is not an evidence-retention boundary. If the current request is absent from the complete shard history or any page cannot be read, the bridge SHALL fail closed.
+
+For the bounded accepted Lead artifact-save recovery, the bridge SHALL retain that complete trusted request and native run/attempt discovery. Before artifact I/O the bridge MAY omit only an exact attempt whose inability to emit the same Plan is positively proven from its complete qualified identity and causal relation to the first possible emission of the exact Plan in its accepted lineage. Plan-ID alone does not bind ACCEPT. The accepted timestamp SHALL NOT be used alone when earlier equivalent Plan generation remains possible. Equal, late, active, rerun, incomplete, missing or unorderable evidence, or a potentially relevant unresolved same-plan handoff, SHALL remain in the existing scan unless proved non-emitting. Existing freshness and exact artifact/outcome checks remain in force at emission and actuation; unresolved relevant evidence still fails closed.
 
 #### Scenario: One exact complete outcome resumes the application
 
@@ -4312,8 +4329,9 @@ Before emitting another carrier handoff, the bridge SHALL inspect every earlier 
 - GIVEN any earlier dispatch artifact handed off the same Plan-ID
 - AND its outcome report is absent, invalid, refused, error, unknown, or ambiguous
 - WHEN a later dispatch evaluates the accepted intent
-- THEN it emits no carrier write and no continuation
-- AND it preserves the precise carrier-outcome blocker
+- THEN it emits no carrier write, retry, or continuation for that same Plan
+- AND it preserves the precise blocker and emits no separate continuation unless all independent same-ACCEPT supersession predicates are proven
+- AND an exact changed-PR-base `REFUSED` / `NO_WRITE` report can contribute evidence but cannot by itself authorize supersession; missing, invalid, error, unknown, ambiguous, or otherwise unproven outcome evidence stays fail closed
 
 #### Scenario: Same-lineage plan conflicts cannot be hidden by a valid report
 
@@ -4337,6 +4355,19 @@ Before emitting another carrier handoff, the bridge SHALL inspect every earlier 
 - WHEN another fresh dispatch evaluates the accepted intent
 - THEN it searches the complete earlier request chain
 - AND it still fails closed on the older unreported Plan-ID
+
+#### Scenario: A proven pre-emission attempt avoids only its artifact reads
+
+- GIVEN complete trusted request/run inventory, an otherwise-qualified handoff, and an exact earlier attempt independently proven unable to have emitted the same Plan, even though its artifacts are unavailable
+- WHEN Carrier history qualification projects eligible attempts
+- THEN it retains complete inventory and does not list or download that attempt's artifacts
+- AND that attempt's unavailable artifact does not block the otherwise-qualified handoff
+
+#### Scenario: A late or partial rerun cannot be excluded using earlier timestamps
+
+- GIVEN an earlier run began before the phase boundary but a late, active, partially observed or unorderable attempt can still carry retained output or a relevant unknown handoff
+- WHEN Carrier history qualification evaluates that run
+- THEN it retains the relevant attempt and outcome checks, and fails closed if an eligible or unresolved attempt has an unavailable required artifact or unresolved exact outcome
 
 ### Requirement: Missing current-day Runtime shard uses a bounded event-triggered Check-in handoff
 
