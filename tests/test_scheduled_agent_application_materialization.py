@@ -6116,6 +6116,7 @@ def test_separate_forward_correction_git_witness_does_not_launder_original_unkno
     [
         "authorized",
         "nested-forward",
+        "nested-complete-manifest",
         "nested-default-workflow",
         "nested-default-workflow-added",
         "nested-default-workflow-unrelated",
@@ -6150,6 +6151,8 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     )
 
     nested = case.startswith("nested-")
+    multiple = case == "nested-complete-manifest"
+    second_path = "tests/test_second_correction.py"
     workflow_path = (
         ".github/workflows/unrelated-maintenance.yml"
         if case == "nested-default-workflow-unrelated"
@@ -6171,6 +6174,8 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         proof_git.path = "tests/test_existing_correction.py"
         proof_git.routing = proof_git.source.action
         common_paths = {proof_git.path: "prior content"}
+        if multiple:
+            common_paths[second_path] = "second prior content"
         if workflow_import and case != "nested-default-workflow-added":
             common_paths[workflow_path] = "name: established workflow"
         common = proof_git.commit(common_paths, "Common", (proof_git.base,), modes=before_modes)
@@ -6216,6 +6221,15 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     source = proof_git.source
     payload = proof_git.payload()
     result_kind = "more-implementation-required" if nested else "ready-for-openspec-review"
+    if multiple:
+        files = cast(list[dict[str, object]], payload["files"])
+        files.append(
+            {
+                "path": second_path,
+                "expected_sha": proof_git.entries(proof_git.base)[second_path]["sha"],
+                "blob_sha": proof_git.blob("second accepted content"),
+            }
+        )
     if case == "wrong-preimage":
         files = cast(list[dict[str, object]], payload["files"])
         files[0]["expected_sha"] = proof_git.blob("different accepted preimage")
@@ -6224,9 +6238,10 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         if nested
         else "Forward correction on the existing Change"
     )
-    head = proof_git.commit(
-        {proof_git.path: "accepted content"}, corrected_message, (normalization,)
-    )
+    authored_changes = {proof_git.path: "accepted content"}
+    if multiple:
+        authored_changes[second_path] = "second accepted content"
+    head = proof_git.commit(authored_changes, corrected_message, (normalization,))
     intended_head = head
     if case == "nested-wrong-target":
         proof_git.git("config", "user.name", "Other fixture signer")
@@ -6414,14 +6429,22 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             proof_git.message,
         )
         review = IndependentManifestReview(901, proof_git.base, manifest, "2026-11-22T17:00:00Z")
+        manifest_document = asdict(manifest)
+        if multiple:
+            # Supply the full scope on the wire; do not construct it by decoding
+            # with the production singleton reader that this regression exercises.
+            for field in ("path", "preimage", "postimage"):
+                del manifest_document[field]
+            manifest_document["files"] = payload["files"]
+        manifest_json = json.dumps(
+            manifest_document, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        manifest_digest = hashlib.sha256(manifest_json.encode()).hexdigest()
         review_body = "\n".join(
             (
                 "FORWARD_CORRECTION_MANIFEST_REVIEW",
-                f"Manifest-SHA256: {manifest.sha256}",
-                "Manifest-JSON: "
-                + json.dumps(
-                    asdict(manifest), sort_keys=True, separators=(",", ":"), ensure_ascii=False
-                ),
+                f"Manifest-SHA256: {manifest_digest}",
+                f"Manifest-JSON: {manifest_json}",
                 "Independent-Context-SHA256: " + "4" * 64,
                 f"Normalization-Commit: {normalization}",
                 f"Target-Commit: {intended_head}",
@@ -6488,10 +6511,51 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
                 "4" * 64,
             ),
         )
+        human_body = approved_prospective_comment_body(scope)
+        if multiple:
+            # Independently bind the reviewed raw bytes to the existing Human
+            # decision reference; do not let singleton serialization set the digest.
+            decision_scope = json.dumps(
+                [
+                    proof_git.repository,
+                    source.issue_number,
+                    _CHANGE,
+                    324,
+                    f"refs/heads/{proof_git.branch}",
+                    proof_git.base,
+                    reviewed_main,
+                    normalization,
+                    intended_head,
+                    manifest_digest,
+                    record.request_comment_id,
+                    digest,
+                    901,
+                    proof_git.base,
+                ],
+                separators=(",", ":"),
+            )
+            attested_scope = json.dumps(
+                [
+                    decision_scope,
+                    "same-account-separately-reviewed",
+                    review_native["node_id"],
+                    hashlib.sha256(review_body.encode()).hexdigest(),
+                    "4" * 64,
+                ],
+                separators=(",", ":"),
+            )
+            decision_hash = hashlib.sha256(attested_scope.encode()).hexdigest()
+            human_body = (
+                human_body.rsplit("\nHuman-Decision-For: ", 1)[0].replace(
+                    f"Manifest-SHA256: {manifest.sha256}", f"Manifest-SHA256: {manifest_digest}"
+                )
+                + f"\nHuman-Decision-For: issue:{source.issue_number}:"
+                + f"forward-correction:{decision_hash}"
+            )
         human = {
             **r9(712, head),
             "user": owner_user,
-            "body": approved_prospective_comment_body(scope),
+            "body": human_body,
         }
         comments.append(human)
         label_rows.append(
@@ -6577,6 +6641,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     if nested:
         expected_corrected = case in {
             "nested-forward",
+            "nested-complete-manifest",
             "nested-default-workflow",
             "nested-descendant",
             "nested-descendant-new-default",
@@ -6597,18 +6662,6 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             default_branch="main",
             prospective_only=True,
         )
-        if expected_corrected:
-            assert corrected is not None
-            assert corrected.prospective and corrected.human_comment_id == 712
-            assert corrected.qualified_at == "2026-11-22T18:45:00+00:00"
-            assert corrected.repair_head == head
-            assert corrected.materialization.target is not None
-            assert corrected.materialization.target.revision == visible_head
-            assert not corrected.materialization.target.validation_required
-            assert corrected.materialization.witness is not None
-            assert corrected.materialization.witness.revisions.mutation_preimage == normalization
-        else:
-            assert corrected is None
         from investment_strategy import issue_comment_bridge
         from investment_strategy.scheduled_agent_carrier import QualifiedApplicationJob
 
@@ -6634,7 +6687,9 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             prospective_only=True,
         )
         if expected_corrected:
-            assert quality is not None
+            assert quality is not None, (
+                "the independently authorized complete test replacement must qualify for Quality"
+            )
             assert quality.revision == head
             assert quality.carrier_revision == visible_head
             assert quality.forward_correction_comment_id == 712
@@ -6642,6 +6697,23 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             assert quality.quality_not_before == "2026-11-22T18:45:00+00:00"
         else:
             assert quality is None
+        if expected_corrected:
+            assert corrected is not None
+            assert corrected.prospective and corrected.human_comment_id == 712
+            assert corrected.qualified_at == "2026-11-22T18:45:00+00:00"
+            assert corrected.repair_head == head
+            assert corrected.materialization.target is not None
+            assert corrected.materialization.target.revision == visible_head
+            assert not corrected.materialization.target.validation_required
+            assert corrected.materialization.witness is not None
+            assert corrected.materialization.witness.revisions.mutation_preimage == normalization
+            if multiple:
+                assert corrected.materialization.witness.desired_blobs == (
+                    (proof_git.path, proof_git.desired),
+                    (second_path, proof_git.blob("second accepted content")),
+                )
+        else:
+            assert corrected is None
         batch = application_bridge.parse_effect_batch(raw, source, authorized_change=record.change)
         assert (
             application_bridge._accepted_correction_observer_for_batch(
