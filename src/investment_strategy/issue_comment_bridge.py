@@ -4008,6 +4008,160 @@ def qualify_development_dispatch_source(
         return None
 
 
+@dataclass(frozen=True)
+class _LeadCarrierHistory:
+    """Invocation-local proof inputs; absence always retains history."""
+
+    default_branch: str
+    accepted_revision: str
+    first_possible_emission: datetime | None
+
+
+def _lead_carrier_materialization(
+    record: ApplicationDecisionRecord,
+) -> MaterializationRequest | None:
+    if (record.role, record.action, record.result_kind, record.disposition) != (
+        "lead",
+        "resolve-question",
+        "ready-for-openspec-review",
+        "ACCEPTED",
+    ):
+        return None
+    source = WorkerRequest(record.issue_number, record.role, record.action)
+    try:
+        batch = parse_effect_batch(
+            record.raw_worker_result, source, authorized_change=record.change
+        )
+        if len(batch.effects) != 1 or batch.effects[0].kind != "github-mutation":
+            return None
+        payload = json.loads(batch.effects[0].payload_json)
+        return find_materialization_payload(payload, source)
+    except (TypeError, ValueError, RuntimeError):
+        return None
+
+
+def _lead_carrier_history(
+    record: ApplicationDecisionRecord,
+    plan: CarrierPlan,
+    *,
+    accepted_digest: str,
+    recovery_failure: object,
+    application_run: Mapping[str, object],
+    current_revision: str | None,
+    issue_comments: tuple[Mapping[str, object], ...],
+) -> _LeadCarrierHistory | None:
+    """Scope the projection and derive a lower bound only from non-equivalent history."""
+    default_branch = application_run.get("head_branch")
+    manifest = _lead_carrier_materialization(record)
+    if (
+        not isinstance(default_branch, str)
+        or not default_branch
+        or not isinstance(current_revision, str)
+        or not _SHA.fullmatch(current_revision)
+        or not _SHA.fullmatch(record.authorization_revision)
+        or manifest is None
+        or manifest.pr_number is None
+        or manifest.expected_change != record.change
+        or manifest.change != record.change
+        or not manifest.files
+        or not isinstance(recovery_failure, Mapping)
+        or _accepted_recovery_boundary(recovery_failure) != "CARRIER"
+        or recovery_failure.get("carrier_plan_id") != plan.plan_id
+        or plan.operation != "pull-request-head-update"
+        or plan.target.get("repository") != plan.repository
+        or plan.target.get("pull_request_number") != manifest.pr_number
+        or plan.target.get("ref") != f"refs/heads/{manifest.branch}"
+    ):
+        return None
+    no_cutoff = _LeadCarrierHistory(default_branch, record.authorization_revision, None)
+    authored_message = plan.requested.get("commit_message")
+    if authored_message != manifest.message:
+        return no_cutoff
+
+    url = github_repository_api_url(plan.repository, f"issues/{record.issue_number}")
+    matches: list[datetime] = []
+    other: list[tuple[ApplicationDecisionRecord, datetime]] = []
+    seen_requests: set[int] = set()
+    for comment in issue_comments:
+        body = comment.get("body")
+        if (
+            not is_github_actions_comment(comment)
+            or not isinstance(body, str)
+            or body.split("\n", 1)[0] != "APPLICATION_DECISION"
+        ):
+            continue
+        observed = parse_application_decision(body)
+        if observed is None:
+            return no_cutoff
+        if observed.disposition != "ACCEPTED" or (
+            observed.issue_number,
+            observed.action,
+            observed.change,
+        ) != (record.issue_number, record.action, record.change):
+            continue
+        stamp = _quality_time(comment.get("created_at"))
+        if (
+            stamp is None
+            or comment.get("updated_at") != comment.get("created_at")
+            or comment.get("issue_url") != url
+            or _positive_int(comment.get("id")) is None
+            or observed.request_comment_id in seen_requests
+        ):
+            return no_cutoff
+        seen_requests.add(observed.request_comment_id)
+        if observed.request_comment_id == record.request_comment_id:
+            if observed != record or hashlib.sha256(body.encode()).hexdigest() != accepted_digest:
+                return no_cutoff
+            matches.append(stamp)
+        else:
+            other.append((observed, stamp))
+    if len(matches) != 1:
+        return no_cutoff
+    cutoff = matches[0]
+    for previous, stamp in other:
+        if stamp > cutoff:
+            continue
+        # The exact commit message is part of the Carrier Plan. A different
+        # authenticated authored message cannot give the same plan; the same
+        # message or incomplete physical intent is not a proof of difference.
+        earlier = _lead_carrier_materialization(previous)
+        if earlier is None or earlier.message == authored_message:
+            return no_cutoff
+    return _LeadCarrierHistory(default_branch, record.authorization_revision, cutoff)
+
+
+def _carrier_dispatch_a1_end(
+    run: Mapping[str, object],
+    *,
+    repository: str,
+    branch: str,
+    comment: Mapping[str, object],
+) -> datetime | None:
+    source = _positive_int(comment.get("id"))
+    if source is None:
+        return None
+    row = _quality_bridge_run(run, repository, branch, source)
+    issued = _quality_time(comment.get("created_at"))
+    created, started, ended = (
+        _quality_time(run.get(key)) for key in ("created_at", "run_started_at", "updated_at")
+    )
+    if (
+        row is None
+        or row[1] != 1
+        or row[3] != "completed"
+        or row[4] not in {"success", "failure", "cancelled", "timed_out"}
+        or issued is None
+        or comment.get("updated_at") != comment.get("created_at")
+        or created is None
+        or started is None
+        or ended is None
+        or not issued <= created <= started < ended
+        or _positive_int(run.get("workflow_id")) is None
+    ):
+        return None
+    return ended
+
+
 def _prior_dispatch_handoff_reason(
     repository: str,
     token: str,
@@ -4017,12 +4171,13 @@ def _prior_dispatch_handoff_reason(
     current_dispatch_request_comment_id: int | None,
     plan_id: str,
     read: GitHubReader,
+    causal_history: _LeadCarrierHistory | None = None,
 ) -> str | None:
     """Do not repeat any earlier plan handoff without its exact durable outcome."""
 
     if current_dispatch_request_comment_id is None:
         return None
-    prior_ids = []
+    prior_sources: dict[int, Mapping[str, object]] = {}
     for comment in recent_comments:
         comment_id = _positive_int(comment.get("id"))
         body = comment.get("body")
@@ -4038,21 +4193,34 @@ def _prior_dispatch_handoff_reason(
             # Do not let a later valid or FAIL_CLOSED dispatch mask it.
             if parse_dispatch_request(body) is None:
                 return "application-completion-carrier-prior-dispatch-incomplete"
-            prior_ids.append(comment_id)
-    if not prior_ids:
+            if comment_id in prior_sources:
+                return "application-completion-carrier-prior-dispatch-ambiguous"
+            prior_sources[comment_id] = comment
+    if not prior_sources:
         return None
     # One read-only history observation for this handoff classification.
     # Never re-fetch the same full workflow history once per prior request;
     # the indexed snapshot is not shared across a later mutation boundary.
-    all_runs = _complete_workflow_runs(repository, token, _DISPATCH_WORKFLOW, read=read)
+    all_runs = _complete_workflow_runs(
+        repository, token, _DISPATCH_WORKFLOW, read=read, require_count=causal_history is not None
+    )
     if all_runs is None:
         return "application-completion-carrier-prior-dispatch-unavailable"
+    # A row without a native title could represent an otherwise-hidden attempt.
+    # Preserve the original artifact scan rather than project that inventory.
+    if causal_history is not None and any(
+        not isinstance(run.get("display_title"), str) or not run["display_title"]
+        for run in all_runs
+    ):
+        causal_history = None
     by_title: dict[str, list[Mapping[str, object]]] = {}
     for run in all_runs:
         title = run.get("display_title")
         if isinstance(title, str):
             by_title.setdefault(title, []).append(run)
-    for prior_comment_id in sorted(prior_ids, reverse=True):
+    examined: dict[int, tuple[Mapping[str, object], Mapping[str, object]]] = {}
+    excluded: set[int] = set()
+    for prior_comment_id in sorted(prior_sources, reverse=True):
         runs = by_title.get(render_dispatch_run_name(prior_comment_id), [])
         if not runs:
             return "application-completion-carrier-prior-dispatch-incomplete"
@@ -4062,6 +4230,19 @@ def _prior_dispatch_handoff_reason(
         run_id = _positive_int(run.get("id"))
         if run_id is None or run.get("status") != "completed":
             return "application-completion-carrier-prior-dispatch-incomplete"
+        source = prior_sources[prior_comment_id]
+        examined[run_id] = (run, source)
+        if (
+            causal_history is not None
+            and causal_history.first_possible_emission is not None
+            and run.get("head_sha") == causal_history.accepted_revision
+        ):
+            terminal_end = _carrier_dispatch_a1_end(
+                run, repository=repository, branch=causal_history.default_branch, comment=source
+            )
+            if terminal_end is not None and terminal_end < causal_history.first_possible_emission:
+                excluded.add(run_id)
+                continue
         artifacts_payload = read(
             repository,
             token,
@@ -4098,6 +4279,65 @@ def _prior_dispatch_handoff_reason(
         prior_carrier = prior_result.qualified_carrier
         if prior_carrier is not None and prior_carrier.plan.plan_id == plan_id:
             return "application-completion-carrier-outcome-missing"
+    if excluded and causal_history is not None:
+        try:
+            # Re-observe counted discovery as well as latest attempt. An
+            # exact run GET alone cannot exclude a newly visible duplicate.
+            # Check artifact-consuming rows too: a later attempt could emit
+            # the same Plan after their earlier result was read.
+            fresh_runs = _complete_workflow_runs(
+                repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+            )
+            if fresh_runs is None or any(
+                not isinstance(run.get("display_title"), str) or not run["display_title"]
+                for run in fresh_runs
+            ):
+                return "application-completion-carrier-prior-dispatch-unavailable"
+            for checked_id, (original, source) in examined.items():
+                observed = [
+                    row
+                    for row in fresh_runs
+                    if isinstance(row, Mapping)
+                    and (
+                        row.get("id") == checked_id
+                        or row.get("display_title") == original.get("display_title")
+                    )
+                ]
+                if len(observed) != 1:
+                    return "application-completion-carrier-prior-dispatch-incomplete"
+                [fresh] = observed
+                if (
+                    checked_id in excluded
+                    and _carrier_dispatch_a1_end(
+                        fresh,
+                        repository=repository,
+                        branch=causal_history.default_branch,
+                        comment=source,
+                    )
+                    is None
+                ):
+                    return "application-completion-carrier-prior-dispatch-incomplete"
+                if any(
+                    fresh.get(field) != original.get(field)
+                    for field in (
+                        "id",
+                        "display_title",
+                        "workflow_id",
+                        "event",
+                        "path",
+                        "head_branch",
+                        "head_sha",
+                        "run_attempt",
+                        "status",
+                        "conclusion",
+                        "created_at",
+                        "run_started_at",
+                        "updated_at",
+                    )
+                ):
+                    return "application-completion-carrier-prior-dispatch-incomplete"
+        except (HTTPError, OSError, RuntimeError, TypeError, ValueError):
+            return "application-completion-carrier-prior-dispatch-unavailable"
     return None
 
 
@@ -4938,6 +5178,15 @@ def _application_job(
                 current_dispatch_request_comment_id=current_dispatch_request_comment_id,
                 plan_id=qualified_carrier.plan.plan_id,
                 read=read,
+                causal_history=_lead_carrier_history(
+                    record,
+                    qualified_carrier.plan,
+                    accepted_digest=accepted_decision_sha256,
+                    recovery_failure=recovery_failure,
+                    application_run=run,
+                    current_revision=current_revision,
+                    issue_comments=issue_comments,
+                ),
             )
             if prior_handoff_reason is not None:
                 return ApplicationCompletion(
