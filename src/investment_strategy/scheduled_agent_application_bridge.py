@@ -55,6 +55,7 @@ from investment_strategy.scheduled_agent_carrier import (
     CarrierRequired,
     GitHubWriteObservation,
     carrier_plan_document,
+    carrier_pr_identity,
     github_comment_has_app_provenance,
     github_complete_run_jobs,
     github_original_request_matches,
@@ -5612,8 +5613,11 @@ def qualify_application_continuation_predecessor(
     current_comment_id: int,
     expected_record: ApplicationDecisionRecord | None = None,
     transport_issue_number: int,
+    current_revision: str | None = None,
+    default_branch: str | None = None,
     read: Callable[[str, str, str], object] | None = None,
     artifact_reader: Callable[[str, str, str], bytes] | None = None,
+    on_lead_carrier_admission: Callable[[Mapping[str, object] | None], None] | None = None,
 ) -> ApplicationRecoveryArtifact | ApplicationExceptionArtifact | None:
     """Verify the exact prior artifact and reject duplicate continuation branches."""
 
@@ -5690,6 +5694,27 @@ def qualify_application_continuation_predecessor(
     )
     if evidence is None:
         return None
+    if isinstance(evidence, ApplicationRecoveryArtifact) and (
+        accepted_record.role,
+        accepted_record.action,
+    ) == ("lead", "resolve-question"):
+        from investment_strategy.issue_comment_bridge import qualify_lead_carrier_continuation
+
+        if not qualify_lead_carrier_continuation(
+            repository,
+            token,
+            record=accepted_record,
+            recovery=evidence,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            transport_issue_number=transport_issue_number,
+            issue_comments=decision_comments,
+            runtime_comments=transport_comments,
+            read=api_read,
+            artifact_reader=artifact_reader,
+            on_admission=on_lead_carrier_admission,
+        ):
+            return None
     proof = (
         classify_application_exception_recovery(
             record=accepted_record, artifact=evidence, repository=repository, token=token
@@ -8782,6 +8807,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     accepted_raw_worker_result: str | None = None
     continuation: ApplicationContinuationRequest | None = None
     predecessor_evidence: ApplicationRecoveryArtifact | ApplicationExceptionArtifact | None = None
+    lead_carrier_admission: list[Mapping[str, object] | None] = []
     if isinstance(body, str):
         continuation = parse_application_continuation_request(body)
         if body.startswith(APPLICATION_CONTINUATION_MARKER) and continuation is None:
@@ -8831,6 +8857,9 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             current_comment_id=event_comment_id,
             expected_record=accepted_intent,
             transport_issue_number=transport_issue_number,
+            current_revision=args.revision,
+            default_branch=args.default_branch,
+            on_lead_carrier_admission=lead_carrier_admission.append,
         )
         if predecessor_evidence is None:
             raise ValueError("application continuation predecessor evidence is invalid")
@@ -9551,6 +9580,11 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         application_worker_result = json.dumps(document, sort_keys=True, separators=(",", ":"))
 
     try:
+        if lead_carrier_admission and (expected_pr := lead_carrier_admission[0]) is not None:
+            number = _strict_positive_int(expected_pr.get("number"))
+            latest = _github_json(repository, token, f"pulls/{number}") if number else None
+            if not isinstance(latest, Mapping) or carrier_pr_identity(latest) != expected_pr:
+                raise RuntimeError("accepted Lead carrier changed before materialization")
         if missing_pr_only_plan is not None:
             # Native carrier actuator is the mutation boundary and rechecks
             # the accepted PR-only plan against fresh GitHub postconditions.
@@ -9627,6 +9661,11 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 allow_pending_continuation=pending_continuation,
             )
     except CarrierRequired as exc:
+        if lead_carrier_admission and (
+            lead_carrier_admission[0] is None
+            or exc.plan.expected.get("pull_request") != lead_carrier_admission[0]
+        ):
+            raise RuntimeError("accepted Lead carrier changed before replacement handoff") from exc
         # CarrierRequired is the hard invocation-exit boundary. Persist only
         # the exact application-authorized plan; a later fresh wake must
         # reconstruct repository truth before any missing effect or successor.

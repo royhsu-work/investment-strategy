@@ -78,6 +78,7 @@ from investment_strategy.scheduled_agent_carrier import (
     CarrierPlan,
     QualifiedApplicationJob,
     QualifiedCarrierPlan,
+    carrier_pr_identity,
     github_comment_has_app_provenance,
     github_complete_job_inventory,
     github_complete_run_jobs,
@@ -1978,6 +1979,7 @@ def _qualified_carrier_for_application_run(
     job: QualifiedApplicationJob,
     record: ApplicationDecisionRecord,
     read: GitHubReader,
+    artifact_reader: Callable[[str, str, str], bytes] | None = None,
 ) -> QualifiedCarrierPlan | None:
     """Recover one current-attempt carrier Artifact without replaying its producer."""
 
@@ -2012,7 +2014,8 @@ def _qualified_carrier_for_application_run(
         raise RuntimeError("application carrier Artifact identity is invalid")
     artifact_id, digest = identity
 
-    raw = read_github_artifact_bytes(repository, token, f"actions/artifacts/{artifact_id}/zip")
+    download = read_github_artifact_bytes if artifact_reader is None else artifact_reader
+    raw = download(repository, token, f"actions/artifacts/{artifact_id}/zip")
     if f"sha256:{hashlib.sha256(raw).hexdigest()}" != digest:
         raise RuntimeError("application carrier Artifact digest is invalid")
     try:
@@ -4341,6 +4344,294 @@ def _prior_dispatch_handoff_reason(
     return None
 
 
+def _lead_carrier_live_disposition(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    recovery: ApplicationRecoveryArtifact,
+    plan: CarrierPlan,
+    current_revision: str | None,
+    default_branch: object,
+    runtime_url: object,
+    read: GitHubReader,
+    observe_pr: Callable[[Mapping[str, object]], None] | None = None,
+) -> Literal["OUTSIDE_SCOPE", "UNCHANGED", "COMPLETE", "PLAN_SUPERSEDED", "BLOCKED"]:
+    """Observe the one accepted physical effect before granting a different Plan."""
+    manifest = _lead_carrier_materialization(record)
+    evidence = recovery.document.get("failure_evidence")
+    old_pr = plan.expected.get("pull_request")
+    if (
+        manifest is None
+        or manifest.pr_number is None
+        or manifest.change != record.change
+        or manifest.expected_change != record.change
+        or not manifest.files
+        or plan.operation != "pull-request-head-update"
+        or plan.force is not False
+        or plan.target.get("repository") != repository
+        or plan.target.get("pull_request_number") != manifest.pr_number
+        or plan.target.get("ref") != f"refs/heads/{manifest.branch}"
+        or not isinstance(evidence, Mapping)
+        or _accepted_recovery_boundary(evidence) != "CARRIER"
+        or evidence.get("carrier_plan_id") != plan.plan_id
+        or not isinstance(old_pr, Mapping)
+    ):
+        return "OUTSIDE_SCOPE"
+    if not isinstance(default_branch, str) or current_revision is None:
+        return "BLOCKED"
+    try:
+        live = read(repository, token, f"pulls/{manifest.pr_number}")
+        if not isinstance(live, Mapping):
+            return "BLOCKED"
+        live_pr = carrier_pr_identity(live)
+        if live_pr == old_pr:
+            return "UNCHANGED"
+        payloads = _materialization_effects(
+            record.raw_worker_result,
+            WorkerRequest(record.issue_number, record.role, record.action),
+            change=record.change,
+        )
+        if len(payloads) != 1:
+            return "BLOCKED"
+        source = WorkerRequest(record.issue_number, record.role, record.action)
+        original_path = f"issues/comments/{record.request_comment_id}"
+        origin = read(repository, token, original_path)
+
+        def original_read(repo: str, credential: str, path: str) -> object:
+            return origin if path == original_path else read(repo, credential, path)
+
+        original = _qualified_physical_original_accepted_effects(
+            record=record, source=source, repository=repository, token=token, read=original_read
+        )
+        if (
+            original is None
+            or len(original.effects) != 1
+            or original.effects[0].kind != "github-mutation"
+            or json.loads(original.effects[0].payload_json) != payloads[0]
+        ):
+            return "BLOCKED"
+        proof = prove_materialization(
+            payloads[0],
+            source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            accepted_authorization_revision=record.authorization_revision,
+            allow_pending_continuation=True,
+            accepted_intent=True,
+        )
+        if proof.disposition == "COMPLETE":
+            return "COMPLETE"
+        previous_base, live_base, previous_head = (
+            old_pr.get("base"),
+            live_pr.get("base"),
+            old_pr.get("head"),
+        )
+        if (
+            not isinstance(origin, Mapping)
+            or not isinstance(runtime_url, str)
+            or origin.get("issue_url") != runtime_url
+            or proof.disposition != "INCOMPLETE"
+            or proof.carrier_plan is not None
+            or not isinstance(previous_base, Mapping)
+            or not isinstance(live_base, Mapping)
+            or not isinstance(previous_head, Mapping)
+            or plan.expected.get("ref_sha") != previous_head.get("sha")
+            or plan.requested.get("expected_head_sha") != previous_head.get("sha")
+            or not isinstance(old_base := previous_base.get("sha"), str)
+            or not isinstance(new_base := live_base.get("sha"), str)
+            or not _SHA.fullmatch(old_base)
+            or not _SHA.fullmatch(new_base)
+            or old_base == new_base
+            or live_pr != {**old_pr, "base": {**previous_base, "sha": new_base}}
+            or _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=old_base,
+                current_revision=new_base,
+                read=read,
+            )
+            is None
+        ):
+            return "BLOCKED"
+        if observe_pr is not None:
+            observe_pr(live_pr)
+        return "PLAN_SUPERSEDED"
+    except (OSError, RuntimeError, TypeError, ValueError, LookupError):
+        return "BLOCKED"
+
+
+def _supersession_history_bound(
+    record: ApplicationDecisionRecord,
+    history: _LeadCarrierHistory | None,
+    issue_comments: tuple[Mapping[str, object], ...],
+) -> bool:
+    """Do not treat a same-shard snapshot as proof about an older equivalent ACCEPT."""
+    if history is not None and history.first_possible_emission is not None:
+        return True
+    # A historical plan may not embed its exact authored message. Only a
+    # single exact ACCEPT can then establish the same source horizon.
+    matches: list[ApplicationDecisionRecord] = []
+    for comment in issue_comments:
+        raw = comment.get("body")
+        if (
+            not is_github_actions_comment(comment)
+            or not isinstance(raw, str)
+            or raw.split("\n", 1)[0] != "APPLICATION_DECISION"
+        ):
+            continue
+        prior = parse_application_decision(raw)
+        if prior is None:
+            return False
+        if prior.disposition == "ACCEPTED" and (
+            prior.issue_number,
+            prior.role,
+            prior.action,
+            prior.change,
+        ) == (record.issue_number, record.role, record.action, record.change):
+            if _quality_time(comment.get("created_at")) is None or comment.get(
+                "updated_at"
+            ) != comment.get("created_at"):
+                return False
+            matches.append(prior)
+    return matches == [record]
+
+
+def qualify_lead_carrier_continuation(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    recovery: ApplicationRecoveryArtifact,
+    current_revision: str | None,
+    default_branch: str | None,
+    transport_issue_number: int,
+    issue_comments: tuple[Mapping[str, object], ...],
+    runtime_comments: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+    artifact_reader: Callable[[str, str, str], bytes] | None,
+    on_admission: Callable[[Mapping[str, object] | None], None] | None = None,
+) -> bool:
+    """Independently requalify a scoped Lead continuation before any writes."""
+    if _lead_carrier_materialization(record) is None:
+        return True
+    evidence = recovery.document.get("failure_evidence")
+    if not isinstance(evidence, Mapping) or _accepted_recovery_boundary(evidence) != "CARRIER":
+        return True
+    if current_revision is None or default_branch is None:
+        return False
+    try:
+        run = read(repository, token, f"actions/runs/{recovery.run_id}")
+        origin = run.get("repository") if isinstance(run, Mapping) else None
+        head = run.get("head_repository") if isinstance(run, Mapping) else None
+        trigger = _positive_int(recovery.document.get("trigger_comment_id"))
+        if (
+            not isinstance(run, Mapping)
+            or run.get("id") != recovery.run_id
+            or run.get("run_attempt") != recovery.run_attempt
+            or run.get("status") != "completed"
+            or run.get("event") != "issue_comment"
+            or run.get("path") != f".github/workflows/{_APPLICATION_WORKFLOW}"
+            or run.get("head_branch") != default_branch
+            or trigger is None
+            or run.get("display_title") != render_application_run_name(trigger)
+            or not isinstance(origin, Mapping)
+            or origin.get("full_name") != repository
+            or not isinstance(head, Mapping)
+            or head.get("full_name") != repository
+        ):
+            return False
+        jobs = github_complete_run_jobs(
+            repository,
+            token,
+            run_id=recovery.run_id,
+            run_attempt=recovery.run_attempt,
+            read=read,
+        )
+        job = None if jobs is None else jobs.single_apply
+        if job is None or job.id != recovery.job_id or job.status != "completed":
+            return False
+        carrier = _qualified_carrier_for_application_run(
+            repository,
+            token,
+            record.request_comment_id,
+            run=run,
+            run_id=recovery.run_id,
+            run_attempt=recovery.run_attempt,
+            job=job,
+            record=record,
+            read=read,
+            artifact_reader=artifact_reader,
+        )
+        if carrier is None or carrier.plan.plan_id != evidence.get("carrier_plan_id"):
+            return False
+        owner = repository.split("/", 1)[0]
+        outcome, _reason = _carrier_outcome_status(
+            recent_comments=runtime_comments,
+            owner=owner,
+            repository=repository,
+            source=WorkerRequest(record.issue_number, record.role, record.action),
+            record=record,
+            accepted_decision_sha256=recovery.accepted_decision_sha256,
+            recovery_artifact=recovery,
+            qualified_carrier=carrier,
+        )
+        if outcome == "BLOCKED":
+            return False
+        observed_pr: list[Mapping[str, object]] = []
+        live = _lead_carrier_live_disposition(
+            repository,
+            token,
+            record=record,
+            recovery=recovery,
+            plan=carrier.plan,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            runtime_url=github_repository_api_url(repository, f"issues/{transport_issue_number}"),
+            read=read,
+            observe_pr=observed_pr.append,
+        )
+        if live == "COMPLETE":
+            if on_admission is not None:
+                on_admission(None)
+            return True
+        if outcome != "NONE" or live != "PLAN_SUPERSEDED":
+            return False
+        history = _lead_carrier_history(
+            record,
+            carrier.plan,
+            accepted_digest=recovery.accepted_decision_sha256,
+            recovery_failure=evidence,
+            application_run=run,
+            current_revision=current_revision,
+            issue_comments=issue_comments,
+        )
+        admissible = _supersession_history_bound(record, history, issue_comments) and (
+            _prior_dispatch_handoff_reason(
+                repository,
+                token,
+                recent_comments=runtime_comments,
+                owner=owner,
+                current_dispatch_request_comment_id=max(
+                    (_positive_int(comment.get("id")) or 0 for comment in runtime_comments),
+                    default=0,
+                )
+                + 1,
+                plan_id=carrier.plan.plan_id,
+                read=read,
+                causal_history=history,
+            )
+            is None
+        )
+        if admissible and on_admission is not None:
+            on_admission(observed_pr[0])
+        return admissible
+    except (OSError, RuntimeError, TypeError, ValueError, LookupError):
+        return False
+
+
 def _qualified_unapplied_terminal_carrier_effect(
     repository: str,
     token: str,
@@ -5170,28 +5461,90 @@ def _application_job(
                     request_comment_id=request_comment_id,
                     recovery_artifact=recovery_artifact,
                 )
+            history = _lead_carrier_history(
+                record,
+                qualified_carrier.plan,
+                accepted_digest=accepted_decision_sha256,
+                recovery_failure=recovery_failure,
+                application_run=run,
+                current_revision=current_revision,
+                issue_comments=issue_comments,
+            )
+            live_disposition = _lead_carrier_live_disposition(
+                repository,
+                token,
+                record=record,
+                recovery=recovery_artifact,
+                plan=qualified_carrier.plan,
+                current_revision=current_revision,
+                default_branch=run.get("head_branch"),
+                runtime_url=next(
+                    (
+                        row.get("issue_url")
+                        for row in recent_comments
+                        if row.get("id") == current_dispatch_request_comment_id
+                    ),
+                    None,
+                ),
+                read=read,
+            )
+            if live_disposition == "BLOCKED":
+                return ApplicationCompletion(
+                    "INVALID",
+                    "application-completion-carrier-supersession-unqualified",
+                    request_comment_id=request_comment_id,
+                    recovery_artifact=recovery_artifact,
+                )
+            if live_disposition == "COMPLETE":
+                return ApplicationCompletion(
+                    "RESUMABLE",
+                    "application-completion-continuation-required",
+                    request_comment_id=request_comment_id,
+                    recovery_artifact=recovery_artifact,
+                )
+            history_comments = recent_comments
+            dispatch_boundary = current_dispatch_request_comment_id
+            if live_disposition == "PLAN_SUPERSEDED":
+                if dispatch_boundary is None or not _supersession_history_bound(
+                    record, history, issue_comments
+                ):
+                    return ApplicationCompletion(
+                        "INVALID",
+                        "application-completion-carrier-supersession-history-unavailable",
+                        request_comment_id=request_comment_id,
+                        recovery_artifact=recovery_artifact,
+                    )
+                history_comments = tuple(
+                    comment for comment in recent_comments if comment.get("id") != dispatch_boundary
+                )
+                dispatch_boundary = (
+                    max(
+                        [_positive_int(comment.get("id")) or 0 for comment in history_comments],
+                        default=dispatch_boundary,
+                    )
+                    + 1
+                )
             prior_handoff_reason = _prior_dispatch_handoff_reason(
                 repository,
                 token,
-                recent_comments=recent_comments,
+                recent_comments=history_comments,
                 owner=repository.split("/", 1)[0],
-                current_dispatch_request_comment_id=current_dispatch_request_comment_id,
+                current_dispatch_request_comment_id=dispatch_boundary,
                 plan_id=qualified_carrier.plan.plan_id,
                 read=read,
-                causal_history=_lead_carrier_history(
-                    record,
-                    qualified_carrier.plan,
-                    accepted_digest=accepted_decision_sha256,
-                    recovery_failure=recovery_failure,
-                    application_run=run,
-                    current_revision=current_revision,
-                    issue_comments=issue_comments,
-                ),
+                causal_history=history,
             )
             if prior_handoff_reason is not None:
                 return ApplicationCompletion(
                     "INVALID",
                     prior_handoff_reason,
+                    request_comment_id=request_comment_id,
+                    recovery_artifact=recovery_artifact,
+                )
+            if live_disposition == "PLAN_SUPERSEDED":
+                return ApplicationCompletion(
+                    "RESUMABLE",
+                    "application-completion-continuation-required",
                     request_comment_id=request_comment_id,
                     recovery_artifact=recovery_artifact,
                 )
