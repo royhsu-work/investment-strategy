@@ -71,6 +71,7 @@ def _subject() -> ProspectiveApprovalSubject:
             role=target.role,
             action=target.route,
             original_git_message="test: earlier save",
+            files=manifest.files,
         ),
         review=IndependentManifestReview(
             review_id=25,
@@ -126,7 +127,7 @@ def test_exact_approved_in_process_consume(monkeypatch: pytest.MonkeyPatch, case
         ),
         witness=materialization.MaterializationWitness(
             subject.target_sha,
-            ((manifest.path, manifest.postimage),),
+            tuple((file.path, file.blob_sha) for file in manifest.files),
             materialization.MaterializationRevisions(
                 target.default_revision,
                 target.parent,

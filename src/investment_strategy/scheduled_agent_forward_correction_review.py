@@ -2,23 +2,35 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
-from typing import cast
+from typing import TypeGuard, cast
 
 from investment_strategy.scheduled_agent_forward_correction_source import (
+    CompleteProspectiveManifest,
     CurrentCorrectionTarget,
     IndependentManifestReview,
     ProspectiveManifest,
+    parse_prospective_manifest,
 )
 from investment_strategy.scheduled_agent_wire import LineWireContract
 
 MANIFEST_REVIEW_WIRE = LineWireContract(
     "FORWARD_CORRECTION_MANIFEST_REVIEW", ("Manifest-SHA256", "Manifest-JSON")
 )
+
+
+# Conservative read-side ceiling for a native review, not a claimed GitHub
+# top-level review limit or a smaller manifest authorization boundary. The
+# immutable ACCEPT carries the complete operation inside base64 comment data.
+MAX_NATIVE_REVIEW_BODY_CHARS = 65_536
+_MAX_LEGACY_REVIEW_BODY_CHARS = 12_000
+
+
+def native_manifest_review_body(body: object) -> TypeGuard[str]:
+    return isinstance(body, str) and len(body) <= MAX_NATIVE_REVIEW_BODY_CHARS
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,21 +77,27 @@ def _time(value: object) -> datetime | None:
     return time if time.tzinfo is not None else None
 
 
-def _manifest(text: object, expected_digest: str) -> ProspectiveManifest | None:
-    if not isinstance(text, str) or len(text) > 12_000:
+def parse_native_review_manifest(
+    body: str, content: str, expected_digest: str
+) -> ProspectiveManifest | CompleteProspectiveManifest | None:
+    try:
+        manifest = parse_prospective_manifest(content, expected_digest)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(manifest, ProspectiveManifest) and len(body) > _MAX_LEGACY_REVIEW_BODY_CHARS:
+        return None
+    return manifest
+
+
+def _manifest(
+    text: object, expected_digest: str
+) -> ProspectiveManifest | CompleteProspectiveManifest | None:
+    if not native_manifest_review_body(text):
         return None
     fields = MANIFEST_REVIEW_WIRE.parse(text)
     if fields is None or fields["Manifest-SHA256"] != expected_digest:
         return None
-    content = fields["Manifest-JSON"]
-    try:
-        manifest = ProspectiveManifest.from_document(_map(json.loads(content)))
-    except (TypeError, ValueError):
-        return None
-    canonical = json.dumps(
-        asdict(manifest), sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    return manifest if content == canonical and manifest.sha256 == expected_digest else None
+    return parse_native_review_manifest(text, fields["Manifest-JSON"], expected_digest)
 
 
 def verify_independent_manifest_review(

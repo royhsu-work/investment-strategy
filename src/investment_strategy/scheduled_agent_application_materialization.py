@@ -3426,9 +3426,7 @@ def _proof_forward_correction_objects(
             and reviewed_trees == (manifest.import_tree, manifest.target_tree)
             and request.expected_change == request.change
             and request.message == manifest.message
-            and request.files
-            == (WorkProductFile(manifest.path, manifest.postimage, manifest.preimage),)
-            and bool(re.fullmatch(r"tests/test_[a-zA-Z0-9_]+[.]py", manifest.path))
+            and request.files == manifest.files
         )
         if not workflow_import:
             raise RuntimeError("forward correction workflow-import source scope contradicts")

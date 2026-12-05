@@ -5257,14 +5257,13 @@ def _saved_development_quality_obligation(
             or corrected_time <= original_time
             or original_request is None
             or original_request.pr_number != correction.repair_pr
-            or len(original_request.files) != 1
             or target is None
             or witness is None
             or target.pr_number != correction.repair_pr
             or target.branch != original_request.branch
             or witness.revision != correction.repair_head
-            or witness.desired_blobs
-            != tuple((file.path, file.blob_sha) for file in original_request.files)
+            or sorted(witness.desired_blobs)
+            != sorted((file.path, file.blob_sha) for file in original_request.files)
             or witness.revisions.current_default != current_revision
             or witness.revisions.carrier_base != original_request.base_sha
             or len(
