@@ -17,6 +17,7 @@ from investment_strategy.scheduled_agent_application_carrier import (
 from investment_strategy.scheduled_agent_application_materialization import (
     MaterializationRequest,
     find_materialization_payload,
+    prove_reviewed_forward_correction_objects,
 )
 from investment_strategy.scheduled_agent_carrier import github_paginated_mappings
 from investment_strategy.scheduled_agent_effects import (
@@ -444,7 +445,9 @@ def read_native_correction_label_approval(
             pr_number=target.pull_request,
             current_revision=current_revision,
         )
-        if not carrier.qualified or (
+        # Reconciliation-required proves identity, not write authority. The
+        # independently approved subject must still pass exact native proof.
+        if carrier.disposition not in {"QUALIFIED", "RECONCILIATION_REQUIRED"} or (
             carrier.repository,
             carrier.issue_number,
             carrier.change,
@@ -496,6 +499,8 @@ def read_native_correction_label_approval(
             approved.subject.target_sha,
         ) != (candidate.normalization_sha, candidate.target_sha):
             return None
+        if carrier.disposition == "RECONCILIATION_REQUIRED":
+            prove_reviewed_forward_correction_objects(approved, token=token)
         return approved, completion.accepted_record
     except (OSError, RuntimeError, TypeError, ValueError):
         return None

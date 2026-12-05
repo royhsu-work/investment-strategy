@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from email.message import Message
@@ -6119,6 +6120,14 @@ def test_separate_forward_correction_git_witness_does_not_launder_original_unkno
         "nested-complete-manifest",
         "nested-complete-manifest-cas",
         "nested-complete-manifest-clean-overlap",
+        "nested-complete-manifest-clean-overlap-with-workflow",
+        "nested-complete-manifest-conflict",
+        "nested-complete-manifest-dirty-authored-tree",
+        "nested-complete-manifest-dirty-overlap",
+        "nested-complete-manifest-requested-overlap",
+        "nested-complete-manifest-workflow-overlap",
+        "nested-complete-manifest-mode-drift",
+        "nested-complete-manifest-unavailable-git",
         "nested-complete-manifest-mismatch",
         "nested-default-workflow",
         "nested-default-workflow-added",
@@ -6154,8 +6163,41 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     )
 
     nested = case.startswith("nested-")
-    clean_overlap = case == "nested-complete-manifest-clean-overlap"
-    cas = clean_overlap or case in {
+    clean_overlap = case in {
+        "nested-complete-manifest-clean-overlap",
+        "nested-complete-manifest-clean-overlap-with-workflow",
+    }
+    rejected_overlap = case in {
+        "nested-complete-manifest-conflict",
+        "nested-complete-manifest-dirty-overlap",
+        "nested-complete-manifest-dirty-authored-tree",
+        "nested-complete-manifest-requested-overlap",
+        "nested-complete-manifest-workflow-overlap",
+        "nested-complete-manifest-mode-drift",
+        "nested-complete-manifest-unavailable-git",
+    }
+    overlap_case = clean_overlap or rejected_overlap
+    if overlap_case:
+        run_git = validation_resource._run_candidate_command
+
+        def isolated_git(
+            command: tuple[str, ...], *, cwd: Path, environment: Mapping[str, str]
+        ) -> subprocess.CompletedProcess[str] | None:
+            origin = f"https://github.com/{proof_git.repository}.git"
+            if command[:2] == ("git", "fetch") and origin in command:
+                if case == "nested-complete-manifest-unavailable-git":
+                    return None
+                # Only the network endpoint is replaced; production Git runs
+                # the actual fetch, merge base and native three-way proof.
+                proof_git.git("update-ref", "refs/heads/fixture-default", proof_git.main)
+                command = tuple(
+                    proof_git.directory.resolve().as_uri() if arg == origin else arg
+                    for arg in command
+                )
+            return run_git(command, cwd=cwd, environment=environment)
+
+        monkeypatch.setattr(validation_resource, "_run_candidate_command", isolated_git)
+    cas = overlap_case or case in {
         "nested-complete-manifest-cas",
         "nested-complete-manifest-mismatch",
     }
@@ -6192,16 +6234,16 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             common_paths[workflow_path] = "name: established workflow"
         overlap_path = "docs/shared.md"
         unchanged_lines = "".join(f"context line {number}\n" for number in range(8))
-        if clean_overlap:
+        if overlap_case:
             common_paths[overlap_path] = f"prior carrier\n{unchanged_lines}prior default\n"
         common = proof_git.commit(common_paths, "Common", (proof_git.base,), modes=before_modes)
         carrier_paths = {
             "docs/local.md": "keep",
             f"openspec/changes/{_CHANGE}/proposal.md": "approved",
         }
-        if clean_overlap:
+        if overlap_case:
             carrier_paths[overlap_path] = f"carrier edit\n{unchanged_lines}prior default\n"
-        if case == "nested-carrier-workflow-overlap":
+        if case in {"nested-carrier-workflow-overlap", "nested-complete-manifest-workflow-overlap"}:
             carrier_paths[workflow_path] = "name: carrier-authored workflow"
         proof_git.base = proof_git.commit(
             carrier_paths,
@@ -6210,8 +6252,12 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         )
         main_path = "src/investment_strategy/independent_main.py"
         main_paths = {main_path: "import"}
-        if clean_overlap:
+        if overlap_case:
             main_paths[overlap_path] = f"prior carrier\n{unchanged_lines}default edit\n"
+        if case == "nested-complete-manifest-conflict":
+            main_paths[overlap_path] = f"conflicting default edit\n{unchanged_lines}prior default\n"
+        if case == "nested-complete-manifest-requested-overlap":
+            main_paths[second_path] = "default changed manifest preimage"
         if workflow_import:
             main_paths[workflow_path] = "name: exact deployed workflow"
         proof_git.main = proof_git.commit(main_paths, "Deployed work", (common,), modes=after_modes)
@@ -6222,12 +6268,14 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         proof_git.prs[0]["draft"] = False
         proof_git.prs[0]["user"] = {"login": "royhsu-work", "type": "User", "id": 100}
         proof_git.prs[0]["body"] = "Refs #322"
+        if overlap_case:
+            proof_git.prs[0]["mergeable"] = True
         imported = dict(main_paths)
-        if clean_overlap:
+        if overlap_case:
             imported[overlap_path] = f"carrier edit\n{unchanged_lines}default edit\n"
         if case == "nested-default-workflow-substitution":
             imported[workflow_path] = "name: not deployed workflow"
-        if case == "nested-dirty":
+        if case in {"nested-dirty", "nested-complete-manifest-dirty-overlap"}:
             imported["docs/local.md"] = "wrong"
         parents = (proof_git.base, proof_git.main)
         if case == "nested-reversed":
@@ -6235,11 +6283,25 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         normalization = proof_git.commit(
             imported, f"Reconcile default-branch ancestry for {_CHANGE}", parents, modes=after_modes
         )
-        if clean_overlap:
+        if case == "nested-complete-manifest-unavailable-git":
+            # GitHub may have a stale merge ref while claiming mergeability.
+            # Neither substitute can prove these exact source objects.
+            proof_git.git("update-ref", "refs/pull/324/merge", common)
+            assert proof_git.git("rev-parse", "refs/pull/324/merge") != normalization
+        if overlap_case:
             assert proof_git.git("merge-base", proof_git.base, proof_git.main) == common
-            assert proof_git.git("merge-tree", "--write-tree", proof_git.base, proof_git.main) == (
-                proof_git.git("rev-parse", f"{normalization}^{{tree}}")
-            )
+            if case == "nested-complete-manifest-conflict":
+                with pytest.raises(subprocess.CalledProcessError) as conflict:
+                    proof_git.git("merge-tree", "--write-tree", proof_git.base, proof_git.main)
+                assert conflict.value.returncode == 1
+            elif clean_overlap:
+                assert proof_git.git(
+                    "merge-tree", "--write-tree", proof_git.base, proof_git.main
+                ) == (proof_git.git("rev-parse", f"{normalization}^{{tree}}"))
+            elif case == "nested-complete-manifest-dirty-overlap":
+                assert proof_git.git(
+                    "merge-tree", "--write-tree", proof_git.base, proof_git.main
+                ) != (proof_git.git("rev-parse", f"{normalization}^{{tree}}"))
         monkeypatch.setattr(
             materialization, "_qualified_implementation_decision", lambda *_args, **_kw: None
         )
@@ -6268,7 +6330,20 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     authored_changes = {proof_git.path: "accepted content"}
     if multiple:
         authored_changes[second_path] = reviewed_second_content
-    head = proof_git.commit(authored_changes, corrected_message, (normalization,))
+    head = proof_git.commit(
+        authored_changes,
+        corrected_message,
+        (normalization,),
+        modes={second_path: "100755"} if case == "nested-complete-manifest-mode-drift" else None,
+    )
+    if case == "nested-complete-manifest-dirty-authored-tree":
+        empty = proof_git.git("mktree", stdin="")
+        root = proof_git.git("ls-tree", head)
+        tree = proof_git.git("mktree", stdin=f"{root}\n040000 tree {empty}\tunauthorized\n")
+        tampered = proof_git.git("commit-tree", tree, "-p", normalization, stdin=corrected_message)
+        assert proof_git.entries(head) == proof_git.entries(tampered)
+        assert proof_git.git("rev-parse", f"{head}^{{tree}}") != tree
+        head = tampered
     intended_head = head
     if case == "nested-wrong-target":
         proof_git.git("config", "user.name", "Other fixture signer")
@@ -6293,6 +6368,10 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     if nested:
 
         def validation_read(repo: str, token: str, path: str, **kwargs: object) -> object:
+            if path.startswith("git/blobs/"):
+                data = cast(dict[str, object], proof_git.api(repo, token, path, **kwargs))
+                oid = path.removeprefix("git/blobs/")
+                return {**data, "size": int(proof_git.git("cat-file", "-s", oid))}
             if path.startswith("pulls/324/files?"):
                 base = cast(dict[str, object], proof_git.prs[0]["base"])["sha"]
                 return proof_git.comparison(cast(str, base), proof_git.head)["files"]
@@ -6642,6 +6721,15 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
                 return review_rows[0]
             if path.startswith("pulls/324/reviews?"):
                 return review_rows
+            if overlap_case and path.startswith("git/ref/heads/"):
+                observed = cast(dict[str, object], proof_git.api(_repository, _token, path))
+                return {
+                    **observed,
+                    "ref": "refs/" + path.removeprefix("git/ref/"),
+                    "object": {**cast(dict[str, object], observed["object"]), "type": "commit"},
+                }
+            if overlap_case and path.startswith("pulls/324/files?"):
+                return proof_git.comparison(common, proof_git.head)["files"]
         if path.startswith("issues/comments/"):
             comment_id = int(path.rsplit("/", 1)[1])
             return next(item for item in comments if item["id"] == comment_id)
@@ -6684,7 +6772,68 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             "sender": owner_user,
         }
 
+        if overlap_case:
+            from investment_strategy import issue_comment_bridge
+            from investment_strategy.scheduled_agent_effects import parse_effect_batch
+            from investment_strategy.scheduled_agent_forward_correction_evidence import (
+                read_native_correction_label_approval,
+            )
+
+            request = materialization.parse_materialization_payload(payload, source)
+            effect = parse_effect_batch(raw, source, authorized_change=record.change).effects[0]
+            fact = application_bridge.RecoveryEvidenceNode(
+                "ORIGINAL_EFFECT",
+                effect,
+                False,
+                materialization_observation=materialization.MaterializationProof(
+                    "INCOMPLETE", application_request=request
+                ),
+            )
+            old_exception = application_bridge.ApplicationExceptionArtifact(
+                75,
+                1,
+                76,
+                77,
+                "sha256:" + "a" * 64,
+                record.request_comment_id,
+                digest,
+                "b" * 64,
+                "c" * 64,
+                {},
+            )
+            # Supply the already-qualified prior-ACCEPT observation, not the
+            # carrier, native review, merge, or write decision under test.
+            monkeypatch.setattr(
+                issue_comment_bridge,
+                "qualify_application_completion",
+                lambda *_args, **_kw: issue_comment_bridge.ApplicationCompletion(
+                    "RESUMABLE",
+                    "qualified historical original",
+                    request_comment_id=record.request_comment_id,
+                    recovery_artifact=old_exception,
+                    accepted_record=record,
+                    accepted_decision_sha256=digest,
+                    accepted_proof=application_bridge.AcceptedPostEffectProof(
+                        "INDETERMINATE",
+                        "original remains unknown",
+                        original_effect_proof=application_bridge.RecoveryProofResult(
+                            "UNKNOWN", "ORIGINAL_EFFECT", fact, "ORIGINAL_EFFECT", 0
+                        ),
+                    ),
+                ),
+            )
+
         def requalify(evidence: AcceptedAudit = accepted) -> ReservedProspectiveApproval | None:
+            if overlap_case:
+                observed = read_native_correction_label_approval(
+                    event,
+                    repository=proof_git.repository,
+                    token=_TOKEN,
+                    current_revision=proof_git.main,
+                    default_branch="main",
+                    read=native,
+                )
+                return None if observed is None else observed[0]
             return read_native_reserved_prospective_approval(
                 event, target=scope.target, audit=evidence, token=_TOKEN, read=native
             )
@@ -6742,6 +6891,14 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             # Even a matching visible tree cannot launder that missing authority.
             proof_git.set_head(head)
             cast(dict[str, object], review_graphql["pullRequest"])["headRefOid"] = head
+        elif rejected_overlap:
+            assert approved is None
+            assert proof_git.mutations == []
+            assert proof_git.git("rev-parse", scope.target.ref) == proof_git.base
+            # Externally presenting the desired ref does not cure absent
+            # exact integration or full-tree proof in the observer.
+            proof_git.set_head(head)
+            cast(dict[str, object], review_graphql["pullRequest"])["headRefOid"] = head
         else:
             assert approved is not None
             assert (
@@ -6774,6 +6931,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             "nested-complete-manifest",
             "nested-complete-manifest-cas",
             "nested-complete-manifest-clean-overlap",
+            "nested-complete-manifest-clean-overlap-with-workflow",
             "nested-default-workflow",
             "nested-descendant",
             "nested-descendant-new-default",
@@ -6997,7 +7155,9 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     else:
         assert correction is None
     assert proof_git.mutations == (
-        [f"refs/heads/{proof_git.branch}"] if case == "nested-complete-manifest-cas" else []
+        [f"refs/heads/{proof_git.branch}"]
+        if clean_overlap or case == "nested-complete-manifest-cas"
+        else []
     )
 
 
