@@ -8,6 +8,7 @@ no Issue-comment protocol and never consumes a dispatch Artifact.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -59,6 +60,8 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _is_executor_task_and_implementation_materialization,
     _is_executor_task_bookkeeping,
     _is_historical_merged_carrier,
+    _native_clean_integration_tree,
+    _NativeIntegration,
     _open_pr_payload,
     _pending_source_is_current,
     _read_source_issue,
@@ -123,6 +126,7 @@ class MaterializationRevisions:
     carrier_base: str
     mutation_preimage: str
     current_default: str
+    authored_parent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +147,7 @@ class MaterializationProof:
     application_request: MaterializationRequest | None = None
     carrier_plan: CarrierPlan | None = None
     historical_witness: MaterializationWitness | None = None
+    ordinary_native_save: _OrdinaryNativeSave | None = None
 
     def __post_init__(self) -> None:
         if self.disposition == "COMPLETE":
@@ -152,6 +157,10 @@ class MaterializationProof:
             raise ValueError("unproved materialization cannot carry a target or witness")
         elif self.disposition in {"CONTRADICTORY", "UNKNOWN"} and not self.reason:
             raise ValueError("unproved materialization requires a reason")
+        if self.ordinary_native_save is not None and (
+            self.disposition != "INCOMPLETE" or self.application_request is None
+        ):
+            raise ValueError("only proven incomplete work may carry native normalization")
         if self.carrier_plan is not None and (
             self.disposition != "INCOMPLETE" or self.application_request is None
         ):
@@ -1443,6 +1452,7 @@ def _implementation_carrier_plan(
     tree_sha: str,
     parents: list[str],
     message: str,
+    expected_pr: Mapping[str, object] | None = None,
 ) -> CarrierPlan:
     if request.pr_number is None:
         raise RuntimeError("implementation carrier plan requires an exact PR")
@@ -1450,6 +1460,9 @@ def _implementation_carrier_plan(
     if pr is None:
         raise RuntimeError("implementation carrier PR observation is unavailable")
     carrier_ref = f"refs/heads/{request.branch}"
+    pr_identity = carrier_pr_identity(pr)
+    if expected_pr is not None and pr_identity != expected_pr:
+        raise RuntimeError("ordinary native integration PR identity changed before handoff")
     return make_carrier_plan(
         repository=repository,
         issue_number=source.issue_number,
@@ -1465,7 +1478,7 @@ def _implementation_carrier_plan(
         expected={
             "ref": carrier_ref,
             "ref_sha": current_head,
-            "pull_request": carrier_pr_identity(pr),
+            "pull_request": pr_identity,
             "commit_parents": parents,
             "commit_tree_sha": tree_sha,
             "commit_message": message,
@@ -1652,6 +1665,215 @@ def _prove_default_owned_workflow_import(
         raise RuntimeError("forward correction workflow is not an exact default-owned import")
 
 
+@dataclass(frozen=True)
+class _OrdinaryNativeSave:
+    integration: _NativeIntegration
+    authored: tuple[dict[str, object], ...]
+    bound_pr: Mapping[str, object] | None = None
+
+
+def _ordinary_native_scope(request: MaterializationRequest, source: WorkerRequest) -> bool:
+    """Narrow bootstrap for ordinary existing-file saves, not any other authority."""
+    return (
+        (source.role, source.action) == ("executor", _IMPLEMENTATION_ACTION)
+        and request.pr_number is not None
+        and request.expected_change == request.change != "unset"
+        and any(not file.path.startswith("tests/") for file in request.files)
+        and any(file.blob_sha != file.expected_sha for file in request.files)
+        and all(
+            file.expected_sha is not None
+            and not file.path.startswith((".github/", "agents/", "openspec/"))
+            for file in request.files
+        )
+    )
+
+
+def _ordinary_normalization_message(change: str) -> str:
+    return f"Reconcile native default-branch ancestry for {change}"
+
+
+def _ordinary_native_save(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    parent: str,
+    default: str,
+) -> _OrdinaryNativeSave | None:
+    """Share native Git facts between missing-work proof, construction and readback."""
+    if parent == default or parent != request.base_sha:
+        return None
+    common, default_paths, carrier_paths = _divergence_inputs(
+        repository, token, current_revision=default, carrier_revision=parent
+    )
+    if not default_paths.intersection(carrier_paths | {file.path for file in request.files}):
+        return None  # Preserve the existing disjoint path without a Git fetch.
+    if request.message == _ordinary_normalization_message(request.change):
+        raise RuntimeError(
+            "ordinary native integration message is reserved for its detached parent"
+        )
+    native = _native_clean_integration_tree(
+        repository, token, carrier=parent, default=default, common=common, files=request.files
+    )
+
+    for path in (
+        native.carrier.keys()
+        | native.default.keys()
+        | native.common.keys()
+        | native.normalized.keys()
+    ):
+        if not path.startswith((".github/", "agents/", "openspec/")):
+            continue
+        p = native.carrier.get(path)
+        d = native.default.get(path)
+        m = native.common.get(path)
+        n = native.normalized.get(path)
+        if (
+            (p != m and d != m)
+            or (n != p and (p != m or n != d))
+            or (path.startswith(".github/workflows/") and n != p)
+        ):
+            raise RuntimeError("ordinary native integration overlaps protected content")
+
+    authored: tuple[dict[str, object], ...] = tuple(
+        {
+            "path": file.path,
+            "mode": native.normalized[file.path][0],
+            "type": "blob",
+            "sha": file.blob_sha,
+        }
+        for file in request.files
+    )
+    return _OrdinaryNativeSave(native, authored)
+
+
+def _prepare_native_ordinary_parent(
+    request: MaterializationRequest,
+    save: _OrdinaryNativeSave,
+    *,
+    repository: str,
+    token: str,
+    current_head: str,
+    current_revision: str,
+    recheck: Callable[[], None],
+) -> tuple[str, str]:
+    """Create only exact detached Git objects; the existing Carrier owns the ref."""
+    native = save.integration
+    elements: list[dict[str, object]] = []
+    for path in sorted(native.carrier.keys() | native.normalized.keys()):
+        previous = native.carrier.get(path)
+        desired = native.normalized.get(path)
+        if previous == desired:
+            continue
+        if desired is None and previous is not None:
+            elements.append({"path": path, "mode": previous[0], "type": previous[1], "sha": None})
+        elif desired is not None:
+            elements.append(
+                {"path": path, "mode": desired[0], "type": desired[1], "sha": desired[2]}
+            )
+
+    recheck()
+    for sha, contents in native.generated.items():
+        created = _as_mapping(
+            _github_json(
+                repository,
+                token,
+                "git/blobs",
+                method="POST",
+                payload={
+                    "encoding": "base64",
+                    "content": base64.b64encode(contents).decode("ascii"),
+                },
+            )
+        )
+        if created is None or created.get("sha") != sha:
+            raise RuntimeError("ordinary native integration generated blob was not observed")
+    recheck()
+    tree = create_exact_git_tree(
+        lambda path, **kwargs: _github_json(repository, token, path, **kwargs),
+        base_tree_sha=native.carrier_tree,
+        elements=elements,
+        label="ordinary native integration",
+    )
+    if tree != native.tree:
+        raise RuntimeError("ordinary native integration normalization tree contradicts")
+    recheck()
+    message = _ordinary_normalization_message(request.change)
+    normalization = create_exact_git_commit(
+        lambda path, **kwargs: _github_json(repository, token, path, **kwargs),
+        message=message,
+        tree_sha=tree,
+        parents=[current_head, current_revision],
+        label="ordinary native integration",
+    )
+    commit, parents = _proof_commit(repository, token, normalization)
+    if parents != (current_head, current_revision) or commit.get("message") != message:
+        raise RuntimeError("ordinary native integration normalization lineage contradicts")
+    observed_tree, observed = _revision_tree_snapshot(
+        repository, token, normalization, exact_commit=commit
+    )
+    if (
+        observed_tree != native.tree
+        or {
+            path: _tree_entry_identity(entry)
+            for path, entry in observed.items()
+            if entry["type"] != "tree"
+        }
+        != native.normalized
+    ):
+        raise RuntimeError("ordinary native integration normalization readback contradicts")
+    return normalization, tree
+
+
+def _proof_ordinary_native_witness(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    authored: str,
+    normalization: str,
+    accepted_revision: str,
+) -> bool:
+    """Verify the specifically bound ordinary N→T witness, not a legacy merge."""
+    commit, parents = _proof_commit(repository, token, normalization)
+    if commit.get("message") != _ordinary_normalization_message(request.change):
+        return False
+    if parents != (request.base_sha, accepted_revision):
+        raise RuntimeError("ordinary native integration witness parent identities contradict")
+    proof = _ordinary_native_save(
+        request,
+        repository=repository,
+        token=token,
+        parent=request.base_sha,
+        default=accepted_revision,
+    )
+    if proof is None:
+        raise RuntimeError("ordinary native integration witness has no matching scope")
+    tree, entries = _revision_tree_snapshot(repository, token, normalization, exact_commit=commit)
+    if (
+        tree != proof.integration.tree
+        or {
+            path: _tree_entry_identity(entry)
+            for path, entry in entries.items()
+            if entry["type"] != "tree"
+        }
+        != proof.integration.normalized
+    ):
+        raise RuntimeError("ordinary native integration witness has wrong normalization tree")
+    authored_commit, authored_parents = _proof_commit(repository, token, authored)
+    authored_tree = _as_mapping(authored_commit.get("tree"))
+    if (
+        authored_parents != (normalization,)
+        or authored_tree is None
+        or authored_tree.get("sha") != proof.integration.authored_tree
+    ):
+        raise RuntimeError("ordinary native integration witness has wrong authored tree")
+    _proof_tree_overlay(
+        repository, token, parent=normalization, revision=authored, elements=list(proof.authored)
+    )
+    return True
+
+
 def _prepare_import_only_implementation_parent(
     request: MaterializationRequest,
     *,
@@ -1717,6 +1939,7 @@ def _materialize_implementation_target(
     settled_reconciliation_base: str | None = None,
     physical_development_save: bool = False,
     before_write: Callable[[], None] | None = None,
+    ordinary_native_save: _OrdinaryNativeSave | None = None,
 ) -> ValidationResourceTarget:
     if source.action != _IMPLEMENTATION_ACTION or source.role != "executor":
         raise RuntimeError("implementation carrier materialization source is invalid")
@@ -1730,16 +1953,60 @@ def _materialize_implementation_target(
         current_revision=current_revision,
     )
     current_head = cast(str, decision.head_sha)
-    _verify_implementation_manifest_freshness(
-        request,
-        repository=repository,
-        token=token,
-        current_revision=current_revision,
-        carrier_head=current_head,
-    )
+    if ordinary_native_save is None:
+        _verify_implementation_manifest_freshness(
+            request,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            carrier_head=current_head,
+        )
     normalized_parent = None
     preserves_carrier_tree = False
-    if decision.disposition == "RECONCILIATION_REQUIRED" and current_head != current_revision:
+    expected_pr = ordinary_native_save.bound_pr if ordinary_native_save is not None else None
+
+    def recheck_pr() -> None:
+        if expected_pr is not None:
+            latest = _as_mapping(_github_json(repository, token, f"pulls/{request.pr_number}"))
+            if latest is None or carrier_pr_identity(latest) != expected_pr:
+                raise RuntimeError(
+                    "ordinary native integration PR identity changed during construction"
+                )
+
+    if ordinary_native_save is not None:
+        if (
+            not _ordinary_native_scope(request, source)
+            or ordinary_native_save.bound_pr is None
+            or request.base_sha != current_head
+            or decision.disposition not in {"QUALIFIED", "RECONCILIATION_REQUIRED"}
+        ):
+            raise RuntimeError("ordinary native integration current carrier is stale")
+
+        def recheck_normalization() -> None:
+            _fresh_implementation_write_authorization(
+                request,
+                source,
+                repository=repository,
+                token=token,
+                default_branch=default_branch,
+                current_revision=current_revision,
+                expected_head=current_head,
+            )
+            recheck_pr()
+
+        normalized_parent, base_tree_sha = _prepare_native_ordinary_parent(
+            request,
+            ordinary_native_save,
+            repository=repository,
+            token=token,
+            current_head=current_head,
+            current_revision=current_revision,
+            recheck=recheck_normalization,
+        )
+        tree_elements = list(ordinary_native_save.authored)
+        parents = [normalized_parent]
+        message = request.message
+    elif decision.disposition == "RECONCILIATION_REQUIRED" and current_head != current_revision:
         base_tree_sha, tree_elements, imports_default = _reconciliation_overlay(
             request,
             repository=repository,
@@ -1831,7 +2098,11 @@ def _materialize_implementation_target(
         message = request.message
 
     def recheck_auth() -> None:
-        if normalized_parent is not None and before_write is not None:
+        if (
+            normalized_parent is not None
+            and ordinary_native_save is None
+            and before_write is not None
+        ):
             before_write()
         _fresh_implementation_write_authorization(
             request,
@@ -1843,6 +2114,7 @@ def _materialize_implementation_target(
             expected_head=current_head,
             preserve_physical_test_save=preserves_carrier_tree,
         )
+        recheck_pr()
 
     tree_sha = base_tree_sha
     if any(file.path.startswith(".github/workflows/") for file in request.files):
@@ -1875,6 +2147,11 @@ def _materialize_implementation_target(
             label="implementation materialization",
         )
 
+    if (
+        ordinary_native_save is not None
+        and tree_sha != ordinary_native_save.integration.authored_tree
+    ):
+        raise RuntimeError("ordinary native integration authored tree contradicts")
     recheck_auth()
     revision = create_exact_git_commit(
         lambda api_path, **kwargs: _github_json(repository, token, api_path, **kwargs),
@@ -1938,6 +2215,7 @@ def _materialize_implementation_target(
             tree_sha=tree_sha,
             parents=parents,
             message=message,
+            expected_pr=expected_pr,
         )
     )
 
@@ -1954,6 +2232,7 @@ def _existing_target(
     before_write: Callable[[], None] | None = None,
     settled_reconciliation_base: str | None = None,
     physical_development_save: bool = False,
+    ordinary_native_save: _OrdinaryNativeSave | None = None,
 ) -> ValidationResourceTarget:
     if request.pr_number is None:
         raise RuntimeError("existing Change materialization requires an exact PR")
@@ -1968,6 +2247,7 @@ def _existing_target(
             before_write=before_write,
             settled_reconciliation_base=settled_reconciliation_base,
             physical_development_save=physical_development_save,
+            ordinary_native_save=ordinary_native_save,
         )
     plan = WorkProductPlan(
         True,
@@ -2029,6 +2309,7 @@ def _construct_materialization(
     before_write: Callable[[], None] | None = None,
     settled_reconciliation_base: str | None = None,
     physical_development_save: bool = False,
+    ordinary_native_save: _OrdinaryNativeSave | None = None,
 ) -> ValidationResourceTarget:
     """Freshly authorize and apply one generic carrier/materialization effect."""
 
@@ -2167,6 +2448,7 @@ def _construct_materialization(
         before_write=before_write,
         settled_reconciliation_base=settled_reconciliation_base,
         physical_development_save=physical_development_save,
+        ordinary_native_save=ordinary_native_save,
     )
 
 
@@ -2231,6 +2513,7 @@ def apply_materialization(
             before_write=before_write,
             settled_reconciliation_base=settled_reconciliation_base,
             physical_development_save=physical_development_save,
+            ordinary_native_save=proof.ordinary_native_save,
         )
         # A successful API/constructor result is never completion authority.
         proof = prove_materialization(
@@ -2441,13 +2724,13 @@ def _proof_ancestry(repository: str, token: str, ancestor: str, revision: str) -
     return frozenset(paths)
 
 
-def _divergent_path_evidence(
+def _divergence_inputs(
     repository: str,
     token: str,
     *,
     current_revision: str,
     carrier_revision: str,
-) -> tuple[frozenset[str], frozenset[str]]:
+) -> tuple[str, frozenset[str], frozenset[str]]:
     """Qualify merge-base and both exact path diffs without a capped commit list."""
     comparison = _as_mapping(
         _github_json(repository, token, f"compare/{current_revision}...{carrier_revision}")
@@ -2489,6 +2772,22 @@ def _divergent_path_evidence(
     common = cast(str, fork["sha"])
     default_paths = _proof_ancestry(repository, token, common, current_revision)
     carrier_paths = _proof_ancestry(repository, token, common, carrier_revision)
+    return common, default_paths, carrier_paths
+
+
+def _divergent_path_evidence(
+    repository: str,
+    token: str,
+    *,
+    current_revision: str,
+    carrier_revision: str,
+) -> tuple[frozenset[str], frozenset[str]]:
+    _, default_paths, carrier_paths = _divergence_inputs(
+        repository,
+        token,
+        current_revision=current_revision,
+        carrier_revision=carrier_revision,
+    )
     return default_paths, carrier_paths
 
 
@@ -2623,6 +2922,8 @@ def _proof_witness(
     token: str,
     revision: str,
     current_revision: str,
+    ordinary_authorization_revision: str | None = None,
+    ordinary_witness: Callable[[str], None] | None = None,
 ) -> str | None:
     """Find accepted content in the complete carrier graph, never in a local API result."""
     comparison, commits, _paths = _proof_comparison(repository, token, request.base_sha, revision)
@@ -2644,6 +2945,23 @@ def _proof_witness(
             # Snapshot equality alone does not prove the accepted mutation. Its exact
             # message, write parent, changed paths, and desired objects must agree.
             if commit.get("message") != request.message:
+                continue
+            if (
+                ordinary_authorization_revision is not None
+                and len(parents) == 1
+                and parents[0] != request.base_sha
+                and _proof_ordinary_native_witness(
+                    request,
+                    repository=repository,
+                    token=token,
+                    authored=sha,
+                    normalization=parents[0],
+                    accepted_revision=ordinary_authorization_revision,
+                )
+            ):
+                if ordinary_witness is not None:
+                    ordinary_witness(parents[0])
+                witness = sha
                 continue
             if parents[0] != request.base_sha:
                 parent_relation, _commits, parent_paths = _proof_comparison(
@@ -3025,6 +3343,36 @@ def prove_materialization(
         if merged and claimed:
             raise RuntimeError("materialization merged target has a competing active carrier")
         revision = cast(str, revision)
+        ordinary_scope = (
+            _ordinary_native_scope(request, source)
+            and actual_change == request.change
+            and request.pr_number == number
+            and branch == request.branch
+        )
+
+        observed_pr_identity = carrier_pr_identity(pr) if ordinary_scope else None
+
+        def recheck_native_carrier() -> None:
+            latest = _as_mapping(_github_json(repository, token, f"pulls/{number}"))
+            if latest is None:
+                raise _IncompleteGitHubObservation(
+                    "ordinary native integration PR readback unavailable"
+                )
+            if (
+                carrier_pr_identity(latest) != observed_pr_identity
+                or _ref_head_sha(repository, token, branch) != revision
+                or _ref_head_sha(repository, token, default_branch) != current_revision
+            ):
+                raise RuntimeError(
+                    "ordinary native integration carrier or default moved during proof"
+                )
+
+        authored_parent: str | None = None
+
+        def note_native_witness(normalization: str) -> None:
+            nonlocal authored_parent
+            authored_parent = normalization
+
         witness_revision: str | None
         if not request.files:
             witness_revision = revision
@@ -3035,10 +3383,32 @@ def prove_materialization(
                 token=token,
                 revision=revision,
                 current_revision=current_revision,
+                ordinary_authorization_revision=accepted_revision if ordinary_scope else None,
+                ordinary_witness=note_native_witness,
             )
         if witness_revision is None:
             if request.expected_change == "unset":
                 raise RuntimeError("materialization existing first carrier has no accepted witness")
+            if (
+                not merged
+                and ordinary_scope
+                and accepted_revision == current_revision
+                and revision == request.base_sha
+            ):
+                normalization = _ordinary_native_save(
+                    request,
+                    repository=repository,
+                    token=token,
+                    parent=revision,
+                    default=current_revision,
+                )
+                if normalization is not None:
+                    recheck_native_carrier()
+                    return MaterializationProof(
+                        "INCOMPLETE",
+                        application_request=request,
+                        ordinary_native_save=replace(normalization, bound_pr=observed_pr_identity),
+                    )
             if not merged:
                 if revision != request.base_sha:
                     if request.base_sha != accepted_revision:
@@ -3287,11 +3657,15 @@ def prove_materialization(
             validation_required=materialization_requires_validation(request, source),
         )
         mutation_preimage = request.base_sha
-        if witness_revision != request.base_sha:
+        if witness_revision != request.base_sha and authored_parent is None:
             _commit, witness_parents = _proof_commit(repository, token, witness_revision)
             mutation_preimage = witness_parents[0]
         revisions = MaterializationRevisions(
-            accepted_revision, request.base_sha, mutation_preimage, current_revision
+            accepted_revision,
+            request.base_sha,
+            mutation_preimage,
+            current_revision,
+            authored_parent,
         )
         immutable_witness = MaterializationWitness(
             witness_revision, tuple((file.path, file.blob_sha) for file in request.files), revisions
@@ -3303,7 +3677,8 @@ def prove_materialization(
         _witness_commit, witness_parents = _proof_commit(repository, token, witness_revision)
         content_only_witness = False
         if (
-            request.pr_number is not None
+            authored_parent is None
+            and request.pr_number is not None
             and request.expected_change != "unset"
             and witness_revision != request.base_sha
             and len(witness_parents) == 1
@@ -3335,7 +3710,11 @@ def prove_materialization(
                 file.path for file in request.files
             ):
                 _proof_ancestry(repository, token, witness_revision, current_revision)
-            if not committed_formal_result and not content_only_witness:
+            if (
+                not committed_formal_result
+                and not content_only_witness
+                and not (authored_parent is not None and accepted_revision == current_revision)
+            ):
                 # Compare current default against carrier history without confusing
                 # the mutation preimage with a historical default-branch base.
                 default_paths, carrier_paths = _divergent_path_evidence(
@@ -3364,6 +3743,8 @@ def prove_materialization(
             return MaterializationProof(
                 "CONTRADICTORY", reason=str(error), historical_witness=immutable_witness
             )
+        if authored_parent is not None and not merged:
+            recheck_native_carrier()
         return MaterializationProof(
             "COMPLETE",
             target=target,

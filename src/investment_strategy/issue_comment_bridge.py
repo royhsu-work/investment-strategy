@@ -5310,7 +5310,8 @@ def _saved_development_quality_obligation(
             or plan.target.get("ref") != f"refs/heads/{target.branch}"
             or plan.expected.get("ref_sha") != witness.revisions.mutation_preimage
             or plan.requested.get("sha") != witness.revision
-            or plan.requested.get("commit_parents") != [witness.revisions.mutation_preimage]
+            or plan.requested.get("commit_parents")
+            != [witness.revisions.authored_parent or witness.revisions.mutation_preimage]
         ):
             return None
     # Only an observed durable W can consume a bounded historic handoff.
