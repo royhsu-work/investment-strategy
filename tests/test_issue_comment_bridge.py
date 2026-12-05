@@ -2738,53 +2738,91 @@ def test_native_minimal_history_needs_exact_machine_source_binding(
 @pytest.mark.parametrize(
     ("observation", "expected"),
     [
-        ("stable", "NONE"),
-        ("at-cap", "NONE"),
-        ("under-cap", "NONE"),
+        ("global-cap-mismatch", "NONE"),
+        ("exact-cap", "NONE"),
+        ("split-fresh-tail", "NONE"),
+        ("split-tail-duplicate", "INVALID"),
+        ("legacy-global-complete", "NONE"),
         ("late-unrelated", "NONE"),
-        ("first-larger-fallback", "INVALID"),
-        ("second-larger-fallback", "INVALID"),
         ("late-duplicate", "INVALID"),
         ("late-rerun", "INVALID"),
         ("late-attempt-bool", "INVALID"),
         ("late-attempt-float", "INVALID"),
         ("late-page-count-float", "INVALID"),
+        ("late-page-count-changed", "INVALID"),
         ("missing", "INVALID"),
         ("short-page", "INVALID"),
-        ("early-short-page", "INVALID"),
         ("duplicate-id", "INVALID"),
+        ("invalid-id", "INVALID"),
         ("uncounted", "INVALID"),
-        ("cap-event-count-mismatch", "INVALID"),
+        ("saturated-second", "INVALID"),
+        ("split-lost-count", "INVALID"),
+        ("split-lost-probe-id", "INVALID"),
+        ("probe-title", "INVALID"),
+        ("probe-live", "INVALID"),
+        ("probe-rerun", "INVALID"),
+        ("probe-bool-attempt", "INVALID"),
+        ("probe-float-attempt", "INVALID"),
+        ("probe-missing-title", "INVALID"),
+        ("probe-unrelated-change", "NONE"),
+        ("cross-window-duplicate", "INVALID"),
         ("event-wrong", "INVALID"),
         ("event-missing", "INVALID"),
         ("unrelated-event-wrong", "INVALID"),
+        ("missing-created", "INVALID"),
+        ("out-of-window", "INVALID"),
+        ("before-own-ingress", "INVALID"),
+        ("bad-issue-url", "INVALID"),
+        ("edited-ingress", "INVALID"),
+        ("missing-ingress-time", "INVALID"),
+        ("conflicting-ingress-time", "INVALID"),
+        ("contradictory-ingress-copy", "INVALID"),
     ],
 )
 def test_unbound_application_history_fold(
-    observation: str, expected: str, capsys: pytest.CaptureFixture[str]
+    observation: str,
+    expected: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """Exercise the public reducer with a counted native-like, cap-crossing history."""
+    """Exercise the production reducer with fresh causal, counted Action observations."""
     source = bridge.WorkerRequest(138, "lead", "explore-change")
     comment_ids = tuple(range(654, 669))
-    requests: list[dict[str, object]] = []
-    for comment_id in comment_ids:
-        request = _effect_request_comment(
-            comment_id=comment_id,
-            created_at="2026-09-18T01:00:00Z",
-            authorization_revision=REVISION,
-        )
-        wire = str(request["body"]).splitlines()[-1].split(": ", 1)[1]
-        raw = json.loads(base64.b64decode(wire))
-        for field in ("issue_number", "role", "action", "change"):
-            del raw[field]
-        request["body"] = "WORKER_RESULT\n" + json.dumps(raw)
-        requests.append(request)
+    ingress_start = "2026-09-18T01:00:00Z"
+    later_ingress = "2026-09-18T01:00:01Z"
+    requests = [
+        {
+            "id": comment_id,
+            "body": "WORKER_RESULT\n" + json.dumps({"result_kind": "proposal-ready"}),
+            "created_at": (created := ingress_start if comment_id == 654 else later_ingress),
+            "updated_at": created,
+            "issue_url": "https://api.github.com/repos/owner/repo/issues/138",
+            "user": {"login": "owner"},
+            "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+        }
+        for comment_id in comment_ids
+    ]
+    local = [dict(requests[0])]
+    if observation == "conflicting-ingress-time":
+        local[0].update(created_at=later_ingress, updated_at=later_ingress)
+    if observation == "contradictory-ingress-copy":
+        local[0]["performed_via_github_app"] = {"slug": "other-app"}
+    if observation == "edited-ingress":
+        requests[-1]["updated_at"] = "2026-09-18T01:00:02Z"
+    if observation == "missing-ingress-time":
+        del requests[-1]["created_at"]
+    if observation == "legacy-global-complete":
+        del requests[-1]["updated_at"]
+    if observation == "bad-issue-url":
+        requests[-1]["issue_url"] = "https://api.github.com/repos/other/repo/issues/138"
 
-    def row(run_id: int, request_id: int) -> dict[str, object]:
+    def row(run_id: int, request_id: int, created_at: str) -> dict[str, object]:
         return {
             "id": run_id,
             "display_title": f"Scheduled Agent Application {request_id}",
             "event": "issue_comment",
+            "created_at": created_at,
             "head_sha": REVISION,
             "status": "completed",
             "conclusion": "failure",
@@ -2793,97 +2831,180 @@ def test_unbound_application_history_fold(
 
     run_ids = {9000 + index: comment_id for index, comment_id in enumerate(comment_ids)}
     jobs: list[int] = []
-    direct: list[int] = []
-    pages: list[str] = []
-    later_run_id: int | None = None
-    below_cap = {"under-cap", "event-wrong", "event-missing", "unrelated-event-wrong"}
-    size = 99 if observation in below_cap else 1001
-    if observation == "early-short-page":
-        size = 2001
-
-    def observed_row(run_id: int, request_id: int) -> dict[str, object]:
-        run = row(run_id, request_id)
-        if run_id == later_run_id:
-            if observation == "late-rerun":
-                run.update(run_attempt=2, status="in_progress", conclusion=None)
-            elif observation == "late-attempt-bool":
-                run["run_attempt"] = True
-            elif observation == "late-attempt-float":
-                run["run_attempt"] = 1.0
-        return run
+    pages: list[tuple[str, int]] = []
+    retrospective_counts: list[int] = []
+    saturated = observation.startswith("probe-") or observation in {
+        "exact-cap",
+        "split-fresh-tail",
+        "split-tail-duplicate",
+        "saturated-second",
+        "split-lost-count",
+        "split-lost-probe-id",
+        "cross-window-duplicate",
+    }
+    size = 1000 if saturated else 120
+    head = "2026-09-18T01:00:04Z" if saturated else later_ingress
 
     def read(_repository: str, _token: str, path: str) -> object:
-        nonlocal later_run_id
         if path.startswith("issues/comments?"):
             return requests
         if path.startswith("issues/138/comments?"):
-            return []
+            return local
+        if path.startswith("issues/142/comments?"):
+            return [{"id": 987, "body": REQUEST_BODY}]
         if path == "issues/138":
             return _current_source_issue()
         if path.startswith("issues/138/timeline?"):
             return _preactivation_admission()
         if path.startswith("actions/workflows/") and "/runs?" in path:
-            pages.append(path)
             params = parse_qs(urlsplit(path).query)
             page = int(params["page"][0])
+            bound = params.get("created", [""])[0]
+            pages.append((bound, page))
+            if not bound:
+                if observation == "legacy-global-complete":
+                    retrospective_counts.append(len(run_ids))
+                    return {
+                        "total_count": len(run_ids),
+                        "workflow_runs": [
+                            row(run_id, comment_id, later_ingress)
+                            for run_id, comment_id in run_ids.items()
+                        ],
+                    }
+                # Reproduce the deployed shape: filtered global page reports
+                # >1,000 and the unfiltered count is larger by one. Direction
+                # in the actual native refusal is unknown.
+                total = 1001 if "event" in params else 1002
+                retrospective_counts.append(total)
+                return {
+                    "total_count": total,
+                    "workflow_runs": [
+                        row(i, i + 150_000, "2026-09-01T00:00:00Z")
+                        for i in range((page - 1) * 100 + 1, min(page * 100, total) + 1)
+                    ],
+                }
+            assert path.startswith("actions/workflows/scheduled-agent-application.yml/runs?")
+            assert params["event"] == ["issue_comment"]
+            assert params["per_page"] == ["100"]
+            assert not ({"head_sha", "status", "branch"} & params.keys())
+            low, high = (bound[2:], None) if bound.startswith(">=") else bound.split("..")
             rows = [
-                observed_row(run_id, comment_id)
+                row(
+                    run_id,
+                    comment_id,
+                    ingress_start
+                    if comment_id == 654 or observation == "before-own-ingress"
+                    else head
+                    if comment_id == comment_ids[-1] and observation.startswith("probe-")
+                    else later_ingress,
+                )
                 for run_id, comment_id in run_ids.items()
                 if observation != "missing" or comment_id != comment_ids[-1]
             ]
-            rows.extend(row(i, i + 100_000) for i in range(1, size + 1 - len(rows)))
-            if observation == "at-cap":
-                # The first correlated title is not in the capped filtered rows.
-                rows.append(rows.pop(0))
-            elif observation == "event-wrong":
-                rows[0]["event"] = "push"
-            elif observation == "event-missing":
-                rows[0].pop("event")
-            elif observation == "unrelated-event-wrong" and later_run_id is not None:
-                rows[-1]["event"] = "workflow_dispatch"
-            elif observation == "cap-event-count-mismatch" and "event" not in params:
-                rows[-1]["event"] = "push"
-            if observation == "late-duplicate" and later_run_id is not None:
-                rows.insert(0, row(10_000, run_ids[later_run_id]))
-            elif observation == "late-unrelated" and later_run_id is not None:
-                rows.insert(0, row(10_000, 109_000))
-            if "event" not in params and (
-                observation == "first-larger-fallback"
-                or (observation == "second-larger-fallback" and later_run_id is not None)
-            ):
-                rows.append(row(11_000, 110_000))
+            rows.extend(
+                row(
+                    i,
+                    i + 100_000,
+                    (
+                        later_ingress
+                        if observation == "saturated-second"
+                        else f"2026-09-18T01:00:0{1 + i % 4}Z"
+                    )
+                    if saturated
+                    else later_ingress,
+                )
+                for i in range(1, size - len(rows) + 1)
+            )
+            if jobs:
+                if observation in {
+                    "late-duplicate",
+                    "late-unrelated",
+                    "split-fresh-tail",
+                    "split-tail-duplicate",
+                }:
+                    rows.append(
+                        row(
+                            10_000,
+                            comment_ids[-1]
+                            if observation in {"late-duplicate", "split-tail-duplicate"}
+                            else 109_000,
+                            "2026-09-18T02:00:01Z"
+                            if observation in {"split-fresh-tail", "split-tail-duplicate"}
+                            else head,
+                        )
+                    )
+                if observation in {"late-rerun", "late-attempt-bool", "late-attempt-float"}:
+                    changed = next(item for item in rows if item["id"] == max(run_ids))
+                    if observation == "late-rerun":
+                        changed.update(run_attempt=2, status="in_progress", conclusion=None)
+                    else:
+                        changed["run_attempt"] = True if observation == "late-attempt-bool" else 1.0
+                if observation == "unrelated-event-wrong":
+                    rows[-1]["event"] = "workflow_dispatch"
+            if observation == "saturated-second":
+                rows.extend(row(i, i + 200_000, later_ingress) for i in range(7000, 7030))
+            if observation == "split-lost-count" and high is not None:
+                rows.pop()
+            if observation == "split-lost-probe-id" and high is not None:
+                # Keep the count but replace a run observed in the parent probe.
+                changed = next(item for item in rows if item["id"] == 983)
+                changed["id"] = 30_000
+            if observation == "cross-window-duplicate":
+                changed = next(item for item in rows if item["created_at"] == head)
+                changed["id"] = rows[0]["id"]
+            rows = [
+                item
+                for item in rows
+                if low <= str(item["created_at"])
+                and (high is None or str(item["created_at"]) <= high)
+            ]
+            rows.sort(key=lambda item: (str(item["created_at"]), str(item["id"])), reverse=True)
+            if observation.startswith("probe-") and bound == f">={ingress_start}":
+                # Keep identity and creation invariant while introducing a
+                # contradictory observation before bounded leaf pages.
+                relevant = next(item for item in rows[:100] if item["id"] == max(run_ids))
+                if observation == "probe-title":
+                    relevant["display_title"] = "Scheduled Agent Application 100000"
+                elif observation == "probe-live":
+                    relevant.update(status="in_progress", conclusion=None)
+                elif observation == "probe-rerun" and jobs:
+                    relevant.update(run_attempt=2, status="in_progress", conclusion=None)
+                elif observation == "probe-bool-attempt":
+                    relevant["run_attempt"] = True
+                elif observation == "probe-float-attempt":
+                    relevant["run_attempt"] = 1.0
+                elif observation == "probe-missing-title":
+                    del relevant["display_title"]
+                elif observation == "probe-unrelated-change":
+                    unrelated = next(item for item in rows[:100] if item["id"] not in run_ids)
+                    unrelated.update(status="in_progress", conclusion=None, run_attempt=2)
             if observation == "duplicate-id":
-                rows[-1] = rows[-2]
-            if "event" in params:
-                assert params["event"] == ["issue_comment"]
-                page_rows = rows[:1000][(page - 1) * 100 : page * 100]
-            else:
-                page_rows = rows[(page - 1) * 100 : page * 100]
-            if (observation == "short-page" and page == 11) or (
-                observation == "early-short-page" and page == 2
-            ):
-                page_rows = []
+                rows[-1]["id"] = rows[0]["id"]
+            if observation == "invalid-id":
+                rows[0]["id"] = 0
+            if observation == "event-wrong":
+                rows[0]["event"] = "push"
+            if observation == "event-missing":
+                del rows[0]["event"]
+            if observation == "missing-created":
+                del rows[0]["created_at"]
+            if observation == "out-of-window":
+                rows[0]["created_at"] = "2026-09-01T00:00:00Z"
+            page_rows = rows[:1000][(page - 1) * 100 : page * 100]
+            if observation == "short-page" and page == 2:
+                page_rows.pop()
             if observation == "uncounted":
                 return {"workflow_runs": page_rows}
-            count: int | float = (
-                1000 if observation == "at-cap" and "event" in params else len(rows)
-            )
-            if observation == "late-page-count-float" and later_run_id is not None and page == 11:
+            count: int | float = len(rows)
+            if observation == "late-page-count-float" and jobs and page == 2:
                 count = float(count)
+            if observation == "late-page-count-changed" and jobs and page == 2:
+                count += 1
             return {"total_count": count, "workflow_runs": page_rows}
-        run_path = path.split("/")
-        if run_path[:2] == ["actions", "runs"] and len(run_path) == 3:
-            run_id = int(run_path[2])
-            direct.append(run_id)
-            return observed_row(run_id, run_ids[run_id])
-        if run_path[:2] == ["actions", "runs"] and run_path[3:] == ["attempts", "1", "jobs"]:
-            run_id = int(run_path[2])
+        parts = path.split("/")
+        if parts[:2] == ["actions", "runs"] and parts[3:] == ["attempts", "1", "jobs"]:
+            run_id = int(parts[2])
             jobs.append(run_id)
-            if later_run_id is None:
-                # The later candidate has not had its first exact job observation.
-                # The other run's exact id still reports the unchanged failure
-                # when a separately visible run gains the same correlated title.
-                later_run_id = next(reversed([item for item in run_ids if item != run_id]))
             return {
                 "total_count": 1,
                 "jobs": [
@@ -2898,42 +3019,123 @@ def test_unbound_application_history_fold(
             }
         raise AssertionError(path)
 
-    completion = bridge.qualify_application_completion(
-        "owner/repo",
-        "token",
-        source=source,
-        current_revision=REVISION,
-        read=read,
-        now=datetime(2026, 9, 18, 2, 0, tzinfo=UTC),
-    )
+    # Drive both the fixed native refusal and a late-duplicate control through
+    # the actual CLI and authenticated GET adapter. Only outside source selection
+    # and the remote HTTP boundary are faked; the proof and result are real.
+    through_cli = observation in {"global-cap-mismatch", "split-tail-duplicate"}
+    if through_cli:
 
-    assert completion.state == expected
-    if expected == "INVALID":
-        assert completion.reason == "application-completion-unbound-transport-unresolved"
+        def urlopen(request: Request, *, timeout: int) -> BytesIO:
+            assert timeout == 30 and request.get_method() == "GET"
+            prefix = "https://api.github.com/repos/owner/repo/"
+            assert request.full_url.startswith(prefix)
+            return BytesIO(
+                json.dumps(read("owner/repo", "token", request.full_url[len(prefix) :])).encode()
+            )
+
+        monkeypatch.setattr(bridge, "urlopen", urlopen)
+        monkeypatch.setattr(bridge, "acquire_current_github_preflight", lambda *_: None)
+        monkeypatch.setattr(
+            bridge,
+            "classify_dispatch",
+            lambda _: _decision("AUTHORIZE", issue_number=138, routing=("lead", "explore-change")),
+        )
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("GITHUB_TOKEN", "token")
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+        event = tmp_path / "event.json"
+        event.write_text(json.dumps(_event()), encoding="utf-8")
+        result_path = tmp_path / "dispatch-result.json"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "bridge",
+                "--event-path",
+                str(event),
+                "--revision",
+                REVISION,
+                "--github-output",
+                str(tmp_path / "outputs"),
+                "--result-payload",
+                str(result_path),
+            ],
+        )
+        assert bridge.main() == 0
+        result = bridge.parse_dispatch_result_document(result_path.read_bytes())
+        assert result.disposition == ("AUTHORIZE" if expected == "NONE" else "FAIL_CLOSED")
+        assert result.request_comment_id == 987 and result.default_branch_revision == REVISION
+        if expected == "NONE":
+            assert result.issue_number == 138 and result.action == "explore-change"
+        else:
+            assert result.reason == "application-completion-unbound-transport-unresolved"
+        assert result.application_continuation is None and result.qualified_carrier is None
+    else:
+        completion = bridge.qualify_application_completion(
+            "owner/repo",
+            "token",
+            source=source,
+            current_revision=REVISION,
+            read=read,
+            now=datetime(2026, 9, 18, 2, 0, tzinfo=UTC),
+        )
+        assert completion.state == expected
+        if expected == "INVALID":
+            assert completion.reason == "application-completion-unbound-transport-unresolved"
+
+    untrusted_bound = observation in {
+        "bad-issue-url",
+        "edited-ingress",
+        "missing-ingress-time",
+        "conflicting-ingress-time",
+        "contradictory-ingress-copy",
+    }
+    assert bool(retrospective_counts) is (
+        untrusted_bound or observation == "legacy-global-complete"
+    )
     diagnostic = capsys.readouterr().err
+    if expected == "INVALID":
+        assert "unbound_application_refusal=" in diagnostic
+    else:
+        assert "unbound_application_refusal=" not in diagnostic
+        assert sorted(jobs) == sorted(run_ids)
+        assert (
+            pages.count(
+                ("" if observation == "legacy-global-complete" else f">={ingress_start}", 1)
+            )
+            == 2
+        )
+    if observation == "global-cap-mismatch":
+        assert pages == [(f">={ingress_start}", n) for n in (1, 2, 1, 2)]
+    if observation in {"exact-cap", "split-fresh-tail"}:
+        # Two independent sweeps, disjoint inclusive-second leaves and no page 11.
+        assert all(n <= 10 for _, n in pages)
+        assert any(".." in bound for bound, _ in pages)
+        assert any(bound > f">={ingress_start}" and bound.startswith(">=") for bound, _ in pages)
+    if untrusted_bound:
+        assert not any(bound for bound, _ in pages) and not jobs
     expected_refusal = {
-        "first-larger-fallback": "initial:event-count-mismatch",
-        "second-larger-fallback": "recheck:event-count-mismatch",
+        "late-duplicate": "recheck:relevant-runs-changed",
+        "split-tail-duplicate": "recheck:relevant-runs-changed",
         "late-rerun": "recheck:relevant-runs-changed",
+        "late-page-count-float": "recheck:causal-page-count-invalid",
+        "late-page-count-changed": "recheck:causal-page-count-invalid",
         "missing": "terminal:application-completion-run-not-yet-observable",
-        "short-page": "initial:page-size-mismatch",
-        "early-short-page": "initial:page-size-mismatch",
+        "short-page": "initial:causal-page-size-mismatch",
+        "saturated-second": "initial:causal-second-saturated",
+        "split-lost-count": "initial:causal-partition-coverage-mismatch",
+        "split-lost-probe-id": "initial:causal-partition-coverage-mismatch",
+        "probe-title": "initial:causal-probe-relevant-run-changed",
+        "probe-live": "initial:causal-probe-relevant-run-changed",
+        "probe-rerun": "recheck:causal-probe-relevant-run-changed",
+        "probe-bool-attempt": "initial:causal-probe-relevant-run-changed",
+        "probe-float-attempt": "initial:causal-probe-relevant-run-changed",
+        "probe-missing-title": "initial:causal-run-title-invalid",
+        "cross-window-duplicate": "initial:causal-cross-window-duplicate",
+        "before-own-ingress": "initial:candidate-precedes-ingress",
     }.get(observation)
     if expected_refusal is not None:
         assert diagnostic.splitlines() == [f"unbound_application_refusal={expected_refusal}"]
-    if observation == "early-short-page":
-        # Probe, unfiltered page 1, and at most the first eight-page batch.
-        assert len(pages) <= 10
-        assert not jobs
-    if expected == "NONE":
-        assert "unbound_application_refusal" not in diagnostic
-        assert sorted(jobs) == sorted(run_ids)
-        # Two counted inventories (one page each below the cap, or a
-        # filtered cap probe and 11 unfiltered pages each).
-        assert len(pages) == (2 if size < 1000 else 24), (
-            f"inventory calls={len(pages)}; run details={len(direct)}; jobs={len(jobs)}"
-        )
-        assert not direct
 
 
 def _completion_matrix_reader(
