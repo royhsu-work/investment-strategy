@@ -214,6 +214,13 @@ class BridgePlan:
 
 
 @dataclass(frozen=True)
+class QualifiedWorkCommentOrigin:
+    issue_number: int
+    comment_id: int
+    original_comment: Mapping[str, object]
+
+
+@dataclass(frozen=True)
 class DevelopmentDispatchSource:
     """One native authorization bound to its actual ingress boundary."""
 
@@ -2710,7 +2717,10 @@ def _quality_dispatch_requests(
         if (
             not isinstance(issue, Mapping)
             or issue.get("number") != issue_id
-            or not is_runtime_checkin_issue(issue)
+            or (
+                not is_runtime_checkin_issue(issue)
+                and not _work_issue_identity(issue, repository, issue_id)
+            )
         ):
             return None
         requests[source_id] = cast(str, comment["created_at"])
@@ -3768,19 +3778,22 @@ def qualify_development_dispatch_source(
     read: GitHubReader = _github_json,
     expected_source: Mapping[str, object] | None = None,
     historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
+    work_origin: QualifiedWorkCommentOrigin | None = None,
+    accepted_record: ApplicationDecisionRecord | None = None,
 ) -> DevelopmentDispatchSource | None:
-    """Qualify the original native dispatch for one physical development ingress.
+    """Qualify exact native Dispatch evidence for one worker ingress.
 
     Comment IDs are identities, not timestamps. A second ingress cannot reuse
     the same dispatch. The original shard can be closed after its ingress.
     """
     owner = repository.split("/", 1)[0]
     prefix = github_repository_api_url(repository, "issues/")
+    development_source = (source.role, source.action) == ("executor", "implement-change")
     if (
         _positive_int(request_comment_id) is None
         or _SHA.fullmatch(current_revision) is None
         or not default_branch
-        or (source.role, source.action) != ("executor", "implement-change")
+        or (work_origin is None and not development_source)
     ):
         return None
 
@@ -3791,7 +3804,11 @@ def qualify_development_dispatch_source(
         )
 
     try:
-        ingress = read(repository, token, f"issues/comments/{request_comment_id}")
+        ingress = (
+            read(repository, token, f"issues/comments/{request_comment_id}")
+            if work_origin is None
+            else work_origin.original_comment
+        )
         if (
             not isinstance(ingress, Mapping)
             or ingress.get("id") != request_comment_id
@@ -3812,11 +3829,27 @@ def qualify_development_dispatch_source(
         shard = _positive_int_string(issue_url.removeprefix(prefix))
         if shard is None:
             return None
-        issue = read(repository, token, f"issues/{shard}")
-        if (
-            not isinstance(issue, Mapping)
-            or issue.get("number") != shard
-            or not is_runtime_checkin_issue(issue)
+        if work_origin is None:
+            issue = read(repository, token, f"issues/{shard}")
+            if (
+                not isinstance(issue, Mapping)
+                or issue.get("number") != shard
+                or (
+                    not is_runtime_checkin_issue(issue)
+                    and not (
+                        expected_source is not None
+                        and accepted_record is not None
+                        and body.startswith("WORKER_RESULT\n")
+                        and github_original_request_matches(ingress, accepted_record, repository)
+                        and _work_issue_identity(issue, repository, shard)
+                    )
+                )
+            ):
+                return None
+        elif (
+            work_origin.issue_number != shard
+            or work_origin.comment_id != request_comment_id
+            or not body.startswith("WORKER_RESULT\n")
         ):
             return None
         comments = _paged_list(
@@ -8018,6 +8051,7 @@ def _development_acceptance_source(
         read=read,
         expected_source=stored,
         historical_runs=historical_runs,
+        accepted_record=record,
     )
     return qualified if qualified is not None and asdict(qualified) == stored else None
 
@@ -12317,14 +12351,16 @@ def parse_dispatch_result_document(raw: bytes | str) -> MachineDispatchDecision:
     )
 
 
-def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
+def _dispatch_event_identity(
+    event: Mapping[str, object], *, raw_worker: bool = False
+) -> tuple[int, int] | None:
     if event.get("action") != "created":
         return None
     issue = event.get("issue")
     comment = event.get("comment")
     if not isinstance(issue, Mapping) or not isinstance(comment, Mapping):
         return None
-    if "pull_request" in issue or not is_runtime_checkin_issue(cast(Mapping[str, object], issue)):
+    if "pull_request" in issue:
         return None
     issue_number = issue.get("number")
     comment_id = comment.get("id")
@@ -12337,10 +12373,106 @@ def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
         or isinstance(comment_id, bool)
         or comment_id <= 0
         or not isinstance(body, str)
-        or parse_dispatch_request(body) is None
+        or (
+            not body.startswith("WORKER_RESULT\n")
+            if raw_worker
+            else parse_dispatch_request(body) is None
+        )
     ):
         return None
     return issue_number, comment_id
+
+
+def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
+    issue = event.get("issue")
+    if not isinstance(issue, Mapping) or not is_runtime_checkin_issue(issue):
+        return None
+    return _dispatch_event_identity(event)
+
+
+def _work_issue_identity(issue: Mapping[str, object], repository: str, issue_number: int) -> bool:
+    """Identify a real repository Issue without projecting its current route into history."""
+    return (
+        "pull_request" not in issue
+        and issue.get("repository_url") == github_repository_api_url(repository, "")
+        and issue.get("number") == issue_number
+        and _positive_int(issue.get("id")) is not None
+        and not _looks_like_runtime_issue(issue)
+    )
+
+
+def qualify_work_comment_origin(
+    event: Mapping[str, object],
+    repository: str,
+    token: str,
+    *,
+    raw_worker: bool = False,
+    read: GitHubReader = _github_json,
+) -> QualifiedWorkCommentOrigin | None:
+    """Bind native work-Issue transport without selecting or authorizing work."""
+    identity = _dispatch_event_identity(event, raw_worker=raw_worker)
+    if identity is None:
+        return None
+    issue_number, comment_id = identity
+    owner = repository.split("/", 1)[0]
+    event_issue = _require_mapping(event.get("issue"), "dispatch event Issue")
+    comment = _require_mapping(event.get("comment"), "dispatch event comment")
+    actor = comment.get("user")
+    event_repo = event.get("repository")
+    sender = event.get("sender")
+    issue_url = github_repository_api_url(repository, f"issues/{issue_number}")
+
+    def work_issue(issue: Mapping[str, object]) -> bool:
+        if (
+            not _work_issue_identity(issue, repository, issue_number)
+            or issue.get("state") != "open"
+            or issue.get("locked") is not False
+        ):
+            return False
+        observation = normalize_github_issue(issue)
+        return (
+            observation is not None
+            and observation.authoritative
+            and observation.routing is not None
+        )
+
+    issue_id = _positive_int(event_issue.get("id"))
+    created = comment.get("created_at")
+    if (
+        issue_id is None
+        or not work_issue(event_issue)
+        or not isinstance(event_repo, Mapping)
+        or event_repo.get("full_name") != repository
+        or not isinstance(sender, Mapping)
+        or sender.get("login") != owner
+        or not isinstance(actor, Mapping)
+        or actor.get("login") != owner
+        or (
+            "performed_via_github_app" in comment and not _trusted_connector_comment(comment, owner)
+        )
+        or comment.get("issue_url") != issue_url
+        or _quality_time(created) is None
+        or comment.get("updated_at") != created
+    ):
+        return None
+    original = read(repository, token, f"issues/comments/{comment_id}")
+    if (
+        not isinstance(original, Mapping)
+        or not _trusted_connector_comment(original, owner)
+        or any(
+            original.get(key) != comment.get(key)
+            for key in ("id", "issue_url", "body", "created_at", "updated_at")
+        )
+    ):
+        return None
+    current_issue = read(repository, token, f"issues/{issue_number}")
+    if (
+        not isinstance(current_issue, Mapping)
+        or _positive_int(current_issue.get("id")) != issue_id
+        or not work_issue(current_issue)
+    ):
+        return None
+    return QualifiedWorkCommentOrigin(issue_number, comment_id, original)
 
 
 def plan_dispatch_decision(
@@ -12355,6 +12487,25 @@ def plan_dispatch_decision(
     identity = _request_identity(event)
     if identity is None:
         return BridgePlan(False)
+    return _plan_dispatch_from_origin(
+        identity,
+        default_branch_revision=default_branch_revision,
+        decision=decision,
+        application_continuation=application_continuation,
+        qualified_carrier=qualified_carrier,
+        quality_call=quality_call,
+    )
+
+
+def _plan_dispatch_from_origin(
+    identity: tuple[int, int],
+    *,
+    default_branch_revision: str,
+    decision: DispatchDecision,
+    application_continuation: str | None,
+    qualified_carrier: QualifiedCarrierPlan | None,
+    quality_call: dict[str, str] | None,
+) -> BridgePlan:
     issue_number, request_comment_id = identity
     if quality_call is not None and (
         decision.disposition != "NO_WORK"
@@ -12847,11 +12998,26 @@ def main() -> int:
         _write_outputs(args.github_output, BridgePlan(False), repair_admission=True)
         return 0
     identity = _request_identity(event)
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    token = os.environ.get("GITHUB_TOKEN")
+    work_origin = False
+    if (
+        identity is None
+        and repository
+        and token
+        and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+        and os.environ.get("GITHUB_ACTOR") == repository.split("/", 1)[0]
+    ):
+        try:
+            origin = qualify_work_comment_origin(event, repository, token)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            origin = None
+        if origin is not None:
+            identity = origin.issue_number, origin.comment_id
+            work_origin = True
     if identity is None:
         plan = BridgePlan(False)
     else:
-        repository = os.environ.get("GITHUB_REPOSITORY")
-        token = os.environ.get("GITHUB_TOKEN")
         if not repository or not token:
             raise RuntimeError("GITHUB_REPOSITORY and GITHUB_TOKEN are required")
         preflight = acquire_current_github_preflight(repository, token)
@@ -12891,8 +13057,13 @@ def main() -> int:
             completion.quality_obligation is not None
             and (
                 completion.state == "RESUMABLE"
+                and (
+                    not work_origin
+                    or completion.quality_obligation.forward_correction_comment_id is None
+                )
                 or (
-                    completion.state == "INVALID"
+                    not work_origin
+                    and completion.state == "INVALID"
                     and completion.quality_obligation.forward_correction_comment_id is not None
                 )
             )
@@ -12981,7 +13152,8 @@ def main() -> int:
                 print("native_quality_refusal=" + diagnostic, file=sys.stderr)
         elif completion.state in {"RESUMABLE", "INVALID", "AMBIGUOUS"}:
             if (
-                completion.reason
+                not work_origin
+                and completion.reason
                 in {
                     "application-completion-rerun-limit",
                     "application-completion-continuation-required",
@@ -13016,12 +13188,22 @@ def main() -> int:
             token=token,
             current_revision=args.revision,
         )
-        plan = plan_dispatch_decision(
-            event=event,
+        qualified_carrier = completion.qualified_carrier
+        if work_origin and (qualified_carrier is not None or decision.reason == "no-routed-work"):
+            decision = replace(
+                decision,
+                selected_issue_id=None,
+                selected_routing=None,
+                disposition="FAIL_CLOSED",
+                reason="work-origin-legacy-transport-not-authorized",
+            )
+            qualified_carrier = None
+        plan = _plan_dispatch_from_origin(
+            identity,
             default_branch_revision=args.revision,
             decision=decision,
             application_continuation=continuation_body,
-            qualified_carrier=completion.qualified_carrier,
+            qualified_carrier=qualified_carrier,
             quality_call=quality_call,
         )
     _write_outputs(args.github_output, plan)
