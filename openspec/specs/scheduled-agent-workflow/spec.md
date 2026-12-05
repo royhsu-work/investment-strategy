@@ -4763,17 +4763,33 @@ Application SHALL accept fresh formal READY or MORE_IMPLEMENTATION_REQUIRED publ
 
 When a demonstrated repository Runtime failure blocks normal work or delivery of its necessary repair, the existing Independent Maintenance path SHALL be able to prepare and publish a non-routed repair through existing GitHub PR, check, review and release mechanisms, without requiring normal Check-in, Dispatch, scheduled Application, Carrier or accepted-work-history qualification. It SHALL NOT select or route work or obtain authority to mutate affected existing work, its PR or ref, accepted intents or historical evidence. Only the original owner MAY resume such work after deployment under its existing fresh authorization.
 
-Preparation SHALL use a current direct and verifiable Human source accepted by existing governance. Its bounded repository, purpose or fault class, allowed stages, exclusions and reserved powers SHALL remain traceable and revocable. In-scope draft, review, Test First when applicable, corrections and verification SHALL continue without Human continuation at every evidence transition. Before a consequential hosted preparation effect, fresh-read applicability and disposition of the existing source. Absent, conflicting, expired, withdrawn or unverifiable authority or materially changed intended scope or risk SHALL stop all hosted preparation effects no longer authorized, including writes following an already created Draft. This does not stop independently lawful local or read-only work. Connector attribution, reviews and checks MUST NOT supply Human authority. Existing approval and separate release boundaries remain; no new label, decision reference, approval, workflow state or publisher.
+Preparation SHALL use a current direct and verifiable Human source accepted by existing governance. Its bounded repository, purpose or fault class, allowed stages, exclusions and reserved powers SHALL remain traceable and revocable. In-scope draft, review, Test First when applicable, corrections and verification SHALL continue without Human continuation at every evidence transition. Before a consequential hosted preparation effect, fresh-read applicability and disposition of the existing source. Absent, conflicting, expired, withdrawn or unverifiable authority or materially changed intended scope or risk SHALL stop all hosted preparation effects no longer authorized, including writes following an already created Draft. This does not stop independently lawful local or read-only work. Connector attribution, reviews and checks MUST NOT supply Human authority. Preparation-only authority MUST NOT authorize publication. No new label, decision reference, approval construct, workflow state or publisher.
+
+For a material governance amendment, the existing Lead MAY use a current, directly verifiable, bounded and revocable repository Owner instruction to prepare an isolated, non-routed GitHub branch and Draft PR for independent review and native verification, without normal Runtime dispatch, Application, Carrier or accepted-history qualification. Existing source freshness and role separation apply. An ambiguous or withdrawn source stops the affected preparation. This path does not establish Independent Maintenance eligibility, activate candidate governance, authorize publication, change the default branch, or affect routed work, accepted intents, reserved Human authority or another work owner. Only the existing publisher may publish, under deployed governance and separate exact authorization.
 
 Lead SHALL author material meaning, and an independent Reviewer SHALL review the exact semantic revision before implementation. Qualify native Quality and strict OpenSpec as applicable, genuine Test First for executable behavior or fixed before/after decisions for changed non-executable procedure, and independent exact implementation review. Evidence SHALL bind repository, PR, observed base, exact head, intended integration tree and native workflow definition, actual checkout, run, job and attempt as applicable; changed inputs SHALL requalify affected evidence. A candidate MUST NOT be the sole authority for a check it can weaken. Use an existing independently trusted exact verification source when necessary or do not release. An attributed comment MUST NOT be treated as GitHub APPROVED unless the underlying event qualifies. Acceptance of this contract SHALL include one observed same-grant hosted Draft-to-release-ready timeline, distinguishing necessary from duplicate Human interventions. Compare comparable observed N−1 evidence where available; otherwise report unknown/no measured improvement. The comparison is observational and SHALL NOT gate release or open a new incident. Offline qualification and the separate exact release decision SHALL NOT count as hosted preparation evidence.
 
-Only the existing separately authorized publisher MAY release, after fresh exact evidence of scope, authority, gates, base, head and intended tree, with competing default-ref writes excluded for that release by demonstrable existing controls or coordination. If this exclusion or required evidence cannot be established, do not release. Observe the actual merge and resulting default revision and tree and qualify applicable deployed checks. Unknown writes SHALL be reconciled read-only before considering a further write. Unmerged governance SHALL NOT govern or authorize its own preparation or publication.
+Only the existing publisher MAY release, under either separate exact release authority or one current explicit Human delegation allowing that publisher to publish multiple qualifying Independent Maintenance repairs on the same repository default branch. The delegation SHALL use a directly verifiable Human source accepted by existing governance and state the repository and default branch, existing publisher, previously approved repair purpose or fault class, allowed stages including publication, exclusions, end conditions, and retained Human powers. It SHALL remain revocable. It MUST NOT authorize changes to the delegation itself, how Human authority is qualified, or reserved Human powers. A preparation-only source, a separate exact release for another revision or PR, a review, a check, or a connector-authored summary MUST NOT confer delegated release authority.
+
+Each release SHALL independently and freshly establish applicable scope and current authority, disposition of relevant subsequent Human input, exact base, head and intended integration tree, independent exact review, trusted applicable native CI, and exclusion of competing default-ref writes through publication using demonstrable existing controls or coordination. Changes to evidence inputs SHALL requalify affected evidence; an in-scope revision change need not obtain a new Human release decision when the delegation remains qualified. Absent, conflicting, expired, completed, withdrawn or unverifiable authority, a scope or material risk change outside the delegation, missing or contradictory evidence, or unresolved competing effects MUST block release. The same delegation MAY cover successive releases and in-scope deployed acceptance without duplicate Human decisions.
+
+Observe each actual merge and resulting default revision and tree and qualify applicable deployed checks. Unknown writes SHALL be reconciled read-only before any further affected write; while a possible competing default-ref effect is unresolved, the publisher SHALL NOT begin another publication. An observed mismatch of actual merge provenance, default revision or tree MUST NOT count as accepted deployment or authorize corrective writes under the same release qualification. Unmerged governance SHALL NOT govern or authorize its own preparation or publication; the amendment's release MUST use separate exact authorization under deployed governance. Delegation SHALL be consumed only after default-branch activation. An otherwise qualifying direct Human source expressly permitting post-activation publication MAY predate activation. Before its first post-activation use, the publisher SHALL freshly qualify the actual source, current applicability and disposition of relevant intervening Human input; a source that still qualifies MUST NOT require re-issuance solely because it predates activation. Delegation MUST NOT be inferred from prior preparation or separate exact release authority.
+
+For acceptance of the delegated path, record fixed before/after publisher decisions and attributable hosted observations separately. Hosted multi-release acceptance SHALL distinguish multiple independently exact releases under the same source from repeated consent, isolated verification or one observed release. Use genuine eligible repairs; no repair or PR shall be created solely to satisfy this observation.
+
+#### Scenario: Direct Owner instruction permits isolated governance preparation only
+
+- GIVEN a current directly verifiable Owner instruction scopes a governance review candidate, and normal Runtime is unavailable
+- WHEN the existing Lead prepares the isolated branch and non-routed Draft for independent review and native verification
+- THEN preparation can proceed without another permission request for those same in-scope effects
+- AND neither draft preparation nor passing checks authorizes publication, default-branch mutation, governance activation or any routed work effect
+- AND relay-only, ambiguous, out-of-scope or withdrawn authority does not permit the affected preparation
 
 #### Scenario: Existing publisher can release even with normal Runtime unavailable
 
 - GIVEN a necessary non-routed Runtime repair under valid bounded authority
 - AND normal Check-in, Dispatch, Application, Carrier and accepted-history access are unavailable
-- WHEN independently reviewed meaning and exact candidate, applicable native verification and separate exact release authority qualify
+- WHEN independently reviewed meaning and exact candidate, applicable native verification and separate exact or delegated release authority qualify
 - THEN the existing publisher can publish and observe the reviewed tree without calling any unavailable component
 - AND no existing work PR, routing, accepted intent or historical evidence changes through publication
 
@@ -4810,3 +4826,39 @@ Only the existing separately authorized publisher MAY release, after fresh exact
 - WHEN a separate workflow's accepted operation remains unresolved
 - THEN only its original owner can qualify fresh authorized continuation and read back the effect
 - AND repair publication does not replay, rewrite or complete the work
+
+#### Scenario: A single explicit delegation covers independently qualified releases
+
+- GIVEN an explicit current direct delegation covers two distinct, necessary Independent Maintenance repairs and the existing publisher
+- WHEN each candidate independently qualifies exact scope, authority, base, head, integration tree, review, trusted native CI and competing-write exclusion
+- THEN the existing publisher may publish each candidate and verify its own actual merge and deployed result without a second Human release decision
+- AND changed evidence inputs require fresh affected evidence without expanding or repeating an unchanged applicable delegation
+
+#### Scenario: A prospective grant is consumed only after activation
+
+- GIVEN an otherwise qualifying direct Human source explicitly delegates publication after activation and was issued before activation
+- WHEN a release is evaluated before the amendment is on the default branch
+- THEN it MUST NOT consume the grant and any release still requires existing separate exact authority
+- AND after activation the first eligible release may consume that same source without re-issuance only after fresh qualification of authority, scope, applicability and disposition of relevant intervening Human input and all exact release evidence
+- AND the grant cannot authorize publication of this amendment
+
+#### Scenario: Delegation stops when its applicability or provenance fails
+
+- GIVEN release-ready candidates with preparation-only authority, a source whose direct provenance is unavailable, a delegated scope that expired or was withdrawn, a different named publisher, repository or default branch, or an operation outside that scope or reserved to Human
+- WHEN the publisher checks authority immediately before the affected release
+- THEN it MUST NOT publish under delegation
+- AND the amendment cannot authorize its own publication, changes to authority qualification, or mutation of existing routed work
+
+#### Scenario: A pending unknown write blocks competing publication
+
+- GIVEN a delegated merge returned no confirmed outcome and its possible effect on the default ref has not been resolved
+- WHEN the publisher considers retrying or publishing another candidate
+- THEN it SHALL reconcile read-only before any further affected write and SHALL NOT begin another publication while the possible competing default-ref effect is unresolved
+- AND the read-only rule also applies to other unknown writes before further affected writes
+- AND successful reconciliation verifies actual PR/default revision, intended tree and applicable deployed checks without writing the same effect again
+
+#### Scenario: Green preflight does not accept mismatched deployment
+
+- GIVEN an exact publication qualified before merge but the actual merge provenance, default revision or tree does not match on readback
+- WHEN the publisher evaluates deployed acceptance
+- THEN it MUST preserve the observed evidence and MUST NOT accept the deployment or make a corrective write under the same release qualification
