@@ -3296,6 +3296,185 @@ def test_preaccept_exception_blocks_unchanged_code_but_recovers_after_applicatio
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
+        ("bare-sha", "TERMINAL_NO_ACCEPT"),
+        ("wrong-repository", "TERMINAL_NO_ACCEPT"),
+        ("missing-evidence", "TERMINAL_NO_ACCEPT"),
+        ("canonical-stale", "NEEDS_REPAIR"),
+        ("not-carrier-review", "NEEDS_REPAIR"),
+        ("wrong-action", "NEEDS_REPAIR"),
+        ("unavailable-input", "NEEDS_REPAIR"),
+        ("edited-input", "NEEDS_REPAIR"),
+        ("conflicting-input", "NEEDS_REPAIR"),
+        ("unknown-write", "INVALID"),
+        ("unobserved-attempt", "NEEDS_REPAIR"),
+        ("missing-exception", "TERMINAL_NO_ACCEPT"),
+        ("wrong-run-head", "NEEDS_REPAIR"),
+        ("late-rerun", "NEEDS_REPAIR"),
+        ("late-run-unavailable", "NEEDS_REPAIR"),
+        ("late-rerun-advanced", "NEEDS_REPAIR"),
+        ("late-run-unavailable-advanced", "NEEDS_REPAIR"),
+        ("edited-input-advanced", "NEEDS_REPAIR"),
+        ("canonical-stale-advanced", "NEEDS_REPAIR"),
+        ("unrelated-exception-advanced", "TERMINAL_NO_ACCEPT"),
+        ("already-accepted", "ACCEPTED"),
+    ],
+)
+def test_raw_carrier_review_no_accept_consumes_the_exact_failed_wire(
+    case: str, expected: str
+) -> None:
+    """A failed raw review does not create an EFFECT_REQUEST or a later replay."""
+
+    repository = "owner/repo"
+    source = bridge.WorkerRequest(138, "reviewer", "review-openspec")
+    revision = "d" * 40
+    target = "a" * 40
+    current = "b" * 40 if case.endswith("-advanced") else revision
+    case = case.removesuffix("-advanced")
+    evidence = {
+        "wrong-repository": f"https://github.com/another/repo/commit/{target}",
+        "missing-evidence": None,
+        "canonical-stale": f"https://github.com/{repository}/commit/{target}",
+    }.get(case, target)
+    body = "WORKER_RESULT\n" + json.dumps(
+        {
+            "issue_number": 138,
+            "role": "reviewer",
+            "action": "review-implementation" if case == "wrong-action" else source.action,
+            "change": "example-change",
+            "result_kind": "blocked" if case == "not-carrier-review" else "findings",
+            "evidence_ref": evidence,
+            "result_content": "Independent assessment.",
+            "requested_effects": [],
+        }
+    )
+    request_time = "2026-11-07T16:51:32Z"
+    terminal_time = "2026-11-07T16:53:00Z"
+    comment = {
+        "id": 654,
+        "body": body + (" " if case == "conflicting-input" else ""),
+        "created_at": request_time,
+        "updated_at": terminal_time if case == "edited-input" else request_time,
+        "issue_url": f"https://api.github.com/repos/{repository}/issues/137",
+        "user": {"login": "owner"},
+        "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+    }
+    exception = {
+        "id": 700,
+        "created_at": terminal_time,
+        "updated_at": terminal_time,
+        "issue_url": f"https://api.github.com/repos/{repository}/issues/138",
+        "user": {"login": "github-actions[bot]"},
+        "performed_via_github_app": {"slug": "github-actions"},
+        "body": "\n".join(
+            (
+                "EXECUTION_EXCEPTION",
+                "Workflow: #138",
+                "Change: example-change",
+                "Action: review-openspec",
+                "Role: reviewer",
+                "Result: execution-exception",
+                f"Revision: {revision}",
+                "Request-Comment-ID: 654",
+                "Run-ID: 9000",
+                "Run-Attempt: 1",
+                "Exception-Correlation: application:9000:1:654",
+                "Attempted-Operation: pre-accept-worker-result-qualification",
+                (
+                    "Raw-Error: unrelated runtime defect"
+                    if case == "unrelated-exception"
+                    else "Raw-Error: review target evidence is invalid"
+                ),
+                (
+                    "Mutation-Outcome: UNKNOWN"
+                    if case == "unknown-write"
+                    else "Mutation-Outcome: NO_APPLICATION_WRITE_ATTEMPTED"
+                ),
+                "Unfinished-Work: pre-accept-worker-result-qualification",
+                "Classification: UNCLASSIFIED_EXECUTION_EXCEPTION",
+            )
+        ),
+    }
+    issue = {
+        "number": 138,
+        "state": "open",
+        "created_at": "2026-08-01T00:00:00Z",
+        "closed_at": None,
+        "body": "Change: example-change",
+        "labels": [{"name": f"action:{source.action}"}],
+    }
+    attempt = 2 if case == "unobserved-attempt" else 1
+    run = {
+        "id": 9000,
+        "display_title": "Scheduled Agent Application 654",
+        "run_attempt": attempt,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": "c" * 40 if case == "wrong-run-head" else revision,
+        "event": "issue_comment",
+        "created_at": "2026-11-07T16:51:34Z",
+    }
+    jobs_observed = False
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        nonlocal jobs_observed
+        if path.startswith("actions/workflows/"):
+            return {"workflow_runs": [run]}
+        if path == "actions/runs/9000":
+            if jobs_observed and case == "late-run-unavailable":
+                return None
+            if jobs_observed and case == "late-rerun":
+                return {**run, "run_attempt": 2, "status": "in_progress", "conclusion": None}
+            return run
+        if path == f"actions/runs/9000/attempts/{attempt}/jobs":
+            jobs_observed = True
+            return {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": 1,
+                        "name": "apply",
+                        "run_attempt": attempt,
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ],
+            }
+        if path == "issues/comments/654":
+            return None if case == "unavailable-input" else comment
+        if current != revision and path == f"compare/{revision}...{current}":
+            return {
+                "status": "ahead",
+                "base_commit": {"sha": revision},
+                "files": [
+                    {"filename": "src/investment_strategy/scheduled_agent_application_bridge.py"},
+                ],
+            }
+        raise AssertionError(path)
+
+    decisions = (
+        {654: (replace(_accepted_carrier_record(), request_comment_id=654),)}
+        if case == "already-accepted"
+        else {}
+    )
+    assert (
+        bridge._classify_ingress_candidate(
+            repository=repository,
+            token="token",  # noqa: S106 - fixture-only test credential
+            source=source,
+            candidate=bridge._IngressCandidate(654, body, request_time, None, None),
+            decisions_by_request=decisions,
+            issue_comments=() if case == "missing-exception" else (exception,),
+            current_revision=current,
+            read=read,
+            current_issue=issue,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
         ("malformed", "TERMINAL_NO_ACCEPT"),
         ("valid-worker", "NEEDS_REPAIR"),
         ("wrong-head", "NEEDS_REPAIR"),

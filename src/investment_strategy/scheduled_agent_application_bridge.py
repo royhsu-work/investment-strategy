@@ -1619,6 +1619,48 @@ def _fresh_branch_head(
     return sha if _SHA.fullmatch(sha or "") is not None else None
 
 
+CARRIER_REVIEW_EVIDENCE_ERROR = "review target evidence is invalid"
+
+
+def _carrier_review_revision(repository: str, evidence: str | None) -> str | None:
+    prefix = f"https://github.com/{repository}/commit/"
+    if evidence is None or not evidence.startswith(prefix):
+        return None
+    reviewed = evidence.removeprefix(prefix)
+    return reviewed if _SHA.fullmatch(reviewed) is not None else None
+
+
+def raw_carrier_review_wire_error(
+    *,
+    body: str,
+    source: WorkerRequest,
+    change: str,
+    repository: str,
+    revision: str,
+) -> str | None:
+    """Re-evaluate only carrier-review wire syntax, never the live target."""
+
+    request = canonicalize_raw_worker_result(
+        body=body,
+        source=source,
+        authorized_change=change,
+        repository=repository,
+        current_revision=revision,
+    )
+    if source.role != "reviewer":
+        return None
+    worker = parse_worker_result(request.raw_worker_result, source, authorized_change=change)
+    spec = consequence_spec_for(source.action, worker.typed_result.result.kind)
+    if (
+        spec.evidence_target
+        in {EvidenceTarget.IMPLEMENTATION_PR_HEAD, EvidenceTarget.ARCHIVE_PR_HEAD}
+        and not _materialization_effects(request.raw_worker_result, source, change=change)
+        and _carrier_review_revision(repository, worker.typed_result.result.evidence_ref) is None
+    ):
+        return CARRIER_REVIEW_EVIDENCE_ERROR
+    return None
+
+
 def _machine_result_revision(
     raw_worker_result: str,
     source: WorkerRequest,
@@ -1720,11 +1762,9 @@ def _machine_result_revision(
         # boundary from exact-current-head implementation/archive review.
         if source.role != "reviewer":
             return target_revision
-        prefix = f"https://github.com/{repository}/commit/"
-        evidence = worker.typed_result.result.evidence_ref or ""
-        reviewed = evidence.removeprefix(prefix)
-        if not evidence.startswith(prefix) or _SHA.fullmatch(reviewed) is None:
-            raise RuntimeError("review target evidence is invalid")
+        reviewed = _carrier_review_revision(repository, worker.typed_result.result.evidence_ref)
+        if reviewed is None:
+            raise RuntimeError(CARRIER_REVIEW_EVIDENCE_ERROR)
         if reviewed == target_revision:
             return reviewed
         if source.action == "review-openspec" and openspec_review_revision_applies(
