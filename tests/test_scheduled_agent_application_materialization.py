@@ -6118,6 +6118,7 @@ def test_separate_forward_correction_git_witness_does_not_launder_original_unkno
         "nested-forward",
         "nested-complete-manifest",
         "nested-complete-manifest-cas",
+        "nested-complete-manifest-clean-overlap",
         "nested-complete-manifest-mismatch",
         "nested-default-workflow",
         "nested-default-workflow-added",
@@ -6153,7 +6154,11 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
     )
 
     nested = case.startswith("nested-")
-    cas = case in {"nested-complete-manifest-cas", "nested-complete-manifest-mismatch"}
+    clean_overlap = case == "nested-complete-manifest-clean-overlap"
+    cas = clean_overlap or case in {
+        "nested-complete-manifest-cas",
+        "nested-complete-manifest-mismatch",
+    }
     mismatch = case == "nested-complete-manifest-mismatch"
     multiple = cas or case == "nested-complete-manifest"
     reviewed_second_content = (
@@ -6185,11 +6190,17 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             common_paths[second_path] = "second prior content"
         if workflow_import and case != "nested-default-workflow-added":
             common_paths[workflow_path] = "name: established workflow"
+        overlap_path = "docs/shared.md"
+        unchanged_lines = "".join(f"context line {number}\n" for number in range(8))
+        if clean_overlap:
+            common_paths[overlap_path] = f"prior carrier\n{unchanged_lines}prior default\n"
         common = proof_git.commit(common_paths, "Common", (proof_git.base,), modes=before_modes)
         carrier_paths = {
             "docs/local.md": "keep",
             f"openspec/changes/{_CHANGE}/proposal.md": "approved",
         }
+        if clean_overlap:
+            carrier_paths[overlap_path] = f"carrier edit\n{unchanged_lines}prior default\n"
         if case == "nested-carrier-workflow-overlap":
             carrier_paths[workflow_path] = "name: carrier-authored workflow"
         proof_git.base = proof_git.commit(
@@ -6199,6 +6210,8 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         )
         main_path = "src/investment_strategy/independent_main.py"
         main_paths = {main_path: "import"}
+        if clean_overlap:
+            main_paths[overlap_path] = f"prior carrier\n{unchanged_lines}default edit\n"
         if workflow_import:
             main_paths[workflow_path] = "name: exact deployed workflow"
         proof_git.main = proof_git.commit(main_paths, "Deployed work", (common,), modes=after_modes)
@@ -6210,6 +6223,8 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         proof_git.prs[0]["user"] = {"login": "royhsu-work", "type": "User", "id": 100}
         proof_git.prs[0]["body"] = "Refs #322"
         imported = dict(main_paths)
+        if clean_overlap:
+            imported[overlap_path] = f"carrier edit\n{unchanged_lines}default edit\n"
         if case == "nested-default-workflow-substitution":
             imported[workflow_path] = "name: not deployed workflow"
         if case == "nested-dirty":
@@ -6220,6 +6235,11 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
         normalization = proof_git.commit(
             imported, f"Reconcile default-branch ancestry for {_CHANGE}", parents, modes=after_modes
         )
+        if clean_overlap:
+            assert proof_git.git("merge-base", proof_git.base, proof_git.main) == common
+            assert proof_git.git("merge-tree", "--write-tree", proof_git.base, proof_git.main) == (
+                proof_git.git("rev-parse", f"{normalization}^{{tree}}")
+            )
         monkeypatch.setattr(
             materialization, "_qualified_implementation_decision", lambda *_args, **_kw: None
         )
@@ -6753,6 +6773,7 @@ def test_source_qualified_forward_correction_has_independent_git_witness(
             "nested-forward",
             "nested-complete-manifest",
             "nested-complete-manifest-cas",
+            "nested-complete-manifest-clean-overlap",
             "nested-default-workflow",
             "nested-descendant",
             "nested-descendant-new-default",
