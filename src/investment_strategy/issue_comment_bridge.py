@@ -12,7 +12,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
@@ -2282,6 +2282,7 @@ def _complete_workflow_runs(
     head_sha: str | None = None,
     require_count: bool = False,
     verify_event_count: bool = False,
+    on_refusal: Callable[[str], None] | None = None,
 ) -> tuple[Mapping[str, object], ...] | None:
     """Read one complete workflow-run history with a single counted-page proof.
 
@@ -2291,6 +2292,10 @@ def _complete_workflow_runs(
     contract when no exact head is requested. Event-count verification also
     requires counted pages and reconciles the fallback with the filtered count.
     """
+
+    def refuse(reason: str) -> None:
+        if on_refusal is not None:
+            on_refusal(reason)
 
     counted = require_count or verify_event_count
     path = f"actions/workflows/{quote(workflow, safe='')}/runs"
@@ -2308,9 +2313,11 @@ def _complete_workflow_runs(
 
     first = page(1, filtered=True)
     if first is None:
+        refuse("filtered-first-page-invalid")
         return None
     total_count = first.get("total_count")
     if total_count is not None and (type(total_count) is not int or total_count < 0):
+        refuse("filtered-count-invalid")
         return None
 
     if type(total_count) is int:
@@ -2319,9 +2326,11 @@ def _complete_workflow_runs(
         if not filtered:
             unfiltered_first = page(1, filtered=False)
             if unfiltered_first is None:
+                refuse("fallback-first-page-invalid")
                 return None
             unfiltered_count = unfiltered_first.get("total_count")
             if type(unfiltered_count) is not int or unfiltered_count < total_count:
+                refuse("fallback-count-invalid")
                 return None
             first = unfiltered_first
             total_count = unfiltered_count
@@ -2330,17 +2339,36 @@ def _complete_workflow_runs(
         # unique-run-ID qualification. The event proof differs only when the
         # GitHub search cap forces an unfiltered history.
         pages = max(1, (total_count + 99) // 100)
-        with ThreadPoolExecutor(max_workers=min(8, pages)) as pool:
-            remaining = tuple(pool.map(lambda n: page(n, filtered=filtered), range(2, pages + 1)))
+
+        def observations() -> Iterator[Mapping[str, object] | None]:
+            with ThreadPoolExecutor(max_workers=min(8, pages)) as pool:
+                if not verify_event_count:
+                    # Preserve the other callers' existing acquisition behavior.
+                    remaining = tuple(
+                        pool.map(lambda n: page(n, filtered=filtered), range(2, pages + 1))
+                    )
+                    yield first
+                    yield from remaining
+                    return
+                yield first
+                # An invalid first page or batch is conclusive for this fold.
+                # Don't issue later batches after that proof has already failed.
+                for start in range(2, pages + 1, 8):
+                    batch = range(start, min(start + 8, pages + 1))
+                    yield from pool.map(lambda n: page(n, filtered=filtered), batch)
+
         runs: list[Mapping[str, object]] = []
-        for index, payload in enumerate((first, *remaining)):
+        for index, payload in enumerate(observations()):
             if payload is None:
+                refuse("page-invalid")
                 return None
             page_count = payload.get("total_count")
             if page_count != total_count or (verify_event_count and type(page_count) is not int):
+                refuse("page-count-mismatch")
                 return None
             rows = payload.get("workflow_runs")
             if not isinstance(rows, list) or len(rows) != min(100, total_count - index * 100):
+                refuse("page-size-mismatch")
                 return None
             for run in rows:
                 if (
@@ -2349,6 +2377,7 @@ def _complete_workflow_runs(
                     or (not filtered and not isinstance(run.get("event"), str))
                     or (verify_event_count and filtered and run.get("event") != event)
                 ):
+                    refuse("run-row-invalid")
                     return None
                 if head_sha is not None:
                     revision = run.get("head_sha")
@@ -2357,10 +2386,12 @@ def _complete_workflow_runs(
                         or _SHA.fullmatch(revision) is None
                         or (filtered and (revision != head_sha or run.get("event") != event))
                     ):
+                        refuse("run-head-invalid")
                         return None
                 runs.append(cast(Mapping[str, object], run))
         ids = [cast(int, run["id"]) for run in runs]
         if len(ids) != len(set(ids)):
+            refuse("duplicate-run-id")
             return None
         if filtered:
             return tuple(runs)
@@ -2373,10 +2404,12 @@ def _complete_workflow_runs(
             len(matching) < reported_count
             or (reported_count > 1000 and len(matching) != reported_count)
         ):
+            refuse("event-count-mismatch")
             return None
         return matching
 
     if head_sha is not None or counted:
+        refuse("filtered-count-missing")
         return None
     # Historical injected readers without total_count retain a bounded
     # short-page terminator; do not trust a filtered 1,000-result cap.
@@ -6121,11 +6154,19 @@ def _unbound_applications_are_terminal(
 ) -> bool:
     """Reuse discovery only; each ingress still needs its own exact-attempt evidence."""
 
+    def refuse(phase: str, reason: str) -> None:
+        # Only static classification codes. No payloads, credentials or extra reads.
+        with suppress(OSError, ValueError):
+            print(f"unbound_application_refusal={phase}:{reason}", file=sys.stderr)
+
     def terminal(request_id: int, runs: tuple[Mapping[str, object], ...] | None = None) -> bool:
         state = _preaccept_application_state(
             repository, token, request_id, read=read, title_matches=runs
         )
-        return state is not None and state.state == "REJECTED"
+        if state is None or state.state != "REJECTED":
+            refuse("terminal", "classification-unavailable" if state is None else state.reason)
+            return False
+        return True
 
     # Under three candidates, two complete observations cannot save a scan.
     if len(request_ids) <= 2:
@@ -6134,9 +6175,14 @@ def _unbound_applications_are_terminal(
     titles = {render_application_run_name(request_id): request_id for request_id in request_ids}
     fields = ("id", "display_title", "event", "head_sha", "run_attempt", "status", "conclusion")
 
-    def discover() -> dict[int, tuple[Mapping[str, object], ...]] | None:
+    def discover(phase: str) -> dict[int, tuple[Mapping[str, object], ...]] | None:
         inventory = _complete_workflow_runs(
-            repository, token, _APPLICATION_WORKFLOW, read=read, verify_event_count=True
+            repository,
+            token,
+            _APPLICATION_WORKFLOW,
+            read=read,
+            verify_event_count=True,
+            on_refusal=lambda reason: refuse(phase, reason),
         )
         if inventory is None:
             return None
@@ -6146,6 +6192,7 @@ def _unbound_applications_are_terminal(
         for run in inventory:
             title = run.get("display_title")
             if not isinstance(title, str) or not title:
+                refuse(phase, "run-title-invalid")
                 return None
             request_id = titles.get(title)
             if request_id is not None:
@@ -6153,11 +6200,12 @@ def _unbound_applications_are_terminal(
                     run.get("event") != "issue_comment"
                     or _positive_int(run.get("run_attempt")) is None
                 ):
+                    refuse(phase, "candidate-event-or-attempt-invalid")
                     return None
                 matched[request_id].append(MappingProxyType({key: run.get(key) for key in fields}))
         return {request_id: tuple(runs) for request_id, runs in matched.items()}
 
-    initial = discover()
+    initial = discover("initial")
     if initial is None or not all(
         terminal(request_id, rows) for request_id, rows in initial.items()
     ):
@@ -6165,7 +6213,13 @@ def _unbound_applications_are_terminal(
     # Only a new complete discovery excludes a newly visible duplicate. A
     # direct lookup of the first ID cannot. Reconfirm the attempt/status used
     # for each job observation, without making unrelated rows own this source.
-    return discover() == initial
+    rechecked = discover("recheck")
+    if rechecked is None:
+        return False
+    if rechecked != initial:
+        refuse("recheck", "relevant-runs-changed")
+        return False
+    return True
 
 
 def _accepted_decision_sha256(

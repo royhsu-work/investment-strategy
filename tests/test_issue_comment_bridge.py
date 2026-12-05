@@ -2742,6 +2742,8 @@ def test_native_minimal_history_needs_exact_machine_source_binding(
         ("at-cap", "NONE"),
         ("under-cap", "NONE"),
         ("late-unrelated", "NONE"),
+        ("first-larger-fallback", "INVALID"),
+        ("second-larger-fallback", "INVALID"),
         ("late-duplicate", "INVALID"),
         ("late-rerun", "INVALID"),
         ("late-attempt-bool", "INVALID"),
@@ -2749,6 +2751,7 @@ def test_native_minimal_history_needs_exact_machine_source_binding(
         ("late-page-count-float", "INVALID"),
         ("missing", "INVALID"),
         ("short-page", "INVALID"),
+        ("early-short-page", "INVALID"),
         ("duplicate-id", "INVALID"),
         ("uncounted", "INVALID"),
         ("cap-event-count-mismatch", "INVALID"),
@@ -2757,7 +2760,9 @@ def test_native_minimal_history_needs_exact_machine_source_binding(
         ("unrelated-event-wrong", "INVALID"),
     ],
 )
-def test_unbound_application_history_fold(observation: str, expected: str) -> None:
+def test_unbound_application_history_fold(
+    observation: str, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Exercise the public reducer with a counted native-like, cap-crossing history."""
     source = bridge.WorkerRequest(138, "lead", "explore-change")
     comment_ids = tuple(range(654, 669))
@@ -2793,6 +2798,8 @@ def test_unbound_application_history_fold(observation: str, expected: str) -> No
     later_run_id: int | None = None
     below_cap = {"under-cap", "event-wrong", "event-missing", "unrelated-event-wrong"}
     size = 99 if observation in below_cap else 1001
+    if observation == "early-short-page":
+        size = 2001
 
     def observed_row(run_id: int, request_id: int) -> dict[str, object]:
         run = row(run_id, request_id)
@@ -2840,6 +2847,11 @@ def test_unbound_application_history_fold(observation: str, expected: str) -> No
                 rows.insert(0, row(10_000, run_ids[later_run_id]))
             elif observation == "late-unrelated" and later_run_id is not None:
                 rows.insert(0, row(10_000, 109_000))
+            if "event" not in params and (
+                observation == "first-larger-fallback"
+                or (observation == "second-larger-fallback" and later_run_id is not None)
+            ):
+                rows.append(row(11_000, 110_000))
             if observation == "duplicate-id":
                 rows[-1] = rows[-2]
             if "event" in params:
@@ -2847,7 +2859,9 @@ def test_unbound_application_history_fold(observation: str, expected: str) -> No
                 page_rows = rows[:1000][(page - 1) * 100 : page * 100]
             else:
                 page_rows = rows[(page - 1) * 100 : page * 100]
-            if observation == "short-page" and page == 11:
+            if (observation == "short-page" and page == 11) or (
+                observation == "early-short-page" and page == 2
+            ):
                 page_rows = []
             if observation == "uncounted":
                 return {"workflow_runs": page_rows}
@@ -2896,7 +2910,23 @@ def test_unbound_application_history_fold(observation: str, expected: str) -> No
     assert completion.state == expected
     if expected == "INVALID":
         assert completion.reason == "application-completion-unbound-transport-unresolved"
+    diagnostic = capsys.readouterr().err
+    expected_refusal = {
+        "first-larger-fallback": "initial:event-count-mismatch",
+        "second-larger-fallback": "recheck:event-count-mismatch",
+        "late-rerun": "recheck:relevant-runs-changed",
+        "missing": "terminal:application-completion-run-not-yet-observable",
+        "short-page": "initial:page-size-mismatch",
+        "early-short-page": "initial:page-size-mismatch",
+    }.get(observation)
+    if expected_refusal is not None:
+        assert diagnostic.splitlines() == [f"unbound_application_refusal={expected_refusal}"]
+    if observation == "early-short-page":
+        # Probe, unfiltered page 1, and at most the first eight-page batch.
+        assert len(pages) <= 10
+        assert not jobs
     if expected == "NONE":
+        assert "unbound_application_refusal" not in diagnostic
         assert sorted(jobs) == sorted(run_ids)
         # Two counted inventories (one page each below the cap, or a
         # filtered cap probe and 11 unfiltered pages each).
