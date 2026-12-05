@@ -3311,6 +3311,11 @@ def test_preaccept_exception_blocks_unchanged_code_but_recovers_after_applicatio
         ("wrong-run-head", "NEEDS_REPAIR"),
         ("late-rerun", "NEEDS_REPAIR"),
         ("late-run-unavailable", "NEEDS_REPAIR"),
+        ("late-rerun-advanced", "NEEDS_REPAIR"),
+        ("late-run-unavailable-advanced", "NEEDS_REPAIR"),
+        ("edited-input-advanced", "NEEDS_REPAIR"),
+        ("canonical-stale-advanced", "NEEDS_REPAIR"),
+        ("unrelated-exception-advanced", "TERMINAL_NO_ACCEPT"),
         ("already-accepted", "ACCEPTED"),
     ],
 )
@@ -3323,6 +3328,8 @@ def test_raw_carrier_review_no_accept_consumes_the_exact_failed_wire(
     source = bridge.WorkerRequest(138, "reviewer", "review-openspec")
     revision = "d" * 40
     target = "a" * 40
+    current = "b" * 40 if case.endswith("-advanced") else revision
+    case = case.removesuffix("-advanced")
     evidence = {
         "wrong-repository": f"https://github.com/another/repo/commit/{target}",
         "missing-evidence": None,
@@ -3372,7 +3379,11 @@ def test_raw_carrier_review_no_accept_consumes_the_exact_failed_wire(
                 "Run-Attempt: 1",
                 "Exception-Correlation: application:9000:1:654",
                 "Attempted-Operation: pre-accept-worker-result-qualification",
-                "Raw-Error: review target evidence is invalid",
+                (
+                    "Raw-Error: unrelated runtime defect"
+                    if case == "unrelated-exception"
+                    else "Raw-Error: review target evidence is invalid"
+                ),
                 (
                     "Mutation-Outcome: UNKNOWN"
                     if case == "unknown-write"
@@ -3430,6 +3441,14 @@ def test_raw_carrier_review_no_accept_consumes_the_exact_failed_wire(
             }
         if path == "issues/comments/654":
             return None if case == "unavailable-input" else comment
+        if current != revision and path == f"compare/{revision}...{current}":
+            return {
+                "status": "ahead",
+                "base_commit": {"sha": revision},
+                "files": [
+                    {"filename": "src/investment_strategy/scheduled_agent_application_bridge.py"},
+                ],
+            }
         raise AssertionError(path)
 
     decisions = (
@@ -3445,7 +3464,7 @@ def test_raw_carrier_review_no_accept_consumes_the_exact_failed_wire(
             candidate=bridge._IngressCandidate(654, body, request_time, None, None),
             decisions_by_request=decisions,
             issue_comments=() if case == "missing-exception" else (exception,),
-            current_revision=revision,
+            current_revision=current,
             read=read,
             current_issue=issue,
         )
