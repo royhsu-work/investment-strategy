@@ -93,8 +93,11 @@ necessary Runtime repair through existing non-routed GitHub PR, verification, re
 and release mechanisms; see the scheduled-agent-workflow Independent Maintenance
 requirement. Use the current directly verifiable bounded Human preparation source without
 repeating in-scope approvals; fresh-read before consequential boundaries and stop any
-hosted effect no longer authorized. Retain distinct Lead, Reviewer and Executor responsibility
-and separate exact release authority. Do not use the normal Runtime or accepted history to
+hosted effect no longer authorized. Retain distinct Lead, Reviewer and Executor responsibility.
+The existing publisher requires separate exact release authority or a qualified, current, bounded
+and revocable Human delegation under the canonical Independent Maintenance requirement. It
+freshly requalifies each exact release. Preparation alone never grants release, and unmerged
+governance cannot authorize itself. Do not use the normal Runtime or accepted history to
 qualify release. Independent Maintenance cannot select or write existing work, which
 remains with its original owner under fresh applicable authority.
 
