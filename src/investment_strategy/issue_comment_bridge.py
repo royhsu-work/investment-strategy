@@ -2777,19 +2777,11 @@ def _quality_bridge_run(
     return run_id, attempt, definition, status, conclusion
 
 
-# Compatibility is for the audited native ingress contract, not a source/run
-# allowlist. This bounded legacy reader must not infer old Python semantics
-# from today's branch or mistake workflow head_sha for the actual checkout.
-_NO_EMISSION_PRODUCER = (
-    (
-        f".github/workflows/{_DISPATCH_WORKFLOW}",
-        "f7f0cee6e03cfc14fb8f0c64c35bf2559d1e6252",
-    ),
-    (
-        "src/investment_strategy/issue_comment_bridge.py",
-        "309fc539aedca23192a9d21a0edad3abd638fafe",
-    ),
-)
+# This exact audited workflow owns the native call for this occurrence.
+# Its terminal skipped call and uploads, empty artifact inventory, and
+# checked-out revision and no-plan log prove non-emission independently
+# of which planner blob ran. They are not a Quality verdict.
+_NO_EMISSION_WORKFLOW_BLOB = "f7f0cee6e03cfc14fb8f0c64c35bf2559d1e6252"
 _NO_EMISSION_STEPS = {
     "Check out authoritative default branch": (2, "success"),
     "Record exact checked-out default-branch revision": (5, "success"),
@@ -2886,9 +2878,13 @@ def _quality_edited_non_emission(
         is None
     ):
         return None
-    for path, blob in _NO_EMISSION_PRODUCER:
-        if _quality_content_blob(repository, token, definition, path, read=read) != blob:
-            return None
+    if (
+        _quality_content_blob(
+            repository, token, definition, f".github/workflows/{_DISPATCH_WORKFLOW}", read=read
+        )
+        != _NO_EMISSION_WORKFLOW_BLOB
+    ):
+        return None
     jobs = github_complete_job_inventory(
         repository, token, run_id=run_id, run_attempt=attempt, read=read
     )

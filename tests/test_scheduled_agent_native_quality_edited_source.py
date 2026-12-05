@@ -9,13 +9,13 @@ import pytest
 from investment_strategy import issue_comment_bridge as bridge
 from investment_strategy.scheduled_agent_checkin import checkin_title
 
-# Reviewed producer contract of the legacy workflow/handler; deliberately not
-# today's planner bytes, a captured incident ID, or an executable mock producer.
+# Audited native caller workflow, with independently evolving planner bytes.
 _BRIDGE_WORKFLOW = ".github/workflows/scheduled-agent-bridge.yml"
 _QUALITY_WORKFLOW = ".github/workflows/quality.yml"
+_PLANNER = "src/investment_strategy/issue_comment_bridge.py"
 _HISTORICAL_BLOBS = {
     _BRIDGE_WORKFLOW: "f7f0cee6e03cfc14fb8f0c64c35bf2559d1e6252",
-    "src/investment_strategy/issue_comment_bridge.py": "309fc539aedca23192a9d21a0edad3abd638fafe",
+    _PLANNER: "309fc539aedca23192a9d21a0edad3abd638fafe",
 }
 _HISTORY, _CURRENT, _QUALITY = "a" * 40, "b" * 40, "c" * 40
 
@@ -25,10 +25,22 @@ _HISTORY, _CURRENT, _QUALITY = "a" * 40, "b" * 40, "c" * 40
     [
         "exact",
         "exact-historical",
+        "advanced-planner",
+        "advanced-planner-historical",
         "edited-runtime",
+        "edited-repair-marker",
         "real-request-emitted",
         "missing-upload-step",
         "unknown-producer",
+        "unavailable-workflow",
+        "eligible-plan",
+        "duplicate-plan",
+        "called-quality",
+        "active-quality",
+        "quality-skipped-with-steps",
+        "unexpected-artifact",
+        "incomplete-artifacts",
+        "changed-evidence",
         "unsupported-rerun",
         "checkout-mismatch",
         "unavailable-log",
@@ -42,7 +54,12 @@ _HISTORY, _CURRENT, _QUALITY = "a" * 40, "b" * 40, "c" * 40
 )
 def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: str) -> None:
     repo, token = "owner/repo", "fixture-token"
-    historical = case in {"exact-historical", "late-bridge-job", "late-handler-step"}
+    historical = case in {
+        "exact-historical",
+        "advanced-planner-historical",
+        "late-bridge-job",
+        "late-handler-step",
+    }
 
     def at(second: int) -> str:
         return f"2026-09-03T03:45:{second:02d}Z"
@@ -60,7 +77,15 @@ def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: 
             "updated_at": at(updated),
         }
 
-    old = comment(90, 9 if case == "edited-runtime" else 8, "Edited progress note", 1, 4)
+    old = comment(
+        90,
+        9 if case == "edited-runtime" else 8,
+        bridge.RUNTIME_REPAIR_REQUEST_WIRE.marker
+        if case == "edited-repair-marker"
+        else "Edited progress note",
+        1,
+        4,
+    )
     own = comment(91, 9, bridge.render_dispatch_request(bridge.DispatchRequest(at(15))), 15, 15)
 
     def run(
@@ -134,11 +159,15 @@ def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: 
             **common_job,
             "id": 751,
             "name": "verify_quality",
-            "conclusion": "skipped",
-            "steps": [],
+            "status": "in_progress" if case == "active-quality" else "completed",
+            "conclusion": "success" if case == "called-quality" else "skipped",
+            "steps": [{"name": "Unexpected"}] if case == "quality-skipped-with-steps" else [],
         },
     ]
     old_source_reads = 0
+    old_log_reads = 0
+    artifact_reads = 0
+    planner_reads = 0
 
     def read(repository: str, credential: str, path: str) -> object:
         assert (repository, credential) == (repo, token)
@@ -151,13 +180,23 @@ def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: 
             return {"status": "ahead", "base_commit": {"sha": _HISTORY}}
         if url.path.startswith("contents/"):
             file = url.path.removeprefix("contents/")
+            nonlocal planner_reads
             revision = parse_qs(url.query)["ref"]
+            if file == _PLANNER:
+                planner_reads += 1
             if file == _QUALITY_WORKFLOW:
                 assert revision == [_CURRENT]
                 blob = _QUALITY
             else:
                 assert revision == [_HISTORY]
-                blob = "d" * 40 if case == "unknown-producer" else _HISTORICAL_BLOBS[file]
+                if file == _BRIDGE_WORKFLOW and case == "unavailable-workflow":
+                    return None
+                if file == _BRIDGE_WORKFLOW and case == "unknown-producer":
+                    blob = "d" * 40
+                elif file == _PLANNER and case.startswith("advanced-planner"):
+                    blob = "745815c3dae3b1d290c1e90f40ca9ef69b7ac11b"
+                else:
+                    blob = _HISTORICAL_BLOBS[file]
             return {"type": "file", "path": file, "sha": blob}
         if url.path == "issues/comments":
             return [old, own]
@@ -188,10 +227,20 @@ def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: 
         if url.path == "actions/runs/75/attempts/1/jobs":
             return {"total_count": 3 if case == "incomplete-jobs" else 2, "jobs": jobs}
         if url.path == "actions/runs/75/artifacts":
+            nonlocal artifact_reads
+            artifact_reads += 1
+            if case == "unexpected-artifact":
+                return {"total_count": 1, "artifacts": [{"name": "dispatch-result.json"}]}
+            if case == "incomplete-artifacts":
+                return {"total_count": 1, "artifacts": []}
+            if case == "changed-evidence" and artifact_reads > 1:
+                return {"total_count": 1, "artifacts": [{"name": "dispatch-result.json"}]}
             return {"total_count": 0, "artifacts": []}
         raise AssertionError(path)
 
     def log_read(repository: str, credential: str, job_id: int) -> str:
+        nonlocal old_log_reads
+        old_log_reads += 1
         assert (repository, credential, job_id) == (repo, token, 750)
         if case == "unavailable-log":
             raise TimeoutError("previous native Bridge job log not readable")
@@ -203,7 +252,16 @@ def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: 
                 "2026-09-03T03:45:07.000Z ##[group]Run uv run python -m "
                 "investment_strategy.issue_comment_bridge --event-path fixture",
                 f"2026-09-03T03:45:07.010Z   DEFAULT_BRANCH_REVISION: {_HISTORY}",
-                "2026-09-03T03:45:08.000Z native_quality_plan=none",
+                (
+                    '2026-09-03T03:45:08.000Z native_quality_plan={"quality_call":"true"}'
+                    if case == "eligible-plan"
+                    else "2026-09-03T03:45:08.000Z native_quality_plan=none"
+                ),
+                *(
+                    ("2026-09-03T03:45:08.001Z native_quality_plan=none",)
+                    if case == "duplicate-plan"
+                    else ()
+                ),
             )
         )
 
@@ -226,10 +284,12 @@ def test_edited_source_is_excluded_only_with_complete_native_non_emission(case: 
         historical=historical,
         verdict_before=datetime(2026, 9, 3, 3, 45, 23, tzinfo=UTC) if historical else None,
     )
-    if case in {"exact", "exact-historical"}:
+    if case in {"exact", "exact-historical", "advanced-planner", "advanced-planner-historical"}:
         assert result.outcome == "NO_VERDICT"
         assert result.attempts == ()
-        if case == "exact":
+        assert artifact_reads == old_source_reads == old_log_reads == 2
+        assert planner_reads == 0
+        if not historical:
             assert result.call is not None and result.call["quality_source_comment_id"] == "91"
         else:
             assert result.call is None
