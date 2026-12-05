@@ -49,6 +49,14 @@ _MATERIALIZATION_FRAME = (
 )
 _TIME = "2026-09-03T02:00:"
 _OVERLAP = "docs/concurrent-work.txt"
+_EXTRA_OVERLAP = "docs/another-concurrent-work.txt"
+_SAME_SAVE_CASES = {
+    "eligible",
+    "changed-conflict",
+    "changed-and-added-conflict",
+    "only-side-branch-edited",
+    "directory-sibling-change",
+}
 _TEXT = "def test_the_new_behavior():\n    assert False\n"
 
 
@@ -63,12 +71,14 @@ def _sha(data: bytes) -> str:
 def _prepare_graph(git: _ProofGitRepository, current: str) -> str:
     git.source = WorkerRequest(322, "executor", "implement-change")
     git.routing = git.source.action
-    git.path = "tests/test_fixture_red.py"
+    prefix_case = current in {"transient-prefix-obstruction", "directory-sibling-change"}
+    git.path = "tests/nested/test_fixture_red.py" if prefix_case else "tests/test_fixture_red.py"
     lines = "".join(f"unchanged context {number}\n" for number in range(8))
     fork = git.commit(
         {
-            git.path: "prior test",
+            **({} if prefix_case else {git.path: "prior test"}),
             _OVERLAP: f"old carrier\n{lines}old default\n",
+            _EXTRA_OVERLAP: "shared outside preimage\n",
             _APP_PATH: Path(_APP_PATH).read_text(encoding="utf-8"),
             _BRIDGE_PATH: Path(_BRIDGE_PATH).read_text(encoding="utf-8"),
             _QUALITY_PATH: Path(_QUALITY_PATH).read_text(encoding="utf-8"),
@@ -79,6 +89,8 @@ def _prepare_graph(git: _ProofGitRepository, current: str) -> str:
     parent = git.commit(
         {
             _OVERLAP: f"new carrier\n{lines}old default\n",
+            _EXTRA_OVERLAP: "carrier-only outside change\n",
+            **({git.path: "prior test"} if prefix_case else {}),
             f"openspec/changes/{_CHANGE}/proposal.md": "Approved proposal",
             f"openspec/changes/{_CHANGE}/tasks.md": "- [ ] 1.1 Work\n",
         },
@@ -86,9 +98,18 @@ def _prepare_graph(git: _ProofGitRepository, current: str) -> str:
         (fork,),
     )
     old = git.commit(
-        {_OVERLAP: f"old carrier\n{lines}new default\n"},
+        (
+            {"docs/default-only.txt": "disjoint historical change\n"}
+            if current == "no-historical-conflict"
+            else {_OVERLAP: f"old carrier\n{lines}new default\n"}
+        ),
         "Historical deployed runtime",
         (fork,),
+    )
+    transient = (
+        git.commit({git.path: "an intervening default-side test edit\n"}, "Touch manifest", (old,))
+        if current in {"transient-requested-overlap", "only-side-branch-edited"}
+        else old
     )
     new = git.commit(
         {
@@ -97,15 +118,54 @@ def _prepare_graph(git: _ProofGitRepository, current: str) -> str:
             ).read_text(encoding="utf-8"),
             **(
                 {_OVERLAP: f"old carrier\n{lines}another default change\n"}
-                if current == "changed-conflict"
+                if current
+                in {"changed-conflict", "changed-and-added-conflict", "no-historical-conflict"}
+                else {}
+            ),
+            **(
+                {_EXTRA_OVERLAP: "default outside change must never be imported\n"}
+                if current == "changed-and-added-conflict"
+                else {}
+            ),
+            **(
+                {git.path: "default changed the requested test\n"}
+                if current == "requested-overlap"
+                else {}
+            ),
+            **(
+                {_OVERLAP: f"new carrier\n{lines}old default\n"}
+                if current == "now-would-import"
+                else {}
+            ),
+            **({git.path: "prior test"} if current == "transient-requested-overlap" else {}),
+            **(
+                {"tests/nested/sibling_test.py": "unrelated default sibling\n"}
+                if current == "directory-sibling-change"
                 else {}
             ),
         },
         "Deploy the exact materialization planner on the same requested paths",
-        (old,),
+        (old, transient) if current == "only-side-branch-edited" else (transient,),
     )
-    assert git.git("diff", "--name-only", fork, old) == _OVERLAP
-    assert git.git("diff", "--name-only", parent, fork).splitlines().count(git.path) == 0
+    if current == "transient-prefix-obstruction":
+        obstruction = git.commit(
+            {"tests/nested": "file obstructing the qualified manifest's namespace\n"},
+            "Temporarily obstruct the requested directory",
+            (old,),
+        )
+        new = git.git(
+            "commit-tree",
+            f"{new}^{{tree}}",
+            "-p",
+            obstruction,
+            stdin="Remove obstruction and deploy the actual materialization planner",
+        )
+    assert git.git("diff", "--name-only", fork, old) == (
+        "docs/default-only.txt" if current == "no-historical-conflict" else _OVERLAP
+    )
+    assert git.git("diff", "--name-only", parent, fork).splitlines().count(git.path) == (
+        1 if prefix_case else 0
+    )
     assert git.git("merge-tree", "--write-tree", parent, old)
     git.base = parent
     git.authorization = old
@@ -199,7 +259,16 @@ def _native_artifact(
         ("orphan-app-run", "OBSERVE"),
         ("orphan-skipped-rerun", "OBSERVE"),
         ("edited-app-run", "OBSERVE"),
-        ("changed-conflict", "OBSERVE"),
+        ("changed-conflict", "CONTINUE"),
+        ("changed-and-added-conflict", "CONTINUE"),
+        ("no-historical-conflict", "OBSERVE"),
+        ("requested-overlap", "REJECT"),
+        ("now-would-import", "OBSERVE"),
+        ("incomplete-historical-tree", "OBSERVE"),
+        ("transient-requested-overlap", "OBSERVE"),
+        ("only-side-branch-edited", "CONTINUE"),
+        ("transient-prefix-obstruction", "OBSERVE"),
+        ("directory-sibling-change", "CONTINUE"),
     ],
 )
 def test_interrupted_exact_test_save_admits_only_a_proven_missing_original(
@@ -448,6 +517,11 @@ def test_interrupted_exact_test_save_admits_only_a_proven_missing_original(
             return {"full_name": git.repository, "default_branch": "main"}
         if path == f"git/trees/{historical_tree}":
             return {"sha": historical_tree, "truncated": False, "tree": historical_entries}
+        if (
+            case == "incomplete-historical-tree"
+            and path == f"git/trees/{historical_tree}?recursive=1"
+        ):
+            return {"sha": historical_tree, "truncated": True, "tree": []}
         if path.startswith("pulls/324/files"):
             return git.comparison(git.git("merge-base", git.head, git.main), git.head)["files"]
         if path.startswith(f"issues/{_SHARD}/comments?"):
@@ -632,13 +706,13 @@ def test_interrupted_exact_test_save_admits_only_a_proven_missing_original(
         allow_pending_continuation=True,
         accepted_intent=True,
     )
-    if case in {"eligible", "zero-counters-only", "unchanged"}:
+    if case in _SAME_SAVE_CASES | {"zero-counters-only", "unchanged"}:
         assert observed.disposition == "INCOMPLETE", observed
     if case in {"written", "duplicate"}:
         assert observed.disposition == "COMPLETE", observed
         assert observed.witness is not None and observed.witness.revision == saved_head
     assert result.continuation == continuation, result
-    if case in {"eligible", "different-link", "admission-revoked"}:
+    if case in _SAME_SAVE_CASES | {"different-link", "admission-revoked"}:
         assert result.disposition != "COMPLETE"
         assert git.head == parent
     elif case in {"written", "duplicate"}:
@@ -667,7 +741,7 @@ def test_interrupted_exact_test_save_admits_only_a_proven_missing_original(
             read=read,
         )
 
-    if case in {"eligible", "different-link", "admission-revoked"}:
+    if case in _SAME_SAVE_CASES | {"different-link", "admission-revoked"}:
         assert planned_body() == body
     parsed = application.parse_application_continuation_request(body)
     assert parsed is not None
@@ -712,7 +786,7 @@ def test_interrupted_exact_test_save_admits_only_a_proven_missing_original(
         assert qualified is None
     assert git.mutations == []
     assert git.git("rev-parse", f"refs/heads/{git.branch}") == saved_head
-    if case in {"eligible", "written", "admission-revoked"}:
+    if case in _SAME_SAVE_CASES | {"written", "admission-revoked"}:
         application_runs.append(child_run)
 
         def publish_terminal_job(carrier_plan: bytes | None, recovery: bytes | None) -> None:
