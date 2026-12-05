@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
@@ -6149,8 +6150,191 @@ def _preaccept_application_state(
     )
 
 
+_UNBOUND_RUN_FIELDS = (
+    "id",
+    "display_title",
+    "event",
+    "head_sha",
+    "run_attempt",
+    "status",
+    "conclusion",
+)
+
+
+def _github_created_second(value: object) -> datetime | None:
+    """Use GitHub's canonical UTC second; never round an unproved boundary."""
+    parsed = _quality_time(value)
+    if parsed is not None and parsed.isoformat(timespec="seconds").replace("+00:00", "Z") == value:
+        return parsed
+    return None
+
+
+def _unbound_ingress_seconds(
+    repository: str,
+    owner: str,
+    request_ids: set[int],
+    comments: Iterator[Mapping[str, object]],
+) -> dict[int, datetime] | None:
+    """Qualify the same immutable time from every observed copy of each ingress."""
+    qualified: dict[int, tuple[datetime, str, str]] = {}
+    issue_prefix = github_repository_api_url(repository, "issues/")
+    for comment in comments:
+        request_id = _positive_int(comment.get("id"))
+        if request_id is None or request_id not in request_ids:
+            continue
+        raw_time = comment.get("created_at")
+        created = _github_created_second(raw_time)
+        issue_url = comment.get("issue_url")
+        body = comment.get("body")
+        if (
+            not _trusted_connector_comment(comment, owner)
+            or created is None
+            or raw_time != comment.get("updated_at")
+            or not isinstance(issue_url, str)
+            or not issue_url.startswith(issue_prefix)
+            or re.fullmatch(r"[1-9][0-9]*", issue_url[len(issue_prefix) :]) is None
+            or not isinstance(body, str)
+        ):
+            return None
+        evidence = (created, issue_url, body)
+        if qualified.setdefault(request_id, evidence) != evidence:
+            return None
+    if qualified.keys() != request_ids:
+        return None
+    return {request_id: item[0] for request_id, item in qualified.items()}
+
+
+def _causal_application_runs(
+    repository: str,
+    token: str,
+    earliest: datetime,
+    *,
+    titles: Mapping[str, int],
+    read: GitHubReader,
+    refuse: Callable[[str], None],
+) -> tuple[Mapping[str, object], ...] | None:
+    """Prove the visible issue_comment census from ingress through an open tail.
+
+    The created-only Application trigger and exact title make an earlier
+    creation second impossible. GitHub's 1,000-result search cap is not an
+    end-of-history marker: split only saturated ranges into disjoint seconds.
+    """
+    path = f"actions/workflows/{quote(_APPLICATION_WORKFLOW, safe='')}/runs"
+    second = timedelta(seconds=1)
+
+    def wire(at: datetime) -> str:
+        return at.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    def scan(
+        lower: datetime, upper: datetime | None
+    ) -> dict[int, tuple[datetime, Mapping[str, object]]] | None:
+        created = f">={wire(lower)}" if upper is None else f"{wire(lower)}..{wire(upper)}"
+        observed: dict[int, tuple[datetime, Mapping[str, object]]] = {}
+        count: int | None = None
+        page = 1
+        while True:
+            params = urlencode(
+                {"event": "issue_comment", "created": created, "per_page": 100, "page": page}
+            )
+            payload = read(repository, token, f"{path}?{params}")
+            if not isinstance(payload, Mapping):
+                refuse("causal-page-invalid")
+                return None
+            total = payload.get("total_count")
+            if type(total) is not int or total < 0 or (count is not None and total != count):
+                refuse("causal-page-count-invalid")
+                return None
+            count = total
+            rows = payload.get("workflow_runs")
+            if not isinstance(rows, list) or len(rows) != min(100, count - (page - 1) * 100):
+                refuse("causal-page-size-mismatch")
+                return None
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    refuse("causal-run-row-invalid")
+                    return None
+                run_id = _positive_int(row.get("id"))
+                at = _github_created_second(row.get("created_at"))
+                if (
+                    run_id is None
+                    or run_id in observed
+                    or at is None
+                    or at < lower
+                    or (upper is not None and at > upper)
+                    or row.get("event") != "issue_comment"
+                ):
+                    refuse("causal-run-row-invalid")
+                    return None
+                title = row.get("display_title")
+                if not isinstance(title, str) or not title:
+                    refuse("causal-run-title-invalid")
+                    return None
+                observed[run_id] = (at, row)
+            if count >= 1000:
+                break
+            if len(observed) == count:
+                return observed
+            page += 1
+
+        # A capped first page is only a probe and cannot own a terminal
+        # decision. Preserve the known ID/time rows and count as lower-bound
+        # controls across the replacement ranges. The live tail stays open.
+        if upper == lower:
+            refuse("causal-second-saturated")
+            return None
+        mid = (
+            max(at for at, _ in observed.values())
+            if upper is None
+            else lower + (((upper - lower) // second) // 2) * second
+        )
+        if mid == datetime.max.replace(tzinfo=UTC, microsecond=0):
+            refuse("causal-time-range-invalid")
+            return None
+        left = scan(lower, mid)
+        if left is None:
+            return None
+        right = scan(mid + second, upper)
+        if right is None:
+            return None
+        if left.keys() & right.keys():
+            refuse("causal-cross-window-duplicate")
+            return None
+        left.update(right)
+        if len(left) < count:
+            refuse("causal-partition-coverage-mismatch")
+            return None
+        for run_id, (at, probe_row) in observed.items():
+            leaf = left.get(run_id)
+            if leaf is None or leaf[0] != at:
+                refuse("causal-partition-coverage-mismatch")
+                return None
+            leaf_row = leaf[1]
+            # A relevant capped-probe observation cannot silently disappear or
+            # become terminal in its leaf read. A change in an unrelated run
+            # still does not own the current application proof.
+            if (
+                cast(str, probe_row["display_title"]) in titles
+                or cast(str, leaf_row["display_title"]) in titles
+            ) and (
+                _positive_int(probe_row.get("run_attempt")) is None
+                or _positive_int(leaf_row.get("run_attempt")) is None
+                or any(probe_row.get(key) != leaf_row.get(key) for key in _UNBOUND_RUN_FIELDS)
+            ):
+                refuse("causal-probe-relevant-run-changed")
+                return None
+        return left
+
+    inventory = scan(earliest, None)
+    return None if inventory is None else tuple(row for _, row in inventory.values())
+
+
 def _unbound_applications_are_terminal(
-    repository: str, token: str, request_ids: set[int], *, read: GitHubReader
+    repository: str,
+    token: str,
+    request_ids: set[int],
+    *,
+    ingress_seconds: Mapping[int, datetime] | None,
+    read: GitHubReader,
 ) -> bool:
     """Reuse discovery only; each ingress still needs its own exact-attempt evidence."""
 
@@ -6168,21 +6352,36 @@ def _unbound_applications_are_terminal(
             return False
         return True
 
-    # Under three candidates, two complete observations cannot save a scan.
+    # The small-candidate path is unchanged. For the bulk proof, an
+    # unauthenticated bound retains the existing complete-history inventory.
+    # Never fall back after a causal census itself returns incomplete evidence.
     if len(request_ids) <= 2:
         return all(terminal(request_id) for request_id in request_ids)
 
     titles = {render_application_run_name(request_id): request_id for request_id in request_ids}
-    fields = ("id", "display_title", "event", "head_sha", "run_attempt", "status", "conclusion")
 
     def discover(phase: str) -> dict[int, tuple[Mapping[str, object], ...]] | None:
-        inventory = _complete_workflow_runs(
-            repository,
-            token,
-            _APPLICATION_WORKFLOW,
-            read=read,
-            verify_event_count=True,
-            on_refusal=lambda reason: refuse(phase, reason),
+        def on_refusal(reason: str) -> None:
+            refuse(phase, reason)
+
+        inventory = (
+            _complete_workflow_runs(
+                repository,
+                token,
+                _APPLICATION_WORKFLOW,
+                read=read,
+                verify_event_count=True,
+                on_refusal=on_refusal,
+            )
+            if ingress_seconds is None
+            else _causal_application_runs(
+                repository,
+                token,
+                min(ingress_seconds.values()),
+                titles=titles,
+                read=read,
+                refuse=on_refusal,
+            )
         )
         if inventory is None:
             return None
@@ -6202,7 +6401,14 @@ def _unbound_applications_are_terminal(
                 ):
                     refuse(phase, "candidate-event-or-attempt-invalid")
                     return None
-                matched[request_id].append(MappingProxyType({key: run.get(key) for key in fields}))
+                projection = {key: run.get(key) for key in _UNBOUND_RUN_FIELDS}
+                if ingress_seconds is not None:
+                    at = _github_created_second(run.get("created_at"))
+                    if at is None or at < ingress_seconds[request_id]:
+                        refuse(phase, "candidate-precedes-ingress")
+                        return None
+                    projection["created_at"] = at
+                matched[request_id].append(MappingProxyType(projection))
         return {request_id: tuple(runs) for request_id, runs in matched.items()}
 
     initial = discover("initial")
@@ -11821,8 +12027,19 @@ def qualify_application_completion(
         for request_id, records in decisions_by_request.items()
         if any(record.disposition == "ACCEPTED" for record in records)
     }
+    unbound_request_ids.difference_update(accepted_request_ids)
     if not _unbound_applications_are_terminal(
-        repository, token, unbound_request_ids - accepted_request_ids, read=read
+        repository,
+        token,
+        unbound_request_ids,
+        ingress_seconds=(
+            _unbound_ingress_seconds(
+                repository, owner, unbound_request_ids, chain(recent, issue_comments)
+            )
+            if len(unbound_request_ids) > 2
+            else None
+        ),
+        read=read,
     ):
         return ApplicationCompletion(
             "INVALID",
