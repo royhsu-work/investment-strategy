@@ -8185,7 +8185,9 @@ def test_ordinary_native_normalization_has_one_exact_carrier_effect(
         assert proof_git.git("rev-parse", ref) == p
         assert all(not path.startswith("git/refs") for path in proof_git.mutations)
         if case == "changed-linked-pr-base-before-handoff":
-            assert proof_git.created_objects["git/trees"] == g
+            assert proof_git.created_objects.get("git/trees") == g, (
+                "expected the exact detached tree before linked PR base drift"
+            )
             assert proof_git.main == d
             assert cast(dict[str, object], proof_git.prs[0]["base"])["sha"] == d
         return
