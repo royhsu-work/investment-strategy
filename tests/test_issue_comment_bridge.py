@@ -2735,6 +2735,409 @@ def test_native_minimal_history_needs_exact_machine_source_binding(
         assert completion.reason == "application-completion-preaccept-evidence-unknown"
 
 
+@pytest.mark.parametrize(
+    ("observation", "expected"),
+    [
+        ("global-cap-mismatch", "NONE"),
+        ("exact-cap", "NONE"),
+        ("split-fresh-tail", "NONE"),
+        ("split-tail-duplicate", "INVALID"),
+        ("legacy-global-complete", "NONE"),
+        ("late-unrelated", "NONE"),
+        ("late-duplicate", "INVALID"),
+        ("late-rerun", "INVALID"),
+        ("late-attempt-bool", "INVALID"),
+        ("late-attempt-float", "INVALID"),
+        ("late-page-count-float", "INVALID"),
+        ("late-page-count-changed", "INVALID"),
+        ("missing", "INVALID"),
+        ("short-page", "INVALID"),
+        ("duplicate-id", "INVALID"),
+        ("invalid-id", "INVALID"),
+        ("uncounted", "INVALID"),
+        ("saturated-second", "INVALID"),
+        ("split-lost-count", "INVALID"),
+        ("split-lost-probe-id", "INVALID"),
+        ("probe-title", "INVALID"),
+        ("probe-live", "INVALID"),
+        ("probe-rerun", "INVALID"),
+        ("probe-bool-attempt", "INVALID"),
+        ("probe-float-attempt", "INVALID"),
+        ("probe-missing-title", "INVALID"),
+        ("probe-unrelated-change", "NONE"),
+        ("cross-window-duplicate", "INVALID"),
+        ("event-wrong", "INVALID"),
+        ("event-missing", "INVALID"),
+        ("unrelated-event-wrong", "INVALID"),
+        ("missing-created", "INVALID"),
+        ("out-of-window", "INVALID"),
+        ("before-own-ingress", "INVALID"),
+        ("bad-issue-url", "INVALID"),
+        ("edited-ingress", "INVALID"),
+        ("missing-ingress-time", "INVALID"),
+        ("conflicting-ingress-time", "INVALID"),
+        ("contradictory-ingress-copy", "INVALID"),
+    ],
+)
+def test_unbound_application_history_fold(
+    observation: str,
+    expected: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Exercise the production reducer with fresh causal, counted Action observations."""
+    source = bridge.WorkerRequest(138, "lead", "explore-change")
+    comment_ids = tuple(range(654, 669))
+    ingress_start = "2026-09-18T01:00:00Z"
+    later_ingress = "2026-09-18T01:00:01Z"
+    requests = [
+        {
+            "id": comment_id,
+            "body": "WORKER_RESULT\n" + json.dumps({"result_kind": "proposal-ready"}),
+            "created_at": (created := ingress_start if comment_id == 654 else later_ingress),
+            "updated_at": created,
+            "issue_url": "https://api.github.com/repos/owner/repo/issues/138",
+            "user": {"login": "owner"},
+            "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+        }
+        for comment_id in comment_ids
+    ]
+    local = [dict(requests[0])]
+    if observation == "conflicting-ingress-time":
+        local[0].update(created_at=later_ingress, updated_at=later_ingress)
+    if observation == "contradictory-ingress-copy":
+        local[0]["performed_via_github_app"] = {"slug": "other-app"}
+    if observation == "edited-ingress":
+        requests[-1]["updated_at"] = "2026-09-18T01:00:02Z"
+    if observation == "missing-ingress-time":
+        del requests[-1]["created_at"]
+    if observation == "legacy-global-complete":
+        del requests[-1]["updated_at"]
+    if observation == "bad-issue-url":
+        requests[-1]["issue_url"] = "https://api.github.com/repos/other/repo/issues/138"
+
+    def row(run_id: int, request_id: int, created_at: str) -> dict[str, object]:
+        return {
+            "id": run_id,
+            "display_title": f"Scheduled Agent Application {request_id}",
+            "event": "issue_comment",
+            "created_at": created_at,
+            "head_sha": REVISION,
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+        }
+
+    run_ids = {9000 + index: comment_id for index, comment_id in enumerate(comment_ids)}
+    jobs: list[int] = []
+    pages: list[tuple[str, int]] = []
+    retrospective_counts: list[int] = []
+    saturated = observation.startswith("probe-") or observation in {
+        "exact-cap",
+        "split-fresh-tail",
+        "split-tail-duplicate",
+        "saturated-second",
+        "split-lost-count",
+        "split-lost-probe-id",
+        "cross-window-duplicate",
+    }
+    size = 1000 if saturated else 120
+    head = "2026-09-18T01:00:04Z" if saturated else later_ingress
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        if path.startswith("issues/comments?"):
+            return requests
+        if path.startswith("issues/138/comments?"):
+            return local
+        if path.startswith("issues/142/comments?"):
+            return [{"id": 987, "body": REQUEST_BODY}]
+        if path == "issues/138":
+            return _current_source_issue()
+        if path.startswith("issues/138/timeline?"):
+            return _preactivation_admission()
+        if path.startswith("actions/workflows/") and "/runs?" in path:
+            params = parse_qs(urlsplit(path).query)
+            page = int(params["page"][0])
+            bound = params.get("created", [""])[0]
+            pages.append((bound, page))
+            if not bound:
+                if observation == "legacy-global-complete":
+                    retrospective_counts.append(len(run_ids))
+                    return {
+                        "total_count": len(run_ids),
+                        "workflow_runs": [
+                            row(run_id, comment_id, later_ingress)
+                            for run_id, comment_id in run_ids.items()
+                        ],
+                    }
+                # Reproduce the deployed shape: filtered global page reports
+                # >1,000 and the unfiltered count is larger by one. Direction
+                # in the actual native refusal is unknown.
+                total = 1001 if "event" in params else 1002
+                retrospective_counts.append(total)
+                return {
+                    "total_count": total,
+                    "workflow_runs": [
+                        row(i, i + 150_000, "2026-09-01T00:00:00Z")
+                        for i in range((page - 1) * 100 + 1, min(page * 100, total) + 1)
+                    ],
+                }
+            assert path.startswith("actions/workflows/scheduled-agent-application.yml/runs?")
+            assert params["event"] == ["issue_comment"]
+            assert params["per_page"] == ["100"]
+            assert not ({"head_sha", "status", "branch"} & params.keys())
+            low, high = (bound[2:], None) if bound.startswith(">=") else bound.split("..")
+            rows = [
+                row(
+                    run_id,
+                    comment_id,
+                    ingress_start
+                    if comment_id == 654 or observation == "before-own-ingress"
+                    else head
+                    if comment_id == comment_ids[-1] and observation.startswith("probe-")
+                    else later_ingress,
+                )
+                for run_id, comment_id in run_ids.items()
+                if observation != "missing" or comment_id != comment_ids[-1]
+            ]
+            rows.extend(
+                row(
+                    i,
+                    i + 100_000,
+                    (
+                        later_ingress
+                        if observation == "saturated-second"
+                        else f"2026-09-18T01:00:0{1 + i % 4}Z"
+                    )
+                    if saturated
+                    else later_ingress,
+                )
+                for i in range(1, size - len(rows) + 1)
+            )
+            if jobs:
+                if observation in {
+                    "late-duplicate",
+                    "late-unrelated",
+                    "split-fresh-tail",
+                    "split-tail-duplicate",
+                }:
+                    rows.append(
+                        row(
+                            10_000,
+                            comment_ids[-1]
+                            if observation in {"late-duplicate", "split-tail-duplicate"}
+                            else 109_000,
+                            "2026-09-18T02:00:01Z"
+                            if observation in {"split-fresh-tail", "split-tail-duplicate"}
+                            else head,
+                        )
+                    )
+                if observation in {"late-rerun", "late-attempt-bool", "late-attempt-float"}:
+                    changed = next(item for item in rows if item["id"] == max(run_ids))
+                    if observation == "late-rerun":
+                        changed.update(run_attempt=2, status="in_progress", conclusion=None)
+                    else:
+                        changed["run_attempt"] = True if observation == "late-attempt-bool" else 1.0
+                if observation == "unrelated-event-wrong":
+                    rows[-1]["event"] = "workflow_dispatch"
+            if observation == "saturated-second":
+                rows.extend(row(i, i + 200_000, later_ingress) for i in range(7000, 7030))
+            if observation == "split-lost-count" and high is not None:
+                rows.pop()
+            if observation == "split-lost-probe-id" and high is not None:
+                # Keep the count but replace a run observed in the parent probe.
+                changed = next(item for item in rows if item["id"] == 983)
+                changed["id"] = 30_000
+            if observation == "cross-window-duplicate":
+                changed = next(item for item in rows if item["created_at"] == head)
+                changed["id"] = rows[0]["id"]
+            rows = [
+                item
+                for item in rows
+                if low <= str(item["created_at"])
+                and (high is None or str(item["created_at"]) <= high)
+            ]
+            rows.sort(key=lambda item: (str(item["created_at"]), str(item["id"])), reverse=True)
+            if observation.startswith("probe-") and bound == f">={ingress_start}":
+                # Keep identity and creation invariant while introducing a
+                # contradictory observation before bounded leaf pages.
+                relevant = next(item for item in rows[:100] if item["id"] == max(run_ids))
+                if observation == "probe-title":
+                    relevant["display_title"] = "Scheduled Agent Application 100000"
+                elif observation == "probe-live":
+                    relevant.update(status="in_progress", conclusion=None)
+                elif observation == "probe-rerun" and jobs:
+                    relevant.update(run_attempt=2, status="in_progress", conclusion=None)
+                elif observation == "probe-bool-attempt":
+                    relevant["run_attempt"] = True
+                elif observation == "probe-float-attempt":
+                    relevant["run_attempt"] = 1.0
+                elif observation == "probe-missing-title":
+                    del relevant["display_title"]
+                elif observation == "probe-unrelated-change":
+                    unrelated = next(item for item in rows[:100] if item["id"] not in run_ids)
+                    unrelated.update(status="in_progress", conclusion=None, run_attempt=2)
+            if observation == "duplicate-id":
+                rows[-1]["id"] = rows[0]["id"]
+            if observation == "invalid-id":
+                rows[0]["id"] = 0
+            if observation == "event-wrong":
+                rows[0]["event"] = "push"
+            if observation == "event-missing":
+                del rows[0]["event"]
+            if observation == "missing-created":
+                del rows[0]["created_at"]
+            if observation == "out-of-window":
+                rows[0]["created_at"] = "2026-09-01T00:00:00Z"
+            page_rows = rows[:1000][(page - 1) * 100 : page * 100]
+            if observation == "short-page" and page == 2:
+                page_rows.pop()
+            if observation == "uncounted":
+                return {"workflow_runs": page_rows}
+            count: int | float = len(rows)
+            if observation == "late-page-count-float" and jobs and page == 2:
+                count = float(count)
+            if observation == "late-page-count-changed" and jobs and page == 2:
+                count += 1
+            return {"total_count": count, "workflow_runs": page_rows}
+        parts = path.split("/")
+        if parts[:2] == ["actions", "runs"] and parts[3:] == ["attempts", "1", "jobs"]:
+            run_id = int(parts[2])
+            jobs.append(run_id)
+            return {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": run_id + 100,
+                        "name": "apply",
+                        "run_attempt": 1,
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ],
+            }
+        raise AssertionError(path)
+
+    # Drive both the fixed native refusal and a late-duplicate control through
+    # the actual CLI and authenticated GET adapter. Only outside source selection
+    # and the remote HTTP boundary are faked; the proof and result are real.
+    through_cli = observation in {"global-cap-mismatch", "split-tail-duplicate"}
+    if through_cli:
+
+        def urlopen(request: Request, *, timeout: int) -> BytesIO:
+            assert timeout == 30 and request.get_method() == "GET"
+            prefix = "https://api.github.com/repos/owner/repo/"
+            assert request.full_url.startswith(prefix)
+            return BytesIO(
+                json.dumps(read("owner/repo", "token", request.full_url[len(prefix) :])).encode()
+            )
+
+        monkeypatch.setattr(bridge, "urlopen", urlopen)
+        monkeypatch.setattr(bridge, "acquire_current_github_preflight", lambda *_: None)
+        monkeypatch.setattr(
+            bridge,
+            "classify_dispatch",
+            lambda _: _decision("AUTHORIZE", issue_number=138, routing=("lead", "explore-change")),
+        )
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("GITHUB_TOKEN", "token")
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+        event = tmp_path / "event.json"
+        event.write_text(json.dumps(_event()), encoding="utf-8")
+        result_path = tmp_path / "dispatch-result.json"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "bridge",
+                "--event-path",
+                str(event),
+                "--revision",
+                REVISION,
+                "--github-output",
+                str(tmp_path / "outputs"),
+                "--result-payload",
+                str(result_path),
+            ],
+        )
+        assert bridge.main() == 0
+        result = bridge.parse_dispatch_result_document(result_path.read_bytes())
+        assert result.disposition == ("AUTHORIZE" if expected == "NONE" else "FAIL_CLOSED")
+        assert result.request_comment_id == 987 and result.default_branch_revision == REVISION
+        if expected == "NONE":
+            assert result.issue_number == 138 and result.action == "explore-change"
+        else:
+            assert result.reason == "application-completion-unbound-transport-unresolved"
+        assert result.application_continuation is None and result.qualified_carrier is None
+    else:
+        completion = bridge.qualify_application_completion(
+            "owner/repo",
+            "token",
+            source=source,
+            current_revision=REVISION,
+            read=read,
+            now=datetime(2026, 9, 18, 2, 0, tzinfo=UTC),
+        )
+        assert completion.state == expected
+        if expected == "INVALID":
+            assert completion.reason == "application-completion-unbound-transport-unresolved"
+
+    untrusted_bound = observation in {
+        "bad-issue-url",
+        "edited-ingress",
+        "missing-ingress-time",
+        "conflicting-ingress-time",
+        "contradictory-ingress-copy",
+    }
+    assert bool(retrospective_counts) is (
+        untrusted_bound or observation == "legacy-global-complete"
+    )
+    diagnostic = capsys.readouterr().err
+    if expected == "INVALID":
+        assert "unbound_application_refusal=" in diagnostic
+    else:
+        assert "unbound_application_refusal=" not in diagnostic
+        assert sorted(jobs) == sorted(run_ids)
+        assert (
+            pages.count(
+                ("" if observation == "legacy-global-complete" else f">={ingress_start}", 1)
+            )
+            == 2
+        )
+    if observation == "global-cap-mismatch":
+        assert pages == [(f">={ingress_start}", n) for n in (1, 2, 1, 2)]
+    if observation in {"exact-cap", "split-fresh-tail"}:
+        # Two independent sweeps, disjoint inclusive-second leaves and no page 11.
+        assert all(n <= 10 for _, n in pages)
+        assert any(".." in bound for bound, _ in pages)
+        assert any(bound > f">={ingress_start}" and bound.startswith(">=") for bound, _ in pages)
+    if untrusted_bound:
+        assert not any(bound for bound, _ in pages) and not jobs
+    expected_refusal = {
+        "late-duplicate": "recheck:relevant-runs-changed",
+        "split-tail-duplicate": "recheck:relevant-runs-changed",
+        "late-rerun": "recheck:relevant-runs-changed",
+        "late-page-count-float": "recheck:causal-page-count-invalid",
+        "late-page-count-changed": "recheck:causal-page-count-invalid",
+        "missing": "terminal:application-completion-run-not-yet-observable",
+        "short-page": "initial:causal-page-size-mismatch",
+        "saturated-second": "initial:causal-second-saturated",
+        "split-lost-count": "initial:causal-partition-coverage-mismatch",
+        "split-lost-probe-id": "initial:causal-partition-coverage-mismatch",
+        "probe-title": "initial:causal-probe-relevant-run-changed",
+        "probe-live": "initial:causal-probe-relevant-run-changed",
+        "probe-rerun": "recheck:causal-probe-relevant-run-changed",
+        "probe-bool-attempt": "initial:causal-probe-relevant-run-changed",
+        "probe-float-attempt": "initial:causal-probe-relevant-run-changed",
+        "probe-missing-title": "initial:causal-run-title-invalid",
+        "cross-window-duplicate": "initial:causal-cross-window-duplicate",
+        "before-own-ingress": "initial:candidate-precedes-ingress",
+    }.get(observation)
+    if expected_refusal is not None:
+        assert diagnostic.splitlines() == [f"unbound_application_refusal={expected_refusal}"]
+
+
 def _completion_matrix_reader(
     requests: list[dict[str, object]],
     *,
@@ -2888,6 +3291,185 @@ def test_preaccept_exception_blocks_unchanged_code_but_recovers_after_applicatio
     )
     assert (completion.state, completion.reason) == (expected_state, expected_reason)
     assert completion.request_comment_id == 654
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("bare-sha", "TERMINAL_NO_ACCEPT"),
+        ("wrong-repository", "TERMINAL_NO_ACCEPT"),
+        ("missing-evidence", "TERMINAL_NO_ACCEPT"),
+        ("canonical-stale", "NEEDS_REPAIR"),
+        ("not-carrier-review", "NEEDS_REPAIR"),
+        ("wrong-action", "NEEDS_REPAIR"),
+        ("unavailable-input", "NEEDS_REPAIR"),
+        ("edited-input", "NEEDS_REPAIR"),
+        ("conflicting-input", "NEEDS_REPAIR"),
+        ("unknown-write", "INVALID"),
+        ("unobserved-attempt", "NEEDS_REPAIR"),
+        ("missing-exception", "TERMINAL_NO_ACCEPT"),
+        ("wrong-run-head", "NEEDS_REPAIR"),
+        ("late-rerun", "NEEDS_REPAIR"),
+        ("late-run-unavailable", "NEEDS_REPAIR"),
+        ("late-rerun-advanced", "NEEDS_REPAIR"),
+        ("late-run-unavailable-advanced", "NEEDS_REPAIR"),
+        ("edited-input-advanced", "NEEDS_REPAIR"),
+        ("canonical-stale-advanced", "NEEDS_REPAIR"),
+        ("unrelated-exception-advanced", "TERMINAL_NO_ACCEPT"),
+        ("already-accepted", "ACCEPTED"),
+    ],
+)
+def test_raw_carrier_review_no_accept_consumes_the_exact_failed_wire(
+    case: str, expected: str
+) -> None:
+    """A failed raw review does not create an EFFECT_REQUEST or a later replay."""
+
+    repository = "owner/repo"
+    source = bridge.WorkerRequest(138, "reviewer", "review-openspec")
+    revision = "d" * 40
+    target = "a" * 40
+    current = "b" * 40 if case.endswith("-advanced") else revision
+    case = case.removesuffix("-advanced")
+    evidence = {
+        "wrong-repository": f"https://github.com/another/repo/commit/{target}",
+        "missing-evidence": None,
+        "canonical-stale": f"https://github.com/{repository}/commit/{target}",
+    }.get(case, target)
+    body = "WORKER_RESULT\n" + json.dumps(
+        {
+            "issue_number": 138,
+            "role": "reviewer",
+            "action": "review-implementation" if case == "wrong-action" else source.action,
+            "change": "example-change",
+            "result_kind": "blocked" if case == "not-carrier-review" else "findings",
+            "evidence_ref": evidence,
+            "result_content": "Independent assessment.",
+            "requested_effects": [],
+        }
+    )
+    request_time = "2026-11-07T16:51:32Z"
+    terminal_time = "2026-11-07T16:53:00Z"
+    comment = {
+        "id": 654,
+        "body": body + (" " if case == "conflicting-input" else ""),
+        "created_at": request_time,
+        "updated_at": terminal_time if case == "edited-input" else request_time,
+        "issue_url": f"https://api.github.com/repos/{repository}/issues/137",
+        "user": {"login": "owner"},
+        "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+    }
+    exception = {
+        "id": 700,
+        "created_at": terminal_time,
+        "updated_at": terminal_time,
+        "issue_url": f"https://api.github.com/repos/{repository}/issues/138",
+        "user": {"login": "github-actions[bot]"},
+        "performed_via_github_app": {"slug": "github-actions"},
+        "body": "\n".join(
+            (
+                "EXECUTION_EXCEPTION",
+                "Workflow: #138",
+                "Change: example-change",
+                "Action: review-openspec",
+                "Role: reviewer",
+                "Result: execution-exception",
+                f"Revision: {revision}",
+                "Request-Comment-ID: 654",
+                "Run-ID: 9000",
+                "Run-Attempt: 1",
+                "Exception-Correlation: application:9000:1:654",
+                "Attempted-Operation: pre-accept-worker-result-qualification",
+                (
+                    "Raw-Error: unrelated runtime defect"
+                    if case == "unrelated-exception"
+                    else "Raw-Error: review target evidence is invalid"
+                ),
+                (
+                    "Mutation-Outcome: UNKNOWN"
+                    if case == "unknown-write"
+                    else "Mutation-Outcome: NO_APPLICATION_WRITE_ATTEMPTED"
+                ),
+                "Unfinished-Work: pre-accept-worker-result-qualification",
+                "Classification: UNCLASSIFIED_EXECUTION_EXCEPTION",
+            )
+        ),
+    }
+    issue = {
+        "number": 138,
+        "state": "open",
+        "created_at": "2026-08-01T00:00:00Z",
+        "closed_at": None,
+        "body": "Change: example-change",
+        "labels": [{"name": f"action:{source.action}"}],
+    }
+    attempt = 2 if case == "unobserved-attempt" else 1
+    run = {
+        "id": 9000,
+        "display_title": "Scheduled Agent Application 654",
+        "run_attempt": attempt,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": "c" * 40 if case == "wrong-run-head" else revision,
+        "event": "issue_comment",
+        "created_at": "2026-11-07T16:51:34Z",
+    }
+    jobs_observed = False
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        nonlocal jobs_observed
+        if path.startswith("actions/workflows/"):
+            return {"workflow_runs": [run]}
+        if path == "actions/runs/9000":
+            if jobs_observed and case == "late-run-unavailable":
+                return None
+            if jobs_observed and case == "late-rerun":
+                return {**run, "run_attempt": 2, "status": "in_progress", "conclusion": None}
+            return run
+        if path == f"actions/runs/9000/attempts/{attempt}/jobs":
+            jobs_observed = True
+            return {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": 1,
+                        "name": "apply",
+                        "run_attempt": attempt,
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ],
+            }
+        if path == "issues/comments/654":
+            return None if case == "unavailable-input" else comment
+        if current != revision and path == f"compare/{revision}...{current}":
+            return {
+                "status": "ahead",
+                "base_commit": {"sha": revision},
+                "files": [
+                    {"filename": "src/investment_strategy/scheduled_agent_application_bridge.py"},
+                ],
+            }
+        raise AssertionError(path)
+
+    decisions = (
+        {654: (replace(_accepted_carrier_record(), request_comment_id=654),)}
+        if case == "already-accepted"
+        else {}
+    )
+    assert (
+        bridge._classify_ingress_candidate(
+            repository=repository,
+            token="token",  # noqa: S106 - fixture-only test credential
+            source=source,
+            candidate=bridge._IngressCandidate(654, body, request_time, None, None),
+            decisions_by_request=decisions,
+            issue_comments=() if case == "missing-exception" else (exception,),
+            current_revision=current,
+            read=read,
+            current_issue=issue,
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -6371,6 +6953,421 @@ def test_completed_application_blocks_a_previous_unreported_carrier_handoff(
     assert completion.state == "INVALID"
     assert completion.reason == "application-completion-carrier-outcome-missing"
     assert completion.qualified_carrier is None
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        "none",
+        "unproven-failed-skipped",
+        "possibly-emitting",
+        "incomplete-jobs",
+        "late-rerun",
+        "before-first-emission",
+        "before-first-emission-unavailable",
+        "uncounted-workflow-history",
+        "capped-duplicate-run",
+        "earlier-equivalent",
+        "earlier-unresolved",
+        "unknown-producer",
+        "rerun-during-readback",
+        "retained-a1-after-partial-a2",
+    ],
+)
+def test_accepted_lead_carrier_history_keeps_only_potential_emissions(
+    monkeypatch: pytest.MonkeyPatch, history: str
+) -> None:
+    """The proven first possible emission, not a failed job, bounds relevance."""
+    repo = "owner/repo"
+    issue = 322
+    change = "restore-no-work-idle-discovery"
+    branch = f"agent/{change}"
+    ref = f"refs/heads/{branch}"
+    now = "2026-10-08T05:55:00Z"
+    path = f"openspec/changes/{change}/specs/workflow/spec.md"
+    w, target = "a" * 40, "b" * 40
+    message = "Amend the exact approved requirement"
+    chronological = history in {
+        "before-first-emission",
+        "before-first-emission-unavailable",
+        "uncounted-workflow-history",
+        "capped-duplicate-run",
+        "earlier-equivalent",
+        "earlier-unresolved",
+        "unknown-producer",
+        "rerun-during-readback",
+        "retained-a1-after-partial-a2",
+    }
+    raw_worker = {
+        "issue_number": issue,
+        "role": "lead",
+        "action": "resolve-question",
+        "change": change,
+        "result_kind": "ready-for-openspec-review",
+        "evidence_ref": "resolved-open-question",
+        "result_content": "Amend existing OpenSpec",
+        "requested_effects": [
+            {
+                "kind": "github-mutation",
+                "payload_json": json.dumps(
+                    {
+                        "operation": "application-materialize",
+                        "issue_number": issue,
+                        "expected_change": change,
+                        "change": change,
+                        "branch": branch,
+                        "base_sha": w,
+                        "message": message,
+                        "pr_number": 353,
+                        "files": [{"path": path, "blob_sha": "c" * 40, "expected_sha": "d" * 40}],
+                    }
+                ),
+            }
+        ],
+    }
+    worker = _effect_request_comment(
+        comment_id=90,
+        created_at="2026-10-08T05:50:00Z",
+        role="lead",
+        action="resolve-question",
+        result_kind="ready-for-openspec-review",
+        issue_number=issue,
+        change=change,
+    )
+    worker["body"] = (
+        f"EFFECT_REQUEST\nAuthorization-Revision: {REVISION}\nWorker-Result-B64: "
+        + base64.b64encode(json.dumps(raw_worker).encode()).decode()
+    )
+    worker["updated_at"] = worker["created_at"]
+    worker["issue_url"] = f"https://api.github.com/repos/{repo}/issues/{issue}"
+    accepted = _application_decision_comment(worker, comment_id=92)
+    accepted.update(created_at="2026-10-08T05:51:00Z", updated_at="2026-10-08T05:51:00Z")
+    accepted["issue_url"] = worker["issue_url"]
+    assert isinstance(accepted_body := accepted["body"], str)
+    record = bridge.parse_application_decision(accepted_body)
+    assert record is not None
+    accepted_digest = hashlib.sha256(accepted_body.encode()).hexdigest()
+    issue_comments: tuple[dict[str, object], ...] = (worker, accepted)
+    if chronological:
+        # The first prior accepted authored message is provably different. A
+        # later equivalent or unresolvable prior ACCEPT must still veto the cut.
+        [effect] = cast(list[dict[str, str]], raw_worker["requested_effects"])
+
+        def prior(comment_id: int, prior_message: str | None) -> dict[str, object]:
+            previous_worker = {**worker, "id": comment_id - 10}
+            previous_result = raw_worker.copy()
+            payload = json.loads(effect["payload_json"])
+            payload["message"] = prior_message
+            previous_result["requested_effects"] = (
+                [] if prior_message is None else [{**effect, "payload_json": json.dumps(payload)}]
+            )
+            previous_worker["body"] = (
+                f"EFFECT_REQUEST\nAuthorization-Revision: {REVISION}\nWorker-Result-B64: "
+                + base64.b64encode(json.dumps(previous_result).encode()).decode()
+            )
+            previous = _application_decision_comment(previous_worker, comment_id=comment_id)
+            timestamp = f"2026-10-08T05:{30 + comment_id - 81:02}:00Z"
+            previous.update(
+                created_at=timestamp,
+                updated_at=timestamp,
+                issue_url=worker["issue_url"],
+            )
+            return previous
+
+        earlier: tuple[dict[str, object], ...] = (
+            prior(81, "Save an earlier and different change"),
+        )
+        if history in {"earlier-equivalent", "earlier-unresolved"}:
+            earlier += (prior(82, message if history == "earlier-equivalent" else None),)
+        issue_comments = (*earlier, worker, accepted)
+    plan = carrier.make_carrier_plan(
+        repository=repo,
+        issue_number=issue,
+        change=change,
+        action=record.action,
+        authorization_revision=REVISION,
+        operation="pull-request-head-update",
+        target={"repository": repo, "pull_request_number": 353, "ref": ref},
+        expected={"ref": ref, "ref_sha": w},
+        requested={
+            "ref": ref,
+            "sha": target,
+            "expected_head_sha": w,
+            "pull_request_number": 353,
+            "force": False,
+            **({"commit_message": message} if chronological else {}),
+        },
+        expected_postcondition={
+            "ref": ref,
+            "ref_sha": target,
+            "pull_request_number": 353,
+            "pull_request_head_sha": target,
+            "state": "open",
+            "merged": False,
+        },
+    )
+    plan_bytes = json.dumps(carrier.carrier_plan_document(plan)).encode()
+    digest = f"sha256:{hashlib.sha256(plan_bytes).hexdigest()}"
+    predecessor = _qualified_recovery_fixture(
+        artifact_id=997, accepted_decision_sha256=accepted_digest
+    )
+    recovery = replace(
+        predecessor,
+        document={
+            **predecessor.document,
+            "failure_evidence": {
+                "reason": "carrier_required",
+                "mutation_status": "not-complete",
+                "unfinished_boundary": "carrier-required",
+                "carrier_plan_id": plan.plan_id,
+                "completed_effect_indexes": [],
+                "completed_effect_sha256": [],
+            },
+        },
+    )
+    monkeypatch.setattr(bridge, "read_application_recovery_artifact", lambda *_a, **_kw: recovery)
+    base_read = _carrier_completion_reader(carrier_digest=digest)
+    old_id = 85
+    early = {
+        **_trusted_connector_comment(
+            old_id, "DISPATCH_REQUEST\nRequested-At: 2026-10-08T05:40:00Z"
+        ),
+        "issue_url": f"https://api.github.com/repos/{repo}/issues/399",
+        "created_at": "2026-10-08T05:40:00Z",
+        "updated_at": "2026-10-08T05:40:00Z",
+    }
+    current = {
+        **_trusted_connector_comment(100, f"DISPATCH_REQUEST\nRequested-At: {now}"),
+        "issue_url": early["issue_url"],
+        "created_at": now,
+        "updated_at": now,
+    }
+    prefix = "actions/workflows/scheduled-agent-bridge.yml/runs?"
+    old_run_id = 555
+    retained = history == "retained-a1-after-partial-a2"
+    rerun = history == "late-rerun" or retained
+    potentially_emitting = history == "possibly-emitting" or chronological
+    early_run: dict[str, object] = {
+        "id": old_run_id,
+        "workflow_id": 600,
+        "display_title": bridge.render_dispatch_run_name(old_id),
+        "path": str(WORKFLOW_PATH),
+        "event": "issue_comment",
+        "repository": {"full_name": repo},
+        "head_repository": {"full_name": repo},
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "success" if potentially_emitting else "failure",
+        "head_sha": "f" * 40 if history == "unknown-producer" else REVISION,
+        "run_attempt": 1,
+        "created_at": "2026-10-08T05:40:01Z",
+        "run_started_at": "2026-10-08T05:40:07Z",
+        "updated_at": "2026-10-08T05:43:00Z",
+    }
+    late = {
+        **early_run,
+        "run_attempt": 2,
+        "conclusion": "failure",
+        "run_started_at": "2026-10-08T05:53:00Z",
+        "updated_at": "2026-10-08T05:54:50Z",
+    }
+    latest_run = late if rerun else early_run
+    old_steps = [
+        ("Check out authoritative default branch", "success"),
+        ("Record exact checked-out default-branch revision", "success"),
+        (
+            "Plan exact correlated machine dispatch decision",
+            "success" if potentially_emitting else "failure",
+        ),
+        ("Upload qualified non-writing Runtime repair admission", "skipped"),
+        (
+            "Upload exact run-scoped machine dispatch result",
+            "success" if potentially_emitting else "skipped",
+        ),
+    ]
+    paths: list[str] = []
+    old_dispatch = json.dumps(
+        {
+            "schema": bridge.DISPATCH_RESULT_SCHEMA,
+            "request_comment_id": old_id,
+            "default_branch_revision": REVISION,
+            "disposition": "NO_WORK",
+            "reason": "no-eligible-issue",
+        }
+    ).encode()
+
+    if retained:
+        old_dispatch = _carrier_dispatch_result_bytes(
+            carrier.QualifiedCarrierPlan(90, 777, 1, 999, digest, plan),
+            request_comment_id=old_id,
+        )
+
+    def read(namespace: str, token: str, endpoint: str) -> object:
+        paths.append(endpoint)
+        if endpoint == "":
+            return {"full_name": repo, "default_branch": "main"}
+        if endpoint.startswith(prefix):
+            if history == "uncounted-workflow-history":
+                return {"workflow_runs": [latest_run]}
+            if history == "capped-duplicate-run":
+                query = parse_qs(urlsplit(endpoint).query)
+                page_number = int(query["page"][0])
+                rows = [
+                    latest_run,
+                    *(
+                        {
+                            "id": 10_000 + i,
+                            "display_title": f"unrelated {i}",
+                            "event": "issue_comment",
+                        }
+                        for i in range(999)
+                    ),
+                ]
+                if "event" not in query:
+                    rows.append({**latest_run, "id": 20_001})
+                return {
+                    "total_count": len(rows),
+                    "workflow_runs": rows[(page_number - 1) * 100 : page_number * 100],
+                }
+            observed = (
+                late
+                if history == "rerun-during-readback" and paths.count(endpoint) > 1
+                else latest_run
+            )
+            return {"total_count": 1, "workflow_runs": [observed]}
+        if endpoint == f"actions/runs/{old_run_id}":
+            return late if history == "rerun-during-readback" else latest_run
+        if endpoint == f"contents/{WORKFLOW_PATH}?ref={REVISION}":
+            return {
+                "type": "file",
+                "path": str(WORKFLOW_PATH),
+                "sha": "f7f0cee6e03cfc14fb8f0c64c35bf2559d1e6252",
+            }
+        if endpoint == f"actions/runs/{old_run_id}/attempts/1":
+            return early_run
+        if endpoint == f"actions/runs/{old_run_id}/attempts/2":
+            return latest_run
+        if endpoint.partition("?")[0] == f"actions/runs/{old_run_id}/attempts/1/jobs":
+            return {
+                "total_count": 3 if history == "incomplete-jobs" else 2,
+                "jobs": [
+                    {
+                        "id": 552,
+                        "name": "bridge",
+                        "run_id": old_run_id,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "status": "completed",
+                        "conclusion": early_run["conclusion"],
+                        "started_at": "2026-10-08T05:40:10Z",
+                        "completed_at": "2026-10-08T05:42:55Z",
+                        "steps": [
+                            {
+                                "number": index,
+                                "name": name,
+                                "status": "completed",
+                                "conclusion": conclusion,
+                            }
+                            for index, (name, conclusion) in zip(
+                                (2, 5, 6, 7, 8), old_steps, strict=True
+                            )
+                        ],
+                    },
+                    {
+                        "id": 553,
+                        "name": "verify_quality",
+                        "run_id": old_run_id,
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "status": "completed",
+                        "conclusion": "skipped",
+                        "steps": [],
+                    },
+                ],
+            }
+        if endpoint == f"actions/runs/{old_run_id}/attempts/2/jobs":
+            return None  # The terminal summary alone cannot settle a later attempt.
+        if endpoint.startswith(f"actions/runs/{old_run_id}/artifacts"):
+            if history == "before-first-emission" or retained:
+                return {
+                    "total_count": 1,
+                    "artifacts": [
+                        {
+                            "id": 556,
+                            "name": "dispatch-result.json",
+                            "expired": False,
+                            "digest": "sha256:" + hashlib.sha256(old_dispatch).hexdigest(),
+                            "workflow_run": {"id": old_run_id, "head_sha": REVISION},
+                        }
+                    ],
+                }
+            return None  # Earlier bytes cannot be read or assumed absent.
+        if endpoint == "issues/comments/90":
+            return worker
+        if endpoint == "issues/comments/92":
+            return accepted
+        if endpoint.startswith("actions/workflows/scheduled-agent-application.yml/runs?"):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 777,
+                        "display_title": bridge.render_application_run_name(90),
+                        "path": ".github/workflows/scheduled-agent-application.yml",
+                        "event": "issue_comment",
+                        "repository": {"full_name": repo},
+                        "head_repository": {"full_name": repo},
+                        "head_branch": "main",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "run_attempt": 1,
+                        "head_sha": REVISION,
+                        "created_at": "2026-10-08T05:50:05Z",
+                        "run_started_at": "2026-10-08T05:50:06Z",
+                        "updated_at": "2026-10-08T05:52:30Z",
+                    }
+                ],
+            }
+        return base_read(namespace, token, endpoint)
+
+    def read_artifact(_repository: str, _token: str, endpoint: str) -> bytes:
+        paths.append(endpoint)
+        if endpoint == "actions/artifacts/556/zip":
+            return old_dispatch
+        assert endpoint == "actions/artifacts/999/zip"
+        return plan_bytes
+
+    monkeypatch.setattr(bridge, "read_github_artifact_bytes", read_artifact)
+    completion = bridge._application_job(
+        repo,
+        "token",
+        90,
+        read=read,
+        record=record,
+        accepted_decision_sha256=accepted_digest,
+        issue_comments=issue_comments,
+        recent_comments=(current,) if history == "none" else (early, current),
+        current_dispatch_request_comment_id=100,
+        current_revision="e" * 40 if history.startswith("before-first-emission") else REVISION,
+    )
+    assert "actions/artifacts/999/zip" in paths, "the current exact Carrier was read"
+    if history in {"none", "before-first-emission", "before-first-emission-unavailable"}:
+        assert completion.state == "RESUMABLE", (
+            "a terminal A1 before the proven first possible emission cannot block the Carrier"
+        )
+        assert completion.reason == "application-completion-carrier-required"
+        assert completion.qualified_carrier is not None
+        assert completion.qualified_carrier.plan == plan
+    else:
+        assert completion.state == "INVALID"
+        assert completion.qualified_carrier is None
+    if retained:
+        assert completion.reason == "application-completion-carrier-outcome-missing"
+        assert "actions/artifacts/556/zip" in paths
+    if history == "before-first-emission-unavailable":
+        assert not any(f"runs/{old_run_id}/artifacts" in endpoint for endpoint in paths)
+        assert "actions/artifacts/556/zip" not in paths
+    assert not any(f"runs/{old_run_id}/attempts/" in endpoint for endpoint in paths)
 
 
 def test_completed_application_blocks_refused_carrier_outcome_without_retry(
@@ -16506,3 +17503,593 @@ def test_settled_development_prefix_orders_old_accept_but_rechecks_corrected_qua
         assert settled[0] == new
         assert settled[1].settled_development_records == (old, new)
         assert planned == [old.request_comment_id, new.request_comment_id]
+
+
+@pytest.mark.parametrize(
+    "reported_base",
+    [
+        "advanced",
+        "unchanged",
+        "complete",
+        "exact-refusal",
+        "exact-refusal-complete",
+        "missing-report",
+        "replacement-complete",
+    ],
+)
+def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reported_base: str
+) -> None:
+    """Only actual PR-base invalidation can displace the old, unwritten Carrier."""
+
+    from investment_strategy import scheduled_agent_application_materialization as materialization
+    from investment_strategy import scheduled_agent_validation_resource as resources
+
+    repo, token = "owner/repo", cast(str, "fixture")
+    issue = 322
+    change = "restore-no-work-idle-discovery"
+    source = bridge.WorkerRequest(issue, "lead", "resolve-question")
+    replacement_create = reported_base == "replacement-complete"
+    effect_complete = reported_base in {"complete", "exact-refusal-complete"}
+    prior_grant = reported_base in {"exact-refusal", "exact-refusal-complete", "missing-report"}
+    branch = f"agent/{change}" + ("-supersedes-352" if replacement_create else "")
+    ref = f"refs/heads/{branch}"
+    advanced, head, target = "a" * 40, "b" * 40, "c" * 40
+    path = f"openspec/changes/{change}/proposal.md"
+    preimage, replacement = "d" * 40, "e" * 40
+    pr_number = 353
+    worker_id, accepted_id, dispatch_id = 90, 92, 100
+    worker_time, accept_time, dispatch_time = [f"2026-09-03T03:{m}:00Z" for m in (40, 41, 45)]
+    materialize = {
+        "operation": "application-materialize",
+        "issue_number": issue,
+        "expected_change": change,
+        "change": change,
+        "branch": branch,
+        "base_sha": REVISION if replacement_create else head,
+        "message": "Amend the existing proposal",
+        "pr_number": None if replacement_create else pr_number,
+        "files": [{"path": path, "blob_sha": replacement, "expected_sha": preimage}],
+    }
+    worker_json = {
+        "issue_number": issue,
+        "role": source.role,
+        "action": source.action,
+        "change": change,
+        "result_kind": "ready-for-openspec-review",
+        "evidence_ref": "resolved-open-question",
+        "result_content": "Amend the existing proposal",
+        "requested_effects": [{"kind": "github-mutation", "payload_json": json.dumps(materialize)}],
+    }
+    worker = {
+        **_trusted_connector_comment(
+            worker_id,
+            f"EFFECT_REQUEST\nAuthorization-Revision: {REVISION}\nWorker-Result-B64: "
+            + base64.b64encode(json.dumps(worker_json).encode()).decode(),
+        ),
+        "created_at": worker_time,
+        "updated_at": worker_time,
+        "issue_url": f"https://api.github.com/repos/{repo}/issues/142",
+    }
+    accepted = _application_decision_comment(worker, comment_id=accepted_id)
+    accepted.update(
+        created_at=accept_time,
+        updated_at=accept_time,
+        issue_url=f"https://api.github.com/repos/{repo}/issues/{issue}",
+    )
+    accepted_digest = hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest()
+    source_issue = {
+        **_current_source_issue(),
+        "number": issue,
+        "body": f"Change: {change}",
+        "labels": [{"name": f"action:{source.action}"}],
+    }
+    pr = {
+        "number": pr_number,
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "title": f"OpenSpec: {change}",
+        "body": f"Refs #{issue}\n\nChange: {change}",
+        "head": {"ref": branch, "sha": head, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "sha": REVISION, "repo": {"full_name": repo}},
+    }
+    old_plan = carrier.make_carrier_plan(
+        repository=repo,
+        issue_number=issue,
+        change=change,
+        action=source.action,
+        authorization_revision=REVISION,
+        operation="pull-request-head-update",
+        target={"repository": repo, "pull_request_number": pr_number, "ref": ref},
+        expected={"ref": ref, "ref_sha": head, "pull_request": carrier.carrier_pr_identity(pr)},
+        requested={
+            "ref": ref,
+            "sha": target,
+            "expected_head_sha": head,
+            "pull_request_number": pr_number,
+            "force": False,
+        },
+        expected_postcondition={
+            "ref": ref,
+            "ref_sha": target,
+            "pull_request_number": pr_number,
+            "pull_request_head_sha": target,
+            "state": "open",
+            "merged": False,
+        },
+    )
+
+    if replacement_create:
+        request = materialization.find_materialization_payload(materialize, source)
+        assert request is not None and request.pr_number is None
+        old_plan = materialization._new_carrier_pr_plan(
+            request,
+            source,
+            repository=repo,
+            default_branch="main",
+            authorization_revision=REVISION,
+            revision=target,
+        )
+
+    def encoded(value: object) -> bytes:
+        return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+    carrier_bytes = encoded(carrier.carrier_plan_document(old_plan))
+    artifact_names = {997: "application-recovery-evidence", 999: "carrier-plan.json"}
+    artifact_bytes = {999: carrier_bytes}
+
+    def digest(raw: bytes) -> str:
+        return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+    run = {
+        "id": 777,
+        "display_title": bridge.render_application_run_name(worker_id),
+        "path": ".github/workflows/scheduled-agent-application.yml",
+        "event": "issue_comment",
+        "repository": {"full_name": repo},
+        "head_repository": {"full_name": repo},
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 1,
+        "head_sha": REVISION,
+        "created_at": "2026-09-03T03:40:05Z",
+        "run_started_at": "2026-09-03T03:40:06Z",
+        "updated_at": "2026-09-03T03:42:30Z",
+    }
+    dispatch = {
+        **_trusted_connector_comment(
+            dispatch_id, f"DISPATCH_REQUEST\nRequested-At: {dispatch_time}"
+        ),
+        "issue_url": worker["issue_url"],
+        "created_at": dispatch_time,
+        "updated_at": dispatch_time,
+    }
+    pr_base = REVISION if reported_base == "unchanged" else advanced
+    live_head = target if effect_complete else head
+    live_pr = {
+        **pr,
+        "base": {"ref": "main", "sha": pr_base, "repo": {"full_name": repo}},
+        "head": {"ref": branch, "sha": live_head, "repo": {"full_name": repo}},
+    }
+    runtime_comments = [worker, dispatch]
+    parents = {advanced: REVISION, head: REVISION, target: head}
+    tree_ids = {REVISION: "4" * 40, advanced: "5" * 40, head: "6" * 40, target: "7" * 40}
+    trees = {
+        REVISION: {path: preimage, "README.md": "8" * 40},
+        advanced: {path: preimage, "README.md": "9" * 40},
+        head: {path: preimage, "README.md": "8" * 40, "src/work.py": "0" * 40},
+        target: {path: replacement, "README.md": "8" * 40, "src/work.py": "0" * 40},
+    }
+    paths: list[str] = []
+
+    def ancestry(revision: str) -> list[str]:
+        return [*ancestry(parents[revision]), revision] if revision in parents else [revision]
+
+    objects = {
+        tree_ids[rev]: {
+            "sha": tree_ids[rev],
+            "truncated": False,
+            "tree": [
+                {"mode": "100644", "type": "blob", "path": name, "sha": blob}
+                for name, blob in snapshot.items()
+            ],
+        }
+        for rev, snapshot in trees.items()
+    }
+    commits = {
+        rev: {
+            "sha": rev,
+            "tree": {"sha": tree_ids[rev]},
+            "parents": [{"sha": parent}],
+            "message": materialize["message"] if rev == target else "Other commit",
+        }
+        for rev, parent in parents.items()
+    }
+    reads = {
+        "": {"full_name": repo, "default_branch": "main"},
+        f"issues/{issue}": source_issue,
+        f"issues/{issue}/comments": [accepted],
+        "issues/142/comments": runtime_comments,
+        f"issues/{issue}/timeline": [],
+        "issues/142/timeline": [],
+        f"pulls/{pr_number}": live_pr,
+        "pulls": [live_pr],
+        f"pulls/{pr_number}/files": [{"filename": path}, {"filename": "src/work.py"}],
+        "git/ref/heads/main": {"object": {"sha": advanced}},
+        f"git/ref/heads/{branch}": {"object": {"sha": live_head}},
+        "actions/workflows/scheduled-agent-application.yml/runs": {
+            "total_count": 1,
+            "workflow_runs": [run],
+        },
+        "actions/runs/777": run,
+        "actions/runs/777/attempts/1/jobs": {
+            "total_count": 1,
+            "jobs": [
+                {
+                    "id": 888,
+                    "name": "apply",
+                    "run_id": 777,
+                    "run_attempt": 1,
+                    "head_sha": REVISION,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        {"name": step, "conclusion": "success"}
+                        for step in (
+                            "Upload exact application recovery evidence",
+                            "Upload exact external carrier plan",
+                        )
+                    ],
+                }
+            ],
+        },
+        **{f"git/commits/{sha}": info for sha, info in commits.items()},
+        **{f"git/trees/{sha}": info for sha, info in objects.items()},
+    }
+
+    def read(_repo: str, _token: str, endpoint: str, **kwargs: object) -> object:
+        assert kwargs.get("method", "GET") == "GET", endpoint
+        paths.append(endpoint)
+        route, _, query = endpoint.partition("?")
+        if route == "issues/comments":
+            return sorted((accepted, *runtime_comments), key=lambda c: cast(int, c["id"]))
+        if route.startswith("issues/comments/"):
+            by_id = {str(c["id"]): c for c in (accepted, *runtime_comments)}
+            return by_id[route.rsplit("/", 1)[1]]
+        if route in {"actions/runs/444/artifacts", "actions/runs/445/artifacts"}:
+            run_id = int(route.split("/")[2])
+            artifact_id = 996 if run_id == 444 else 995
+            run_head = REVISION if run_id == 444 else advanced
+            return {
+                "total_count": 1,
+                "artifacts": [
+                    {
+                        "id": artifact_id,
+                        "name": "dispatch-result.json",
+                        "expired": False,
+                        "digest": digest(artifact_bytes[artifact_id]),
+                        "workflow_run": {"id": run_id, "head_sha": run_head},
+                    }
+                ],
+            }
+        if route == "actions/runs/777/artifacts":
+            return {
+                "total_count": len(artifact_names),
+                "artifacts": [
+                    {
+                        "id": aid,
+                        "name": artifact_names[aid],
+                        "expired": False,
+                        "digest": digest(raw),
+                        "workflow_run": {"id": 777, "head_sha": REVISION},
+                    }
+                    for aid, raw in artifact_bytes.items()
+                    if aid in artifact_names
+                ],
+            }
+        if route.startswith("contents/"):
+            file = route.removeprefix("contents/")
+            blob = trees[parse_qs(query)["ref"][0]].get(file)
+            return {"type": "file", "sha": blob} if blob is not None else None
+        if route.startswith("compare/"):
+            left, right = route.removeprefix("compare/").split("...")
+            fork = next(rev for rev in reversed(ancestry(left)) if rev in ancestry(right))
+            ahead = [rev for rev in ancestry(right) if rev not in ancestry(left)]
+            behind = [rev for rev in ancestry(left) if rev not in ancestry(right)]
+            status = (
+                ("diverged" if behind else "ahead")
+                if ahead
+                else ("behind" if behind else "identical")
+            )
+            paths_changed = sorted(trees[fork].keys() | trees[right].keys())
+            return {
+                "status": status,
+                "base_commit": {"sha": left},
+                "merge_base_commit": {"sha": fork},
+                "ahead_by": len(ahead),
+                "behind_by": len(behind),
+                "total_commits": len(ahead),
+                "commits": [commits[rev] for rev in ahead],
+                "files": [
+                    {"filename": name, "status": "modified" if name in trees[fork] else "added"}
+                    for name in paths_changed
+                    if trees[fork].get(name) != trees[right].get(name)
+                ],
+            }
+        return reads[route]
+
+    def download(_repo: str, _token: str, route: str) -> bytes:
+        paths.append(route)
+        return artifact_bytes[int(route.split("/")[2])]
+
+    # Inject read adapters, not a precomputed admission, qualified Plan, or continuation.
+    qualify = bridge.qualify_application_completion
+    continuation_body = bridge._application_continuation_body
+    monkeypatch.setattr(
+        bridge, "qualify_application_completion", lambda *a, **kw: qualify(*a, read=read, **kw)
+    )
+    monkeypatch.setattr(
+        bridge, "_application_continuation_body", lambda **kw: continuation_body(read=read, **kw)
+    )
+    monkeypatch.setattr(bridge, "_github_json", read)
+    monkeypatch.setattr(application, "_github_json", read)
+    monkeypatch.setattr(materialization, "_github_json", read)
+    monkeypatch.setattr(resources, "_github_json", read)
+    monkeypatch.setattr(bridge, "read_github_artifact_bytes", download)
+    recovery_path = tmp_path / "recovery.json"
+    monkeypatch.setenv("GITHUB_RUN_ID", "777")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "application-outputs"))
+    assert application._write_application_recovery_evidence(
+        str(recovery_path),
+        result=application.ApplyResult(False, "carrier_required", carrier_plan=old_plan),
+        repository=repo,
+        token=token,
+        source=source,
+        request_comment_id=worker_id,
+        trigger_comment_id=worker_id,
+        authorization_revision=REVISION,
+        current_revision=REVISION,
+        run_attempt=1,
+        continuation=None,
+        predecessor=None,
+    )
+    artifact_bytes[997] = recovery_path.read_bytes()
+    recovery = json.loads(artifact_bytes[997])
+    if not replacement_create:
+        proof = materialization.prove_materialization(
+            materialize,
+            source,
+            repository=repo,
+            token=token,
+            current_revision=advanced,
+            default_branch="main",
+            accepted_authorization_revision=REVISION,
+            allow_pending_continuation=True,
+            accepted_intent=True,
+        )
+        assert proof.disposition == ("COMPLETE" if effect_complete else "INCOMPLETE"), (
+            proof.reason,
+            paths,
+        )
+        if effect_complete:
+            assert proof.witness is not None and proof.witness.revision == target
+    if effect_complete or prior_grant or replacement_create:
+        original_recovery = application.read_application_recovery_artifact(
+            repo,
+            "fixture",
+            run_id=777,
+            run_attempt=1,
+            job_id=888,
+            request_comment_id=worker_id,
+            accepted_decision_sha256=accepted_digest,
+            read=read,
+            artifact_reader=download,
+            strict_read=True,
+        )
+        assert original_recovery is not None
+        outcome = _carrier_outcome_fixture(
+            old_plan,
+            original_recovery,
+            carrier_artifact_id=999,
+            carrier_artifact_digest=digest(carrier_bytes),
+        )
+        old_continuation = application.render_application_continuation_request(
+            repository=repo,
+            issue_number=issue,
+            original_request_comment_id=worker_id,
+            accepted_decision_sha256=accepted_digest,
+            predecessor_run_id=777,
+            predecessor_run_attempt=1,
+            predecessor_job_id=888,
+            predecessor_artifact_id=997,
+            predecessor_artifact_digest=digest(artifact_bytes[997]),
+            failure_evidence_sha256=original_recovery.failure_evidence_sha256,
+            recovery_episode_sha256=original_recovery.recovery_episode_sha256,
+        )
+        if prior_grant:
+            prior_time = "2026-09-03T03:43:00Z"
+            prior = {
+                **_trusted_connector_comment(97, f"DISPATCH_REQUEST\nRequested-At: {prior_time}"),
+                "issue_url": worker["issue_url"],
+                "created_at": prior_time,
+                "updated_at": prior_time,
+            }
+            runtime_comments.insert(1, prior)
+            old_dispatch = {
+                **run,
+                "id": 444,
+                "workflow_id": 441,
+                "display_title": bridge.render_dispatch_run_name(97),
+                "path": ".github/workflows/scheduled-agent-bridge.yml",
+                "created_at": prior_time,
+                "run_started_at": "2026-09-03T03:43:01Z",
+                "updated_at": "2026-09-03T03:43:40Z",
+            }
+            reads["actions/workflows/scheduled-agent-bridge.yml/runs"] = {
+                "total_count": 1,
+                "workflow_runs": [old_dispatch],
+            }
+            artifact_bytes[996] = bridge.render_dispatch_result_document(
+                request_comment_id=97,
+                default_branch_revision=REVISION,
+                decision=replace(
+                    _decision("FAIL_CLOSED"), reason="application-completion-carrier-required"
+                ),
+                application_continuation=old_continuation,
+                qualified_carrier=carrier.QualifiedCarrierPlan(
+                    worker_id, 777, 1, 999, digest(carrier_bytes), old_plan
+                ),
+            ).encode()
+            outcome = replace(
+                outcome,
+                outcome="REFUSED",
+                mutation_status="NO_WRITE",
+                precondition="MISMATCH",
+                observed_precondition_json=encoded(
+                    {
+                        **old_plan.expected,
+                        "pull_request": carrier.carrier_pr_identity(
+                            {**live_pr, "head": pr["head"]}
+                        ),
+                    }
+                ).decode(),
+                postcondition="INCOMPLETE",
+                unfinished_boundary="precondition-read",
+                failure_code="precondition-mismatch",
+                failure_summary="reported pull request base changed",
+            )
+        if reported_base != "missing-report":
+            runtime_comments.insert(
+                -1,
+                {
+                    **_trusted_connector_comment(
+                        98, carrier.render_carrier_outcome_report(outcome)
+                    ),
+                    "issue_url": worker["issue_url"],
+                    "created_at": "2026-09-03T03:44:00Z",
+                    "updated_at": "2026-09-03T03:44:00Z",
+                },
+            )
+    paths.clear()
+    preflight = acquire_dispatch_preflight(
+        observations=(
+            GitHubIssueObservation(
+                issue_number=issue,
+                state="open",
+                change=change,
+                routing=("lead", "resolve-question"),
+                created_order=1,
+                authoritative=True,
+                current_state_provenance=ObservationProvenance.INDETERMINATE,
+            ),
+        ),
+        source_total_count=1,
+        incomplete_results=False,
+        exhausted=True,
+    )
+    monkeypatch.setattr(bridge, "acquire_current_github_preflight", lambda *_args: preflight)
+    monkeypatch.setenv("GITHUB_REPOSITORY", repo)
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    event_path, output_path, result_path = (
+        tmp_path / "event.json",
+        tmp_path / "output",
+        tmp_path / "result.json",
+    )
+    event = _event(comment_id=dispatch_id, body=cast(str, dispatch["body"]))
+    event["comment"] = dispatch
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "issue-comment-bridge",
+            "--event-path",
+            str(event_path),
+            "--revision",
+            advanced,
+            "--github-output",
+            str(output_path),
+            "--result-payload",
+            str(result_path),
+        ],
+    )
+
+    assert bridge.main() == 0
+    result = bridge.parse_dispatch_result_document(result_path.read_bytes())
+    assert result.disposition == "FAIL_CLOSED", paths
+    assert result.issue_number is None and result.role is None and result.action is None
+    assert "actions/artifacts/997/zip" in paths and "actions/artifacts/999/zip" in paths, (
+        result.reason,
+        paths,
+    )
+    if reported_base == "unchanged":
+        assert result.reason == "application-completion-carrier-required"
+        assert result.qualified_carrier is not None and result.qualified_carrier.plan == old_plan
+        return
+    assert result.qualified_carrier is None, (
+        "recovery must not reissue an invalidated or completed Plan"
+    )
+    if reported_base == "missing-report":
+        assert result.application_continuation is None
+        assert result.reason == "application-completion-carrier-outcome-missing"
+        return
+    assert result.reason == "application-completion-continuation-required"
+    assert result.application_continuation is not None
+    continuation = application.parse_application_continuation_request(
+        result.application_continuation
+    )
+    assert continuation is not None
+    assert continuation == application.parse_application_continuation_request(
+        application.render_application_continuation_request(
+            repository=repo,
+            issue_number=issue,
+            original_request_comment_id=worker_id,
+            accepted_decision_sha256=accepted_digest,
+            predecessor_run_id=777,
+            predecessor_run_attempt=1,
+            predecessor_job_id=888,
+            predecessor_artifact_id=997,
+            predecessor_artifact_digest=digest(artifact_bytes[997]),
+            failure_evidence_sha256=cast(str, recovery["failure_evidence_sha256"]),
+            recovery_episode_sha256=cast(str, recovery["recovery_episode_sha256"]),
+        )
+    )
+    if reported_base in {"exact-refusal", "exact-refusal-complete", "replacement-complete"}:
+        if prior_grant:
+            artifact_bytes[995] = result_path.read_bytes()
+            reads["actions/workflows/scheduled-agent-bridge.yml/runs"] = {
+                "total_count": 2,
+                "workflow_runs": [
+                    old_dispatch,
+                    {
+                        **old_dispatch,
+                        "id": 445,
+                        "display_title": bridge.render_dispatch_run_name(dispatch_id),
+                        "head_sha": advanced,
+                        "created_at": dispatch_time,
+                        "run_started_at": "2026-09-03T03:45:01Z",
+                        "updated_at": "2026-09-03T03:45:40Z",
+                    },
+                ],
+            }
+        runtime_comments.append(_trusted_connector_comment(101, result.application_continuation))
+        admission: list[Mapping[str, object] | None] = []
+        predecessor = application.qualify_application_continuation_predecessor(
+            repo,
+            token,
+            continuation,
+            transport_issue_number=142,
+            current_comment_id=101,
+            current_revision=advanced,
+            default_branch="main",
+            read=read,
+            artifact_reader=download,
+            on_lead_carrier_admission=admission.append,
+        )
+        assert predecessor is not None, "real Application must preserve the authorized continuation"
+        if replacement_create:
+            assert admission == []
+        else:
+            assert admission == [None if effect_complete else carrier.carrier_pr_identity(live_pr)]

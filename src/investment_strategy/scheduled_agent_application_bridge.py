@@ -49,13 +49,16 @@ from investment_strategy.scheduled_agent_application_materialization import (
     observe_materialization_target,
     prove_forward_correction_materialization,
     prove_materialization,
+    prove_repaired_initial_test_save,
 )
 from investment_strategy.scheduled_agent_carrier import (
     CarrierPlan,
     CarrierRequired,
     GitHubWriteObservation,
     carrier_plan_document,
+    carrier_pr_identity,
     github_comment_has_app_provenance,
+    github_complete_job_inventory,
     github_complete_run_jobs,
     github_original_request_matches,
     github_paginated_mappings,
@@ -1617,6 +1620,48 @@ def _fresh_branch_head(
     return sha if _SHA.fullmatch(sha or "") is not None else None
 
 
+CARRIER_REVIEW_EVIDENCE_ERROR = "review target evidence is invalid"
+
+
+def _carrier_review_revision(repository: str, evidence: str | None) -> str | None:
+    prefix = f"https://github.com/{repository}/commit/"
+    if evidence is None or not evidence.startswith(prefix):
+        return None
+    reviewed = evidence.removeprefix(prefix)
+    return reviewed if _SHA.fullmatch(reviewed) is not None else None
+
+
+def raw_carrier_review_wire_error(
+    *,
+    body: str,
+    source: WorkerRequest,
+    change: str,
+    repository: str,
+    revision: str,
+) -> str | None:
+    """Re-evaluate only carrier-review wire syntax, never the live target."""
+
+    request = canonicalize_raw_worker_result(
+        body=body,
+        source=source,
+        authorized_change=change,
+        repository=repository,
+        current_revision=revision,
+    )
+    if source.role != "reviewer":
+        return None
+    worker = parse_worker_result(request.raw_worker_result, source, authorized_change=change)
+    spec = consequence_spec_for(source.action, worker.typed_result.result.kind)
+    if (
+        spec.evidence_target
+        in {EvidenceTarget.IMPLEMENTATION_PR_HEAD, EvidenceTarget.ARCHIVE_PR_HEAD}
+        and not _materialization_effects(request.raw_worker_result, source, change=change)
+        and _carrier_review_revision(repository, worker.typed_result.result.evidence_ref) is None
+    ):
+        return CARRIER_REVIEW_EVIDENCE_ERROR
+    return None
+
+
 def _machine_result_revision(
     raw_worker_result: str,
     source: WorkerRequest,
@@ -1718,11 +1763,9 @@ def _machine_result_revision(
         # boundary from exact-current-head implementation/archive review.
         if source.role != "reviewer":
             return target_revision
-        prefix = f"https://github.com/{repository}/commit/"
-        evidence = worker.typed_result.result.evidence_ref or ""
-        reviewed = evidence.removeprefix(prefix)
-        if not evidence.startswith(prefix) or _SHA.fullmatch(reviewed) is None:
-            raise RuntimeError("review target evidence is invalid")
+        reviewed = _carrier_review_revision(repository, worker.typed_result.result.evidence_ref)
+        if reviewed is None:
+            raise RuntimeError(CARRIER_REVIEW_EVIDENCE_ERROR)
         if reviewed == target_revision:
             return reviewed
         if source.action == "review-openspec" and openspec_review_revision_applies(
@@ -5613,8 +5656,11 @@ def qualify_application_continuation_predecessor(
     current_comment_id: int,
     expected_record: ApplicationDecisionRecord | None = None,
     transport_issue_number: int,
+    current_revision: str | None = None,
+    default_branch: str | None = None,
     read: Callable[[str, str, str], object] | None = None,
     artifact_reader: Callable[[str, str, str], bytes] | None = None,
+    on_lead_carrier_admission: Callable[[Mapping[str, object] | None], None] | None = None,
 ) -> ApplicationRecoveryArtifact | ApplicationExceptionArtifact | None:
     """Verify the exact prior artifact and reject duplicate continuation branches."""
 
@@ -5691,9 +5737,35 @@ def qualify_application_continuation_predecessor(
     )
     if evidence is None:
         return None
+    if isinstance(evidence, ApplicationRecoveryArtifact) and (
+        accepted_record.role,
+        accepted_record.action,
+    ) == ("lead", "resolve-question"):
+        from investment_strategy.issue_comment_bridge import qualify_lead_carrier_continuation
+
+        if not qualify_lead_carrier_continuation(
+            repository,
+            token,
+            record=accepted_record,
+            recovery=evidence,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            transport_issue_number=transport_issue_number,
+            issue_comments=decision_comments,
+            runtime_comments=transport_comments,
+            read=api_read,
+            artifact_reader=artifact_reader,
+            on_admission=on_lead_carrier_admission,
+        ):
+            return None
     proof = (
         classify_application_exception_recovery(
-            record=accepted_record, artifact=evidence, repository=repository, token=token
+            record=accepted_record,
+            artifact=evidence,
+            repository=repository,
+            token=token,
+            current_comment_id=current_comment_id,
+            expected_revision=current_revision,
         )
         if isinstance(evidence, ApplicationExceptionArtifact)
         else (
@@ -6603,6 +6675,7 @@ class AcceptedPostEffectProof:
     # Original/Formal/Successor frontier. Both come from this Application DAG.
     original_effect_proof: RecoveryProofResult | None = None
     pending_frontier_proof: RecoveryProofResult | None = None
+    initial_test_save: StagedEffect | None = None
 
     @classmethod
     def from_evidence_error(cls, error: TypedEvidenceError) -> AcceptedPostEffectProof:
@@ -6620,6 +6693,14 @@ class AcceptedPostEffectProof:
     def continuation(self) -> Literal["CONTINUE", "OBSERVE", "REJECT"]:
         """One contract decision table for dispatch and continuation admission."""
 
+        if (
+            self.disposition == "NOT_APPLIED"
+            and self.initial_test_save is not None
+            and self.original_effect_proof is not None
+            and self.original_effect_proof.disposition == "NOT_APPLIED"
+            and isinstance(self.original_effect_proof.witness, CompleteNeverCalledWitness)
+        ):
+            return "CONTINUE"
         return _POST_EFFECT_ADMISSION[self.disposition]
 
     @property
@@ -8094,12 +8175,592 @@ def classify_post_effect_result_recovery(
     return _fresh_accepted_activation_proof(record, repository=repository, token=token)
 
 
+# One audited historical executable closure pinned by content. It covers
+# the Actions definition/scripts, the complete imported Python package and
+# the project's executable dependencies. This is not a commit/run/Issue
+# allowlist: a historical revision must share these exact producer objects.
+_INITIAL_TEST_SAVE_PRODUCER = {
+    ".github": "0ba106eee8ceeabb5b517cef5feac9ffd6367306",
+    "src": "c88b736b16de933114b2a461e8b6ead7d9ad4097",
+    "pyproject.toml": "91efd3ad0a481068590b58603d677b4dae723699",
+    "uv.lock": "006b0d07febb28a51fa5e5d63a4673ae9148ebdf",
+}
+_INITIAL_TEST_SAVE_WORKFLOW = "e5c49079c1ba21fa0cc39df1b3a82176dabe7bfb"
+_HISTORICAL_TEST_SAVE_MODULE = (
+    "/src/investment_strategy/scheduled_agent_application_materialization.py"
+)
+
+
+def _initial_test_save_producer(
+    artifact: ApplicationExceptionArtifact,
+    revision: str,
+    *,
+    repository: str,
+    token: str,
+) -> bool:
+    """Bind the native traceback location, not its exception-message prose."""
+    traceback_text = artifact.document.get("raw_traceback")
+    if (
+        not isinstance(traceback_text, str)
+        or artifact.document.get("exception_type") != "RuntimeError"
+    ):
+        return False
+    lines = traceback_text.splitlines()
+    if len(lines) < 4 or lines[0] != "Traceback (most recent call last):":
+        return False
+    # Standard single-exception stack only. The final exception prose may
+    # contain arbitrary data; looking for frames beyond its header would let
+    # message text masquerade as an interpreter-recorded source location.
+    if not lines[-1].startswith("RuntimeError:"):
+        return False
+    frame_pattern = re.compile(r'  File "([^"\n]+)", line ([0-9]+), in (\w+)')
+    frames = []
+    for line in lines[1:-1]:
+        frame = frame_pattern.fullmatch(line)
+        if frame is not None:
+            frames.append(frame.groups())
+        elif not line.startswith("    "):
+            return False
+    if len(frames) < 2 or any(
+        not path.endswith(_HISTORICAL_TEST_SAVE_MODULE) or (line, function) != location
+        for (path, line, function), location in zip(
+            frames[-2:],
+            (("1526", "_materialize_implementation_target"), ("1168", "_reconciliation_overlay")),
+            strict=True,
+        )
+    ):
+        return False
+    commit = _as_mapping(_github_json(repository, token, f"git/commits/{revision}"))
+    tree_identity = None if commit is None else _as_mapping(commit.get("tree"))
+    tree_sha = None if tree_identity is None else tree_identity.get("sha")
+    if (
+        commit is None
+        or commit.get("sha") != revision
+        or not isinstance(tree_sha, str)
+        or _SHA.fullmatch(tree_sha) is None
+    ):
+        return False
+    tree = _as_mapping(_github_json(repository, token, f"git/trees/{tree_sha}"))
+    entries = None if tree is None else tree.get("tree")
+    if (
+        tree is None
+        or tree.get("sha") != tree_sha
+        or tree.get("truncated") is not False
+        or not isinstance(entries, list)
+    ):
+        return False
+    producer = {}
+    for item in entries:
+        if not isinstance(item, Mapping) or not isinstance(path := item.get("path"), str):
+            return False
+        if path not in _INITIAL_TEST_SAVE_PRODUCER:
+            continue
+        kind = "tree" if path in {".github", "src"} else "blob"
+        mode = "040000" if kind == "tree" else "100644"
+        if path in producer or item.get("type") != kind or item.get("mode") != mode:
+            return False
+        producer[path] = item.get("sha")
+    return producer == _INITIAL_TEST_SAVE_PRODUCER
+
+
+def _initial_test_save_receipt(
+    record: ApplicationDecisionRecord,
+    artifact: ApplicationExceptionArtifact,
+    *,
+    repository: str,
+    token: str,
+    start: datetime,
+    finish: datetime,
+    current_comment_id: int | None,
+    application_runs: Sequence[Mapping[str, object]],
+    history_not_after: datetime | None,
+) -> bool:
+    """Identify the one recorded write and rule out competing or consumed authority."""
+    from investment_strategy.issue_comment_bridge import (
+        _APPLICATION_WORKFLOW,
+        _quality_content_blob,
+        _quality_time,
+        parse_application_run_name,
+    )
+
+    comments = _paged_github_list(
+        repository,
+        token,
+        f"issues/{record.issue_number}/comments?sort=created&direction=asc",
+    )
+    decisions: list[tuple[Mapping[str, object], ApplicationDecisionRecord]] = []
+    for comment in comments:
+        body = comment.get("body")
+        parsed = parse_application_decision(body) if is_github_actions_comment(comment) else None
+        if parsed is not None and parsed.change == record.change:
+            decisions.append((comment, parsed))
+    matches = [comment for comment, parsed in decisions if parsed == record]
+    if len(matches) != 1:
+        return False
+    receipt = matches[0]
+    identity = _strict_positive_int(receipt.get("id"))
+    stamp = receipt.get("created_at")
+    accepted_at = _quality_time(stamp)
+    body = receipt.get("body")
+    if (
+        identity is None
+        or not isinstance(stamp, str)
+        or accepted_at is None
+        or not start <= accepted_at <= finish
+        or receipt.get("updated_at") != stamp
+        or not isinstance(body, str)
+        or hashlib.sha256(body.encode()).hexdigest() != artifact.accepted_decision_sha256
+        or any(
+            item != receipt
+            and (
+                (created := _quality_time(item.get("created_at"))) is None
+                or (
+                    created >= accepted_at
+                    and (history_not_after is None or created <= history_not_after)
+                )
+            )
+            for item, _parsed in decisions
+        )
+    ):
+        return False
+    fresh = _as_mapping(_github_json(repository, token, f"issues/comments/{identity}"))
+    if (
+        fresh is None
+        or not is_github_actions_comment(fresh)
+        or not _matches_required_fields(
+            fresh, {"id": identity, "body": body, "created_at": stamp, "updated_at": stamp}
+        )
+    ):
+        return False
+
+    query = urlencode({"sort": "created", "direction": "asc", "since": stamp})
+    own_copies = 0
+    transport = _paged_github_list(repository, token, f"issues/comments?{query}")
+    for comment in transport:
+        text = comment.get("body")
+        if not isinstance(text, str):
+            continue
+        parsed_transport = parse_application_continuation_request(text)
+        created = _quality_time(comment.get("created_at"))
+        if created is not None and history_not_after is not None and created > history_not_after:
+            continue
+        if (
+            comment.get("id") != record.request_comment_id
+            and created is not None
+            and created >= accepted_at
+            and _trusted_connector_comment(comment, repository.split("/", 1)[0])
+        ):
+            worker_raw = None
+            if text.startswith("WORKER_RESULT\n"):
+                worker_raw = text.split("\n", 1)[1]
+            elif text.startswith(APPLICATION_REQUEST_MARKER):
+                envelope = parse_application_request(text)
+                worker_raw = None if envelope is None else envelope.raw_worker_result
+            if worker_raw is not None and _claimed_source(worker_raw) == WorkerRequest(
+                record.issue_number, record.role, record.action
+            ):
+                worker = json.loads(worker_raw)
+                if isinstance(worker, Mapping) and worker.get("change") == record.change:
+                    return False
+        if parsed_transport is None and text.startswith(APPLICATION_CONTINUATION_MARKER):
+            identity_fields = {
+                f"{ORIGINAL_REQUEST_COMMENT_PREFIX}{record.request_comment_id}",
+                f"{ACCEPTED_DECISION_SHA256_PREFIX}{artifact.accepted_decision_sha256}",
+                f"{RECOVERY_EPISODE_SHA256_PREFIX}{artifact.recovery_episode_sha256}",
+            }
+            if identity_fields.intersection(text.splitlines()):
+                return False
+        if parsed_transport is None or not (
+            parsed_transport.original_request_comment_id == record.request_comment_id
+            or parsed_transport.recovery_episode_sha256 == artifact.recovery_episode_sha256
+        ):
+            continue
+        if (
+            current_comment_id is None
+            or comment.get("id") != current_comment_id
+            or not _trusted_connector_comment(comment, repository.split("/", 1)[0])
+            or _quality_time(comment.get("created_at")) is None
+            or comment.get("created_at") != comment.get("updated_at")
+            or not _continuation_matches_accepted_decision(
+                repository, parsed_transport, record, artifact.accepted_decision_sha256
+            )
+            or (
+                parsed_transport.predecessor_run_id,
+                parsed_transport.predecessor_run_attempt,
+                parsed_transport.predecessor_job_id,
+                parsed_transport.predecessor_artifact_id,
+                parsed_transport.predecessor_artifact_digest,
+                parsed_transport.failure_evidence_sha256,
+                parsed_transport.recovery_episode_sha256,
+            )
+            != (
+                artifact.run_id,
+                artifact.run_attempt,
+                artifact.job_id,
+                artifact.artifact_id,
+                artifact.artifact_digest,
+                artifact.failure_evidence_sha256,
+                artifact.recovery_episode_sha256,
+            )
+        ):
+            return False
+        own_copies += 1
+    if own_copies != (0 if current_comment_id is None else 1):
+        return False
+
+    # Comment scans alone cannot exclude a persisted native run whose
+    # continuation trigger was edited or deleted after issuing a CarrierPlan.
+    by_comment = {item.get("id"): item for item in transport if type(item.get("id")) is int}
+    for run in application_runs:
+        trigger_at = _quality_time(run.get("created_at"))
+        if trigger_at is None:
+            return False
+        if (
+            trigger_at < accepted_at
+            or run.get("id") == artifact.run_id
+            or (history_not_after is not None and trigger_at > history_not_after)
+        ):
+            continue
+        title = run.get("display_title")
+        trigger = parse_application_run_name(title) if isinstance(title, str) else None
+        if trigger is None:
+            return False
+        if trigger == current_comment_id:
+            continue  # validated exactly above; the actuator also qualifies its live A1
+        origin = by_comment.get(trigger)
+        if origin is None:
+            origin = _as_mapping(_github_json(repository, token, f"issues/comments/{trigger}"))
+        if (
+            origin is None
+            or origin.get("id") != trigger
+            or not isinstance(origin.get("body"), str)
+            or _quality_time(origin.get("created_at")) is None
+            or origin.get("updated_at") != origin.get("created_at")
+        ):
+            run_id = _strict_positive_int(run.get("id"))
+            definition = run.get("head_sha")
+            workflow = f".github/workflows/{_APPLICATION_WORKFLOW}"
+            if (
+                run.get("status") != "completed"
+                or run.get("run_attempt") != 1
+                or run_id is None
+                or run.get("path") != workflow
+                or run.get("event") != "issue_comment"
+                or not isinstance(definition, str)
+                or _SHA.fullmatch(definition) is None
+                or _quality_content_blob(repository, token, definition, workflow, read=_github_json)
+                != _INITIAL_TEST_SAVE_WORKFLOW
+            ):
+                # A skipped latest rerun cannot exclude a writer in its
+                # unobserved A1. Do not infer a closed chain from that attempt.
+                return False
+            jobs = github_complete_run_jobs(
+                repository, token, run_id=run_id, run_attempt=1, read=_github_json
+            )
+            apply_job = None if jobs is None else jobs.single_apply
+            if (
+                apply_job is None
+                or apply_job.status != "completed"
+                or apply_job.conclusion != "skipped"
+            ):
+                return False
+    return True
+
+
+def _initial_test_save_attempt(
+    record: ApplicationDecisionRecord,
+    artifact: ApplicationExceptionArtifact,
+    *,
+    repository: str,
+    token: str,
+    default_branch: str,
+    current_revision: str,
+    current_comment_id: int | None,
+    history_not_after: datetime | None = None,
+) -> bool:
+    """Prove complete native identity of the preconstruction exception."""
+    from investment_strategy.issue_comment_bridge import (
+        _APPLICATION_WORKFLOW,
+        _complete_workflow_runs,
+        _quality_time,
+        render_application_run_name,
+    )
+
+    revision = record.authorization_revision
+    document = artifact.document
+    if (
+        artifact.run_attempt != 1
+        or current_revision == revision
+        or not _matches_required_fields(
+            document,
+            {
+                "trigger_comment_id": record.request_comment_id,
+                "revision": revision,
+                "attempted_operation": "application-effect-and-postcondition",
+                "mutation_status": "UNKNOWN_REQUIRES_FRESH_RECONCILIATION",
+                "write_calls": 1,
+                "write_responses": 1,
+                "git_write_calls": 0,
+            },
+        )
+    ):
+        return False
+    title = render_application_run_name(record.request_comment_id)
+    inventory = _complete_workflow_runs(
+        repository, token, _APPLICATION_WORKFLOW, read=_github_json, require_count=True
+    )
+    if inventory is None:
+        return False
+    roots = [item for item in inventory if item.get("display_title") == title]
+    if len(roots) != 1:
+        return False
+    run = roots[0]
+    identity: dict[str, object] = {
+        "id": artifact.run_id,
+        "run_attempt": 1,
+        "event": "issue_comment",
+        "head_branch": default_branch,
+        "head_sha": revision,
+        "display_title": title,
+        "path": f".github/workflows/{_APPLICATION_WORKFLOW}",
+        "status": "completed",
+        "conclusion": "failure",
+    }
+    for item in (
+        run,
+        _as_mapping(_github_json(repository, token, f"actions/runs/{artifact.run_id}/attempts/1")),
+    ):
+        if item is None or not _matches_required_fields(item, identity):
+            return False
+        for key in ("repository", "head_repository"):
+            repo = _as_mapping(item.get(key))
+            if repo is None or repo.get("full_name") != repository:
+                return False
+    exact = read_application_exception_artifact(
+        repository,
+        token,
+        run_id=artifact.run_id,
+        run_attempt=1,
+        job_id=artifact.job_id,
+        record=record,
+        accepted_decision_sha256=artifact.accepted_decision_sha256,
+    )
+    if exact != artifact:
+        return False
+    jobs = github_complete_job_inventory(
+        repository, token, run_id=artifact.run_id, run_attempt=1, read=_github_json
+    )
+    job = next((item for item in jobs or () if item.get("id") == artifact.job_id), None)
+    if job is None:
+        return False
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return False
+    observed_steps = {
+        name: step.get("conclusion")
+        for step in steps
+        if isinstance(step, Mapping) and isinstance(name := step.get("name"), str)
+    }
+    if not _matches_required_fields(
+        observed_steps,
+        {
+            **_EXCEPTION_APPLY_STEP_CONTRACT,
+            "Check out authoritative default branch": "success",
+            "Record exact checked-out default-branch revision": "success",
+        },
+    ):
+        return False
+    started = _quality_time(job.get("started_at"))
+    ended = _quality_time(job.get("completed_at"))
+    if (
+        started is None
+        or ended is None
+        or (history_not_after is not None and history_not_after <= ended)
+        or not _initial_test_save_receipt(
+            record,
+            artifact,
+            repository=repository,
+            token=token,
+            start=started,
+            finish=ended,
+            current_comment_id=current_comment_id,
+            application_runs=inventory,
+            history_not_after=history_not_after,
+        )
+    ):
+        return False
+    return _initial_test_save_producer(artifact, revision, repository=repository, token=token)
+
+
+def _initial_test_save_native_invocation(
+    repository: str,
+    token: str,
+    *,
+    comment_id: int,
+    default_branch: str,
+    revision: str,
+) -> bool:
+    """Check that the allowed ingress copy owns one live first native invocation."""
+    from investment_strategy.issue_comment_bridge import (
+        _APPLICATION_WORKFLOW,
+        _complete_workflow_runs,
+        _quality_content_blob,
+        render_application_run_name,
+    )
+
+    raw_run = os.environ.get("GITHUB_RUN_ID", "")
+    if not raw_run.isascii() or not raw_run.isdecimal():
+        return False
+    run_id = _strict_positive_int(int(raw_run))
+    if run_id is None:
+        return False
+    title = render_application_run_name(comment_id)
+    runs = _complete_workflow_runs(
+        repository, token, _APPLICATION_WORKFLOW, read=_github_json, require_count=True
+    )
+    copies = [] if runs is None else [item for item in runs if item.get("display_title") == title]
+    if len(copies) != 1:
+        return False
+    workflow = f".github/workflows/{_APPLICATION_WORKFLOW}"
+    expected: dict[str, object] = {
+        "id": run_id,
+        "run_attempt": 1,
+        "event": "issue_comment",
+        "head_branch": default_branch,
+        "head_sha": revision,
+        "path": workflow,
+        "status": "in_progress",
+        "display_title": title,
+    }
+    direct = _as_mapping(_github_json(repository, token, f"actions/runs/{run_id}"))
+    if direct is None:
+        return False
+    for item in (copies[0], direct):
+        if not _matches_required_fields(item, expected):
+            return False
+        for key in ("repository", "head_repository"):
+            origin = _as_mapping(item.get(key))
+            if origin is None or origin.get("full_name") != repository:
+                return False
+    # An unrelated workflow revision cannot turn the invocation into a new
+    # writer. The checkout, global serialized apply, and Carrier handoff stay.
+    return (
+        _quality_content_blob(repository, token, revision, workflow, read=_github_json)
+        == _INITIAL_TEST_SAVE_WORKFLOW
+    )
+
+
+def _prove_interrupted_initial_test_save(
+    record: ApplicationDecisionRecord,
+    artifact: ApplicationExceptionArtifact,
+    observed: AcceptedPostEffectProof,
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    default_branch: str,
+    current_comment_id: int | None,
+) -> AcceptedPostEffectProof | None:
+    from investment_strategy.issue_comment_bridge import qualify_development_dispatch_source
+
+    proof = observed.original_effect_proof
+    fact = None if proof is None else proof.witness
+    if (
+        proof is None
+        or proof.frontier_index != 0
+        or not isinstance(fact, RecoveryEvidenceNode)
+        or fact.obligation != "ORIGINAL_EFFECT"
+        or fact.effect is None
+        or fact.final_postcondition is not False
+        or fact.materialization_observation is None
+        or fact.materialization_observation.disposition != "INCOMPLETE"
+        or fact.materialization_observation.carrier_plan is not None
+        or fact.materialization_observation.application_request is None
+    ):
+        return None
+    source = WorkerRequest(record.issue_number, record.role, record.action)
+    intent = json.loads(record.raw_worker_result)
+    receipt = intent.get("_native_development_dispatch") if isinstance(intent, Mapping) else None
+    if not isinstance(receipt, Mapping):
+        return None
+    accepted = parse_effect_batch(record.raw_worker_result, source, authorized_change=record.change)
+    if accepted.effects != (fact.effect,) or not _implementation_development_save(
+        accepted, include_task_markers=False
+    ):
+        return None
+    request = fact.materialization_observation.application_request
+    try:
+        if not _initial_test_save_attempt(
+            record,
+            artifact,
+            repository=repository,
+            token=token,
+            default_branch=default_branch,
+            current_revision=current_revision,
+            current_comment_id=current_comment_id,
+        ):
+            return None
+        original = _read_accepted_original_request(
+            record=record, source=source, repository=repository, token=token
+        )
+        if (
+            original is None
+            or parse_effect_batch(
+                original.raw_worker_result, source, authorized_change=record.change
+            ).effects
+            != accepted.effects
+        ):
+            return None
+        if (
+            qualify_development_dispatch_source(
+                repository,
+                token,
+                source=source,
+                request_comment_id=record.request_comment_id,
+                current_revision=record.authorization_revision,
+                default_branch=default_branch,
+                read=_github_json,
+                expected_source=receipt,
+            )
+            is None
+        ):
+            return None
+        if not prove_repaired_initial_test_save(
+            request,
+            source,
+            repository=repository,
+            token=token,
+            historical_revision=record.authorization_revision,
+            current_revision=current_revision,
+        ):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    never_entered = CompleteNeverCalledWitness(
+        record.request_comment_id,
+        0,
+        artifact.accepted_decision_sha256,
+        ((artifact.run_id, artifact.run_attempt, artifact.artifact_id),),
+    )
+    proven = evaluate_recovery_evidence(replace(fact, never_called_evidence=never_entered))
+    if proven.disposition != "NOT_APPLIED":
+        return None
+    return AcceptedPostEffectProof(
+        "NOT_APPLIED",
+        "exact initial test save never entered and its causal precondition is repaired",
+        original_effect_proof=replace(proven, frontier_index=0),
+        initial_test_save=fact.effect,
+    )
+
+
 def classify_application_exception_recovery(
     *,
     record: ApplicationDecisionRecord,
     artifact: ApplicationExceptionArtifact,
     repository: str,
     token: str,
+    current_comment_id: int | None = None,
+    expected_revision: str | None = None,
 ) -> AcceptedPostEffectProof:
     """An exception is admissible only after independently proving the original.
 
@@ -8204,11 +8865,32 @@ def classify_application_exception_recovery(
         return classify_post_effect_result_recovery(
             record=record, artifact=predecessor, repository=repository, token=token
         )
-    return _fresh_accepted_activation_proof(record, repository=repository, token=token)
+    if (
+        predecessor is not artifact
+        or (record.role, record.action) != ("executor", "implement-change")
+        or artifact.document.get("attempted_operation") != "application-effect-and-postcondition"
+        or type(artifact.document.get("git_write_calls")) is not int
+        or artifact.document.get("git_write_calls") != 0
+    ):
+        return _fresh_accepted_activation_proof(record, repository=repository, token=token)
+    return _fresh_accepted_activation_proof(
+        record,
+        repository=repository,
+        token=token,
+        initial_exception=artifact,
+        current_comment_id=current_comment_id,
+        expected_revision=expected_revision,
+    )
 
 
 def _fresh_accepted_activation_proof(
-    record: ApplicationDecisionRecord, *, repository: str, token: str
+    record: ApplicationDecisionRecord,
+    *,
+    repository: str,
+    token: str,
+    initial_exception: ApplicationExceptionArtifact | None = None,
+    current_comment_id: int | None = None,
+    expected_revision: str | None = None,
 ) -> AcceptedPostEffectProof:
     """One read-only owner for both standard and exception recovery admission."""
 
@@ -8220,7 +8902,7 @@ def _fresh_accepted_activation_proof(
         revision = _fresh_branch_head(repository, token, branch)
         if revision is None or _SHA.fullmatch(revision) is None:
             return AcceptedPostEffectProof("INDETERMINATE", "default revision unavailable")
-        return _observe_accepted_post_effect_result(
+        observed = _observe_accepted_post_effect_result(
             record=record,
             source=WorkerRequest(record.issue_number, record.role, record.action),
             repository=repository,
@@ -8228,6 +8910,24 @@ def _fresh_accepted_activation_proof(
             current_revision=revision,
             default_branch=branch,
         )
+        if (
+            initial_exception is not None
+            and observed.disposition == "INDETERMINATE"
+            and (expected_revision is None or revision == expected_revision)
+        ):
+            resumed = _prove_interrupted_initial_test_save(
+                record,
+                initial_exception,
+                observed,
+                repository=repository,
+                token=token,
+                current_revision=revision,
+                default_branch=branch,
+                current_comment_id=current_comment_id,
+            )
+            if resumed is not None:
+                return resumed
+        return observed
     except OSError:
         # The shared I/O boundary admits read failures only. A contract or
         # programming error must reach the existing outer exception owner,
@@ -8775,6 +9475,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     accepted_raw_worker_result: str | None = None
     continuation: ApplicationContinuationRequest | None = None
     predecessor_evidence: ApplicationRecoveryArtifact | ApplicationExceptionArtifact | None = None
+    lead_carrier_admission: list[Mapping[str, object] | None] = []
     if isinstance(body, str):
         continuation = parse_application_continuation_request(body)
         if body.startswith(APPLICATION_CONTINUATION_MARKER) and continuation is None:
@@ -8824,6 +9525,9 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             current_comment_id=event_comment_id,
             expected_record=accepted_intent,
             transport_issue_number=transport_issue_number,
+            current_revision=args.revision,
+            default_branch=args.default_branch,
+            on_lead_carrier_admission=lead_carrier_admission.append,
         )
         if predecessor_evidence is None:
             raise ValueError("application continuation predecessor evidence is invalid")
@@ -9273,6 +9977,52 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     uncertain_effect_index = None
     original_effect_count: int | None = None
     missing_pr_only_plan: CarrierPlan | None = None
+    if (
+        continuation is not None
+        and event_comment_id is not None
+        and accepted_intent is not None
+        and isinstance(predecessor_evidence, ApplicationExceptionArtifact)
+        and _implementation_development_save(projected_batch, include_task_markers=False)
+        and predecessor_evidence.document.get("trigger_comment_id") == plan.request_comment_id
+    ):
+        refreshed = classify_application_exception_recovery(
+            record=accepted_intent,
+            artifact=predecessor_evidence,
+            repository=repository,
+            token=token,
+            current_comment_id=event_comment_id,
+            expected_revision=args.revision,
+        )
+        if refreshed.initial_test_save is not None:
+            if (
+                refreshed.continuation != "CONTINUE"
+                or projected_batch.effects != (refreshed.initial_test_save,)
+                or args.run_attempt != 1
+                or args.validation_passed
+                or os.environ.get("GITHUB_EVENT_NAME") != "issue_comment"
+                or os.environ.get("GITHUB_WORKFLOW_SHA") != args.revision
+                or _fresh_branch_head(repository, token, args.default_branch) != args.revision
+                or not _initial_test_save_native_invocation(
+                    repository,
+                    token,
+                    comment_id=event_comment_id,
+                    default_branch=args.default_branch,
+                    revision=args.revision,
+                )
+            ):
+                raise RuntimeError(
+                    "initial test-save continuation is not an exact native invocation"
+                )
+            # The only executable frontier is the single proven never-entered
+            # physical Effect. The guarded runner reconstructs the existing
+            # CarrierPlan; it does not gain a branch writer or a derived Effect.
+            predecessor_disposition = "RECONCILE_EFFECTS"
+        elif refreshed.disposition == "COMPLETE" and target is not None:
+            _write_carrier_outputs(ApplyResult(True, "accepted-test-save-already-durable"))
+            _write_validation_outputs(None)
+            return 0
+        else:
+            raise RuntimeError("initial test-save continuation is no longer qualified")
     if predecessor_disposition == "INDETERMINATE" and predecessor_evidence is not None:
         failure = (
             predecessor_evidence.document.get("failure_evidence")
@@ -9544,6 +10294,11 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         application_worker_result = json.dumps(document, sort_keys=True, separators=(",", ":"))
 
     try:
+        if lead_carrier_admission and (expected_pr := lead_carrier_admission[0]) is not None:
+            number = _strict_positive_int(expected_pr.get("number"))
+            latest = _github_json(repository, token, f"pulls/{number}") if number else None
+            if not isinstance(latest, Mapping) or carrier_pr_identity(latest) != expected_pr:
+                raise RuntimeError("accepted Lead carrier changed before materialization")
         if missing_pr_only_plan is not None:
             # Native carrier actuator is the mutation boundary and rechecks
             # the accepted PR-only plan against fresh GitHub postconditions.
@@ -9620,6 +10375,11 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 allow_pending_continuation=pending_continuation,
             )
     except CarrierRequired as exc:
+        if lead_carrier_admission and (
+            lead_carrier_admission[0] is None
+            or exc.plan.expected.get("pull_request") != lead_carrier_admission[0]
+        ):
+            raise RuntimeError("accepted Lead carrier changed before replacement handoff") from exc
         # CarrierRequired is the hard invocation-exit boundary. Persist only
         # the exact application-authorized plan; a later fresh wake must
         # reconstruct repository truth before any missing effect or successor.

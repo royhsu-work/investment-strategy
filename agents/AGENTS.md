@@ -88,8 +88,18 @@ second dispatcher. When all routed work is suspended return non-idle NO_WORK
 (`dependencies-unsatisfied`); idle admission still requires exact `no-routed-work`.
 Reconstruct after each wake; qualified completion automatically releases the Issue
 dependency without a comment mutation. External resumption uses a fresh qualified
-correction when its actual condition clears. Independent maintenance remains available
-when the dispatcher itself is defective, with existing independent review and release gates.
+correction when its actual condition clears. Independent Maintenance may publish only a
+necessary Runtime repair through existing non-routed GitHub PR, verification, review
+and release mechanisms; see the scheduled-agent-workflow Independent Maintenance
+requirement. Use the current directly verifiable bounded Human preparation source without
+repeating in-scope approvals; fresh-read before consequential boundaries and stop any
+hosted effect no longer authorized. Retain distinct Lead, Reviewer and Executor responsibility.
+The existing publisher requires separate exact release authority or a qualified, current, bounded
+and revocable Human delegation under the canonical Independent Maintenance requirement. It
+freshly requalifies each exact release. Preparation alone never grants release, and unmerged
+governance cannot authorize itself. Do not use the normal Runtime or accepted history to
+qualify release. Independent Maintenance cannot select or write existing work, which
+remains with its original owner under fresh applicable authority.
 
 ## Fresh dispatch and one-wake boundary
 

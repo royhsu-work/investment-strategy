@@ -788,6 +788,7 @@ def run_effect_application(
     )
     if batch.typed_result is None:
         return batch, ApplyResult(False, "typed application rejected:result-missing")
+    physical_development_save = _implementation_development_save(batch, include_task_markers=False)
     adapter = GitHubEffectAdapter(
         repository,
         token,
@@ -797,7 +798,8 @@ def run_effect_application(
         expected_result_kind=batch.typed_result.result.kind.value,
         request_comment_id=request_comment_id,
         physical_marker_save=_implementation_development_save(batch)
-        and not _implementation_development_save(batch, include_task_markers=False),
+        and not physical_development_save,
+        physical_development_save=physical_development_save,
         materialization_promote_change=materialization_promote_change,
         validated_materialization_revision=validated_materialization_revision,
         allow_pending_continuation=allow_pending_continuation,
@@ -806,9 +808,7 @@ def run_effect_application(
         accepted_intent=accepted_intent,
         settled_reconciliation_base=(
             settled_reconciliation_base
-            if not accepted_intent
-            and not allow_pending_continuation
-            and _implementation_development_save(batch, include_task_markers=False)
+            if not accepted_intent and not allow_pending_continuation and physical_development_save
             else None
         ),
         accepted_correction_observer=accepted_correction_observer,

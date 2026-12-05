@@ -661,7 +661,7 @@ The materialized durable consequence itself SHALL have exactly one authoritative
 
 Identity SHALL include the exact repository, Issue, immutable Change, source Role/Action, intended PR/ref/branch, and unique carrier/cardinality. Content SHALL prove every accepted desired blob/content identity in the immutable qualified witness `W`. The current target `T` SHALL be the exact freshly qualified carrier/consumer revision for the requested evidence target; exact review and validation SHALL bind `T`. The proof MAY return `COMPLETE(T, W)` with `T != W` after legal same-Change evolution changes the target or accepted paths, provided Identity, complete Lineage from `W` to the qualified target, and Non-conflict remain proven. It MUST NOT require original desired bytes at a legal later `T`, `T == W`, or equality with an invocation-local apply target as durable completion predicates.
 
-The accepted authorization revision `A`, declared carrier base `B`, actual prospective mutation parent/preimage `P`, and fresh default-branch revision `D` SHALL be qualified as separate identities and MAY differ. `A` records immutable accepted authorization; `B` is the declared carrier graph anchor; `P` is the actual tree a missing write would extend, including parent zero for an existing-carrier correction/reconciliation; `D` supplies fresh governance and authorization. Before each missing mutation, `expected_sha` SHALL match the requested path in actual prospective parent `P`, not merely in `A`, `B`, or `D`. A reconciliation with parents `[P, D]` and a declared base `B != P` SHALL retain that preimage guard, complete graph/compare/overlap checks, and unrelated-content preservation. A mutation preimage SHALL remain a stale-write authorization guard and MUST NOT be required to remain current as durable completion evidence after the accepted desired consequence is proven at `W`. Lineage SHALL qualify these separate revisions, witness/current target, PR base/head/merge ancestry, and application-built reconciliation lineage from complete actual Git evidence. Non-conflict SHALL reject duplicate or ambiguous carriers, wrong PR/ref/blob, requested-path overlap, broken or incomplete ancestry/compare evidence, unrelated overwritten content, and contradictory repository observations.
+The accepted authorization revision `A`, declared carrier base `B`, actual prospective mutation parent/preimage `P`, and fresh default-branch revision `D` SHALL be qualified as separate identities and MAY differ. `A` records immutable accepted authorization; `B` is the declared carrier graph anchor; `P` is the actual prospective parent (including parent zero and the exact live ref for existing-carrier reconciliation); `D` supplies fresh governance and authorization. First-carrier cases retain their independently qualified actual prospective parent/preimage without requiring an existing ref. In the direct and existing legacy reconciliation cases the Manifest preimage SHALL match the requested path in the actual parent `P`, not merely in `A`, `B`, or `D`; reconciliation with parents `[P, D]` retains that preimage and the existing graph, compare, overlap and unrelated-content preservation predicates. Solely for the independently qualified ordinary exact native integration case, `N` is the detached normalization commit with parents `[P, D]` and the exact conflict-free native tree; `T` is the authored revision with sole parent `N`. The existing plan SHALL bind both the live ref preimage `P` and the authored Manifest preimages in `N`; the Carrier moves only `P` to `T`. Requested-path overlap without this exact native proof and fresh authorization of the complete `N`-relative Manifest remains a contradiction. An old `P`-relative Manifest SHALL NOT bind silently to a changed `N` preimage. A mutation preimage SHALL remain a stale-write authorization guard and MUST NOT be required to remain current as durable completion evidence after accepted desired content is proven at `W`. Lineage SHALL qualify these separate revisions, witness/current target, PR base/head/merge ancestry, and application-built reconciliation lineage from complete actual Git evidence. Non-conflict SHALL reject true conflicts, unauthorized overlap, duplicate or ambiguous carrier, wrong PR/ref/blob, broken or incomplete ancestry/compare evidence, unrelated overwritten content and contradictory observations. Apply admission, missing-effect classification and fresh durable proof to the same exact lineage without changing historical witnesses.
 
 Application/apply-side already-complete checks, materialization observation/postcondition, fresh interruption recovery, and consequence completion classification SHALL all consume that same proof owner. Existing exact-manifest, historical-ancestry, merged-witness, reconciliation, and replacement-carrier helpers MAY remain as proof primitives or witness finders, but MUST NOT independently define top-level completion. After any consequential mutation the application SHALL discard local success as authority, fresh-read repository state, and use the same proof; only fresh `COMPLETE` permits completion to proceed.
 
@@ -928,7 +928,7 @@ After a lost or ambiguous write response, recovery SHALL observe/reconcile the e
 
 #### Scenario: Contradictory or incomplete proof remains fail closed
 
-- GIVEN the candidate evidence has a wrong blob, wrong PR/ref, duplicate or ambiguous carrier, requested-path overlap, broken ancestry, incomplete compare evidence, unrelated overwritten content, or another contradiction
+- GIVEN the candidate evidence has a wrong blob, wrong PR/ref, duplicate or ambiguous carrier, requested-path overlap without exact current ordinary native integration and fresh normalized Manifest authorization, broken ancestry, incomplete compare evidence, unrelated overwritten content, or another contradiction
 - WHEN any completion consumer evaluates the materialized consequence
 - THEN the canonical proof returns `CONTRADICTORY` or otherwise fails closed
 - AND no topology-specific fallback manufactures `COMPLETE` or authorizes a mutation
@@ -952,6 +952,7 @@ After a lost or ambiguous write response, recovery SHALL observe/reconcile the e
 #### Scenario: Existing-carrier mutation guards its actual parent rather than declared base
 
 - GIVEN accepted authorization revision `A`, declared carrier base `B`, fresh main `D`, and actual current PR-head prospective parent `P` are separately qualified
+- AND this is an existing direct or legacy reconciliation case, not the detached ordinary native integration shape
 - AND `A` or `B` differs from `P`, as in the existing #353 correction or a reconciliation with parents `[P, D]`
 - WHEN the application plans a genuinely missing materialization write under fresh current authorization
 - THEN each `expected_sha` must match the requested path in `P`, with complete lineage, overlap, cardinality, and unrelated-content guards
@@ -3965,11 +3966,17 @@ Accepted intent `I`, materialization/effect plan `P`, optional externally execut
 
 Before any later write, recovery SHALL use current repository truth and fresh authorization. Unknown or lost write outcomes SHALL be reconciled read-only first. A complete canonical proof SHALL skip duplicate mutation. A stale/expired `P` or existing `C` MAY receive a `PLAN_SUPERSEDED` disposition only after its invalidation and already-completed effects are proven; this ends that plan's execution authority without changing `I`. A replacement `P` or `C` MAY be created only when the same accepted intent remains current and the canonical proof plus exact current preimages, lineage, authorization, and non-conflict checks prove the operation remains safe. Same-path overlap or an unresolvable expected/observed preimage conflict SHALL remain fail-closed with its exact blocker and the existing governed correction path; no automatic overwrite, force update, semantic replay, or guessed payload is allowed.
 
+For an already accepted Lead artifact save on its existing PR, an actual change to the observed PR-base precondition from a proven disjoint default-branch advance MAY qualify that same immutable accepted effect for the existing supersession continuation. The existing owner SHALL qualify the exact old Plan and unique accepted/attempt lineage, prove its invalidation and the completed-effect frontier with read-only canonical evidence, and rule out unresolved or competing authority. A still-matching plan, an unknown effect, or a transport or Plan-ID change alone is not supersession. A complete exact effect SHALL be reconciled without a new plan or write. Only a known missing exact effect SHALL qualify the same-ACCEPT continuation, and Application SHALL independently requalify current authority and exact materialization preconditions before reconstructing only that effect through the existing Plan and non-force Carrier path. A new plan SHALL NOT change the accepted scope, replay its semantic Worker, introduce another ACCEPT, or perform a second effective write. Exact postcondition readback remains required.
+
 A `run_attempt > 1` value alone SHALL neither permanently block a safe continuation nor authorize rerunning its completed run/job. A continuation SHALL use the existing `APPLICATION_CONTINUATION` path and create a fresh run only after unique intent/current predecessor, current Issue/Change/Role/Action, exact evidence chain, fresh authorization, and a new qualified failure-evidence transition is proven. No new Action, ResultKind, retry registry, counter, queue, cursor, lease, or progress database is introduced.
 
 The existing `APPLICATION_CONTINUATION` correlation SHALL be extended to bind the accepted-decision digest, one exact predecessor run/job/attempt and artifact id/digest, the structured rejection-evidence digest, and a stable causal-episode fingerprint. The per-transition correlation SHALL be deterministic from qualified evidence, not an arbitrary nonce; identical evidence SHALL map to the same correlation and at most one next continuation/run. Each new run SHALL have exactly one evidence-linked predecessor in one linear chain. Duplicate, branching, missing, or ambiguous continuation/run/artifact links SHALL fail closed **for continuation or replay of that physical operation**. The stable episode fingerprint, which excludes run id, plan id, nonce, and date, SHALL preserve causal identity across distinct transition correlations without imposing a numeric attempt cap. Historical intent-only continuation comments do not qualify as new failure evidence. When a legacy attempt has only generic or incomplete failure evidence and a fresh canonical/safety proof cannot uniquely recover the remaining work and evidence chain, the owner SHALL return a specific evidence-incomplete blocker without emitting an **old-plan continuation**. This historical blocker SHALL NOT alone prohibit an independently authorized prospective correction with sufficient current final-state and material safety evidence.
 
 A substantive recovery transition SHALL be eligible without a fixed numerical attempt ceiling only when its failure-evidence digest is new within the same stable causal episode and its exact predecessor is unique. The recovery ordinal SHALL be derived from the complete artifact chain for audit and structural validation; it SHALL NOT be used as a retry budget. New run ids, plan ids, nonces, dates, or unrelated default-branch changes SHALL NOT qualify as new evidence. An unchanged explicit refusal or repeated evidence digest SHALL NOT be retried. Missing/ambiguous evidence or a failed evidence write SHALL produce a precise fail-closed blocker and reopening condition. Only a newly qualified evidence transition or a newly governed correction may reopen evaluation.
+
+For the initial preconstruction exception of a qualified single Test First materialization Effect on the unique existing implementation PR, the existing Application owner MAY qualify the exact missing original write for the existing same-ACCEPT continuation only after independently proving: (1) the unchanged unique accepted decision, typed original Effect and ordinal, and one complete native predecessor chain and exact artifacts proving no external Carrier plan was ever issued for this Effect and no downstream or other pending or competing write authority exists; (2) source-qualified evidence that the physical write was never entered across that chain and all applicable write paths; (3) current canonical proof that the exact effect is missing, exact preimages and requested-path disjointness still hold, no unsettled or competing write exists, and the current Issue/Change/Role/Action and authority still qualify; and (4) a new material change to the exact causal precondition, proven from the historical boundary and now-available safe single-parent operation for the same facts. An exception originally recorded as UNKNOWN MAY supply lineage/operation evidence but MUST NOT be rewritten or itself be treated as authority, a completed effect, a never-entered witness or a safe causal transition. Error text, traceback, uncorroborated counters, an unrelated default change or a different run/Plan identity SHALL NOT qualify. Missing or contradictory proof SHALL stay fail-closed with an exact blocker; an exact already complete outcome SHALL use the existing read-only reconciliation without repeating the write.
+
+Dispatch SHALL use the existing transport and complete anchored history to admit at most one continuation from this qualifying initial predecessor. The predecessor artifact digest and failure-evidence binding SHALL locate and verify that immutable predecessor, not identify a new causal transition. Qualification and deduplication SHALL depend on the typed causal guard, immutable accepted Effect and existing stable episode, not diagnostics or changing transport identifiers. No later exception can obtain a fresh admission under this initial-exception rule; existing typed continuation rules remain applicable to independently qualifying later evidence. Application SHALL independently requalify the exact evidence and fresh authority and reconstruct at most one new CarrierPlan for the unchanged missing Effect using the existing materialization path. The earlier absence of a CarrierPlan refers to the historical chain, not to the plan reconstructed by this continuation. The existing Carrier SHALL be the sole non-force carrier-ref writer and SHALL recheck current authority and preimages immediately before the update. Exact effect readback SHALL settle the save through the existing owner. An already completed or lost-response handoff SHALL be reconciled without a second effective write; only already-permitted bounded observation or continuation of a separate missing nonphysical consequence may follow. This path SHALL NOT rerun the original job, replay semantic work, create a second ACCEPT or new scope, create another branch, duplicate another effect, or treat the physical save as formal completion. Unchanged refusal, a consumed transition or an unresolved intervening attempt SHALL NOT start another run. Existing independently authorized prospective correction remains unchanged.
 
 #### Scenario: Effect rejection preserves the exact failed guard
 
@@ -4040,6 +4047,41 @@ A substantive recovery transition SHALL be eligible without a fixed numerical at
 - WHEN a later scheduled wake evaluates the accepted intent
 - THEN it performs no application rerun or semantic replay
 - AND it returns the existing evidence-bound fail-closed disposition
+
+#### Scenario: Changed exact PR base admits only the same accepted missing effect
+
+- GIVEN the unique qualified accepted Lead artifact save is still current on its existing PR, the actual PR base changed after a proved disjoint advance, the old exact Plan is invalid, and fresh canonical observations prove the effect is missing with no competing writer
+- WHEN the existing Bridge and Application qualify the same ACCEPT and causal transition
+- THEN the old Plan cannot write and only the existing continuation may replan the unchanged effect against exact fresh preimages
+- AND the existing Carrier performs one non-force effective head update with exact readback and no replay or duplicate ACCEPT
+
+#### Scenario: Already complete, unknown or competing outcomes never replan
+
+- GIVEN the old Plan is invalid after a disjoint advance and read-only observation either proves the same exact effect complete or cannot resolve its outcome or competing authority
+- WHEN the existing owner evaluates continuation
+- THEN established completion is consumed without a new Plan or write, while ambiguous/stale or competing evidence remains fail closed and is not a new authorization
+
+#### Scenario: Exact interrupted test save resumes once under the existing ACCEPT
+
+- GIVEN the unique accepted test-only Effect has a terminal native predecessor and complete chain proving that no writer entered its physical mutation, no external Carrier plan for it was ever issued, and no downstream, pending or competing writer or authority exists
+- AND the exact requested consequence is still missing, scope, authorization and preimages are current, and a qualified causal change now permits the same single-parent save
+- WHEN the existing continuation path and Application independently qualify the evidence
+- THEN one evidence-linked continuation can produce at most one new existing CarrierPlan, the existing Carrier alone performs the exact non-force update, and exact readback settles it
+- AND the original ACCEPT, request and predecessor artifacts are unchanged, with no semantic replay or new formal consequence
+
+#### Scenario: An exception envelope alone cannot open a missing test save
+
+- GIVEN at least one blocker remains: a fresh UNKNOWN or CONTRADICTORY physical outcome; a proven INCOMPLETE outcome without independently proven complete never-entry, current authority/preimages or exact causal repair; a previously issued Carrier plan; a competing write; or an unchanged causal refusal
+- WHEN the same accepted save is observed again, including after an unrelated default advance or a duplicate transition
+- THEN this initial-exception rule emits no old-plan continuation or write; existing reconciliation and separately qualifying supersession or prospective correction retain their own rules
+- AND a proven already complete original write is reconciled without a repeated physical mutation
+
+#### Scenario: Diagnostics and revocation do not authorize another attempt
+
+- GIVEN an apparently fresh exception changes only diagnostic or run identity within the same causal episode, or authority or a preimage changes after Dispatch qualification
+- WHEN the existing owner evaluates admission or requalifies before the proposed write
+- THEN diagnostics and run identity cannot create a new transition, and revoked or stale authority prevents the write
+- AND an entered or unresolved write, including a lost response after Carrier handoff, is handled by existing read-only reconciliation rather than another CarrierPlan or effective write
 
 ### Requirement: Legacy Forward Correction is independently authorized and never replays accepted semantic work
 
@@ -4287,9 +4329,11 @@ An `APPLICATION_CARRIER_OUTCOME` comment is evidence only and SHALL use this exa
 
 The observed precondition is canonical JSON containing exactly the fields checked against the carrier plan, URL-safe base64 encoded without padding; use `none` only when the precondition was not observed or was unnecessary because the expected postcondition already held. The parser MUST decode and re-encode the value and require byte-for-byte equality with that canonical unpadded URL-safe encoding. Outcome is `COMPLETE|REFUSED|ERROR|UNKNOWN`; mutation status is `NO_WRITE|COMPLETED|UNKNOWN`; precondition is `MATCH|MISMATCH|UNKNOWN|NOT_REQUIRED`; postcondition is `COMPLETE|INCOMPLETE|UNKNOWN`. `COMPLETE` requires an exact complete postcondition and no failure. A mismatch/unknown precondition never authorizes a write. Failure summaries are one-line and redacted.
 
-The bridge SHALL match every report field to the exact accepted intent, continuation, application recovery artifact, carrier artifact, Plan-ID and operation. It releases one exact continuation only for one valid `COMPLETE` report whose observed precondition agrees with the qualified plan. It then reauthorizes and rechecks canonical postconditions. Other report outcomes do not continue or retry the same plan.
+The bridge SHALL match every report field to the exact accepted intent, continuation, application recovery artifact, carrier artifact, Plan-ID and operation. For an existing Plan it releases one exact continuation only for one valid `COMPLETE` report whose observed precondition agrees with that plan. It then reauthorizes and rechecks canonical postconditions. Other report outcomes do not continue or retry the same plan. The bounded same-ACCEPT supersession continuation defined by accepted-application rejection recovery does not retry the old Plan. It may use an exact report only as evidence, and requires independently qualified invalidation, completed-effect and causal proof through the same existing continuation owner.
 
 Before emitting another carrier handoff, the bridge SHALL inspect every earlier trusted `DISPATCH_REQUEST` comment on the runtime shard. A same-plan handoff without one exact durable outcome, an orphan request, an incomplete run, an ambiguous run, or an unreadable artifact fails closed. A later fail-closed dispatch cannot erase an older unresolved plan. The bridge never merges legacy application runs by shared accepted-decision hash or continuation correlation. The runtime shard is the issue from the current `DISPATCH_REQUEST` event. Evidence lookup SHALL paginate that issue's complete comment history without a `since` date or fixed recent-comment window; it SHALL use that complete history for continuation transports, carrier outcome reports, and prior dispatches. The repository-wide 30-day scan MAY remain for recent ingress discovery, but it is not an evidence-retention boundary. If the current request is absent from the complete shard history or any page cannot be read, the bridge SHALL fail closed.
+
+For the bounded accepted Lead artifact-save recovery, the bridge SHALL retain that complete trusted request and native run/attempt discovery. Before artifact I/O the bridge MAY omit only an exact attempt whose inability to emit the same Plan is positively proven from its complete qualified identity and causal relation to the first possible emission of the exact Plan in its accepted lineage. Plan-ID alone does not bind ACCEPT. The accepted timestamp SHALL NOT be used alone when earlier equivalent Plan generation remains possible. Equal, late, active, rerun, incomplete, missing or unorderable evidence, or a potentially relevant unresolved same-plan handoff, SHALL remain in the existing scan unless proved non-emitting. Existing freshness and exact artifact/outcome checks remain in force at emission and actuation; unresolved relevant evidence still fails closed.
 
 #### Scenario: One exact complete outcome resumes the application
 
@@ -4312,8 +4356,9 @@ Before emitting another carrier handoff, the bridge SHALL inspect every earlier 
 - GIVEN any earlier dispatch artifact handed off the same Plan-ID
 - AND its outcome report is absent, invalid, refused, error, unknown, or ambiguous
 - WHEN a later dispatch evaluates the accepted intent
-- THEN it emits no carrier write and no continuation
-- AND it preserves the precise carrier-outcome blocker
+- THEN it emits no carrier write, retry, or continuation for that same Plan
+- AND it preserves the precise blocker and emits no separate continuation unless all independent same-ACCEPT supersession predicates are proven
+- AND an exact changed-PR-base `REFUSED` / `NO_WRITE` report can contribute evidence but cannot by itself authorize supersession; missing, invalid, error, unknown, ambiguous, or otherwise unproven outcome evidence stays fail closed
 
 #### Scenario: Same-lineage plan conflicts cannot be hidden by a valid report
 
@@ -4337,6 +4382,19 @@ Before emitting another carrier handoff, the bridge SHALL inspect every earlier 
 - WHEN another fresh dispatch evaluates the accepted intent
 - THEN it searches the complete earlier request chain
 - AND it still fails closed on the older unreported Plan-ID
+
+#### Scenario: A proven pre-emission attempt avoids only its artifact reads
+
+- GIVEN complete trusted request/run inventory, an otherwise-qualified handoff, and an exact earlier attempt independently proven unable to have emitted the same Plan, even though its artifacts are unavailable
+- WHEN Carrier history qualification projects eligible attempts
+- THEN it retains complete inventory and does not list or download that attempt's artifacts
+- AND that attempt's unavailable artifact does not block the otherwise-qualified handoff
+
+#### Scenario: A late or partial rerun cannot be excluded using earlier timestamps
+
+- GIVEN an earlier run began before the phase boundary but a late, active, partially observed or unorderable attempt can still carry retained output or a relevant unknown handoff
+- WHEN Carrier history qualification evaluates that run
+- THEN it retains the relevant attempt and outcome checks, and fails closed if an eligible or unresolved attempt has an unavailable required artifact or unresolved exact outcome
 
 ### Requirement: Missing current-day Runtime shard uses a bounded event-triggered Check-in handoff
 
@@ -4519,6 +4577,8 @@ RED/GREEN/refactor/test-trigger/compatibility-correction commits and ordinary au
 
 For an approved implementation scope, Application SHALL authorize exact-preimage partial-work saves independently of verification and formal delivery, using the existing shared persistence contract. A physical-only implementation save SHALL be derived from its existing typed ingress and single authorized materialization effect. Development writes preserve normative OpenSpec content and task markers; an authorized marker-only save requires current satisfied task criteria and applicable exact implementation gates. Neither kind may publish a formal result, readiness, merge, terminal or routing effect. No new checkpoint comment is required. Preserve exact carrier, scope, authorization, review, preimages, immutable acceptance and observed physical effects. Mixed or disallowed requests MUST NOT be silently downgraded. Historical accepted completion intents retain their original meaning.
 
+When the existing whole-tree reconciliation would otherwise reject a qualified physical-only Test First save solely because native history proves different preimages at overlapping paths outside its one authorized test-only materialization manifest, Application SHALL use a single-parent save on the unique existing implementation PR. Saved revision W SHALL have one parent, the freshly verified expected carrier head P, and its tree SHALL change only the authorized manifest paths against their exact preimages. Complete history SHALL prove intervening default changes are disjoint from every requested path, scope and authority still qualify, and no competing or unresolved write exists. The save SHALL NOT import, resolve or absorb the outside-manifest conflict, permit requested-path overlap, change integration or merge eligibility, bypass scope or protection guards, or authorize a workflow, task-marker, formal publication or routing effect. Use the existing CarrierPlan handoff, the Carrier as the sole non-force ref writer, and exact ref readback. Qualify native Quality for W separately. Existing save behavior when the specified outside-manifest rejection does not apply, including legal disjoint reconciliation, remains unchanged. This preserves the scope and ordinary disjoint case of the Test First rule; the separately authorized ordinary exact-native-integration requirement governs eligible ordinary overlapping saves and does not permit Test First to import a conflict.
+
 The existing native Python Quality job SHALL execute Ruff lint, Ruff format check, Mypy, then pytest, stopping at the first failed step. It SHALL verify and report actual checkout HEAD, target and qualified producer identity; run head association alone is insufficient. Source-bound actual test-only CI before target implementation SHALL qualify intended behavioral RED only after all static steps PASS and the target test fails for the missing or incorrect approved behavior. Static, syntax, format, type, import, fixture/setup, environment, unrelated, skipped, missing or canceled verification MUST NOT qualify as intended RED or GREEN. Minimum corrected behavior and exact required gates SHALL establish GREEN; changed revisions require revalidation. No local toolchain assumption, new CI runner, TEST/VERIFY mode, direct Actions execution, separate persisted TDD phase or semantic Action is permitted.
 
 The existing materialization owner SHALL prove the physical save at its own immutable witness W independently of validation, even if the current qualified descendant T later changes those bytes. The current-frontier owner SHALL separately qualify the applicable native terminal CI at W when required for implementation continuation, not use a later T verdict. Saving incomplete, pending or failed work is not a completion claim or failed physical effect. Before excluding any accepted candidate, the shared owner SHALL independently establish immutable source request/dispatch/ACCEPT binding, physical witness, exact run/attempt and verdict, and the lawful causal sequence of fresh authorizations: a successor dispatch MUST have been independently authorized after its predecessor's qualifying settlement evidence was available, with an exact then-current carrier base and no competing live or unknown ingress. Existing source identities, causal timestamps, qualified dispatch and acceptance evidence, and Git lineage SHALL establish this sequence; missing or ambiguous ordering, conflicting/replayed acceptance, or missing W verdict MUST NOT be erased by filtering. Only a uniquely qualified settled prefix may leave the existing current-frontier reduction. A later T PASS cannot settle W. One unresolved accepted tail retains existing ownership protection; after qualified settled PASS or mechanical FAIL the next fresh Dispatch MAY authorize same-Action correction or completion without physical replay or intermediate formal result. Ordinary qualified mechanical FAIL is correction input, not itself mutation Recovery.
@@ -4685,3 +4745,151 @@ Application SHALL accept fresh formal READY or MORE_IMPLEMENTATION_REQUIRED publ
 - THEN Application qualifies the clarification and the existing return to implement-change; fresh Dispatch derives the affected scopes from the original finding and that qualified clarification, not from a manufactured review or edited acceptance
 - AND ambiguity that cannot be resolved within existing authority, missing source evidence, a stale or different carrier/plan or unresolved competing effects does not authorize this path
 - AND material semantic change still uses existing independent OpenSpec review; original historical effects retain their original reconciliation semantics
+
+#### Scenario: Exact Test First save does not integrate an unrelated conflict
+
+- GIVEN one approved test-only Effect on a unique existing implementation PR with exact expected head and file preimages
+- AND complete history proves default changes are disjoint from the manifest even though whole-tree integration would conflict outside it
+- WHEN the existing owner reconstructs the save, the Carrier updates the ref, and the existing owner reads it back
+- THEN exactly one non-force update preserves the expected head as its sole parent and changes only the manifest
+- AND integration remains independently gated and native Quality runs against the actual saved revision
+
+#### Scenario: Scope and path overlaps remain protected for a Test First save
+
+- GIVEN a candidate has a requested-path conflict, stale carrier or preimage, unknown history, competing write, or unauthorized path or scope
+- WHEN the existing owner evaluates the physical-only save
+- THEN it makes no write and does not project the scope into a narrower authorized manifest
+
+### Requirement: Ordinary implementation saves qualify exact native Git integration
+
+For an ordinary implementation save on its unique existing PR that meets the other applicable eligibility requirements, overlap outside the authorized Manifest SHALL NOT by itself deny the save. The existing disjoint case SHALL remain eligible without a new three-way prerequisite. For overlap, the existing Materialization owner SHALL reproduce the complete conflict-free native Git three-way result from the exact current carrier head P and default revision D, the verified unique best merge base M, and the complete required underlying objects. The complete authored tree SHALL equal that normalization plus only the exact currently authorized Manifest changes, validated against the normalized preimages, permitted paths, blobs, modes and types, and the exact ordinary reconciliation lineage. Live carrier head P is the compare-and-set preimage and remains distinct from authored Git parent N. The existing Materialization owner SHALL construct or reproduce N with parents [P, D] and the complete native normalization tree, and T with sole parent N and the complete authored tree. The existing ref operation moves P to T, never to N. A fresh, lawfully qualified Manifest may name exact preimages at N under this ordinary path; a P-relative stale plan SHALL NOT silently adopt those identities. No general requested-path overlap exception is granted. Existing protected-path policy applies to source divergence and the complete normalized and authored trees. True conflict, changed bound preimage, protected or unauthorized content, incomplete source or a mismatched full tree SHALL reject the affected save. Mergeability, partial diffs and asserted trees cannot substitute for proof.
+
+Application SHALL freshly qualify current authority, target, preimages, effect isolation and the exact Git evidence before handing the existing Carrier its single non-force expected-head update. A change to HEAD, base, Manifest or proof invalidates prior qualification. Verify the complete ref, PR head, commit lineage and resulting tree. Do not separately publish a normalization ref. If physical outcome is unknown, use existing read-only reconciliation; do not repeat an already observed complete effect or write on ambiguity or competing ownership. Existing independent Review and native exact-checkout Quality apply where already required; no routine pre-save Review gate is added. This shared proof does not substitute for prospective, protected-path, first-carrier, recovery or supersession authority, and does not reinterpret historical ACCEPT, UNKNOWN, prior evidence, or the test-only Test First effect.
+
+#### Scenario: Ordinary disjoint and clean overlapping saves qualify
+
+- GIVEN an otherwise eligible ordinary save on its unique existing PR and exact current Manifest, with disjoint or clean overlapping changes from default
+- WHEN the existing Application and Carrier qualify the applicable exact path and update the current ref once
+- THEN the complete authorized tree is read back and the existing exact-revision native Quality consequence can qualify
+
+#### Scenario: Conflict, drift, or unapproved content does not move the ref
+
+- GIVEN a real conflict, drifted head, base, Manifest preimage or proof, incomplete objects, unauthorized or protected content, mismatched complete tree, or competing writer
+- WHEN the relevant existing owner verifies inputs, authority or effect
+- THEN no unauthorized write or settled Quality is recognized, and changed inputs require fresh qualification
+
+#### Scenario: Normalization cannot rebind an old Manifest
+
+- GIVEN an ordinary candidate whose exact clean normalization changes the preimage of a requested path
+- WHEN Application verifies the old P-relative Manifest, then independently verifies a fresh authorized N-relative Manifest for the same approved scope
+- THEN the old Manifest has zero write authority and only the freshly qualified exact normalized preimages and full authored tree may reach the existing single Carrier operation
+
+#### Scenario: An unknown write is reconciled without replay
+
+- GIVEN response loss or uncertainty after the one qualified ref operation may have started
+- WHEN the existing effect owner reconstructs the exact result read-only
+- THEN an observed complete effect is not written again and unresolved effects do not acquire new write authority
+
+### Requirement: Independent Maintenance publishes narrowly authorized Runtime repairs
+
+When a demonstrated repository Runtime failure blocks normal work or delivery of its necessary repair, the existing Independent Maintenance path SHALL be able to prepare and publish a non-routed repair through existing GitHub PR, check, review and release mechanisms, without requiring normal Check-in, Dispatch, scheduled Application, Carrier or accepted-work-history qualification. It SHALL NOT select or route work or obtain authority to mutate affected existing work, its PR or ref, accepted intents or historical evidence. Only the original owner MAY resume such work after deployment under its existing fresh authorization.
+
+Preparation SHALL use a current direct and verifiable Human source accepted by existing governance. Its bounded repository, purpose or fault class, allowed stages, exclusions and reserved powers SHALL remain traceable and revocable. In-scope draft, review, Test First when applicable, corrections and verification SHALL continue without Human continuation at every evidence transition. Before a consequential hosted preparation effect, fresh-read applicability and disposition of the existing source. Absent, conflicting, expired, withdrawn or unverifiable authority or materially changed intended scope or risk SHALL stop all hosted preparation effects no longer authorized, including writes following an already created Draft. This does not stop independently lawful local or read-only work. Connector attribution, reviews and checks MUST NOT supply Human authority. Preparation-only authority MUST NOT authorize publication. No new label, decision reference, approval construct, workflow state or publisher.
+
+For a material governance amendment, the existing Lead MAY use a current, directly verifiable, bounded and revocable repository Owner instruction to prepare an isolated, non-routed GitHub branch and Draft PR for independent review and native verification, without normal Runtime dispatch, Application, Carrier or accepted-history qualification. Existing source freshness and role separation apply. An ambiguous or withdrawn source stops the affected preparation. This path does not establish Independent Maintenance eligibility, activate candidate governance, authorize publication, change the default branch, or affect routed work, accepted intents, reserved Human authority or another work owner. Only the existing publisher may publish, under deployed governance and separate exact authorization.
+
+Lead SHALL author material meaning, and an independent Reviewer SHALL review the exact semantic revision before implementation. Qualify native Quality and strict OpenSpec as applicable, genuine Test First for executable behavior or fixed before/after decisions for changed non-executable procedure, and independent exact implementation review. Evidence SHALL bind repository, PR, observed base, exact head, intended integration tree and native workflow definition, actual checkout, run, job and attempt as applicable; changed inputs SHALL requalify affected evidence. A candidate MUST NOT be the sole authority for a check it can weaken. Use an existing independently trusted exact verification source when necessary or do not release. An attributed comment MUST NOT be treated as GitHub APPROVED unless the underlying event qualifies. Acceptance of this contract SHALL include one observed same-grant hosted Draft-to-release-ready timeline, distinguishing necessary from duplicate Human interventions. Compare comparable observed N−1 evidence where available; otherwise report unknown/no measured improvement. The comparison is observational and SHALL NOT gate release or open a new incident. Offline qualification and the separate exact release decision SHALL NOT count as hosted preparation evidence.
+
+Only the existing publisher MAY release, under either separate exact release authority or one current explicit Human delegation allowing that publisher to publish multiple qualifying Independent Maintenance repairs on the same repository default branch. The delegation SHALL use a directly verifiable Human source accepted by existing governance and state the repository and default branch, existing publisher, previously approved repair purpose or fault class, allowed stages including publication, exclusions, end conditions, and retained Human powers. It SHALL remain revocable. It MUST NOT authorize changes to the delegation itself, how Human authority is qualified, or reserved Human powers. A preparation-only source, a separate exact release for another revision or PR, a review, a check, or a connector-authored summary MUST NOT confer delegated release authority.
+
+Each release SHALL independently and freshly establish applicable scope and current authority, disposition of relevant subsequent Human input, exact base, head and intended integration tree, independent exact review, trusted applicable native CI, and exclusion of competing default-ref writes through publication using demonstrable existing controls or coordination. Changes to evidence inputs SHALL requalify affected evidence; an in-scope revision change need not obtain a new Human release decision when the delegation remains qualified. Absent, conflicting, expired, completed, withdrawn or unverifiable authority, a scope or material risk change outside the delegation, missing or contradictory evidence, or unresolved competing effects MUST block release. The same delegation MAY cover successive releases and in-scope deployed acceptance without duplicate Human decisions.
+
+Observe each actual merge and resulting default revision and tree and qualify applicable deployed checks. Unknown writes SHALL be reconciled read-only before any further affected write; while a possible competing default-ref effect is unresolved, the publisher SHALL NOT begin another publication. An observed mismatch of actual merge provenance, default revision or tree MUST NOT count as accepted deployment or authorize corrective writes under the same release qualification. Unmerged governance SHALL NOT govern or authorize its own preparation or publication; the amendment's release MUST use separate exact authorization under deployed governance. Delegation SHALL be consumed only after default-branch activation. An otherwise qualifying direct Human source expressly permitting post-activation publication MAY predate activation. Before its first post-activation use, the publisher SHALL freshly qualify the actual source, current applicability and disposition of relevant intervening Human input; a source that still qualifies MUST NOT require re-issuance solely because it predates activation. Delegation MUST NOT be inferred from prior preparation or separate exact release authority.
+
+For acceptance of the delegated path, record fixed before/after publisher decisions and attributable hosted observations separately. Hosted multi-release acceptance SHALL distinguish multiple independently exact releases under the same source from repeated consent, isolated verification or one observed release. Use genuine eligible repairs; no repair or PR shall be created solely to satisfy this observation.
+
+#### Scenario: Direct Owner instruction permits isolated governance preparation only
+
+- GIVEN a current directly verifiable Owner instruction scopes a governance review candidate, and normal Runtime is unavailable
+- WHEN the existing Lead prepares the isolated branch and non-routed Draft for independent review and native verification
+- THEN preparation can proceed without another permission request for those same in-scope effects
+- AND neither draft preparation nor passing checks authorizes publication, default-branch mutation, governance activation or any routed work effect
+- AND relay-only, ambiguous, out-of-scope or withdrawn authority does not permit the affected preparation
+
+#### Scenario: Existing publisher can release even with normal Runtime unavailable
+
+- GIVEN a necessary non-routed Runtime repair under valid bounded authority
+- AND normal Check-in, Dispatch, Application, Carrier and accepted-history access are unavailable
+- WHEN independently reviewed meaning and exact candidate, applicable native verification and separate exact or delegated release authority qualify
+- THEN the existing publisher can publish and observe the reviewed tree without calling any unavailable component
+- AND no existing work PR, routing, accepted intent or historical evidence changes through publication
+
+#### Scenario: In-scope correction does not ask for repeated assent
+
+- GIVEN one valid direct preparation source covers drafting through release readiness but reserves release
+- WHEN independent review finds an in-scope issue and the correction changes head
+- THEN requalify affected evidence and continue with the same bounded scope
+- AND never infer merge authority
+
+#### Scenario: Revocation after Draft stops its next unauthorized write
+
+- GIVEN a valid direct source authorized an existing Draft and Human withdraws it before the next hosted write
+- WHEN the existing source is freshly checked at that boundary
+- THEN the now-unauthorized write and any other uncovered hosted effects do not occur
+- AND lawful local, read-only and unrelated authorized work remain available
+
+#### Scenario: Authority and review cannot be synthesized
+
+- GIVEN a connector-attributed source, revoked authority, materially expanded scope or failed independent semantic review
+- WHEN an affected preparation or release boundary is reached
+- THEN hold the affected operation and do not substitute a comment, check or candidate text for the missing qualification
+
+#### Scenario: Changed inputs or inconsistent release evidence block release
+
+- GIVEN previous evidence passes, but the base or head changed, candidate-only evidence could weaken its check, or a conflicting default-ref write cannot be excluded
+- WHEN current eligibility is evaluated
+- THEN requalify affected evidence through existing trusted means or do not publish
+- AND an unknown write response is reconciled read-only before any further write
+
+#### Scenario: Deployment does not authorize work recovery
+
+- GIVEN the reviewed tree and applicable deployed checks are observed on the default branch
+- WHEN a separate workflow's accepted operation remains unresolved
+- THEN only its original owner can qualify fresh authorized continuation and read back the effect
+- AND repair publication does not replay, rewrite or complete the work
+
+#### Scenario: A single explicit delegation covers independently qualified releases
+
+- GIVEN an explicit current direct delegation covers two distinct, necessary Independent Maintenance repairs and the existing publisher
+- WHEN each candidate independently qualifies exact scope, authority, base, head, integration tree, review, trusted native CI and competing-write exclusion
+- THEN the existing publisher may publish each candidate and verify its own actual merge and deployed result without a second Human release decision
+- AND changed evidence inputs require fresh affected evidence without expanding or repeating an unchanged applicable delegation
+
+#### Scenario: A prospective grant is consumed only after activation
+
+- GIVEN an otherwise qualifying direct Human source explicitly delegates publication after activation and was issued before activation
+- WHEN a release is evaluated before the amendment is on the default branch
+- THEN it MUST NOT consume the grant and any release still requires existing separate exact authority
+- AND after activation the first eligible release may consume that same source without re-issuance only after fresh qualification of authority, scope, applicability and disposition of relevant intervening Human input and all exact release evidence
+- AND the grant cannot authorize publication of this amendment
+
+#### Scenario: Delegation stops when its applicability or provenance fails
+
+- GIVEN release-ready candidates with preparation-only authority, a source whose direct provenance is unavailable, a delegated scope that expired or was withdrawn, a different named publisher, repository or default branch, or an operation outside that scope or reserved to Human
+- WHEN the publisher checks authority immediately before the affected release
+- THEN it MUST NOT publish under delegation
+- AND the amendment cannot authorize its own publication, changes to authority qualification, or mutation of existing routed work
+
+#### Scenario: A pending unknown write blocks competing publication
+
+- GIVEN a delegated merge returned no confirmed outcome and its possible effect on the default ref has not been resolved
+- WHEN the publisher considers retrying or publishing another candidate
+- THEN it SHALL reconcile read-only before any further affected write and SHALL NOT begin another publication while the possible competing default-ref effect is unresolved
+- AND the read-only rule also applies to other unknown writes before further affected writes
+- AND successful reconciliation verifies actual PR/default revision, intended tree and applicable deployed checks without writing the same effect again
+
+#### Scenario: Green preflight does not accept mismatched deployment
+
+- GIVEN an exact publication qualified before merge but the actual merge provenance, default revision or tree does not match on readback
+- WHEN the publisher evaluates deployed acceptance
+- THEN it MUST preserve the observed evidence and MUST NOT accept the deployment or make a corrective write under the same release qualification
