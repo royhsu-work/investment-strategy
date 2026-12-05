@@ -7774,3 +7774,571 @@ def test_distinct_nested_correction_physical_observation_is_not_old_completion(
     else:
         assert corrected.disposition != "COMPLETE" and corrected.witness is None, corrected
     assert proof_git.mutations == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ordinary-clean",
+        "fresh-normalized-preimage",
+        "typed-phase-a",
+        "typed-stale-preimage",
+        "wrong-native-common",
+        "old-carrier-preimage",
+        "actual-conflict",
+        "protected-overlap",
+        "incomplete-source",
+        "missing-desired-blob",
+        "wrong-desired-type",
+        "desired-blob-unavailable",
+        "desired-blob-identity-mismatch",
+        "desired-blob-already-local",
+        "lost-response",
+        "later-disjoint-main",
+        "unknown-readback",
+        "changed-default-before-accept",
+        "changed-default-before-handoff",
+        "changed-linked-pr-base-before-handoff",
+        "tampered-authored-tree",
+        "competing-pr",
+    ],
+)
+def test_ordinary_native_normalization_has_one_exact_carrier_effect(
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Ordinary overlap is a Git judgment; authority remains an exact P/D/Manifest judgment."""
+    import subprocess
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
+    from investment_strategy import issue_comment_bridge as dispatch_bridge
+    from investment_strategy import scheduled_agent_application_carrier as application_carrier
+    from investment_strategy import scheduled_agent_carrier as carrier_core
+    from investment_strategy import scheduled_agent_effects as effects
+    from investment_strategy import scheduled_agent_merge_acceptance as acceptance
+    from investment_strategy.scheduled_agent_carrier import (
+        CarrierQualification,
+        QualifiedApplicationJob,
+        QualifiedCarrierPlan,
+        consume_qualified_ref_cas,
+        github_repository_api_url,
+    )
+    from investment_strategy.scheduled_agent_runtime import (
+        GitHubIssueObservation,
+        acquire_dispatch_preflight,
+    )
+
+    proof_git.source = WorkerRequest(322, "executor", "implement-change")
+    proof_git.routing = proof_git.source.action
+    proof_git.path = "src/ordinary.py"
+    proof_git.message = "Save ordinary implementation"
+    overlap = ".github/workflows/protected.yml" if case == "protected-overlap" else "src/overlap.py"
+    middle = "".join(f"context {i}\n" for i in range(10))
+    author_preimage = f"carrier old\n{middle}default old\n"
+    on_carrier = f"carrier new\n{middle}default old\n"
+    on_default = f"carrier old\n{middle}default new\n"
+    combined = f"carrier new\n{middle}default new\n"
+    blob_negatives = {
+        "missing-desired-blob",
+        "wrong-desired-type",
+        "desired-blob-unavailable",
+        "desired-blob-identity-mismatch",
+    }
+    typed = case in {"typed-phase-a", "typed-stale-preimage"} or case in blob_negatives
+    changes_preimage = case in {
+        "typed-phase-a",
+        "typed-stale-preimage",
+        "fresh-normalized-preimage",
+        "old-carrier-preimage",
+    }
+    fork = proof_git.commit(
+        {
+            overlap: author_preimage,
+            proof_git.path: author_preimage,
+            ".github/workflows/quality.yml": "name: Quality\n",
+        },
+        "Common",
+        (proof_git.base,),
+    )
+    carrier_changes = {overlap: on_carrier}
+    default_changes = {
+        overlap: f"carrier conflicting\n{middle}default old\n"
+        if case == "actual-conflict"
+        else on_default,
+        "docs/default.txt": "already deployed",
+        "agents/exact-default.md": "independently deployed",
+    }
+    if changes_preimage:
+        carrier_changes[proof_git.path] = on_carrier
+        default_changes[proof_git.path] = on_default
+    p = proof_git.commit(
+        {
+            **carrier_changes,
+            f"openspec/changes/{_CHANGE}/tasks.md": "- [ ] 1.1 Work\n",
+        },
+        "Carrier",
+        (fork,),
+    )
+    d = proof_git.commit(default_changes, "Default", (fork,))
+    if case == "actual-conflict":
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            proof_git.git("merge-tree", "--write-tree", p, d)
+        assert error.value.returncode == 1
+        g = None
+    else:
+        g = proof_git.git("merge-tree", "--write-tree", p, d)
+        assert proof_git.git("rev-parse", f"{g}:{overlap}") == proof_git.blob(combined)
+    proof_git.base = p
+    proof_git.main = proof_git.authorization = d
+    proof_git.set_head(p)
+    proof_git.prs[0].update(mergeable=True, draft=False)
+    cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = fork
+    proof_git.desired = {
+        "missing-desired-blob": "b6" * 20,
+        "wrong-desired-type": fork,
+        "desired-blob-already-local": cast(str, proof_git.entries(d)["docs/default.txt"]["sha"]),
+    }.get(case, proof_git.blob("Fresh authored work\n"))
+    proof_git.allow_writes = True
+    proof_git.git("update-ref", "refs/heads/main", d)
+    payload = proof_git.payload()
+    if case in {"fresh-normalized-preimage", "typed-phase-a"}:
+        cast(list[dict[str, object]], payload["files"])[0]["expected_sha"] = proof_git.blob(
+            combined
+        )
+
+    later_before_accept = (
+        proof_git.commit({"docs/preaccept.txt": "new"}, "Moved during native read", (d,))
+        if case == "changed-default-before-accept"
+        else None
+    )
+    original_run = validation_resource._run_candidate_command
+
+    def local_fetch(
+        command: tuple[str, ...],
+        *,
+        cwd: Path,
+        environment: Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str] | None:
+        url = f"https://github.com/{proof_git.repository}.git"
+        if case == "incomplete-source" and url in command:
+            return None
+        result = original_run(
+            tuple(proof_git.directory.resolve().as_uri() if arg == url else arg for arg in command),
+            cwd=cwd,
+            environment=environment,
+        )
+        if later_before_accept is not None and url in command:
+            proof_git.main = later_before_accept
+        return result
+
+    monkeypatch.setattr(validation_resource, "_run_candidate_command", local_fetch)
+    if case == "competing-pr":
+        proof_git.failure = "duplicate-pr"
+    if case == "changed-default-before-handoff":
+        next_default = proof_git.commit({"docs/later.txt": "new"}, "Later", (d,))
+    else:
+        next_default = None
+
+    native_comments: list[dict[str, object]] = []
+    request_id = 901
+    worker = {
+        "issue_number": 322,
+        "role": "executor",
+        "action": "implement-change",
+        "change": _CHANGE,
+        "result_kind": "more-implementation-required",
+        "evidence_ref": "ordinary-candidate",
+        "result_content": "Save partial implementation",
+        "requested_effects": [{"kind": "github-mutation", "payload_json": json.dumps(payload)}],
+    }
+    raw_body = "WORKER_RESULT\n" + json.dumps(worker) + "\n"
+    comment_url = github_repository_api_url(proof_git.repository, "issues/322")
+    source_comment = {
+        "id": request_id,
+        "body": raw_body,
+        "issue_url": comment_url,
+        "created_at": "2026-12-05T00:00:01Z",
+        "updated_at": "2026-12-05T00:00:01Z",
+        "user": {"login": "proof-owner", "type": "User"},
+        "author_association": "OWNER",
+        "performed_via_github_app": {"slug": "chatgpt-codex-connector"},
+    }
+
+    blob_gets: list[str] = []
+
+    def read(repo: str, token: str, path: str, **kwargs: object) -> object:
+        if path.startswith("git/blobs/"):
+            oid = path.removeprefix("git/blobs/")
+            blob_gets.append(oid)
+            assert oid == proof_git.desired
+            if case == "missing-desired-blob":
+                raise HTTPError(
+                    f"https://api.github.com/repos/{repo}/{path}", 404, "Not Found", Message(), None
+                )
+            if case == "desired-blob-unavailable":
+                raise OSError("requested Git blob is unavailable")
+            if case == "desired-blob-identity-mismatch":
+                raw = b"different object"
+            else:
+                raw = subprocess.check_output(  # noqa: S603 - fixture API for exact blob bytes
+                    ["git", "-C", str(proof_git.directory), "cat-file", "blob", oid]  # noqa: S607
+                )
+            return {
+                "sha": oid,
+                "encoding": "base64",
+                "size": len(raw),
+                "content": base64.b64encode(raw).decode(),
+            }
+        if path == f"issues/comments/{request_id}":
+            return source_comment
+        if path.startswith("issues/322/comments?"):
+            return list(native_comments)
+        if path == "issues/322/comments":
+            assert kwargs.get("method") == "POST"
+            comment = {
+                "id": 1001,
+                "body": cast(dict[str, object], kwargs["payload"])["body"],
+                "issue_url": comment_url,
+                "created_at": "2026-12-05T00:00:03Z",
+                "updated_at": "2026-12-05T00:00:03Z",
+                "user": {"login": "github-actions[bot]"},
+                "performed_via_github_app": {"slug": "github-actions"},
+            }
+            native_comments.append(comment)
+            return comment
+        if path == "issues/comments/1001":
+            return native_comments[0]
+        if path == "":
+            return {"full_name": proof_git.repository, "default_branch": "main", "node_id": "R_1"}
+        if path.startswith("contents/.github/workflows/quality.yml?"):
+            return {
+                "path": ".github/workflows/quality.yml",
+                "type": "file",
+                "sha": proof_git.entries(d)[".github/workflows/quality.yml"]["sha"],
+            }
+        if path == "git/blobs" and kwargs.get("method") == "POST":
+            blob_body = cast(dict[str, str], kwargs["payload"])
+            assert blob_body["encoding"] == "base64"
+            contents = base64.b64decode(blob_body["content"], validate=True).decode()
+            sha = proof_git.blob(contents)
+            original_size = len(contents.encode())
+            assert (
+                sha
+                == hashlib.sha1(  # noqa: S324 - Git object ID
+                    f"blob {original_size}\0".encode() + contents.encode()
+                ).hexdigest()
+            )
+            proof_git.mutations.append(path)
+            return {"sha": sha}
+        if path.startswith("pulls/324/files?"):
+            return proof_git.comparison(fork, proof_git.head)["files"]
+        if (
+            path == "git/trees"
+            and kwargs.get("method") == "POST"
+            and case == "tampered-authored-tree"
+        ):
+            body = cast(dict[str, object], kwargs["payload"])
+            if body["base_tree"] == g:
+                kwargs["payload"] = {
+                    **body,
+                    "tree": [
+                        *cast(list[dict[str, object]], body["tree"]),
+                        {
+                            "path": "docs/unauthorized.txt",
+                            "mode": "100644",
+                            "type": "blob",
+                            "sha": proof_git.desired,
+                        },
+                    ],
+                }
+        result = proof_git.api(repo, token, path, **kwargs)
+        if path == f"compare/{d}...{p}" and case == "wrong-native-common":
+            return {
+                **cast(dict[str, object], result),
+                "merge_base_commit": {"sha": proof_git.git("rev-parse", f"{fork}^")},
+            }
+        if path == "git/trees" and kwargs.get("method") == "POST":
+            if next_default is not None:
+                proof_git.main = next_default
+            if case == "changed-linked-pr-base-before-handoff":
+                cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = d
+        return result
+
+    monkeypatch.setattr(application_carrier, "_github_json", read)
+    monkeypatch.setattr(materialization, "_github_json", read)
+    monkeypatch.setattr(validation_resource, "_github_json", read)
+
+    for module in (application_bridge, effects):
+        monkeypatch.setattr(module, "_github_json", read)
+    preflight = acquire_dispatch_preflight(
+        observations=(
+            GitHubIssueObservation(
+                issue_number=322,
+                change=_CHANGE,
+                routing=("executor", "implement-change"),
+                state="open",
+                created_order=1,
+                authoritative=True,
+            ),
+        ),
+        source_total_count=1,
+        incomplete_results=False,
+        exhausted=True,
+    )
+    monkeypatch.setattr(acceptance, "acquire_current_github_preflight", lambda *_: preflight)
+
+    def guarded() -> effects.ApplyResult:
+        request = application_bridge.canonicalize_raw_worker_result(
+            body=raw_body,
+            source=proof_git.source,
+            authorized_change=_CHANGE,
+            repository=proof_git.repository,
+            current_revision=d,
+        )
+        projected = application_bridge._fresh_application_worker_result(
+            request.raw_worker_result,
+            source=proof_git.source,
+            change=_CHANGE,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=d,
+            default_branch="main",
+            request_comment_id=request_id,
+        )
+        _, result = acceptance.run_guarded_effect_application(
+            projected,
+            source=proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=d,
+            request_comment_id=request_id,
+            application_request_body=raw_body,
+            authorization_revision=d,
+            authorized_change=_CHANGE,
+        )
+        return result
+
+    def observe(*, accepted: bool = False) -> materialization.MaterializationProof:
+        return materialization.prove_materialization(
+            payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=d,
+            default_branch="main",
+            accepted_authorization_revision=d,
+            accepted_intent=accepted,
+        )
+
+    def apply() -> ValidationResourceTarget:
+        return materialization.apply_materialization(
+            payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=d,
+            default_branch="main",
+            accepted_authorization_revision=d,
+            physical_development_save=True,
+        )
+
+    ref = f"refs/heads/{proof_git.branch}"
+    early_negatives = {
+        "old-carrier-preimage": "CONTRADICTORY",
+        "typed-stale-preimage": "CONTRADICTORY",
+        "wrong-native-common": "CONTRADICTORY",
+        "changed-default-before-accept": "CONTRADICTORY",
+        "actual-conflict": "CONTRADICTORY",
+        "protected-overlap": "CONTRADICTORY",
+        "incomplete-source": "UNKNOWN",
+        "missing-desired-blob": "CONTRADICTORY",
+        "wrong-desired-type": "CONTRADICTORY",
+        "desired-blob-unavailable": "UNKNOWN",
+        "desired-blob-identity-mismatch": "CONTRADICTORY",
+        "competing-pr": "CONTRADICTORY",
+    }
+    before = observe()
+    if case in early_negatives:
+        assert before.disposition == early_negatives[case], before
+        if typed:
+            assert not guarded().applied
+            assert native_comments == []
+        else:
+            with pytest.raises(RuntimeError):
+                apply()
+        assert proof_git.mutations == []
+        assert proof_git.git("rev-parse", ref) == p
+        if case == "wrong-desired-type":
+            assert not blob_gets  # native read proved a different Git object type
+        elif case in blob_negatives:
+            assert blob_gets and set(blob_gets) == {proof_git.desired}
+        return
+    assert before.disposition == "INCOMPLETE", before
+    if case in {
+        "tampered-authored-tree",
+        "changed-default-before-handoff",
+        "changed-linked-pr-base-before-handoff",
+    }:
+        with pytest.raises(RuntimeError) as refused:
+            apply()
+        assert not isinstance(refused.value, CarrierRequired)
+        assert proof_git.git("rev-parse", ref) == p
+        assert all(not path.startswith("git/refs") for path in proof_git.mutations)
+        if case == "changed-linked-pr-base-before-handoff":
+            assert proof_git.created_objects["git/trees"] == g
+            assert proof_git.main == d
+            assert cast(dict[str, object], proof_git.prs[0]["base"])["sha"] == d
+        return
+
+    with pytest.raises(CarrierRequired) as required:
+        if typed:
+            guarded()
+        else:
+            apply()
+    plan = required.value.plan
+    assert plan.expected["ref_sha"] == plan.requested["expected_head_sha"] == p
+    assert plan.requested["force"] is False and plan.force is False
+    t = cast(str, plan.requested["sha"])
+    (n,) = cast(list[str], plan.requested["commit_parents"])
+    assert proof_git.git("show", "-s", "--format=%P", n).split() == [p, d]
+    assert proof_git.git("rev-parse", f"{n}^{{tree}}") == g
+    assert proof_git.git("show", "-s", "--format=%P", t) == n
+    assert proof_git.git("rev-parse", f"{t}^{{tree}}") == plan.requested["commit_tree_sha"]
+    assert proof_git.git("diff", "--name-only", n, t) == proof_git.path
+    assert proof_git.entries(t) == {
+        **proof_git.entries(n),
+        proof_git.path: {**proof_git.entries(n)[proof_git.path], "sha": proof_git.desired},
+    }
+    assert proof_git.git("rev-parse", ref) == p
+    if case == "desired-blob-already-local":
+        assert not blob_gets
+    else:
+        assert blob_gets and set(blob_gets) == {proof_git.desired}
+    assert "git/blobs" in proof_git.mutations  # newly merged objects are not already at the server
+
+    qualified = QualifiedCarrierPlan(901, 902, 1, 903, "sha256:" + "a" * 64, plan)
+    calls: list[tuple[str, str, str]] = []
+
+    def qualify(value: QualifiedCarrierPlan) -> CarrierQualification:
+        assert value.plan == plan
+        observed = observe(accepted=True)
+        if observed.disposition == "COMPLETE":
+            assert observed.witness is not None and observed.witness.revision == t
+            assert observed.witness.revisions.mutation_preimage == p
+            assert vars(observed.witness.revisions).get("authored_parent") == n
+            assert observed.target is not None and observed.target.revision == t
+            return "COMPLETE"
+        if observed.disposition == "INCOMPLETE" and proof_git.git("rev-parse", ref) == p:
+            return "ELIGIBLE"
+        return "UNKNOWN"
+
+    def cas(request: Request, **_kwargs: object) -> bytes:
+        assert request.full_url == "https://api.github.com/graphql"
+        assert isinstance(request.data, bytes)
+        operation = json.loads(request.data)["variables"]["input"]
+        assert operation["repositoryId"] == "R_1"
+        assert operation["refUpdates"] == [
+            {"name": ref, "beforeOid": p, "afterOid": t, "force": False}
+        ]
+        assert len(calls) == 0
+        proof_git.git("update-ref", ref, t, p)
+        calls.append((ref, p, t))
+        proof_git.head = t
+        cast(dict[str, object], proof_git.prs[0]["head"])["sha"] = t
+        if case == "unknown-readback":
+            proof_git.failure = "incomplete-compare"
+        if case in {"lost-response", "unknown-readback"}:
+            raise OSError("lost simulated connector response")
+        return json.dumps({"data": {"updateRefs": {"clientMutationId": plan.plan_id}}}).encode()
+
+    monkeypatch.setattr(carrier_core, "github_write_bytes", cas)
+
+    def consume() -> str:
+        return consume_qualified_ref_cas(
+            qualified,
+            qualify=qualify,
+            read_repository=lambda repo: read(repo, _TOKEN, ""),
+            token=_TOKEN,
+        )
+
+    if case == "unknown-readback":
+        with pytest.raises(RuntimeError, match="response is unqualified"):
+            consume()
+        assert observe(accepted=True).disposition == "UNKNOWN"
+        proof_git.failure = None
+        assert observe(accepted=True).disposition == "COMPLETE"
+    else:
+        outcome = consume()
+        assert outcome == (
+            "reconciled-complete" if case == "lost-response" else "executed-complete"
+        )
+    assert calls == [(ref, p, t)]
+    assert proof_git.git("rev-parse", ref) == t
+    if typed:
+        assert len(native_comments) == 1
+        decision_body = cast(str, native_comments[0]["body"])
+        record = effects.parse_application_decision(decision_body)
+        assert record is not None and record.disposition == "ACCEPTED"
+        assert record.request_comment_id == request_id
+        job = QualifiedApplicationJob(904, "completed", "success", ())
+        run = {
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/scheduled-agent-application.yml",
+            "event": "issue_comment",
+            "repository": {"full_name": proof_git.repository},
+            "head_repository": {"full_name": proof_git.repository},
+            "head_branch": "main",
+            "head_sha": d,
+        }
+        obligation = dispatch_bridge._saved_development_quality_obligation(
+            proof_git.repository,
+            _TOKEN,
+            record=record,
+            accepted_decision_sha256=hashlib.sha256(decision_body.encode()).hexdigest(),
+            issue_comments=tuple(native_comments),
+            current_revision=d,
+            run=run,
+            job=job,
+            read=read,
+            resumed_carrier=qualified,
+        )
+        assert obligation is not None and obligation.revision == obligation.carrier_revision == t
+        assert obligation.carrier_base == p
+        unbound = replace(
+            qualified,
+            plan=replace(plan, requested={**plan.requested, "commit_parents": [p]}),
+        )
+        assert (
+            dispatch_bridge._saved_development_quality_obligation(
+                proof_git.repository,
+                _TOKEN,
+                record=record,
+                accepted_decision_sha256=hashlib.sha256(decision_body.encode()).hexdigest(),
+                issue_comments=tuple(native_comments),
+                current_revision=d,
+                run=run,
+                job=job,
+                read=read,
+                resumed_carrier=unbound,
+            )
+            is None
+        )
+    if case == "later-disjoint-main":
+        later = proof_git.commit({"docs/later.txt": "after T"}, "Later default", (d,))
+        proof_git.main = later
+        witness = materialization.prove_materialization(
+            payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=later,
+            default_branch="main",
+            accepted_authorization_revision=d,
+            accepted_intent=True,
+        )
+        assert witness.disposition == "COMPLETE", witness
+        assert witness.witness is not None and witness.witness.revision == t
+        assert witness.witness.revisions.accepted_authorization == d
+        assert witness.witness.revisions.current_default == later
+        assert calls == [(ref, p, t)]
