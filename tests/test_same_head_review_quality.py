@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from investment_strategy import issue_comment_bridge as bridge
 from investment_strategy.scheduled_agent_formal_qualification import QualificationDecision
 from investment_strategy.workflow_dispatch import ObservationProvenance
