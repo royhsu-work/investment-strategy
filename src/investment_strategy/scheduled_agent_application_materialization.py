@@ -992,8 +992,16 @@ def _revision_tree_snapshot(
     repository: str,
     token: str,
     revision: str,
+    *,
+    exact_commit: Mapping[str, object] | None = None,
 ) -> tuple[str, dict[str, Mapping[str, object]]]:
-    commit = _as_mapping(cast(object, _github_json(repository, token, f"git/commits/{revision}")))
+    commit = exact_commit
+    if commit is None:
+        commit = _as_mapping(
+            cast(object, _github_json(repository, token, f"git/commits/{revision}"))
+        )
+    elif commit.get("sha") != revision:
+        raise _IncompleteGitHubObservation("implementation exact tree commit is incomplete")
     tree = None if commit is None else _as_mapping(commit.get("tree"))
     tree_sha = None if tree is None else tree.get("sha")
     if not _valid_sha(tree_sha):
@@ -1013,6 +1021,7 @@ def _revision_tree_snapshot(
         payload is None
         or payload.get("sha") != tree_sha
         or payload.get("truncated") is True
+        or (exact_commit is not None and payload.get("truncated") is not False)
         or not isinstance(raw_entries, list)
     ):
         raise _IncompleteGitHubObservation("implementation carrier tree observation is incomplete")
@@ -1128,11 +1137,6 @@ def _manifest_is_current(
     )
 
 
-_ConflictEntry = tuple[
-    str, tuple[object, object, object] | None, tuple[object, object, object] | None
-]
-
-
 def _reconciliation_overlay(
     request: MaterializationRequest,
     *,
@@ -1141,7 +1145,7 @@ def _reconciliation_overlay(
     current_revision: str,
     carrier_head: str,
     preserve_physical_test_save: bool = False,
-    observe_conflicts: Callable[[tuple[_ConflictEntry, ...]], None] | None = None,
+    observe_default_history: Callable[[str, str], None] | None = None,
 ) -> tuple[str, list[dict[str, object]], bool]:
     comparison = _as_mapping(
         cast(
@@ -1177,19 +1181,18 @@ def _reconciliation_overlay(
         current_revision,
     )
     manifest_paths = {file.path for file in request.files}
-    conflicts = tuple(
-        (path, left, right)
-        for path in sorted((default_changed & carrier_changed) - manifest_paths)
-        if (left := _tree_entry_identity(default_entries.get(path)))
-        != (right := _tree_entry_identity(carrier_entries.get(path)))
+    unresolved = any(
+        _tree_entry_identity(default_entries.get(path))
+        != _tree_entry_identity(carrier_entries.get(path))
+        for path in (default_changed & carrier_changed) - manifest_paths
     )
-    unresolved = bool(conflicts)
-    if observe_conflicts is not None:
-        observe_conflicts(conflicts)
     if unresolved and not (
         preserve_physical_test_save and not default_changed.intersection(manifest_paths)
     ):
         raise RuntimeError("implementation reconciliation has an unresolved overlapping change")
+
+    if observe_default_history is not None:
+        observe_default_history(cast(str, merge_base_sha), _default_tree_sha)
 
     tree_elements: list[dict[str, object]] = []
     imported_paths = () if unresolved else sorted(default_changed - manifest_paths)
@@ -1268,6 +1271,99 @@ def _physical_test_reconciliation_scope(
     )
 
 
+def _unchanged_default_manifest_history(
+    repository: str,
+    token: str,
+    request: MaterializationRequest,
+    boundaries: tuple[tuple[str, str, str], ...],
+) -> bool:
+    """Check the deployed first-parent path, including changes later reverted."""
+    observations: dict[
+        str, tuple[str, str | None, tuple[tuple[object, object, object] | None, ...]]
+    ] = {}
+    if len(boundaries) != 2:
+        return False
+    historical_revision = boundaries[0][1]
+    manifest_paths = tuple(item.path for item in request.files)
+    proper_prefixes = sorted(
+        {
+            str(parent)
+            for path in manifest_paths
+            for parent in PurePosixPath(path).parents
+            if parent != PurePosixPath(".")
+        }
+    )
+    expected_paths: tuple[tuple[object, object, object] | None, ...] | None = None
+    for index, (merge_base, head, expected_tree) in enumerate(boundaries):
+        targets = {merge_base}
+        if index == 1:
+            targets.add(historical_revision)
+        seen: set[str] = set()
+        revision = head
+        while revision not in seen:
+            seen.add(revision)
+            if revision not in observations:
+                commit = _as_mapping(_github_json(repository, token, f"git/commits/{revision}"))
+                parents = None if commit is None else commit.get("parents")
+                if commit is None or not isinstance(parents, list):
+                    return False
+                first = None if not parents else _as_mapping(parents[0])
+                previous = None if first is None else first.get("sha")
+                if parents and not _valid_sha(previous):
+                    return False
+                tree, entries = _revision_tree_snapshot(
+                    repository, token, revision, exact_commit=commit
+                )
+                paths = tuple(
+                    _tree_entry_identity(entries.get(item.path)) for item in request.files
+                )
+                if any(
+                    item is not None
+                    and (
+                        item[0] not in {"100644", "100755"}
+                        or item[1] != "blob"
+                        or not _valid_sha(item[2])
+                    )
+                    for item in paths
+                ):
+                    return False
+                blockers: list[tuple[object, object, object] | None] = []
+                for prefix in proper_prefixes:
+                    entry = _tree_entry_identity(entries.get(prefix))
+                    if entry is None:
+                        blockers.append(None)
+                        continue
+                    mode, kind, sha = entry
+                    if not _valid_sha(sha) or (mode, kind) not in {
+                        ("040000", "tree"),
+                        ("100644", "blob"),
+                        ("100755", "blob"),
+                        ("120000", "blob"),
+                        ("160000", "commit"),
+                    }:
+                        return False
+                    # Missing and ordinary directories are equally transparent
+                    # to the path. A changed blocking entry is not a sibling edit.
+                    blockers.append(None if kind == "tree" else entry)
+                observations[revision] = tree, cast(str | None, previous), (*paths, *blockers)
+            tree, previous, paths = observations[revision]
+            if revision == head and tree != expected_tree:
+                return False
+            if expected_paths is None:
+                expected_paths = paths
+            if paths != expected_paths:
+                return False
+            targets.discard(revision)
+            if not targets:
+                break
+            if previous is None:
+                return False
+            revision = previous
+        else:
+            return False
+    return True
+
+
 def prove_repaired_initial_test_save(
     request: MaterializationRequest,
     source: WorkerRequest,
@@ -1303,10 +1399,10 @@ def prove_repaired_initial_test_save(
         current_revision=current_revision,
         carrier_head=parent,
     )
-    # Both snapshots must select the identical manifest-only projection. Its
-    # non-import result is the typed witness for the old reconciliation refusal.
-    historical_conflicts: list[tuple[_ConflictEntry, ...]] = []
-    current_conflicts: list[tuple[_ConflictEntry, ...]] = []
+    # Both snapshots must independently prove the same outside-only guard and
+    # select an identical manifest-only projection on the accepted carrier.
+    # Outside entries are not imported; their identities need not stay fixed.
+    history: list[tuple[str, str, str]] = []
     historical = _reconciliation_overlay(
         request,
         repository=repository,
@@ -1314,7 +1410,9 @@ def prove_repaired_initial_test_save(
         current_revision=historical_revision,
         carrier_head=parent,
         preserve_physical_test_save=True,
-        observe_conflicts=historical_conflicts.append,
+        observe_default_history=lambda base, tree: history.append(
+            (base, historical_revision, tree)
+        ),
     )
     current = _reconciliation_overlay(
         request,
@@ -1323,9 +1421,13 @@ def prove_repaired_initial_test_save(
         current_revision=current_revision,
         carrier_head=parent,
         preserve_physical_test_save=True,
-        observe_conflicts=current_conflicts.append,
+        observe_default_history=lambda base, tree: history.append((base, current_revision, tree)),
     )
-    return historical == current and not current[2] and historical_conflicts == current_conflicts
+    return (
+        historical == current
+        and not current[2]
+        and _unchanged_default_manifest_history(repository, token, request, tuple(history))
+    )
 
 
 def _implementation_carrier_plan(
