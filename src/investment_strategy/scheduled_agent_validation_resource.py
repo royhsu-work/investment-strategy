@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -1520,6 +1521,225 @@ def _run_candidate_command(
         )
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _verify_git_blob_identity(oid: str, contents: bytes) -> None:
+    calculated = hashlib.sha1(  # noqa: S324 - Git SHA-1 object identity
+        f"blob {len(contents)}\0".encode() + contents, usedforsecurity=False
+    ).hexdigest()
+    if calculated != oid:
+        raise RuntimeError("native integration Git blob identity contradicts")
+
+
+def _read_exact_ingress_blob(repository: str, token: str, oid: str) -> bytes:
+    try:
+        payload = _as_mapping(_github_json(repository, token, f"git/blobs/{oid}"))
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError("native integration desired Git blob is absent") from exc
+        raise
+    if payload is None or not _valid_sha(payload.get("sha")):
+        raise IncompleteGitHubObservation("native integration desired Git blob is unavailable")
+    content, size = payload.get("content"), payload.get("size")
+    if payload["sha"] != oid or payload.get("type", "blob") != "blob":
+        raise RuntimeError("native integration desired Git blob identity or type contradicts")
+    if (
+        payload.get("encoding") != "base64"
+        or not isinstance(content, str)
+        or type(size) is not int
+        or size < 0
+    ):
+        raise IncompleteGitHubObservation("native integration desired Git blob is incomplete")
+    try:
+        decoded = base64.b64decode("".join(content.split()), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise IncompleteGitHubObservation(
+            "native integration desired Git blob is incomplete"
+        ) from exc
+    if len(decoded) != size:
+        raise IncompleteGitHubObservation("native integration desired Git blob size is incomplete")
+    return decoded
+
+
+@dataclass(frozen=True)
+class _NativeIntegration:
+    tree: str
+    authored_tree: str
+    carrier_tree: str
+    carrier: Mapping[str, tuple[str, str, str]]
+    default: Mapping[str, tuple[str, str, str]]
+    common: Mapping[str, tuple[str, str, str]]
+    normalized: Mapping[str, tuple[str, str, str]]
+    generated: Mapping[str, bytes]
+
+
+def _native_clean_integration_tree(
+    repository: str,
+    token: str,
+    *,
+    carrier: str,
+    default: str,
+    common: str,
+    files: tuple[WorkProductFile, ...],
+) -> _NativeIntegration:
+    """Fetch exact object identities and let Git determine the complete integration."""
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None or not all(
+        _valid_sha(value) for value in (carrier, default, common)
+    ):
+        raise IncompleteGitHubObservation("native integration identities are incomplete")
+    with TemporaryDirectory(prefix="scheduled-agent-git-proof-") as directory:
+        checkout = Path(directory)
+        fetch_environment = {
+            key: value
+            for key, value in _candidate_subprocess_environment(token).items()
+            if not key.startswith("GIT_")
+            or key
+            in {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_TERMINAL_PROMPT"}
+        }
+        fetch_environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        local_environment = {
+            key: value
+            for key, value in fetch_environment.items()
+            if key not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}
+        }
+
+        def invoke(*args: str, fetch: bool = False) -> subprocess.CompletedProcess[str]:
+            result = _run_candidate_command(
+                ("git", *args),
+                cwd=checkout,
+                environment=fetch_environment if fetch else local_environment,
+            )
+            if result is None:
+                raise IncompleteGitHubObservation("native integration command is unavailable")
+            return result
+
+        def git(*args: str, fetch: bool = False) -> str:
+            result = invoke(*args, fetch=fetch)
+            if result.returncode != 0:
+                raise IncompleteGitHubObservation("native integration objects are unavailable")
+            return result.stdout
+
+        def native_blob(oid: str) -> bytes:
+            try:
+                raw = subprocess.run(  # noqa: S603 - fixed Git operation and verified object ID
+                    ("git", "cat-file", "blob", oid),  # noqa: S607 - existing Git executable
+                    cwd=checkout,
+                    env=local_environment,
+                    capture_output=True,
+                    check=False,
+                    timeout=900,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise IncompleteGitHubObservation(
+                    "native integration Git blob is unavailable"
+                ) from exc
+            if raw.returncode != 0:
+                raise IncompleteGitHubObservation("native integration Git blob is unavailable")
+            return raw.stdout
+
+        git("init", "--quiet", "--bare", "--template=")
+        git(
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            f"https://github.com/{repository}.git",
+            carrier,
+            default,
+            fetch=True,
+        )
+        if (
+            git("rev-parse", "--verify", f"{carrier}^{{commit}}").strip() != carrier
+            or git("rev-parse", "--verify", f"{default}^{{commit}}").strip() != default
+            or git("merge-base", "--all", carrier, default).splitlines() != [common]
+        ):
+            raise RuntimeError("native integration commit or unique best merge base contradicts")
+        result = invoke("merge-tree", "--write-tree", carrier, default)
+        if result.returncode == 1:
+            raise RuntimeError("native integration has a real Git conflict")
+        tree = result.stdout.strip()
+        if result.returncode != 0 or not _valid_sha(tree):
+            raise IncompleteGitHubObservation("native integration tree is unavailable")
+
+        def entries(revision: str) -> dict[str, tuple[str, str, str]]:
+            entries: dict[str, tuple[str, str, str]] = {}
+            records = git("ls-tree", "-rz", "--full-tree", revision).split("\0")
+            if records[-1] != "":
+                raise IncompleteGitHubObservation("native integration tree output was incomplete")
+            for record in records[:-1]:
+                fields, _, path = record.partition("\t")
+                metadata = fields.split()
+                if (
+                    not _valid_repo_path(path)
+                    or path in entries
+                    or len(metadata) != 3
+                    or not _valid_sha(metadata[2])
+                    or (metadata[0], metadata[1])
+                    not in {
+                        ("100644", "blob"),
+                        ("100755", "blob"),
+                        ("120000", "blob"),
+                        ("160000", "commit"),
+                    }
+                ):
+                    raise IncompleteGitHubObservation(
+                        "native integration tree entry was incomplete"
+                    )
+                entries[path] = (metadata[0], metadata[1], metadata[2])
+            return entries
+
+        before, deployed, ancestor, normalized = (
+            entries(r) for r in (carrier, default, common, tree)
+        )
+        git("read-tree", tree)
+        qualified_desired: set[str] = set()
+        for file in files:
+            entry = normalized.get(file.path)
+            if (
+                entry is None
+                or entry[:2] not in {("100644", "blob"), ("100755", "blob")}
+                or entry[2] != file.expected_sha
+            ):
+                raise RuntimeError(
+                    "ordinary native integration manifest preimage is stale or unsafe"
+                )
+            if file.blob_sha not in qualified_desired:
+                observed_kind = invoke("cat-file", "-t", file.blob_sha)
+                if observed_kind.returncode == 0:
+                    if observed_kind.stdout.strip() != "blob":
+                        raise RuntimeError("native integration desired Git object is not a blob")
+                    data = native_blob(file.blob_sha)
+                else:
+                    # The worker may have staged an unreferenced blob at the
+                    # existing GitHub ingress. Try only the exact authorized OID.
+                    data = _read_exact_ingress_blob(repository, token, file.blob_sha)
+                _verify_git_blob_identity(file.blob_sha, data)
+                qualified_desired.add(file.blob_sha)
+            git("update-index", "--cacheinfo", entry[0], file.blob_sha, file.path)
+        # The already proven blob may exist only on GitHub. Native Git still
+        # computes the exact tree without copying that object into this repo.
+        authored_tree = git("write-tree", "--missing-ok").strip()
+        if not _valid_sha(authored_tree):
+            raise IncompleteGitHubObservation("native integration authored tree is unavailable")
+        existing = {
+            oid
+            for snapshot in (before, deployed, ancestor)
+            for _, kind, oid in snapshot.values()
+            if kind == "blob"
+        }
+        generated: dict[str, bytes] = {}
+        for _, kind, oid in normalized.values():
+            if kind != "blob" or oid in existing or oid in generated:
+                continue
+            contents = native_blob(oid)
+            _verify_git_blob_identity(oid, contents)
+            generated[oid] = contents
+        carrier_tree = git("rev-parse", "--verify", f"{carrier}^{{tree}}").strip()
+        if not _valid_sha(carrier_tree):
+            raise IncompleteGitHubObservation("native integration carrier tree is unavailable")
+        return _NativeIntegration(
+            tree, authored_tree, carrier_tree, before, deployed, ancestor, normalized, generated
+        )
 
 
 def _report_candidate_verification_failure(
