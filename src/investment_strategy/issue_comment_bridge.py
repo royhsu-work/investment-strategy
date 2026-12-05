@@ -36,6 +36,7 @@ from investment_strategy.scheduled_agent_action_model import Action as ModelActi
 from investment_strategy.scheduled_agent_action_model import next_action, role_for
 from investment_strategy.scheduled_agent_application_bridge import (
     _INITIAL_TEST_SAVE_WORKFLOW,
+    CARRIER_REVIEW_EVIDENCE_ERROR,
     AcceptedPostEffectProof,
     ApplicationContinuationRequest,
     ApplicationExceptionArtifact,
@@ -63,6 +64,7 @@ from investment_strategy.scheduled_agent_application_bridge import (
     dispatch_correlation_for,
     parse_application_continuation_request,
     parse_application_request,
+    raw_carrier_review_wire_error,
     read_application_exception_artifact,
     read_application_recovery_artifact,
     render_application_continuation_request,
@@ -7316,6 +7318,113 @@ def _effect_request_matches_source(
     )
 
 
+def _raw_preaccept_review_wire_error(
+    *,
+    repository: str,
+    token: str,
+    source: WorkerRequest,
+    change: str,
+    revision: str,
+    candidate: _IngressCandidate,
+    run: Mapping[str, object],
+    latest_attempt: int,
+    exceptions: list[Mapping[str, object]],
+    read: GitHubReader,
+) -> str | None:
+    """Bind a syntax error to the actual immutable raw ingress, not an envelope."""
+
+    body = candidate.body
+    run_id = _positive_int(run.get("id"))
+    created = _github_created_second(candidate.created_at)
+    run_created = _github_created_second(run.get("created_at"))
+    issue_url = github_repository_api_url(repository, f"issues/{source.issue_number}")
+    if (
+        source.role != "reviewer"
+        or body is None
+        or not body.startswith("WORKER_RESULT\n")
+        or run_id is None
+        or run.get("event") != "issue_comment"
+        or created is None
+        or run_created is None
+        or created > run_created
+        or any(
+            comment.get("issue_url") != issue_url
+            or comment.get("created_at") != comment.get("updated_at")
+            or (reported := _github_created_second(comment.get("created_at"))) is None
+            or reported < run_created
+            for comment in exceptions
+        )
+    ):
+        return None
+    try:
+        raw = read(repository, token, f"issues/comments/{candidate.request_comment_id}")
+    except (HTTPError, OSError, ValueError):
+        return None
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("id") != candidate.request_comment_id
+        or raw.get("body") != body
+        or raw.get("created_at") != candidate.created_at
+        or raw.get("updated_at") != candidate.created_at
+        or not _trusted_connector_comment(raw, repository.split("/", 1)[0])
+    ):
+        return None
+    shard_prefix = github_repository_api_url(repository, "issues/")
+    shard_url = raw.get("issue_url")
+    if (
+        not isinstance(shard_url, str)
+        or not shard_url.startswith(shard_prefix)
+        or _positive_int_string(shard_url.removeprefix(shard_prefix)) is None
+        or shard_url == issue_url
+    ):
+        return None
+
+    try:
+        error = raw_carrier_review_wire_error(
+            body=body, source=source, change=change, repository=repository, revision=revision
+        )
+    except ValueError:
+        # Another invalid input is not the cause observed at this native stage.
+        return None
+    if error is None:
+        return None
+
+    for number in range(1, latest_attempt + 1):
+        jobs = github_complete_run_jobs(
+            repository, token, run_id=run_id, run_attempt=number, read=read
+        )
+        apply = None if jobs is None else jobs.single_apply
+        if (
+            apply is None
+            or apply.status != "completed"
+            or apply.conclusion not in _TERMINAL_NO_ACCEPT_CONCLUSIONS
+        ):
+            return None
+    # A rerun can start after the listing or while reading the exact jobs.
+    try:
+        current_run = read(repository, token, f"actions/runs/{run_id}")
+    except (HTTPError, OSError, ValueError):
+        return None
+    if (
+        not isinstance(current_run, Mapping)
+        or _positive_int(current_run.get("id")) != run_id
+        or _positive_int(current_run.get("run_attempt")) != latest_attempt
+        or any(
+            current_run.get(field) != run.get(field)
+            for field in (
+                "event",
+                "display_title",
+                "head_sha",
+                "created_at",
+                "status",
+                "conclusion",
+            )
+        )
+    ):
+        return None
+    return error
+
+
 def _preaccept_exception_repair_status(
     *,
     repository: str,
@@ -7398,6 +7507,16 @@ def _preaccept_exception_repair_status(
         return "INVALID"
     _recorded_run_id, original_revision = attempts[max(attempts)]
 
+    reported_errors = tuple(one(cast(str, comment["body"]), "Raw-Error: ") for comment in matches)
+    raw_review_wire_claim = (
+        candidate is not None
+        and candidate.request is None
+        and candidate.body is not None
+        and candidate.body.startswith("WORKER_RESULT\n")
+        and source.role == "reviewer"
+        and CARRIER_REVIEW_EVIDENCE_ERROR in reported_errors
+    )
+
     # A deterministic typed-input rejection is terminal even on unchanged
     # application code.  This is narrower than repairing a valid worker result:
     # it needs the original immutable request, the current authoritative source,
@@ -7408,10 +7527,8 @@ def _preaccept_exception_repair_status(
         body = candidate.body
         observed = normalize_github_issue(current_issue)
         if (
-            request is not None
-            and body is not None
+            body is not None
             and candidate.request_comment_id == request_comment_id
-            and request.authorization_revision == original_revision
             and run.get("head_sha") == original_revision
             and observed is not None
             and observed.authoritative
@@ -7420,15 +7537,8 @@ def _preaccept_exception_repair_status(
             and observed.routing == (source.role, source.action)
             and isinstance(observed.change, str)
             and observed.change not in {"", "unset"}
-            and request.dispatch_correlation
-            == dispatch_correlation_for(repository, source, original_revision)
             and set(attempts) == set(range(1, latest_attempt + 1))
-        ):
-            try:
-                original_request = parse_application_request(body)
-            except ValueError:
-                original_request = None
-            if original_request == request and all(
+            and all(
                 one(cast(str, comment["body"]), "Revision: ") == original_revision
                 and one(cast(str, comment["body"]), "Result: ") == "execution-exception"
                 and one(cast(str, comment["body"]), "Change: ") == observed.change
@@ -7437,19 +7547,50 @@ def _preaccept_exception_repair_status(
                 and one(cast(str, comment["body"]), "Unfinished-Work: ")
                 == "pre-accept-worker-result-qualification"
                 for comment in matches
+            )
+        ):
+            observed_error = None
+            if request is None:
+                if raw_review_wire_claim and all(
+                    error == CARRIER_REVIEW_EVIDENCE_ERROR for error in reported_errors
+                ):
+                    observed_error = _raw_preaccept_review_wire_error(
+                        repository=repository,
+                        token=token,
+                        source=source,
+                        change=observed.change,
+                        revision=original_revision,
+                        candidate=candidate,
+                        run=run,
+                        latest_attempt=latest_attempt,
+                        exceptions=matches,
+                        read=read,
+                    )
+            elif (
+                request.authorization_revision == original_revision
+                and request.dispatch_correlation
+                == dispatch_correlation_for(repository, source, original_revision)
             ):
                 try:
-                    parse_worker_result(
-                        request.raw_worker_result,
-                        source,
-                        authorized_change=observed.change,
-                    )
-                except ValueError as exc:
-                    if all(
-                        one(cast(str, comment["body"]), "Raw-Error: ") == str(exc)
-                        for comment in matches
-                    ):
-                        return "TERMINAL_INVALID_INPUT"
+                    original_request = parse_application_request(body)
+                except ValueError:
+                    original_request = None
+                if original_request == request:
+                    try:
+                        parse_worker_result(
+                            request.raw_worker_result, source, authorized_change=observed.change
+                        )
+                    except ValueError as exc:
+                        observed_error = str(exc)
+            if observed_error is not None and all(
+                error == observed_error for error in reported_errors
+            ):
+                return "TERMINAL_INVALID_INPUT"
+
+    # A code diff cannot prove that this already-reported raw qualification
+    # failure is terminal when its required native evidence is inconclusive.
+    if raw_review_wire_claim:
+        return "BLOCKED"
 
     if original_revision == current_revision:
         return "BLOCKED"
