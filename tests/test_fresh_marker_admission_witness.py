@@ -705,18 +705,20 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
                 "main",
             ],
         )
-        if called_quality and case != "phase-a-called-quality":
-            with pytest.raises(ValueError, match="no qualified exact preimage Quality verdict"):
-                app.main()
-            assert len(bounded) == 1
-            assert not published and not git.mutations and git.head == git.base
-            return
-        if case in {"phase-a-live-git-conflict", "phase-a-unknown-current-git"}:
+        called_rejection = called_quality and case != "phase-a-called-quality"
+        if called_rejection or case in {"phase-a-live-git-conflict", "phase-a-unknown-current-git"}:
             monkeypatch.setenv("GITHUB_RUN_ID", "901")
             monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
             disposition = "CONTRADICTORY" if case == "phase-a-live-git-conflict" else "UNKNOWN"
-            with pytest.raises(ValueError, match=f"fresh marker current Git {disposition}"):
+            error = (
+                "current marker has no qualified exact preimage Quality verdict"
+                if called_rejection
+                else f"fresh marker current Git {disposition}"
+            )
+            with pytest.raises(ValueError, match=error):
                 app.main()
+            if called_rejection:
+                assert len(bounded) == 1
             # An audit comment is not an accepted effect. Preserve evidence of the
             # failed attempt without granting it a ref update or a Carrier handoff.
             (audit,) = published
@@ -724,10 +726,7 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
             assert lines[0] == "EXECUTION_EXCEPTION"
             assert "Exception-Correlation: application:901:1:61" in lines
             assert "Mutation-Outcome: NO_APPLICATION_WRITE_ATTEMPTED" in lines
-            assert any(
-                line.startswith(f"Raw-Error: fresh marker current Git {disposition}:")
-                for line in lines
-            )
+            assert any(line.startswith(f"Raw-Error: {error}") for line in lines)
             assert effects.parse_application_decision(audit["body"]) is None
             assert not output.exists() or "carrier_required=true" not in output.read_text()
             assert not git.mutations
