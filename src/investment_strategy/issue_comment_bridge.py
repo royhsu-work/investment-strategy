@@ -9057,13 +9057,18 @@ def _scope_review_origin(
         if prior_review_index is None:
             break
         renewed = events[index]
-        if renewed.default_branch_revision is None or not _review_renewal_preserves_scope(
-            repository,
-            token,
-            change=change,
-            original=events[prior_review_index],
-            renewed=renewed,
-            current_revision=renewed.default_branch_revision,
+        if (
+            renewed.default_branch_revision is None
+            or _review_renewal_scope(
+                repository,
+                token,
+                change=change,
+                original=events[prior_review_index],
+                renewed=renewed,
+                current_revision=renewed.default_branch_revision,
+                allow_additive_marker=False,
+            )
+            != "PRESERVED"
         ):
             break
         index = prior_review_index
@@ -9543,18 +9548,19 @@ def _renewal_native_application(
     return persisted_end
 
 
-def _marker_governed_paths_preserved(
+def _marker_governed_path_scope(
     repository: str,
     token: str,
     *,
     before: str,
     after: str,
-    task_path: str | None = None,
-    unused_marker_rule: bool = False,
-) -> bool:
-    """Exact complete governed body applicability for physical marker delivery."""
+    task_path: str | None,
+    allow_additive_marker: bool,
+) -> Literal["PRESERVED", "ADDITIVE_MARKER"] | None:
+    """Distinguish preserved meaning from the sole exact released marker addition."""
     if before == after:
-        return True
+        return "PRESERVED"
+    scope: Literal["PRESERVED", "ADDITIVE_MARKER"] = "PRESERVED"
 
     def body(path: str, sha: str) -> bytes:
         return (
@@ -9569,27 +9575,24 @@ def _marker_governed_paths_preserved(
             if previous.rstrip(b"\n") == current.rstrip(b"\n"):
                 continue
             prior, observed = _canonical_sections(previous), _canonical_sections(current)
-            if (
-                prior is not None
-                and observed is not None
-                and (
-                    prior == observed
-                    or (
-                        unused_marker_rule
-                        and path == _MARKER_SPEC_PATH
-                        and _MARKER_REQUIREMENT not in prior[1]
-                        and _has_exact_marker_rule(observed[1])
-                        and prior[0] == observed[0]
-                        and prior[1]
-                        == {
-                            name: block
-                            for name, block in observed[1].items()
-                            if name != _MARKER_REQUIREMENT
-                        }
-                    )
-                )
-            ):
-                continue
+            if prior is not None and observed is not None:
+                if prior == observed:
+                    continue
+                if (
+                    allow_additive_marker
+                    and path == _MARKER_SPEC_PATH
+                    and _MARKER_REQUIREMENT not in prior[1]
+                    and _has_exact_marker_rule(observed[1])
+                    and prior[0] == observed[0]
+                    and prior[1]
+                    == {
+                        name: block
+                        for name, block in observed[1].items()
+                        if name != _MARKER_REQUIREMENT
+                    }
+                ):
+                    scope = "ADDITIVE_MARKER"
+                    continue
         elif (
             path == task_path
             and _task_marker_update_is_monotonic(
@@ -9602,11 +9605,34 @@ def _marker_governed_paths_preserved(
             )
         ):
             continue
-        return False
-    return True
+        return None
+    return scope
 
 
-def _review_renewal_preserves_scope(
+def _marker_governed_paths_preserved(
+    repository: str,
+    token: str,
+    *,
+    before: str,
+    after: str,
+    task_path: str | None = None,
+    unused_marker_rule: bool = False,
+) -> bool:
+    """Exact complete governed body applicability for physical marker delivery."""
+    return (
+        _marker_governed_path_scope(
+            repository,
+            token,
+            before=before,
+            after=after,
+            task_path=task_path,
+            allow_additive_marker=unused_marker_rule,
+        )
+        is not None
+    )
+
+
+def _review_renewal_scope(
     repository: str,
     token: str,
     *,
@@ -9614,14 +9640,15 @@ def _review_renewal_preserves_scope(
     original: FormalLifecycleEvent,
     renewed: FormalLifecycleEvent,
     current_revision: str,
-) -> bool:
+    allow_additive_marker: bool,
+) -> Literal["PRESERVED", "ADDITIVE_MARKER"] | None:
     """Review renewal may not redefine the already-approved change or authority."""
     if (
         original.revision is None
         or renewed.revision is None
         or renewed.default_branch_revision is None
     ):
-        return False
+        return None
     task_path = f"openspec/changes/{change}/tasks.md"
     paths = _ancestor_comparison_paths(
         repository, token, base_sha=original.revision, revision=renewed.revision
@@ -9634,12 +9661,14 @@ def _review_renewal_preserves_scope(
             _content_text_at(repository, token, path=task_path, revision=renewed.revision),
         )
     ):
-        return False
-    return _marker_governed_paths_preserved(
+        return None
+    return _marker_governed_path_scope(
         repository,
         token,
         before=renewed.default_branch_revision,
         after=current_revision,
+        task_path=None,
+        allow_additive_marker=allow_additive_marker,
     )
 
 
@@ -13493,6 +13522,7 @@ def qualify_application_completion(
     coordination: dict[int, FormalLifecycleEvent] = {}
     scope_started_at: datetime | None = None
     scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None = None
+    marker_scope_only = False
     if (
         (source.role, source.action) == ("executor", "implement-change")
         and frontier is not None
@@ -13745,15 +13775,23 @@ def qualify_application_completion(
                         and record.request_comment_id not in chain_owners
                         and (record.role, record.action) != (source.role, source.action)
                         for record in decisions
-                    ) or not _review_renewal_preserves_scope(
+                    ):
+                        raise ValueError("expanded or conflicting review scope")
+                    renewed_scope = _review_renewal_scope(
                         repository,
                         token,
                         change=frontier.change,
                         original=original,
                         renewed=latest,
                         current_revision=current_revision,
-                    ):
+                        allow_additive_marker=(
+                            current_dispatch_request_comment_id is not None
+                            and _publication_probe is None
+                        ),
+                    )
+                    if renewed_scope is None:
                         raise ValueError("expanded or conflicting review scope")
+                    marker_scope_only = renewed_scope == "ADDITIVE_MARKER"
                     for foreign_id, (actor, candidate_other) in other_role_candidates.items():
                         if (
                             foreign_id > anchor_id
@@ -13991,6 +14029,8 @@ def qualify_application_completion(
             return ApplicationCompletion("AMBIGUOUS", "application-completion-accepted-ambiguous")
         accepted = [settled_prefix[0]]
     if not accepted:
+        if marker_scope_only:
+            return ApplicationCompletion("INVALID", "development-review-continuity-unqualified")
         if len(live_request_ids) > 1:
             return ApplicationCompletion(
                 "AMBIGUOUS",
@@ -14047,7 +14087,36 @@ def qualify_application_completion(
         accepted_decision_sha256=_accepted_decision_sha256(record, issue_comments),
         read=read,
     )
-    if scope_renewal is None or _belongs_to_current_frontier(record.request_comment_id, frontier):
+    current_owner = _belongs_to_current_frontier(record.request_comment_id, frontier)
+    if marker_scope_only:
+        settled = result.settled_quality_obligation
+        historical_quality = result.quality_observation
+        # Historical proof only: do not start recovery, re-verify old work, or
+        # admit an already consumed marker/publication under the old review.
+        if (
+            current_owner
+            or result.state != "COMPLETE"
+            or settled is None
+            or settled.marker_effect_revision is not None
+            or result.quality_obligation is not None
+            or result.qualified_carrier is not None
+            or result.recovery_artifact is not None
+            or result.accepted_proof is not None
+            or result.qualified_delivery_evidence is not None
+            or result.accepted_record != record
+            or result.settled_development_records[-1:] != (record,)
+            or historical_quality is None
+            or historical_quality.outcome != "PASS"
+            or not any(
+                row.outcome == "PASS"
+                and row.checkout_revision == settled.revision
+                and row.job_id is not None
+                for row in historical_quality.attempts or ()
+            )
+            or development_predecessor_evidence(result, current_revision) is None
+        ):
+            return ApplicationCompletion("INVALID", "development-review-continuity-unqualified")
+    if scope_renewal is None or current_owner:
         return result
     obligation = result.settled_quality_obligation or result.quality_obligation
     if obligation is None or obligation.revision != obligation.carrier_revision:
@@ -14069,6 +14138,26 @@ def qualify_application_completion(
                 new_materialization = find_materialization_payload(
                     json.loads(new_batch.effects[0].payload_json), source
                 )
+                if marker_scope_only:
+                    prior_batch = parse_effect_batch(
+                        record.raw_worker_result, source, authorized_change=record.change
+                    )
+                    if _implementation_development_save(
+                        new_batch, include_task_markers=False
+                    ) or not _implementation_development_save(
+                        prior_batch, include_task_markers=False
+                    ):
+                        raise ValueError("only the marker can consume the original save")
+                    prior_materialization = find_materialization_payload(
+                        json.loads(prior_batch.effects[0].payload_json), source
+                    )
+                    if (
+                        prior_materialization is None
+                        or new_materialization is None
+                        or new_materialization.pr_number is None
+                        or new_materialization.pr_number != prior_materialization.pr_number
+                    ):
+                        raise ValueError("historical scope belongs to a different carrier PR")
                 if new_materialization is None or (
                     new_materialization.branch,
                     new_materialization.base_sha,
@@ -14078,7 +14167,8 @@ def qualify_application_completion(
                 ):
                     raise ValueError("current candidate does not match the observed carrier")
             elif (
-                new_batch.effects
+                marker_scope_only
+                or new_batch.effects
                 or new_batch.typed_result is None
                 or new_batch.typed_result.result.kind.value
                 not in ("ready", "more-implementation-required")
