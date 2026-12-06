@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -1819,10 +1819,6 @@ class _ApplicationDecisionAlreadyObserved(RuntimeError):
     """A fresh marker must not claim an existing ACCEPT as this invocation's write."""
 
 
-class _FreshDecisionOptions(TypedDict, total=False):
-    current_acceptance_competes: Callable[[tuple[Mapping[str, object], ...]], bool]
-
-
 def persist_native_application_evidence_comment(
     *,
     repository: str,
@@ -1833,7 +1829,6 @@ def persist_native_application_evidence_comment(
     read: Callable[..., object | None],
     list_comments: Callable[[str, str, str], tuple[Mapping[str, object], ...]],
     fresh_decision_request_id: int | None = None,
-    current_acceptance_competes: Callable[[tuple[Mapping[str, object], ...]], bool] | None = None,
 ) -> int:
     """Single native comment lookup/write/fresh-proof owner for Application evidence.
 
@@ -1850,8 +1845,6 @@ def persist_native_application_evidence_comment(
         # This is the mutation-adjacent list. A different body for the
         # same request is just as ineligible as an identical prior ACCEPT.
         raise _ApplicationDecisionAlreadyObserved("application marker decision already observed")
-    if current_acceptance_competes is not None and current_acceptance_competes(comments):
-        raise _ApplicationDecisionAlreadyObserved("current marker preimage already has an ACCEPT")
     matches = [
         item for item in comments if is_github_actions_comment(item) and item.get("body") == body
     ]
@@ -4243,9 +4236,6 @@ class GitHubEffectAdapter:
         fresh_decision_request_id: int | None = None,
     ) -> bool:
         """Reuse the same native comment owner as activation/recovery evidence."""
-        options: _FreshDecisionOptions = {}
-        if fresh_decision_request_id is not None and self._fresh_marker_admission is not None:
-            options["current_acceptance_competes"] = self._fresh_marker_acceptance_competes
         try:
             persist_native_application_evidence_comment(
                 repository=self.repository,
@@ -4261,50 +4251,10 @@ class GitHubEffectAdapter:
                 read=_github_json,
                 list_comments=_paged_github_list,
                 fresh_decision_request_id=fresh_decision_request_id,
-                **options,
             )
         except _ApplicationDecisionAlreadyObserved:
             return False
         return True
-
-    def _fresh_marker_acceptance_competes(self, comments: tuple[Mapping[str, object], ...]) -> bool:
-        fresh = self._fresh_marker_admission
-        if fresh is None or fresh.materialization.application_request is None:
-            return False
-        target = fresh.materialization.application_request
-        for item in comments:
-            if not is_github_actions_comment(item):
-                continue
-            record = parse_application_decision(item.get("body"))
-            if (
-                record is None
-                or record.disposition != "ACCEPTED"
-                or record.request_comment_id == self.request_comment_id
-                or record.authorization_revision != fresh.dispatch.authorization_revision
-                or (record.issue_number, record.role, record.action, record.change)
-                != (self.source.issue_number, self.source.role, self.source.action, target.change)
-            ):
-                continue
-            try:
-                batch = parse_effect_batch(
-                    record.raw_worker_result, self.source, authorized_change=record.change
-                )
-                for effect in batch.effects:
-                    payload = _effect_payload(effect)
-                    if effect.kind != GITHUB_MUTATION_KIND or payload is None:
-                        continue
-                    candidate = find_materialization_payload(payload, self.source)
-                    if candidate is not None and (
-                        candidate.pr_number,
-                        candidate.branch,
-                        candidate.base_sha,
-                        candidate.change,
-                    ) == (target.pr_number, target.branch, target.base_sha, target.change):
-                        return True
-            except (ValueError, TypeError):
-                # An unparseable payload cannot identify this physical target.
-                continue
-        return False
 
     def persist_application_decision(
         self,

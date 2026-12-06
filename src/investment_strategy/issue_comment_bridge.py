@@ -11630,6 +11630,7 @@ def qualify_fresh_marker_admission(
     default_branch: str,
     read: GitHubReader = _github_json,
     log_read: Callable[[str, str, int], str] = _github_job_log,
+    observe_current_git: Callable[[MaterializationProof], None] | None = None,
 ) -> FreshMarkerAdmission | None:
     """Read one positive marker and its current scope; never settle old history.
 
@@ -11707,6 +11708,8 @@ def qualify_fresh_marker_admission(
             accepted_authorization_revision=current_revision,
             physical_marker_save=True,
         )
+        if observe_current_git is not None:
+            observe_current_git(proof)
         normalization = proof.marker_normalization
         if (
             proof.disposition != "INCOMPLETE"

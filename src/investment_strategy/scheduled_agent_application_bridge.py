@@ -10479,6 +10479,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             raise ValueError("development ingress identity is unavailable")
         document = json.loads(application_worker_result)
         if marker_only and parsed_materialization is not None:
+            current_marker_git: list[MaterializationProof] = []
             fresh_marker_admission = development_dispatch.qualify_fresh_marker_admission(
                 repository,
                 token,
@@ -10489,7 +10490,19 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 current_revision=args.revision,
                 default_branch=args.default_branch,
                 read=_github_json,
+                observe_current_git=current_marker_git.append,
             )
+            if current_marker_git:
+                observed = current_marker_git[0]
+                if observed.disposition in {"UNKNOWN", "CONTRADICTORY"}:
+                    # A refusal of the affected current Git operation is not
+                    # an ordinary ingress that can fall back to old histories.
+                    # The normal accepted-intent path still owns any original
+                    # already-written effect readback; new transport cannot
+                    # replay it or assign it to a previous ACCEPT.
+                    raise ValueError(
+                        f"fresh marker current Git {observed.disposition}: {observed.reason}"
+                    )
         if fresh_marker_admission is None:
             # Normal physical ingress retains the existing predecessor
             # predicate. A qualified fresh marker's receipt is instead sealed

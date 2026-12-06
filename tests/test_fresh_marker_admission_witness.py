@@ -53,7 +53,9 @@ STEPS = (
         "phase-a-mounted",
         "phase-a-stale-after-accept",
         "phase-a-raw",
-        "phase-a-competing-current-accept",
+        "phase-a-unknown-same-basis-accept",
+        "phase-a-live-git-conflict",
+        "phase-a-unknown-current-git",
         "phase-a-overlapping-older-accept",
         "phase-a-current-accept-different-head",
     ],
@@ -92,7 +94,9 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     git.base = git.commit(
         {
             "README.md": shared_lines.replace(
-                "readme line 0" if case == "git-conflict" else "readme line 19",
+                "readme line 0"
+                if case in {"git-conflict", "phase-a-live-git-conflict"}
+                else "readme line 19",
                 "Legitimate peer work to preserve",
             )
         },
@@ -226,7 +230,7 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     published: list[dict[str, Any]] = []
     prior: list[dict[str, Any]] = []
     if case in {
-        "phase-a-competing-current-accept",
+        "phase-a-unknown-same-basis-accept",
         "phase-a-overlapping-older-accept",
         "phase-a-current-accept-different-head",
     }:
@@ -443,6 +447,8 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
 
     def local_git_fetch(command: tuple[str, ...], *, cwd: Path, environment: dict[str, str]) -> Any:
         if command[:2] == ("git", "fetch"):
+            if case == "phase-a-unknown-current-git":
+                return None  # The exact current Git objects are not observable.
             origin = f"https://github.com/{git.repository}.git"
             assert origin in command
             return run_command(
@@ -566,12 +572,14 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
                 "main",
             ],
         )
-        result = app.main()
-        if case == "phase-a-competing-current-accept":
-            assert result == 1
+        if case in {"phase-a-live-git-conflict", "phase-a-unknown-current-git"}:
+            disposition = "CONTRADICTORY" if case == "phase-a-live-git-conflict" else "UNKNOWN"
+            with pytest.raises(ValueError, match=f"fresh marker current Git {disposition}"):
+                app.main()
             assert not published and not git.mutations
             assert git.head == git.base
             return
+        result = app.main()
         assert len(published) == 1
         record = effects.parse_application_decision(published[0]["body"])
         assert record is not None and record.disposition == "ACCEPTED"
