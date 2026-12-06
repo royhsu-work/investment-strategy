@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,9 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
     [
         ("old-frontier", True),
         ("same-head-renewal", True),
+        ("native-lead-regular-recovery-uploads", True),
+        ("native-reviewer-regular-recovery-upload", True),
+        ("native-lead-exception-upload", False),
         ("changed-approved-plan", False),
         ("head-moved", False),
         ("quality-unknown", False),
@@ -60,6 +63,7 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
         ("fresh-ready-at-t", True),
         ("accepted-ready-at-t", True),
         ("accepted-ready-with-later-strict-success", True),
+        ("accepted-ready-with-later-uncited-strict-cancelled", True),
         ("accepted-ready-with-strict-after-accept", False),
         ("accepted-ready-with-strict-job-cleanup-after-accept", True),
         ("observed-ready-at-t", True),
@@ -91,6 +95,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     accepted_ready = ready and mode.startswith(("accepted-ready", "observed-ready"))
     native_strict_case = mode in (
         "accepted-ready-with-later-strict-success",
+        "accepted-ready-with-later-uncited-strict-cancelled",
         "accepted-ready-with-strict-after-accept",
         "accepted-ready-with-strict-job-cleanup-after-accept",
     )
@@ -451,9 +456,23 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 "success" if lead and mode == "lead-native-ref-write" else "skipped"
             ),
             "End invocation at CarrierRequired boundary": "skipped",
-            "Upload pre-ACCEPT or interrupted application exception evidence": "skipped",
-            "Upload exact application recovery evidence": "skipped",
-            "Upload final exact application recovery evidence": "skipped",
+            "Upload pre-ACCEPT or interrupted application exception evidence": (
+                "success" if lead and mode == "native-lead-exception-upload" else "skipped"
+            ),
+            # Observed Lead 47554291285 / job 145780857794 and
+            # Reviewer 47555207083 / job 145783752645: regular diagnostics
+            # can upload even when all external Carrier steps are skipped.
+            "Upload exact application recovery evidence": (
+                "success"
+                if lead
+                and mode == "native-lead-regular-recovery-uploads"
+                or request_id == NEW_OWNER
+                and mode == "native-reviewer-regular-recovery-upload"
+                else "skipped"
+            ),
+            "Upload final exact application recovery evidence": (
+                "success" if lead and mode == "native-lead-regular-recovery-uploads" else "skipped"
+            ),
             "Upload post-validation application exception evidence": "skipped",
             **{
                 name: "success" if lead else "skipped"
@@ -522,17 +541,65 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
             "event": "push",
             "head_branch": BRANCH,
             "head_sha": HEAD,
+            "created_at": (
+                "2026-12-05T18:44:09Z" if run_id == original_strict_run else "2026-12-05T18:46:03Z"
+            ),
+            "conclusion": (
+                "cancelled"
+                if run_id == later_strict_run
+                and mode == "accepted-ready-with-later-uncited-strict-cancelled"
+                else "success"
+            ),
         }
 
     def job_inventory(run_id: int) -> tuple[dict[str, object], ...]:
         if not native_strict_case or run_id not in (original_strict_run, later_strict_run):
             return application_inventory(run_id)
         cited = run_id == original_strict_run
-        late_step = not cited or mode == "accepted-ready-with-strict-after-accept"
-        late_job = late_step or mode == "accepted-ready-with-strict-job-cleanup-after-accept"
+        if not cited and mode == "accepted-ready-with-later-uncited-strict-cancelled":
+            raise AssertionError("the later uncited run was cancelled before any job started")
         # Cited positive finishes after Dispatch planning (18:44), but before
-        # the immutable Application ACCEPT (18:46:01). The noncited result
-        # was legitimately observed only on a later wake.
+        # immutable ACCEPT (18:46:01). An uncited success occurs on a later wake.
+        job_start = datetime.fromisoformat(
+            "2026-12-05T18:44:10Z" if cited else "2026-12-05T18:46:04Z"
+        )
+        late_step = mode == "accepted-ready-with-strict-after-accept"
+        late_cleanup = mode == "accepted-ready-with-strict-job-cleanup-after-accept"
+        validation_end = (
+            "2026-12-05T18:46:16Z"
+            if not cited
+            else "2026-12-05T18:46:08Z"
+            if late_step
+            else "2026-12-05T18:45:25Z"
+        )
+        names = (
+            "Checkout validation target",
+            "Verify exact checkout revision",
+            "Run actions/setup-node@v4",
+            "Install qualified OpenSpec baseline",
+            "Show OpenSpec version",
+            "Qualify executable compatibility",
+            "Show active changes",
+        )
+        steps = [
+            {
+                "name": name,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": (job_start + timedelta(seconds=index)).isoformat(),
+                "completed_at": (job_start + timedelta(seconds=index + 1)).isoformat(),
+            }
+            for index, name in enumerate(names, start=1)
+        ]
+        steps.append(
+            {
+                "name": "Validate all OpenSpec artifacts",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-05T18:44:30Z" if cited else "2026-12-05T18:46:13Z",
+                "completed_at": validation_end,
+            }
+        )
         return (
             {
                 "id": original_strict_job if cited else later_strict_job,
@@ -542,37 +609,15 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 "head_sha": HEAD,
                 "status": "completed",
                 "conclusion": "success",
-                "started_at": "2026-12-05T18:44:10Z",
-                "completed_at": "2026-12-05T18:46:15Z" if late_job else "2026-12-05T18:45:30Z",
-                "steps": [
-                    {
-                        "name": name,
-                        "status": "completed",
-                        "conclusion": "success",
-                        "started_at": (
-                            "2026-12-05T18:44:30Z"
-                            if name == "Validate all OpenSpec artifacts"
-                            else "2026-12-05T18:44:12Z"
-                        ),
-                        "completed_at": (
-                            "2026-12-05T18:46:08Z"
-                            if name == "Validate all OpenSpec artifacts" and late_step
-                            else "2026-12-05T18:45:25Z"
-                            if name == "Validate all OpenSpec artifacts"
-                            else "2026-12-05T18:44:25Z"
-                        ),
-                    }
-                    for name in (
-                        "Checkout validation target",
-                        "Verify exact checkout revision",
-                        "Run actions/setup-node@v4",
-                        "Install qualified OpenSpec baseline",
-                        "Show OpenSpec version",
-                        "Qualify executable compatibility",
-                        "Show active changes",
-                        "Validate all OpenSpec artifacts",
-                    )
-                ],
+                "started_at": job_start.isoformat(),
+                "completed_at": (
+                    "2026-12-05T18:46:17Z"
+                    if not cited
+                    else "2026-12-05T18:46:15Z"
+                    if late_step or late_cleanup
+                    else "2026-12-05T18:45:30Z"
+                ),
+                "steps": steps,
             },
         )
 
