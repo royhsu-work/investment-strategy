@@ -60,6 +60,13 @@ _MARKER_RECOVERY_REQUIREMENT = (
 )
 _MARKER_RECOVERY_SHA256 = "4257f9de480c58839eca16d84455e735b0165445da224471545fdf77d7dfe2bf"
 
+# These exact normative bodies affect which old review remains applicable;
+# they never establish current execution authority.
+_FRESH_MARKER_REQUIREMENT = b"Authorized completion marking recovers through current PR delivery"
+_FRESH_MARKER_REQUIREMENT_SHA256 = (
+    "c31e57fad4f8644671a69558596c4914dd22a4206a3da5bff6e1cc27e92b0e24"
+)
+
 _CANONICAL_SPEC = re.compile(r"openspec/specs/[a-z0-9][a-z0-9-]*/spec\.md")
 _REQ_HEADING = re.compile(rb"(?m)^### Requirement: ([^\r\n]+)\n")
 _SECTION_HEADING = re.compile(rb"(?m)^## ([^\r\n]+)\n")
@@ -232,6 +239,41 @@ def _exact_marker_recovery_addition(
     return previous == {name: body for name, body in current.items() if name not in removed}
 
 
+def _exact_fresh_marker_correction_context(
+    prior: tuple[bytes, dict[bytes, bytes]],
+    observed: tuple[bytes, dict[bytes, bytes]],
+) -> bool:
+    """Permit only approved #544/#547 changes to an already reviewed task scope."""
+    previous, current = prior[1], observed[1]
+    fresh = current.get(_FRESH_MARKER_REQUIREMENT)
+    if (
+        prior[0] != observed[0]
+        or fresh is None
+        or _MARKER_RECOVERY_REQUIREMENT in current
+        or not _has_exact_marker_rule(current)
+        or hashlib.sha256(
+            b"### Requirement: " + _FRESH_MARKER_REQUIREMENT + b"\n" + fresh
+        ).hexdigest()
+        != _FRESH_MARKER_REQUIREMENT_SHA256
+    ):
+        return False
+    previous_legacy = previous.get(_MARKER_RECOVERY_REQUIREMENT)
+    if previous_legacy is not None and (
+        _MARKER_REQUIREMENT not in previous
+        or _FRESH_MARKER_REQUIREMENT in previous
+        or hashlib.sha256(
+            b"### Requirement: " + _MARKER_RECOVERY_REQUIREMENT + b"\n" + previous_legacy
+        ).hexdigest()
+        != _MARKER_RECOVERY_SHA256
+    ):
+        return False
+    permitted_additions = {_MARKER_REQUIREMENT, _FRESH_MARKER_REQUIREMENT} - previous.keys()
+    # No unrelated Requirement can disappear, move capability, or drift.
+    return {
+        name: body for name, body in previous.items() if name != _MARKER_RECOVERY_REQUIREMENT
+    } == {name: body for name, body in current.items() if name not in permitted_additions}
+
+
 def project_marker_archive(
     normalized: MarkerContextTree, *, change: str
 ) -> dict[str, bytes] | None:
@@ -253,7 +295,11 @@ def project_marker_archive(
 
 
 def _project_marker_archive(
-    normalized: MarkerContextTree, change: str, canonical: Mapping[str, bytes]
+    normalized: MarkerContextTree,
+    change: str,
+    canonical: Mapping[str, bytes],
+    *,
+    fresh_marker_correction: bool = False,
 ) -> dict[str, bytes] | None:
     marker_context = _canonical_sections(canonical[_MARKER_SPEC_PATH])
     if marker_context is None or not _has_exact_marker_rule(marker_context[1]):
@@ -285,7 +331,15 @@ def _project_marker_archive(
             if blocks is None:
                 return None
             for name, block in blocks.items():
-                if name == _MARKER_REQUIREMENT or name in applied:
+                if (
+                    name == _MARKER_REQUIREMENT
+                    or name in applied
+                    or (
+                        fresh_marker_correction
+                        and target == _MARKER_SPEC_PATH
+                        and name in {_FRESH_MARKER_REQUIREMENT, _MARKER_RECOVERY_REQUIREMENT}
+                    )
+                ):
                     return None
                 applied.add(name)
                 if section[1] == b"MODIFIED Requirements":
@@ -319,6 +373,7 @@ def marker_default_context_applies(
     normalized: MarkerContextTree,
     historical_default_is_ancestor: bool,
     allow_marker_recovery: bool = False,
+    fresh_marker_correction: bool = False,
 ) -> bool:
     """Prove only that old approved slice semantics apply to this marker write.
 
@@ -334,6 +389,7 @@ def marker_default_context_applies(
         or change in {"archive", "unset"}
         or historical_default_is_ancestor is not True
         or historical_default.revision == actual_default.revision
+        or (allow_marker_recovery and fresh_marker_correction)
         or not approved_scope
         or not all(
             _marker_tree_is_complete(snapshot)
@@ -373,7 +429,10 @@ def marker_default_context_applies(
     parsed_new = _canonical_sections(new)
     if parsed_old is None or parsed_new is None:
         return False
-    if allow_marker_recovery:
+    if fresh_marker_correction:
+        if not _exact_fresh_marker_correction_context(parsed_old, parsed_new):
+            return False
+    elif allow_marker_recovery:
         if not _exact_marker_recovery_addition(parsed_old, parsed_new):
             return False
     elif (
@@ -449,7 +508,13 @@ def marker_default_context_applies(
     return (
         (approved_tasks == live_tasks or _task_marker_delta(approved_text, live_text) is not None)
         and _first_incomplete_slice_task_ids(live_text) == approved_scope
-        and _project_marker_archive(normalized, change, default_canonical) is not None
+        and _project_marker_archive(
+            normalized,
+            change,
+            default_canonical,
+            fresh_marker_correction=fresh_marker_correction,
+        )
+        is not None
     )
 
 

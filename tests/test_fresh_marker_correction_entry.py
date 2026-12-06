@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from dataclasses import replace
@@ -10,6 +11,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 
 import pytest
 
@@ -17,6 +19,7 @@ from investment_strategy import issue_comment_bridge as dispatch
 from investment_strategy import scheduled_agent_application_bridge as app
 from investment_strategy import scheduled_agent_application_carrier as carrier
 from investment_strategy import scheduled_agent_application_materialization as materialization
+from investment_strategy import scheduled_agent_carrier as carrier_core
 from investment_strategy import scheduled_agent_effects as effects
 from investment_strategy import scheduled_agent_merge_acceptance as acceptance
 from investment_strategy import scheduled_agent_validation_resource as validation_resource
@@ -54,22 +57,37 @@ def test_fresh_independently_authorized_marker_enters_application(
     git.path = f"openspec/changes/{_CHANGE}/tasks.md"
     unmarked = "## 1. Implementation\n\n- [ ] 1.1 Work\n- [ ] 1.2 Other scope\n"
     marked = unmarked.replace("[ ] 1.1", "[x] 1.1")
-    git.main = git.commit(
-        {".github/workflows/quality.yml": "name: Quality\n"}, "Default", (git.base,)
+    shared_lines = "".join(f"readme line {position}\n" for position in range(20))
+    actual_pr_base = git.commit(
+        {".github/workflows/quality.yml": "name: Quality\n", "README.md": shared_lines},
+        "Default before PR",
+        (git.base,),
+    )
+    git.main = (
+        git.commit(
+            {"README.md": shared_lines.replace("readme line 0", "Actual default advance")},
+            "Current default advanced",
+            (actual_pr_base,),
+        )
+        if prior_unknown
+        else actual_pr_base
     )
     git.authorization = git.main
     prior_head = git.commit(
         {
-            f"openspec/changes/{_CHANGE}/proposal.md": "Approved proposal\n",
+            f"openspec/changes/{_CHANGE}/proposal.md": "Approved proposal",
             git.path: unmarked,
         },
         "Earlier PR head",
-        (git.main,),
+        (actual_pr_base,),
     )
     git.base = git.commit(
-        {"README.md": "Legitimate peer work to preserve\n"}, "Live PR preimage", (prior_head,)
+        {"README.md": shared_lines.replace("readme line 19", "Legitimate peer work to preserve")},
+        "Live PR preimage",
+        (prior_head,),
     )
-    cast(dict[str, object], git.prs[0]["base"])["sha"] = git.main
+    cast(dict[str, object], git.prs[0]["base"])["sha"] = actual_pr_base
+    git.prs[0]["mergeable"] = True
     git.set_head(git.base)
     git.allow_writes = True
 
@@ -182,9 +200,31 @@ def test_fresh_independently_authorized_marker_enters_application(
         "workflow_run": {"id": 70, "head_sha": git.main},
         "created_at": "2026-11-30T22:44:31Z",
     }
+    quality_path = ".github/workflows/quality.yml"
+    quality_run = {
+        **run,
+        "id": 80,
+        "path": quality_path,
+        "head_branch": git.branch,
+        "head_sha": git.base,
+        "event": "push",
+        "run_attempt": 1,
+    }
+    quality_steps = (
+        "Set up job",
+        "Run actions/checkout@v4",
+        "Prove exact quality checkout",
+        "Run astral-sh/setup-uv@v6",
+        "Run actions/setup-python@v5",
+        "Ruff lint",
+        "Ruff format check",
+        "Mypy",
+        "Run tests",
+    )
     published: list[dict[str, Any]] = []
     calls = []
     fixed = {
+        "": {"full_name": git.repository, "default_branch": "main"},
         "issues/comments/60": dispatch_comment,
         "issues/comments/61": ingress,
         "issues/50": event["issue"],
@@ -202,6 +242,46 @@ def test_fresh_independently_authorized_marker_enters_application(
     def read(repo: str, token: str, path: str, **options: Any) -> object:
         endpoint = urlsplit(path).path
         calls.append((options.get("method", "GET"), path))
+        if endpoint == "actions/workflows/quality.yml/runs":
+            query = parse_qs(urlsplit(path).query)
+            assert query["head_sha"] == [git.base]
+            rows = [quality_run] if query["event"] == ["push"] else []
+            return {"total_count": len(rows), "workflow_runs": rows}
+        if endpoint in {"actions/runs/80/attempts/1", "actions/runs/80/attempts/2"}:
+            failed = False
+            return {
+                **quality_run,
+                "run_attempt": int(endpoint[-1]),
+                "conclusion": "failure" if failed else "success",
+            }
+        if endpoint in {"actions/runs/80/attempts/1/jobs", "actions/runs/80/attempts/2/jobs"}:
+            attempt = int(endpoint.split("/")[-2])
+            failed = False
+            return {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": 80 + attempt,
+                        "run_id": 80,
+                        "run_attempt": attempt,
+                        "head_sha": git.base,
+                        "name": "quality",
+                        "status": "completed",
+                        "conclusion": "failure" if failed else "success",
+                        "steps": [
+                            {
+                                "name": name,
+                                "number": index,
+                                "status": "completed",
+                                "conclusion": "failure"
+                                if failed and name == "Run tests"
+                                else "success",
+                            }
+                            for index, name in enumerate(quality_steps, 1)
+                        ],
+                    }
+                ],
+            }
         if endpoint in fixed:
             return fixed[endpoint]
         if endpoint.startswith("contents/"):
@@ -331,6 +411,48 @@ def test_fresh_independently_authorized_marker_enters_application(
         quality_observation=green,
     )
 
+    run_command = validation_resource._run_candidate_command
+
+    def local_git_fetch(command: tuple[str, ...], *, cwd: Path, environment: dict[str, str]) -> Any:
+        if command[:2] == ("git", "fetch"):
+            origin = f"https://github.com/{git.repository}.git"
+            assert origin in command
+            return run_command(
+                tuple(git.directory.as_uri() if arg == origin else arg for arg in command),
+                cwd=cwd,
+                environment={**environment, "GIT_ALLOW_PROTOCOL": "file"},
+            )
+        return run_command(command, cwd=cwd, environment=environment)
+
+    monkeypatch.setattr(validation_resource, "_run_candidate_command", local_git_fetch)
+
+    def log_read(repo: str, token: str, job_id: int) -> str:
+        assert repo == git.repository and token and job_id in (81, 82)
+        return "\n".join(
+            (
+                "##[group]Run actual_sha=$(git rev-parse HEAD)",
+                "##[endgroup]",
+                f"quality_repository={repo}",
+                f"quality_target_sha={git.base}",
+                f"quality_checkout_sha={git.base}",
+                f"quality_definition_sha={git.base}",
+                "quality_run_id=80",
+                f"quality_run_attempt={job_id - 80}",
+                "##[group]Run astral-sh/setup-uv@v6",
+            )
+        )
+
+    # Only the transport/log adapter is substituted; the current admission
+    # helper (when available) must validate the actual native artifact, exact
+    # ordinary checkout and proposed current Git result itself.
+    native_admission = getattr(dispatch, "qualify_fresh_marker_admission", None)
+    if native_admission is not None:
+
+        def local_admission(*args: Any, **kwargs: Any) -> Any:
+            return native_admission(*args, **kwargs, log_read=log_read)
+
+        monkeypatch.setattr(dispatch, "qualify_fresh_marker_admission", local_admission)
+
     # Model only the inherited independent review/Strict fixture; verify the exact
     # approval scope (1.1), PR, revisions, file and accepted task preimage for real.
     def scope(
@@ -428,11 +550,18 @@ def test_fresh_independently_authorized_marker_enters_application(
             pytrace=False,
         )
     assert result == 0, (seen_proofs, list(reversed(calls[-15:])), published, git.mutations)
-    assert len(observed) >= 1 and scope_calls
+    assert scope_calls
+    if prior_unknown:
+        assert not observed  # old unknown [or incomplete] is not the new authority
+    else:
+        assert len(observed) >= 1
     (decision,) = [effects.parse_application_decision(row["body"]) for row in published]
     assert decision is not None and decision.disposition == "ACCEPTED"
     assert decision.request_comment_id == 61
     assert decision.request_body_sha256 == hashlib.sha256(body.encode()).hexdigest()
+    immutable = json.loads(decision.raw_worker_result)
+    assert immutable["_native_development_dispatch"]["run_id"] == 70
+    assert ("_native_development_predecessor" in immutable) is not prior_unknown
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines() if "=" in line)
     assert outputs["carrier_required"] == "true"
     plan = json.loads(base64.b64decode(outputs["carrier_plan_b64"]))
@@ -440,9 +569,74 @@ def test_fresh_independently_authorized_marker_enters_application(
     assert not plan["force"] and not plan["requested"]["force"]
     assert plan["expected"]["ref_sha"] == git.base
     saved = plan["requested"]["sha"]
-    assert git.git("show", "-s", "--format=%P", saved) == git.base
+    parent = git.git("show", "-s", "--format=%P", saved)
+    expected = git.entries(git.base)
+    if prior_unknown:
+        assert git.git("show", "-s", "--format=%P", parent) == f"{git.base} {git.main}"
+        merged_readme = shared_lines.replace("readme line 0", "Actual default advance").replace(
+            "readme line 19", "Legitimate peer work to preserve"
+        )
+        expected["README.md"] = {**expected["README.md"], "sha": git.blob(merged_readme)}
+    else:
+        assert parent == git.base
     assert git.entries(saved) == {
-        **git.entries(git.base),
-        git.path: {**git.entries(git.base)[git.path], "sha": git.desired},
+        **expected,
+        git.path: {**expected[git.path], "sha": git.desired},
     }
     assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
+
+    # Exercise the real Carrier consumer after Application prepared the exact
+    # plan. Only the provider transport and ingress evidence use fixtures.
+    parsed_plan = carrier_core.parse_carrier_plan_document(plan)
+    q = carrier_core.QualifiedCarrierPlan(61, 70, 1, 71, "sha256:" + "a" * 64, parsed_plan)
+    ref = f"refs/heads/{git.branch}"
+    submitted: list[str] = []
+
+    def qualify_ref(value: carrier_core.QualifiedCarrierPlan) -> carrier_core.CarrierQualification:
+        assert value == q
+        result = materialization.prove_materialization(
+            correction,
+            git.source,
+            repository=git.repository,
+            token=os.environ["GITHUB_TOKEN"],
+            current_revision=git.main,
+            default_branch="main",
+            accepted_authorization_revision=git.main,
+            accepted_intent=True,
+            physical_marker_save=True,
+        )
+        if result.disposition == "COMPLETE":
+            assert result.witness is not None
+            if prior_unknown:
+                assert result.witness.native_marker_normalized
+            assert result.witness is not None and result.witness.revision == saved
+            return "COMPLETE"
+        if result.disposition == "INCOMPLETE" and git.git("rev-parse", ref) == git.base:
+            return "ELIGIBLE"
+        return "UNKNOWN"
+
+    def lose_response(request: Request, **_: object) -> bytes:
+        assert isinstance(request.data, bytes)
+        change = json.loads(request.data)["variables"]["input"]["refUpdates"]
+        assert change == [{"name": ref, "beforeOid": git.base, "afterOid": saved, "force": False}]
+        git.git("update-ref", ref, saved, git.base)
+        git.set_head(saved)
+        submitted.append(saved)
+        raise OSError("fixture: response lost after the Git ref update")
+
+    monkeypatch.setattr(carrier_core, "github_write_bytes", lose_response)
+    result_label = carrier_core.consume_qualified_ref_cas(
+        q,
+        qualify=qualify_ref,
+        read_repository=lambda repo: {
+            "full_name": repo,
+            "node_id": "R_1",
+            "default_branch": "main",
+        },
+        token=os.environ["GITHUB_TOKEN"],
+    )
+    assert result_label == "reconciled-complete"
+    assert submitted == [saved]
+    assert git.git("rev-parse", ref) == saved
+    assert git.entries(saved)["README.md"] == expected["README.md"]
+    assert git.git("show", f"{saved}:{git.path}") == marked.rstrip()

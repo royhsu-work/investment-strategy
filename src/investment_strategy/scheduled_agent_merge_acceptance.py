@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, TypedDict, cast
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -751,6 +751,14 @@ def _merge_effect_allows(
     return not failed
 
 
+if TYPE_CHECKING:
+    from investment_strategy.issue_comment_bridge import FreshMarkerAdmission
+
+
+class _FreshMarkerEffectOptions(TypedDict, total=False):
+    fresh_marker_admission: FreshMarkerAdmission
+
+
 def run_effect_application(
     raw_worker_result: str,
     *,
@@ -775,6 +783,7 @@ def run_effect_application(
     proven_empty_original_effects: bool = False,
     original_322_recovery: bool = False,
     settled_reconciliation_base: str | None = None,
+    fresh_marker_admission: FreshMarkerAdmission | None = None,
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
@@ -813,6 +822,12 @@ def run_effect_application(
         ),
         accepted_correction_observer=accepted_correction_observer,
     )
+
+    if fresh_marker_admission is not None:
+        adapter.bind_fresh_marker_admission(
+            fresh_marker_admission,
+            application_request_body=application_request_body,
+        )
 
     def apply_with_fresh_guard(effect: StagedEffect) -> None:
         if pre_apply_guard is not None and not pre_apply_guard(effect):
@@ -903,6 +918,7 @@ def run_guarded_effect_application(
     proven_empty_original_effects: bool = False,
     original_322_recovery: bool = False,
     settled_reconciliation_base: str | None = None,
+    fresh_marker_admission: FreshMarkerAdmission | None = None,
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
@@ -934,6 +950,9 @@ def run_guarded_effect_application(
                 rejection=rejections[-1] if rejections else None,
             )
 
+    marker_options: _FreshMarkerEffectOptions = {}
+    if fresh_marker_admission is not None:
+        marker_options["fresh_marker_admission"] = fresh_marker_admission
     applied_batch, result = run_effect_application(
         raw_worker_result,
         source=source,
@@ -966,6 +985,7 @@ def run_guarded_effect_application(
             expected_change=expected_change,
             on_rejection=rejections.append,
         ),
+        **marker_options,
     )
     if not result.applied and rejections:
         result = replace(result, rejection=rejections[-1])

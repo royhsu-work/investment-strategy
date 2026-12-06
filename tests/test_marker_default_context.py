@@ -9,6 +9,7 @@ from typing import Literal, TypedDict
 
 import pytest
 
+from investment_strategy import issue_comment_bridge as bridge
 from investment_strategy import scheduled_agent_formal_qualification as formal
 
 SPEC = "openspec/specs/scheduled-agent-workflow/spec.md"
@@ -183,3 +184,143 @@ def test_archive_uses_complete_approved_bodies_and_rejects_unsupported_or_confli
     n = evidence["normalized"]
     changed = _native_snapshot(tmp_path, "archive-drift", {**n.bodies, DELTA: bad_delta})
     assert formal.project_marker_archive(changed, change=CHANGE) is None
+
+
+def _synthetic_rule(title: bytes, subject: bytes) -> bytes:
+    return b"### Requirement: " + title + b"\n\nThe " + subject + b" SHALL stay exact.\n"
+
+
+@pytest.mark.parametrize(
+    ("basis", "change", "expected"),
+    [
+        ("original", "none", True),
+        ("marker", "none", True),
+        ("superseded", "none", True),
+        ("already-current", "none", True),
+        ("superseded", "legacy-only", False),
+        ("superseded", "retain-old-and-new", False),
+        ("original", "fresh-rule-drift", False),
+        ("original", "marker-rule-drift", False),
+        ("original", "unrelated-body-drift", False),
+        ("original", "protected-workflow-drift", False),
+        ("original", "approved-task-drift", False),
+        ("original", "archive-modifies-fresh-rule", False),
+        ("original", "unrelated-canonical-drift", False),
+        ("corrupt-legacy", "none", False),
+        ("corrupt-fresh", "none", False),
+    ],
+)
+def test_fresh_marker_only_reuses_review_under_exact_current_rule(
+    evidence: Inputs,
+    basis: str,
+    change: str,
+    expected: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy = _synthetic_rule(
+        b"Ungranted normalized marker plan recovery preserves the accepted effect", b"old rule"
+    )
+    fresh = _synthetic_rule(
+        b"Authorized completion marking recovers through current PR delivery", b"current rule"
+    )
+    monkeypatch.setattr(
+        formal, "_MARKER_RECOVERY_SHA256", hashlib.sha256(legacy.rstrip(b"\n")).hexdigest()
+    )
+    monkeypatch.setattr(
+        formal, "_FRESH_MARKER_REQUIREMENT_SHA256", hashlib.sha256(fresh.rstrip(b"\n")).hexdigest()
+    )
+    history = BASE
+    if basis != "original":
+        history += b"\n" + RULE
+    if basis in ("superseded", "corrupt-legacy"):
+        history += b"\n" + (legacy if basis == "superseded" else legacy.replace(b"old", b"stale"))
+    if basis in ("already-current", "corrupt-fresh"):
+        history += b"\n" + (
+            fresh if basis == "already-current" else fresh.replace(b"current rule", b"weaker rule")
+        )
+    current = BASE + b"\n" + RULE + b"\n" + fresh
+    if change == "legacy-only":
+        current = BASE + b"\n" + RULE + b"\n" + legacy
+    elif change == "retain-old-and-new":
+        current += b"\n" + legacy
+    elif change == "fresh-rule-drift":
+        current = current.replace(b"current rule SHALL", b"current rule MAY")
+    elif change == "marker-rule-drift":
+        current = current.replace(b"Only the known", b"Only the proposed")
+    elif change == "unrelated-body-drift":
+        current = current.replace(b"The prior body", b"The subsequent body")
+    history_keys: tuple[Literal["historical_default", "reviewed", "head"], ...] = (
+        "historical_default",
+        "reviewed",
+        "head",
+    )
+    for key in history_keys:
+        evidence[key] = _native_snapshot(
+            tmp_path, f"revision-{key}", {**evidence[key].bodies, SPEC: history}
+        )
+
+    actual = {**evidence["actual_default"].bodies, SPEC: current}
+    normalized = {**evidence["normalized"].bodies, SPEC: current}
+    if change == "protected-workflow-drift":
+        actual[WORKFLOW] = normalized[WORKFLOW] = b"modified Quality\n"
+    elif change == "unrelated-canonical-drift":
+        actual[OTHER_SPEC] = normalized[OTHER_SPEC] = BASE + b"\n" + ADDED
+    elif change == "approved-task-drift":
+        normalized[TASK] = TASKS.replace(b"Second criterion", b"Weakened criterion")
+    elif change == "archive-modifies-fresh-rule":
+        normalized[DELTA] = b"## MODIFIED Requirements\n\n" + fresh.replace(
+            b"current rule", b"weaker rule"
+        )
+        active_keys: tuple[Literal["reviewed", "head"], ...] = ("reviewed", "head")
+        for key in active_keys:
+            evidence[key] = _native_snapshot(
+                tmp_path,
+                f"archive-{key}",
+                {**evidence[key].bodies, DELTA: normalized[DELTA]},
+            )
+    evidence["actual_default"] = _native_snapshot(tmp_path, "fresh-default", actual)
+    evidence["normalized"] = _native_snapshot(tmp_path, "fresh-normalized", normalized)
+
+    def qualifies(*, fresh: bool, legacy: bool = False) -> bool:
+        return formal.marker_default_context_applies(
+            change=CHANGE,
+            approved_scope=("1.1", "1.2"),
+            historical_default_is_ancestor=True,
+            fresh_marker_correction=fresh,
+            allow_marker_recovery=legacy,
+            **evidence,
+        )
+
+    assert qualifies(fresh=True) is expected
+    assert not qualifies(fresh=True, legacy=True)
+    assert not qualifies(fresh=False)
+
+    historical = evidence["historical_default"]
+    live = evidence["actual_default"]
+
+    def read_content(repo: str, token: str, *, path: str, revision: str) -> str:
+        assert repo == "fixture/repo" and token
+        snapshot = historical if revision == historical.revision else live
+        return snapshot.bodies[path].decode()
+
+    changed = frozenset(
+        path
+        for path in historical.bodies.keys() | live.bodies.keys()
+        if historical.bodies.get(path) != live.bodies.get(path)
+    )
+    monkeypatch.setattr(bridge, "_content_text_at", read_content)
+    monkeypatch.setattr(bridge, "_ancestor_comparison_paths", lambda *_a, **_k: changed)
+
+    # The successor review uses the same canonical predicate; active-scope
+    # changes above are separately rejected by the full write-context check.
+    reviewed_paths = bridge._marker_governed_paths_preserved(
+        "fixture/repo",
+        "local-only",
+        before=historical.revision,
+        after=live.revision,
+        fresh_marker_correction=True,
+    )
+    assert reviewed_paths is (
+        expected or change in {"approved-task-drift", "archive-modifies-fresh-rule"}
+    )
