@@ -1919,8 +1919,10 @@ def _marker_plan_objects(
     request: MaterializationRequest,
     source: WorkerRequest,
     plan: CarrierPlan,
+    *,
+    allow_direct: bool = False,
 ) -> tuple[str, str, str] | None:
-    """Bind the exact marker plan to H, its detached authored parent N and T."""
+    """Bind an exact marker plan to H, its qualified authored parent, and T."""
     ref = f"refs/heads/{request.branch}"
     target, parents, tree = (
         plan.requested.get("sha"),
@@ -1949,7 +1951,7 @@ def _marker_plan_objects(
         or len(parents) != 1
         or not isinstance(parent := parents[0], str)
         or not _valid_sha(parent)
-        or parent == request.base_sha
+        or (parent == request.base_sha and not allow_direct)
         or not isinstance(tree, str)
         or not _valid_sha(tree)
         or plan.expected_postcondition.get("ref") != ref

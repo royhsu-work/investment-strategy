@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request
@@ -21,6 +22,7 @@ from investment_strategy import scheduled_agent_application_carrier as carrier
 from investment_strategy import scheduled_agent_application_materialization as materialization
 from investment_strategy import scheduled_agent_carrier as carrier_core
 from investment_strategy import scheduled_agent_effects as effects
+from investment_strategy import scheduled_agent_formal_qualification as formal
 from investment_strategy import scheduled_agent_merge_acceptance as acceptance
 from investment_strategy import scheduled_agent_validation_resource as validation_resource
 from investment_strategy.scheduled_agent_checkin import checkin_title
@@ -28,6 +30,9 @@ from investment_strategy.scheduled_agent_runtime import (
     GitHubIssueObservation,
     acquire_dispatch_preflight,
 )
+from tests.test_marker_default_context import BASE as CANONICAL_FIXTURE
+from tests.test_marker_default_context import RULE as MARKER_FIXTURE
+from tests.test_marker_default_context import _synthetic_rule
 from tests.test_scheduled_agent_application_bridge import _accepted_record, _effect_request, _event
 from tests.test_scheduled_agent_application_materialization import _CHANGE, _ProofGitRepository
 
@@ -44,10 +49,19 @@ STEPS = (
 
 
 @pytest.mark.parametrize(
-    "prior_unknown", [False, True], ids=["clean-frontier-control", "older-unknown-red"]
+    ("prior_unknown", "advance_after_accept", "direct_r3"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+    ids=[
+        "clean-frontier-control",
+        "older-unknown-red",
+        "default-advances-after-own-accept",
+        "direct-r3",
+    ],
 )
 def test_fresh_independently_authorized_marker_enters_application(
     prior_unknown: bool,
+    advance_after_accept: bool,
+    direct_r3: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -58,8 +72,27 @@ def test_fresh_independently_authorized_marker_enters_application(
     unmarked = "## 1. Implementation\n\n- [ ] 1.1 Work\n- [ ] 1.2 Other scope\n"
     marked = unmarked.replace("[ ] 1.1", "[x] 1.1")
     shared_lines = "".join(f"readme line {position}\n" for position in range(20))
+    baseline_content = {
+        ".github/workflows/quality.yml": "name: Quality\n",
+        "README.md": shared_lines,
+    }
+    if direct_r3:
+        fresh = _synthetic_rule(
+            formal._FRESH_MARKER_REQUIREMENT, b"public same-source marker correction fixture"
+        )
+        monkeypatch.setattr(
+            formal, "_MARKER_REQUIREMENT_SHA256", hashlib.sha256(MARKER_FIXTURE).hexdigest()
+        )
+        monkeypatch.setattr(
+            formal,
+            "_FRESH_MARKER_REQUIREMENT_SHA256",
+            hashlib.sha256(fresh.rstrip(b"\n")).hexdigest(),
+        )
+        baseline_content[dispatch._MARKER_SPEC_PATH] = (
+            CANONICAL_FIXTURE + b"\n" + MARKER_FIXTURE + b"\n" + fresh
+        ).decode()
     actual_pr_base = git.commit(
-        {".github/workflows/quality.yml": "name: Quality\n", "README.md": shared_lines},
+        baseline_content,
         "Default before PR",
         (git.base,),
     )
@@ -69,7 +102,7 @@ def test_fresh_independently_authorized_marker_enters_application(
             "Current default advanced",
             (actual_pr_base,),
         )
-        if prior_unknown
+        if prior_unknown and not direct_r3
         else actual_pr_base
     )
     git.authorization = git.main
@@ -323,6 +356,9 @@ def test_fresh_independently_authorized_marker_enters_application(
                 "body": body_sent,
                 "user": {"login": "github-actions[bot]"},
                 "performed_via_github_app": {"slug": "github-actions"},
+                "created_at": "2026-11-30T23:02:00Z",
+                "updated_at": "2026-11-30T23:02:00Z",
+                "issue_url": f"https://api.github.com/repos/{git.repository}/issues/322",
             }
             published.append(comment)
             return comment
@@ -332,9 +368,11 @@ def test_fresh_independently_authorized_marker_enters_application(
             return published[0]
         return git.api(repo, token, path, **options)
 
+    artifact_downloads = {"actions/artifacts/72/zip": artifact}
+
     def download(repo: str, token: str, path: str) -> bytes:
-        assert repo == git.repository and path == "actions/artifacts/72/zip"
-        return artifact
+        assert repo == git.repository
+        return artifact_downloads[path]
 
     def preflight(*_args: object) -> Any:
         return acquire_dispatch_preflight(
@@ -368,11 +406,14 @@ def test_fresh_independently_authorized_marker_enters_application(
     monkeypatch.setattr(acceptance, "acquire_current_github_preflight", preflight)
     monkeypatch.setattr(validation_resource, "acquire_current_github_preflight", preflight)
     monkeypatch.setattr(dispatch, "read_github_artifact_bytes", download)
+    producer_definition = git.main
     real_qualify = dispatch.qualify_development_dispatch_source
 
     def qualify(*args: Any, **kw: Any) -> dispatch.DevelopmentDispatchSource:
         result = real_qualify(*args, **{**kw, "read": read})
-        assert result == dispatch.DevelopmentDispatchSource(60, 70, 1, 71, 72, digest, git.main)
+        assert result == dispatch.DevelopmentDispatchSource(
+            60, 70, 1, 71, 72, digest, producer_definition
+        )
         return result
 
     monkeypatch.setattr(dispatch, "qualify_development_dispatch_source", qualify)
@@ -518,6 +559,7 @@ def test_fresh_independently_authorized_marker_enters_application(
     monkeypatch.setenv("GITHUB_TOKEN", "local-only")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("GITHUB_RUN_ID", "200")
     monkeypatch.setattr(
         sys,
         "argv",
@@ -529,6 +571,8 @@ def test_fresh_independently_authorized_marker_enters_application(
             git.main,
             "--default-branch",
             "main",
+            "--recovery-evidence-path",
+            str(tmp_path / "recovery.json"),
         ],
     )
     try:
@@ -571,7 +615,7 @@ def test_fresh_independently_authorized_marker_enters_application(
     saved = plan["requested"]["sha"]
     parent = git.git("show", "-s", "--format=%P", saved)
     expected = git.entries(git.base)
-    if prior_unknown:
+    if prior_unknown and not direct_r3:
         assert git.git("show", "-s", "--format=%P", parent) == f"{git.base} {git.main}"
         merged_readme = shared_lines.replace("readme line 0", "Actual default advance").replace(
             "readme line 19", "Legitimate peer work to preserve"
@@ -585,10 +629,317 @@ def test_fresh_independently_authorized_marker_enters_application(
     }
     assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
 
+    qualified = None
+    if prior_unknown:
+        original_fixed = fixed.copy()
+        recovery_raw = (tmp_path / "recovery.json").read_bytes()
+        plan_raw = base64.b64decode(outputs["carrier_plan_b64"])
+        app_run = {
+            **run,
+            "id": 200,
+            "workflow_id": 2,
+            "path": ".github/workflows/scheduled-agent-application.yml",
+            "display_title": dispatch.render_application_run_name(61),
+            "created_at": "2026-11-30T23:01:20Z",
+            "run_started_at": "2026-11-30T23:01:21Z",
+            "updated_at": "2026-11-30T23:03:00Z",
+        }
+        app_job = {
+            **job,
+            "id": 201,
+            "run_id": 200,
+            "name": "apply",
+            "started_at": "2026-11-30T23:01:22Z",
+            "completed_at": "2026-11-30T23:02:55Z",
+            "steps": [
+                {"name": "Upload exact application recovery evidence", "conclusion": "success"},
+                {
+                    "name": "Upload exact external carrier plan",
+                    "conclusion": "success",
+                    "started_at": "2026-11-30T23:02:14Z",
+                    "completed_at": "2026-11-30T23:02:40Z",
+                },
+            ],
+        }
+        app_artifacts = [
+            {
+                "id": artifact_id,
+                "name": name,
+                "expired": False,
+                "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                "workflow_run": {"id": 200, "head_sha": git.main},
+                "created_at": "2026-11-30T23:02:20Z",
+            }
+            for artifact_id, name, raw in (
+                (202, "application-recovery-evidence", recovery_raw),
+                (203, "carrier-plan.json", plan_raw),
+            )
+        ]
+        artifact_downloads.update(
+            {
+                "actions/artifacts/202/zip": recovery_raw,
+                "actions/artifacts/203/zip": plan_raw,
+            }
+        )
+        now_at = "2026-11-30T23:05:00Z"
+        current_request = {
+            **dispatch_comment,
+            "id": 62,
+            "body": "DISPATCH_REQUEST\nRequested-At: " + now_at,
+            "created_at": now_at,
+            "updated_at": now_at,
+        }
+        if advance_after_accept:
+            git.main = git.commit(
+                {"release-note.txt": "An unrelated deployed advance"},
+                "Independent default advance after own marker ACCEPT",
+                (producer_definition,),
+            )
+        current_run = {
+            **run,
+            "head_sha": git.main,
+            "id": 74,
+            "workflow_id": 1,
+            "display_title": dispatch.render_dispatch_run_name(62),
+            "created_at": now_at,
+            "run_started_at": now_at,
+            "updated_at": now_at,
+            "status": "in_progress",
+            "conclusion": None,
+        }
+        stale = {
+            **run,
+            "id": 69,
+            "workflow_id": 1,
+            "head_sha": "a" * 40,
+            "display_title": dispatch.render_dispatch_run_name(45),
+            "updated_at": "2026-11-30T22:42:00Z",
+        }
+        # WORKER_RESULT issue_comment also triggered the Bridge, whose
+        # authenticated no-emission finished before the ACCEPT.
+        unrelated = {
+            **run,
+            "id": 73,
+            "workflow_id": 1,
+            "display_title": dispatch.render_dispatch_run_name(61),
+            "created_at": INGRESS_AT,
+            "run_started_at": INGRESS_AT,
+            "updated_at": "2026-11-30T23:01:30Z",
+        }
+        fixed.update(
+            {
+                "issues/322": {"number": 322, "state": "open"},
+                "issues/322/timeline": [],
+                "issues/comments/62": current_request,
+                "issues/50/comments": [dispatch_comment, ingress, current_request],
+                "issues/comments": [dispatch_comment, ingress, *published, current_request],
+                "actions/runs/70": {**run, "workflow_id": 1},
+                "actions/artifacts/72": artifact_metadata,
+                "actions/workflows/scheduled-agent-bridge.yml/runs": {
+                    "total_count": 4,
+                    "workflow_runs": [current_run, unrelated, {**run, "workflow_id": 1}, stale],
+                },
+                "actions/workflows/scheduled-agent-application.yml/runs": {
+                    "total_count": 1,
+                    "workflow_runs": [app_run],
+                },
+                "actions/runs/200": app_run,
+                "actions/jobs/201": app_job,
+                "actions/runs/200/attempts/1/jobs": {"total_count": 1, "jobs": [app_job]},
+                "actions/runs/200/artifacts": {"total_count": 2, "artifacts": app_artifacts},
+            }
+        )
+        with monkeypatch.context() as dispatch_patch:
+            # Model only the unchanged selected preparation frontier and review
+            # predicates; all sourced acceptance / Application / grant / Git and
+            # serialized continuation matching below are real production code.
+            real_content = dispatch._content_text_at
+            dispatch_patch.setattr(
+                dispatch,
+                "_content_text_at",
+                lambda *a, **kw: (
+                    "canonical"
+                    if kw["path"] == dispatch._MARKER_SPEC_PATH
+                    else real_content(*a, **kw)
+                ),
+            )
+            dispatch_patch.setattr(dispatch, "_canonical_sections", lambda *_: {})
+            dispatch_patch.setattr(
+                dispatch, "_exact_fresh_marker_correction_context", lambda *_: True
+            )
+            dispatch_patch.setattr(
+                dispatch, "_derive_frontier", lambda **_: (SimpleNamespace(change=_CHANGE), True)
+            )
+            dispatch_patch.setattr(
+                dispatch, "_claimed_open_carriers", lambda *_, **__: ({"number": 324},)
+            )
+            dispatch_patch.setattr(
+                dispatch,
+                "qualify_implementation_carrier",
+                lambda **_: SimpleNamespace(
+                    disposition="QUALIFIED",
+                    reason=None,
+                    branch=git.branch,
+                    head_sha=git.base,
+                    default_branch="main",
+                    default_revision=git.main,
+                ),
+            )
+            dispatch_patch.setattr(
+                dispatch, "_ordinary_implementation_scope", lambda *_, **__: (None, 0)
+            )
+            dispatch_patch.setattr(dispatch, "acquire_current_github_preflight", preflight)
+            dispatch_patch.setattr(
+                dispatch, "observe_fresh_marker_ordinary_quality", lambda *_, **__: green
+            )
+            dispatch_patch.setattr(
+                dispatch,
+                "qualify_application_completion",
+                lambda *_, **__: pytest.fail(
+                    "the old accepted completion reducer must not own this marker"
+                ),
+            )
+            dispatch_event = tmp_path / "dispatch.json"
+            dispatch_output = tmp_path / "dispatch-output.json"
+            dispatch_event.write_text(json.dumps({**event, "comment": current_request}))
+            dispatch_patch.setenv("GITHUB_RUN_ID", "74")
+            dispatch_patch.setenv("GITHUB_RUN_ATTEMPT", "1")
+            dispatch_patch.setenv("GITHUB_WORKFLOW_SHA", git.main)
+            dispatch_patch.setenv("GITHUB_SHA", git.main)
+            dispatch_patch.setattr(
+                sys,
+                "argv",
+                [
+                    "dispatch",
+                    "--event-path",
+                    str(dispatch_event),
+                    "--revision",
+                    git.main,
+                    "--github-output",
+                    str(tmp_path / "dispatch-output"),
+                    "--result-payload",
+                    str(dispatch_output),
+                ],
+            )
+            assert dispatch.main() == 0
+            handoff = dispatch.parse_dispatch_result_document(dispatch_output.read_bytes())
+            assert handoff.reason == "application-completion-carrier-required", (
+                handoff,
+                calls[-35:],
+            )
+            assert (
+                handoff.qualified_carrier is not None
+                and handoff.qualified_carrier.plan.plan_id == plan["plan_id"]
+            )
+            qualified = handoff.qualified_carrier
+            assert handoff.application_continuation is not None
+            transport = dispatch.parse_application_continuation_request(
+                handoff.application_continuation
+            )
+            assert transport is not None and transport.original_request_comment_id == 61
+            assert (
+                transport.predecessor_run_id,
+                transport.predecessor_job_id,
+                transport.predecessor_artifact_id,
+            ) == (200, 201, 202)
+            assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
+
+            # GitHub has the prior grant result, but there is still no ACK or
+            # ref change. Redispatch must not issue the same plan again.
+            first_raw = dispatch_output.read_bytes()
+            first_run = {
+                **current_run,
+                "status": "completed",
+                "conclusion": "success",
+                "updated_at": "2026-11-30T23:06:00Z",
+            }
+            later_stamp = "2026-11-30T23:07:00Z"
+            later_request = {
+                **current_request,
+                "id": 63,
+                "body": "DISPATCH_REQUEST\nRequested-At: " + later_stamp,
+                "created_at": later_stamp,
+                "updated_at": later_stamp,
+            }
+            later_run = {
+                **current_run,
+                "id": 75,
+                "display_title": dispatch.render_dispatch_run_name(63),
+                "created_at": later_stamp,
+                "run_started_at": later_stamp,
+                "updated_at": later_stamp,
+            }
+            fixed.update(
+                {
+                    "issues/comments/63": later_request,
+                    "issues/50/comments": [
+                        dispatch_comment,
+                        ingress,
+                        current_request,
+                        later_request,
+                    ],
+                    "issues/comments": [
+                        dispatch_comment,
+                        ingress,
+                        *published,
+                        current_request,
+                        later_request,
+                    ],
+                    "actions/workflows/scheduled-agent-bridge.yml/runs": {
+                        "total_count": 5,
+                        "workflow_runs": [
+                            later_run,
+                            first_run,
+                            unrelated,
+                            {**run, "workflow_id": 1},
+                            stale,
+                        ],
+                    },
+                    "actions/runs/74/attempts/1/jobs": {
+                        "total_count": 1,
+                        "jobs": [
+                            {
+                                **job,
+                                "id": 76,
+                                "run_id": 74,
+                                "head_sha": git.main,
+                                "started_at": now_at,
+                                "completed_at": first_run["updated_at"],
+                            }
+                        ],
+                    },
+                    "actions/runs/74/artifacts": {
+                        "total_count": 1,
+                        "artifacts": [
+                            {
+                                **artifact_metadata,
+                                "id": 77,
+                                "digest": "sha256:" + hashlib.sha256(first_raw).hexdigest(),
+                                "workflow_run": {"id": 74, "head_sha": git.main},
+                                "created_at": "2026-11-30T23:05:40Z",
+                            }
+                        ],
+                    },
+                }
+            )
+            artifact_downloads["actions/artifacts/77/zip"] = first_raw
+            dispatch_event.write_text(json.dumps({**event, "comment": later_request}))
+            dispatch_patch.setenv("GITHUB_RUN_ID", "75")
+            assert dispatch.main() == 0
+            repeated = dispatch.parse_dispatch_result_document(dispatch_output.read_bytes())
+            assert repeated.reason == "application-completion-carrier-outcome-missing"
+            assert repeated.qualified_carrier is None and repeated.application_continuation is None
+            assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
+        fixed.clear()
+        fixed.update(original_fixed)
+        git.main = producer_definition
+
     # Exercise the real Carrier consumer after Application prepared the exact
     # plan. Only the provider transport and ingress evidence use fixtures.
     parsed_plan = carrier_core.parse_carrier_plan_document(plan)
-    q = carrier_core.QualifiedCarrierPlan(61, 70, 1, 71, "sha256:" + "a" * 64, parsed_plan)
+    q = qualified or carrier_core.QualifiedCarrierPlan(
+        61, 70, 1, 71, "sha256:" + "a" * 64, parsed_plan
+    )
     ref = f"refs/heads/{git.branch}"
     submitted: list[str] = []
 
@@ -608,7 +959,7 @@ def test_fresh_independently_authorized_marker_enters_application(
         if result.disposition == "COMPLETE":
             assert result.witness is not None
             if prior_unknown:
-                assert result.witness.native_marker_normalized
+                assert result.witness.native_marker_normalized is not direct_r3
             assert result.witness is not None and result.witness.revision == saved
             return "COMPLETE"
         if result.disposition == "INCOMPLETE" and git.git("rev-parse", ref) == git.base:

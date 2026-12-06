@@ -66,6 +66,8 @@ class _MaterializationContext(TypedDict):
     "case",
     [
         "exact-t",
+        "fresh-independent-successor",
+        "fresh-direct-successor",
         "earlier-slice",
         "h-is-not-t",
         "same-path-drift",
@@ -86,6 +88,8 @@ class _MaterializationContext(TypedDict):
 def test_exact_native_quality_follows_the_one_physical_marker_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    fresh = case.startswith("fresh-")
+    direct = case == "fresh-direct-successor"
     git = _ProofGitRepository(tmp_path / "git")
     git.source = WorkerRequest(322, "executor", "implement-change")
     git.routing = git.source.action
@@ -134,7 +138,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     }
     if case == "same-path-drift":
         change[git.path] = unchecked + "\nNew acceptance text\n"
-    d = git.commit(change, "Advance default independently", (fork,))
+    d = fork if direct else git.commit(change, "Advance default independently", (fork,))
     git.base = h
     git.main = git.authorization = d
     git.set_head(h)
@@ -190,8 +194,12 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                             "name": "quality",
                             "status": "completed",
                             "conclusion": "success",
-                            "started_at": "2026-10-04T06:00:18Z",
-                            "completed_at": "2026-10-04T06:00:24Z",
+                            "started_at": "2026-10-04T06:00:32Z"
+                            if fresh and run == 702
+                            else "2026-10-04T06:00:18Z",
+                            "completed_at": "2026-10-04T06:00:36Z"
+                            if fresh and run == 702
+                            else "2026-10-04T06:00:24Z",
                             "steps": [
                                 {
                                     "name": name,
@@ -216,6 +224,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 "head_sha": target,
                 "status": "completed",
                 "conclusion": "success",
+                "created_at": "2026-10-04T06:00:17Z" if run == 701 else "2026-10-04T06:00:31Z",
+                "updated_at": "2026-10-04T06:00:25Z" if run == 701 else "2026-10-04T06:00:37Z",
             }
         if route.startswith("git/blobs/"):
             oid = route.removeprefix("git/blobs/")
@@ -322,7 +332,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         assert git.mutations == []
         assert git.head == h
         return
-    assert prepared.marker_normalization is not None, prepared
+    assert (prepared.marker_normalization is None) == direct, prepared
     with pytest.raises(CarrierRequired) as pending:
         materialization.apply_materialization(
             marker,
@@ -357,9 +367,13 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     writes = tuple(git.mutations)
     proof = prove_marker()
     assert proof.target is not None and proof.witness is not None, proof
-    assert proof.target.revision == t and proof.witness.native_marker_normalized
-    n = proof.witness.revisions.authored_parent
-    assert n is not None and git.git("show", "-s", "--format=%P", n).split() == [h, d]
+    assert proof.target.revision == t and proof.witness.native_marker_normalized != direct
+    n = proof.witness.revisions.authored_parent if not direct else h
+    if direct:
+        assert git.git("show", "-s", "--format=%P", t).split() == [h]
+    else:
+        assert n is not None and git.git("show", "-s", "--format=%P", n).split() == [h, d]
+    assert n is not None
     assert git.git("diff", "--name-only", n, t) == git.path
     assert git.entries(n)[git.path] == git.entries(h)[git.path]
     saved = prove_original()
@@ -421,8 +435,31 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         "evidence_ref": f"https://github.com/{git.repository}/commit/{t}",
         "requested_effects": [{"kind": "github-mutation", "payload_json": json.dumps(marker)}],
     }
+    admission_result = json.dumps(
+        {
+            "schema": "scheduled-agent-dispatch-result/v1",
+            "request_comment_id": 799,
+            "disposition": "AUTHORIZE",
+            "default_branch_revision": d,
+            "issue_number": git.source.issue_number,
+            "action": git.source.action,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    source_receipt = bridge.DevelopmentDispatchSource(
+        799,
+        798,
+        1,
+        7981,
+        7991,
+        "sha256:" + hashlib.sha256(admission_result).hexdigest(),
+        d,
+    )
+    worker = "WORKER_RESULT\n" + json.dumps(value, sort_keys=True, separators=(",", ":"))
+    if fresh:
+        value["_native_development_dispatch"] = asdict(source_receipt)
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
-    worker = "WORKER_RESULT\n" + raw
     accept = comment(
         710,
         "\n".join(
@@ -442,7 +479,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 "Reason: application accepted",
             )
         ),
-        5,
+        28 if fresh else 5,
     )
     decision = bridge.parse_application_decision(accept["body"])
     assert decision is not None
@@ -525,12 +562,121 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         "head_branch": "main",
         "display_title": bridge.render_dispatch_run_name(801),
         "created_at": dispatched_at,
+        "updated_at": "2026-10-04T06:00:49Z",
+    }
+
+    admission_comment = {
+        **dispatch_request,
+        **comment(799, "DISPATCH_REQUEST\nRequested-At: 2026-10-04T06:00:10Z", 10),
+        "issue_url": dispatch_request["issue_url"],
+        "user": dispatch_request["user"],
+        "performed_via_github_app": dispatch_request["performed_via_github_app"],
+    }
+    admission_run = {
+        **dispatch_run,
+        "id": 798,
+        "display_title": bridge.render_dispatch_run_name(799),
+        "created_at": "2026-10-04T06:00:11Z",
+        "updated_at": "2026-10-04T06:00:15Z",
+    }
+    admission_job = {
+        "id": 7981,
+        "run_id": 798,
+        "run_attempt": 1,
+        "head_sha": d,
+        "name": "bridge",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-10-04T06:00:12Z",
+        "completed_at": "2026-10-04T06:00:15Z",
+        "steps": [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in (
+                "Check out authoritative default branch",
+                "Record exact checked-out default-branch revision",
+                "Plan exact correlated machine dispatch decision",
+                "Upload exact run-scoped machine dispatch result",
+            )
+        ],
+    }
+    admission_ingress = {
+        **comment(709, worker, 27),
+        "issue_url": dispatch_request["issue_url"],
+        "user": dispatch_request["user"],
+        "performed_via_github_app": dispatch_request["performed_via_github_app"],
+    }
+    ready_planner_result = json.dumps(
+        {
+            "schema": "scheduled-agent-dispatch-result/v1",
+            "request_comment_id": 801,
+            "disposition": "AUTHORIZE",
+            "default_branch_revision": d,
+            "issue_number": git.source.issue_number,
+            "action": git.source.action,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    ready_planner_artifact = {
+        "id": 8038,
+        "name": "dispatch-result.json",
+        "expired": False,
+        "digest": "sha256:" + hashlib.sha256(ready_planner_result).hexdigest(),
+        "workflow_run": {"id": 803, "head_sha": d},
+        "created_at": "2026-10-04T06:00:48Z",
+    }
+    observed_app_run = {
+        **dispatch_run,
+        "id": 810,
+        "path": ".github/workflows/scheduled-agent-application.yml",
+        "display_title": bridge.render_application_run_name(709),
+        "created_at": "2026-10-04T06:00:27Z",
+        "run_started_at": "2026-10-04T06:00:27Z",
+        "updated_at": "2026-10-04T06:00:30Z",
+    }
+    observed_app_job = bridge.QualifiedApplicationJob(
+        8101, "completed", "success", (("Upload exact external carrier plan", "success"),)
+    )
+    own_carrier_bytes = json.dumps(carrier_plan_document(plan), sort_keys=True).encode()
+    admission_rows: dict[str, object] = {
+        "issues/comments/709": admission_ingress,
+        "issues/comments/799": admission_comment,
+        "issues/802/comments": [admission_comment, admission_ingress, dispatch_request],
+        "actions/runs/798": admission_run,
+        "actions/runs/798/attempts/1": admission_run,
+        "actions/runs/798/attempts/1/jobs": {"total_count": 1, "jobs": [admission_job]},
+        "actions/runs/810/artifacts": {
+            "total_count": 1,
+            "artifacts": [
+                {
+                    "id": 8108,
+                    "name": "carrier-plan.json",
+                    "expired": False,
+                    "digest": "sha256:" + hashlib.sha256(own_carrier_bytes).hexdigest(),
+                    "workflow_run": {"id": 810, "head_sha": d},
+                    "created_at": "2026-10-04T06:00:29Z",
+                }
+            ],
+        },
+        "actions/runs/803": dispatch_run,
+        "actions/runs/803/artifacts": {"total_count": 1, "artifacts": [ready_planner_artifact]},
+        "actions/artifacts/8038": ready_planner_artifact,
+        "actions/artifacts/7991": {
+            "id": 7991,
+            "name": "dispatch-result.json",
+            "expired": False,
+            "digest": source_receipt.artifact_digest,
+            "workflow_run": {"id": 798, "head_sha": d},
+            "created_at": "2026-10-04T06:00:14Z",
+        },
     }
 
     def publication_read(repo: str, token: str, route: str) -> object:
         url = urlsplit(route)
         if not route:
             return {"full_name": repo, "default_branch": "main"}
+        if fresh and url.path in admission_rows:
+            return admission_rows[url.path]
         if url.path == "issues/comments":
             return [dispatch_request]
         if url.path == "issues/comments/709":
@@ -551,7 +697,12 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 "labels": [],
             }
         if url.path == "actions/workflows/scheduled-agent-bridge.yml/runs":
-            return {"total_count": 1, "workflow_runs": [dispatch_run]}
+            runs = [admission_run, dispatch_run] if fresh else [dispatch_run]
+            created = parse_qs(url.query).get("created")
+            if created:
+                start = created[0].removeprefix(">=")
+                runs = [item for item in runs if str(item["created_at"]) >= start]
+            return {"total_count": len(runs), "workflow_runs": runs}
         if url.path == "actions/runs/803/attempts/1":
             return dispatch_run
         if url.path == "actions/runs/803/attempts/1/jobs":
@@ -564,12 +715,23 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                         "run_attempt": 1,
                         "head_sha": d,
                         "name": "bridge",
+                        "status": "completed",
+                        "conclusion": "success",
                         "started_at": "2026-10-04T06:00:44Z",
+                        "completed_at": "2026-10-04T06:00:49Z",
                         "steps": [
                             {
-                                "name": "Plan exact correlated machine dispatch decision",
+                                "name": name,
+                                "status": "completed",
+                                "conclusion": "success",
                                 "started_at": "2026-10-04T06:00:46Z",
                             }
+                            for name in (
+                                "Check out authoritative default branch",
+                                "Record exact checked-out default-branch revision",
+                                "Plan exact correlated machine dispatch decision",
+                                "Upload exact run-scoped machine dispatch result",
+                            )
                         ],
                     }
                 ],
@@ -610,12 +772,16 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                         "name": "validate",
                         "status": "completed",
                         "conclusion": "success",
+                        "started_at": "2026-10-04T06:00:30Z",
+                        "completed_at": "2026-10-04T06:00:42Z",
                         "steps": [
                             {
                                 "name": name,
                                 "number": index,
                                 "status": "completed",
                                 "conclusion": "success",
+                                "started_at": "2026-10-04T06:00:35Z",
+                                "completed_at": "2026-10-04T06:00:41Z",
                             }
                             for index, name in enumerate(strict_steps, 1)
                         ],
@@ -647,19 +813,31 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         accepted_decision_sha256=accepted_digest,
         issue_comments=(accept, review),
         current_revision=d,
-        run={**dispatch_run, "path": ".github/workflows/scheduled-agent-application.yml"},
-        job=bridge.QualifiedApplicationJob(8101, "completed", "success", ()),
+        run=observed_app_run,
+        job=observed_app_job,
         read=publication_read,
     )
-    assert obligation is not None and obligation.marker_normalized
+    assert obligation is not None and obligation.marker_normalized != direct
     assert green_t.checkout_revision == obligation.revision
     # Bind the original Dispatch receipt at the transport/provenance boundary;
     # the new planner's exact attempts, jobs, times, and checkout logs must
     # still independently qualify via the production Completion reducer.
-    source_receipt = bridge.DevelopmentDispatchSource(
-        799, 798, 1, 7981, 7991, "sha256:" + "a" * 64, d
-    )
-    monkeypatch.setattr(bridge, "_development_acceptance_source", lambda *_a, **_kw: source_receipt)
+    if fresh:
+
+        def download(repo: str, _token: str, target: str) -> bytes:
+            assert repo == git.repository
+            if target == "actions/artifacts/7991/zip":
+                return admission_result
+            if target == "actions/artifacts/8038/zip":
+                return ready_planner_result
+            assert target == "actions/artifacts/8108/zip"
+            return own_carrier_bytes
+
+        monkeypatch.setattr(bridge, "read_github_artifact_bytes", download)
+    else:
+        monkeypatch.setattr(
+            bridge, "_development_acceptance_source", lambda *_a, **_kw: source_receipt
+        )
     monkeypatch.setattr(
         bridge,
         "plan_native_quality_verification",
@@ -715,24 +893,278 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     assert binding["scope_task_ids"] == ["1.1"] and binding["revision"] == t
     assert binding["reviewed_revision"] == t and binding["marker_blob"] == git.desired
     assert binding["strict"] == [[703, 1, 7031]]
-    assert (
-        bridge._ordinary_marker_publication_binding(
+    if not direct:
+        assert (
+            bridge._ordinary_marker_publication_binding(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                frontier=replace(frontier, event=old_event),
+                record=decision,
+                obligation=settled,
+                comments=(old_review, accept),
+                lifecycle=(),
+                current_revision=d,
+                scope_renewal=None,
+                read=publication_read,
+                result_kind=result,
+            )
+            is None
+        )  # A materially advanced default makes the reviewed H context insufficient.
+    assert publication_binding(other_result) is None
+
+    if fresh:
+        scoped_frontier = replace(frontier, event=old_event)
+
+        def successor(revision: str, *, with_effect: bool = False) -> dict[str, str]:
+            body = {
+                **value,
+                "result_kind": "ready",
+                "result_content": "Exact marker is ready.",
+                "evidence_ref": f"https://github.com/{git.repository}/commit/{revision}",
+                "requested_effects": value["requested_effects"] if with_effect else [],
+            }
+            body.pop("_native_development_dispatch", None)
+            return {"body": "WORKER_RESULT\n" + json.dumps(body)}
+
+        # Public reducer mount: the fixture supplies qualified formal
+        # Stage-A/approved-scope evidence (separate contract tests cover that
+        # semantic boundary). Application, native receipts, Git and Quality
+        # are read through production code below.
+        monkeypatch.setattr(bridge, "_derive_frontier", lambda **_kw: (scoped_frontier, True))
+        monkeypatch.setattr(bridge, "_exact_fresh_marker_correction_context", lambda *_args: True)
+        older = comment(
+            708,
+            cast(str, accept["body"]).replace("Request-Comment: 709", "Request-Comment: 707"),
+            17,
+        )
+        ready_ingress = {
+            **comment(804, successor(t)["body"], 55),
+            "issue_url": admission_ingress["issue_url"],
+            "user": admission_ingress["user"],
+            "performed_via_github_app": admission_ingress["performed_via_github_app"],
+        }
+
+        with_ready = False
+        ready_acceptance: dict[str, object] | None = None
+        source_content = bridge._content_text_at
+
+        def read_fixture_content(repo: str, token: str, *, path: str, revision: str) -> str:
+            if path == bridge._MARKER_SPEC_PATH:
+                return (
+                    "# Fixture\n\n## Purpose\n\nApproved scope.\n\n## Requirements\n\n"
+                    "### Requirement: Valid guard\n\nShall preserve scope.\n"
+                )
+            return source_content(repo, token, path=path, revision=revision)
+
+        monkeypatch.setattr(bridge, "_content_text_at", read_fixture_content)
+
+        def mounted_read(repo: str, token: str, route: str) -> object:
+            parts = urlsplit(route)
+            endpoint = parts.path
+            if endpoint == "issues/322/comments":
+                return [old_review, older, accept] + (
+                    [ready_acceptance] if ready_acceptance else []
+                )
+            if endpoint == "issues/322/timeline":
+                return []
+            if endpoint in ("issues/comments", "issues/802/comments"):
+                if endpoint == "issues/comments":
+                    assert parse_qs(parts.query).get("since") in (
+                        ["2026-10-04T06:00:27Z"],
+                        ["2026-10-04T06:00:28Z"],
+                    )
+                return [admission_comment, admission_ingress, dispatch_request] + (
+                    [ready_ingress] if with_ready else []
+                )
+            if endpoint == "issues/comments/804":
+                return ready_ingress
+            if endpoint == "issues/comments/707":
+                raise AssertionError("older UNKNOWN transport must not be read")
+            if endpoint == "actions/workflows/scheduled-agent-application.yml/runs":
+                assert parse_qs(parts.query).get("created") == [">=2026-10-04T06:00:27Z"]
+                return {"total_count": 1, "workflow_runs": [observed_app_run]}
+            if endpoint == "actions/jobs/8101":
+                return {
+                    "id": 8101,
+                    "run_id": 810,
+                    "run_attempt": 1,
+                    "head_sha": d,
+                    "name": "apply",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-10-04T06:00:27Z",
+                    "completed_at": "2026-10-04T06:00:30Z",
+                    "steps": [
+                        {
+                            "name": "Upload exact external carrier plan",
+                            "conclusion": "success",
+                            "started_at": "2026-10-04T06:00:28Z",
+                            "completed_at": "2026-10-04T06:00:29Z",
+                        }
+                    ],
+                }
+            if endpoint == "actions/runs/810/attempts/1/jobs":
+                return {
+                    "total_count": 1,
+                    "jobs": [
+                        {
+                            "id": 8101,
+                            "run_id": 810,
+                            "run_attempt": 1,
+                            "name": "apply",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "steps": [
+                                {
+                                    "name": "Upload exact external carrier plan",
+                                    "conclusion": "success",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            return publication_read(repo, token, route)
+
+        mounted_result = bridge.qualify_application_completion(
             git.repository,
             TOKEN,
             source=git.source,
-            frontier=replace(frontier, event=old_event),
-            record=decision,
-            obligation=settled,
-            comments=(old_review, accept),
-            lifecycle=(),
             current_revision=d,
-            scope_renewal=None,
-            read=publication_read,
-            result_kind=result,
+            now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+            read=mounted_read,
         )
-        is None
-    )  # A materially advanced default makes the reviewed H context insufficient.
-    assert publication_binding(other_result) is None
+        assert mounted_result.state == "RESUMABLE", mounted_result
+        assert mounted_result.quality_obligation == obligation
+
+        with_ready = True
+        mounted_ready = bridge.qualify_application_completion(
+            git.repository,
+            TOKEN,
+            source=git.source,
+            current_revision=d,
+            now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+            read=mounted_read,
+            current_dispatch_request_comment_id=801,
+            current_dispatch_issue_number=802,
+            phase_a_request_comment_id=804,
+        )
+        assert mounted_ready.state == "COMPLETE", mounted_ready
+        assert bridge.development_predecessor_evidence(mounted_ready, d) == evidence
+
+        preserves = bridge._marker_governed_paths_preserved
+
+        def approved_fixture_scope(*args: object, **kwargs: object) -> bool:
+            if kwargs.get("fresh_marker_correction") is True:
+                return True
+            return bool(preserves(*args, **kwargs))  # type: ignore[arg-type]
+
+        monkeypatch.setattr(bridge, "_marker_governed_paths_preserved", approved_fixture_scope)
+        delivery = bridge.qualify_initial_implementation_delivery(
+            git.repository,
+            TOKEN,
+            source=git.source,
+            change=git.issue_change,
+            revision=t,
+            result_kind="ready",
+            request_comment_id=804,
+            current_revision=d,
+            default_branch="main",
+            read=mounted_read,
+        )
+        assert delivery is not None
+        ready_projection = json.loads(cast(str, ready_ingress["body"]).partition("\n")[2])
+        ready_projection["_native_implementation_delivery"] = delivery
+        ready_raw = json.dumps(ready_projection, sort_keys=True, separators=(",", ":"))
+        ready_acceptance = comment(
+            805,
+            cast(str, accept["body"])
+            .replace("Request-Comment: 709", "Request-Comment: 804")
+            .replace(
+                hashlib.sha256(worker.encode()).hexdigest(),
+                hashlib.sha256(cast(str, ready_ingress["body"]).encode()).hexdigest(),
+            )
+            .replace("Result-Kind: more-implementation-required", "Result-Kind: ready")
+            .replace(
+                hashlib.sha256(raw.encode()).hexdigest(),
+                hashlib.sha256(ready_raw.encode()).hexdigest(),
+            )
+            .replace(
+                base64.b64encode(raw.encode()).decode(),
+                base64.b64encode(ready_raw.encode()).decode(),
+            ),
+            58,
+        )
+        published = bridge.parse_application_decision(ready_acceptance["body"])
+        assert published is not None
+        retained = bridge.qualify_retained_implementation_delivery(
+            git.repository,
+            TOKEN,
+            source=git.source,
+            record=published,
+            current_revision=d,
+            default_branch="main",
+            read=mounted_read,
+        )
+        assert retained == delivery
+        assert retained["marker_request_comment_id"] == 709
+        assert retained["marker_revision"] == t
+        # The original producer remains at D; only the currently observed
+        # default advances. Exact T must stay bound to its authentic producer.
+        retained_ready = ready_acceptance
+        with_ready = False
+        ready_acceptance = None
+        advanced = git.commit(
+            {"docs/independent.md": "Unrelated change\n"}, "Advance only main", (d,)
+        )
+        git.git("update-ref", "refs/heads/main", advanced, d)
+        git.main = advanced
+        observed_at_advanced_default = bridge.qualify_application_completion(
+            git.repository,
+            TOKEN,
+            source=git.source,
+            current_revision=advanced,
+            now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+            read=mounted_read,
+        )
+        assert observed_at_advanced_default.fresh_marker_source == source_receipt
+        assert observed_at_advanced_default.quality_obligation == obligation
+        git.git("update-ref", "refs/heads/main", d, advanced)
+        git.main = d
+        ready_acceptance = retained_ready
+        with_ready = True
+        assert ready_acceptance is not None
+        # A valid-shaped READY must not redirect the fresh owner's T/Quality
+        # evidence to the unrelated older accepted marker.
+        tampered = {**delivery, "marker_request_comment_id": 707}
+        ready_projection["_native_implementation_delivery"] = tampered
+        other_raw = json.dumps(ready_projection, sort_keys=True, separators=(",", ":"))
+        ready_acceptance["body"] = (
+            cast(str, ready_acceptance["body"])
+            .replace(
+                hashlib.sha256(ready_raw.encode()).hexdigest(),
+                hashlib.sha256(other_raw.encode()).hexdigest(),
+            )
+            .replace(
+                base64.b64encode(ready_raw.encode()).decode(),
+                base64.b64encode(other_raw.encode()).decode(),
+            )
+        )
+        attributed_to_old = bridge.parse_application_decision(ready_acceptance["body"])
+        assert attributed_to_old is not None
+        assert (
+            bridge.qualify_retained_implementation_delivery(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                record=attributed_to_old,
+                current_revision=d,
+                default_branch="main",
+                read=mounted_read,
+            )
+            is None
+        )
+
     assert git.git("rev-parse", ref) == t
     assert tuple(git.mutations) == writes
 

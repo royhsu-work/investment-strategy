@@ -2077,8 +2077,10 @@ class GitHubEffectAdapter:
             or qualification.quality.outcome != "PASS"
             or materialization.disposition != "INCOMPLETE"
             or materialization.carrier_plan is not None
-            or materialization.marker_normalization is None
-            or materialization.marker_normalization.default_revision != self.current_revision
+            or (
+                materialization.marker_normalization is not None
+                and materialization.marker_normalization.default_revision != self.current_revision
+            )
             or request is None
             or request.pr_number is None
             or request.issue_number != self.source.issue_number
@@ -3289,22 +3291,26 @@ class GitHubEffectAdapter:
                 if proof.application_request != request or request.pr_number is None:
                     return False
                 save = proof.native_implementation_save
-                pr = _github_json(self.repository, self.token, f"pulls/{request.pr_number}")
-                raw_ref = _github_json(
-                    self.repository, self.token, _ref_api_path(f"refs/heads/{request.branch}")
-                )
-                referent = raw_ref.get("object") if isinstance(raw_ref, Mapping) else None
-                if (
-                    save is None
-                    or save.bound_pr is None
-                    or not isinstance(pr, Mapping)
-                    or carrier_pr_identity(pr) != save.bound_pr
-                    or not isinstance(referent, Mapping)
-                    or referent.get("sha") != request.base_sha
-                ):
-                    return False
-                self._qualified_marker_proof = proof
-                return True
+                if save is None:
+                    # The existing direct path repeats its complete live
+                    # preimage proof before ACCEPT; no normalization is expected.
+                    self._qualified_marker_proof = proof
+                else:
+                    pr = _github_json(self.repository, self.token, f"pulls/{request.pr_number}")
+                    raw_ref = _github_json(
+                        self.repository, self.token, _ref_api_path(f"refs/heads/{request.branch}")
+                    )
+                    referent = raw_ref.get("object") if isinstance(raw_ref, Mapping) else None
+                    if (
+                        save.bound_pr is None
+                        or not isinstance(pr, Mapping)
+                        or carrier_pr_identity(pr) != save.bound_pr
+                        or not isinstance(referent, Mapping)
+                        or referent.get("sha") != request.base_sha
+                    ):
+                        return False
+                    self._qualified_marker_proof = proof
+                    return True
             proof = prove_materialization(
                 payload,
                 self.source,

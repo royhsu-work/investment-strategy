@@ -199,6 +199,8 @@ def test_native_dispatch_marker_preparation_has_no_new_wire(
     "case",
     (
         "ready",
+        "current-marker-owner",
+        "historical-same-h",
         "other-canonical",
         "duplicate-pr",
         "real-conflict",
@@ -219,6 +221,23 @@ def test_preparation_only_asks_about_the_exact_current_slice(
     reviewed_default = "c" * 40
     branch = f"agent/{CHANGE}"
     issue = {"number": 529, "state": "open"}
+    authorization_revision = "d" * 40 if case == "historical-same-h" else D
+    marker = bridge.MaterializationRequest(529, CHANGE, CHANGE, branch, head, "Marker", (), 530)
+    record = SimpleNamespace(
+        issue_number=529,
+        role="executor",
+        action="implement-change",
+        change=CHANGE,
+        disposition="ACCEPTED",
+        authorization_revision=authorization_revision,
+        request_comment_id=40,
+        raw_worker_result=json.dumps(
+            {"_native_development_dispatch": {"authorization_revision": authorization_revision}}
+        ),
+    )
+    retained = bridge.ApplicationCompletion(
+        "RESUMABLE", "application-completion-in-progress", request_comment_id=40
+    )
     quality_requested = False
     read_paths: list[str] = []
 
@@ -237,8 +256,8 @@ def test_preparation_only_asks_about_the_exact_current_slice(
 
     def content(*_: object, path: str, revision: str) -> str:
         if path.startswith("openspec/specs/"):
-            assert revision == D
-            return "candidate normative body"
+            assert revision in (D, authorization_revision)
+            return "candidate normative body" if revision == D else "legacy normative body"
         assert path == f"openspec/changes/{CHANGE}/tasks.md" and revision == head
         checked = "x" if case == "already-marked" else " "
         return f"## 1. Implementation\n\n- [{checked}] 1.1 Restore the current marker\n"
@@ -291,11 +310,11 @@ def test_preparation_only_asks_about_the_exact_current_slice(
         )
 
     monkeypatch.setattr(bridge, "_content_text_at", content)
-    monkeypatch.setattr(bridge, "_canonical_sections", lambda *_: object())
+    monkeypatch.setattr(bridge, "_canonical_sections", lambda body: body)
     monkeypatch.setattr(
         bridge,
         "_exact_fresh_marker_correction_context",
-        lambda *_: case != "other-canonical",
+        lambda actual, _: case != "other-canonical" and actual == b"candidate normative body",
     )
     monkeypatch.setattr(bridge, "_derive_frontier", lambda **_: (frontier, True))
     monkeypatch.setattr(
@@ -308,15 +327,37 @@ def test_preparation_only_asks_about_the_exact_current_slice(
     monkeypatch.setattr(bridge, "_marker_governed_path_scope", context)
     monkeypatch.setattr(bridge, "_ordinary_implementation_scope", scope)
     monkeypatch.setattr(bridge, "observe_fresh_marker_ordinary_quality", quality)
-    assert bridge.qualify_fresh_marker_preparation(
+    monkeypatch.setattr(
+        bridge,
+        "_application_decisions",
+        lambda _: (record,) if case in {"current-marker-owner", "historical-same-h"} else (),
+    )
+    monkeypatch.setattr(
+        bridge, "_accepted_marker_request", lambda value: marker if value == record else None
+    )
+    monkeypatch.setattr(
+        bridge, "_current_prewrite_marker_completion", lambda *_, **__: retained, raising=False
+    )
+    result = bridge.qualify_fresh_marker_preparation(
         repository,
         "local",
         source=source,
         change=CHANGE,
         current_revision=D,
         read=read,
-    ) is (case == "ready")
+        **({"current_dispatch_identity": (500, 22)} if case == "current-marker-owner" else {}),
+    )
+    assert result is (
+        retained if case == "current-marker-owner" else case in {"ready", "historical-same-h"}
+    )
     assert quality_requested is (
-        case in {"ready", "quality-pending", "wrong-quality-checkout", "issue-rerouted"}
+        case
+        in {
+            "ready",
+            "historical-same-h",
+            "quality-pending",
+            "wrong-quality-checkout",
+            "issue-rerouted",
+        }
     )
     assert read_paths
