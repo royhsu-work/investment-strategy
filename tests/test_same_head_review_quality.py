@@ -1,21 +1,26 @@
 """Existing reducer contract for a native same-head validation/review renewal."""
 
 import base64
+import gzip
 import hashlib
 import json
+import sys
 from dataclasses import asdict, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from investment_strategy import issue_comment_bridge as bridge
+from investment_strategy.scheduled_agent_checkin import checkin_title
 from investment_strategy.scheduled_agent_formal_qualification import QualificationDecision
 from investment_strategy.workflow_dispatch import ObservationProvenance
 
 REPOSITORY = "royhsu-work/investment-strategy"
 DEFAULT = "cc37cd7db2896c94ac98e0fb9f73ce63f7e9cda0"
+DEPLOYED_MARKER_RULE = "4f8726a5a16cbcf242e46875d5bf65c32ff8053f"
+SPEC_PATH = "openspec/specs/scheduled-agent-workflow/spec.md"
 HEAD = "7c0118ec67b876e9e173376f3a9aae507510ce29"
 ISSUE = 529
 CHANGE = "verify-complete-test-only-forward-correction"
@@ -36,6 +41,13 @@ PREVIOUS_SLICE = NEW_REVIEW + 10
 PRE_MARKER_REVISION = "e" * 40
 PRE_MARKER_REQUEST = 7441000001
 PRE_MARKER_ACCEPTED = 7441000002
+POST_MARKER_T = "d" * 40
+REPAIR_R = "b" * 40
+REPAIR_ACCEPTED = 7443500014
+REPAIR_DISPATCH = 7443500020
+MARKER_ACCEPTED = MARKER + 1
+POST_MARKER_DISPATCH = MARKER + 10
+POST_MARKER_INGRESS = MARKER + 11
 MARKER_BLOB = "2" * 40
 ORIGINAL_DECISION = 7441946319
 TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
@@ -46,6 +58,25 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
     [
         ("old-frontier", True),
         ("same-head-renewal", True),
+        ("additive-rule-dispatch", True),
+        ("additive-rule-after-t-pending", True),
+        ("additive-rule-after-t-green", True),
+        ("additive-rule-after-t-fail-dispatch", True),
+        ("additive-rule-after-t-fail-repair", True),
+        ("additive-rule-after-t-fail-neutral-repair", True),
+        ("additive-rule-after-t-fail-repaired-r", True),
+        ("additive-rule-after-t-fail-wrong-head", False),
+        ("additive-rule-after-t-fail-replay-marker", False),
+        ("additive-rule-after-t-disjoint", False),
+        ("additive-rule-after-t-missing-effect", False),
+        ("additive-rule-after-t-unproved-h", False),
+        ("additive-rule-after-t-replay-marker", False),
+        ("additive-rule-after-t-premature-ready", False),
+        ("additive-rule-marker", True),
+        ("additive-rule-ready", False),
+        ("additive-rule-code-save", False),
+        ("additive-rule-canonical-drift", False),
+        ("additive-rule-workflow-drift", False),
         ("native-lead-regular-recovery-uploads", True),
         ("native-reviewer-regular-recovery-upload", True),
         ("native-lead-exception-upload", False),
@@ -83,11 +114,27 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
     ],
 )
 def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
-    monkeypatch: pytest.MonkeyPatch, mode: str, reusable: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, reusable: bool
 ) -> None:
     """Use native ledger bytes; substitute external proof reads at their I/O boundary."""
     fixture = Path(__file__).with_name("fixtures") / "same_head_review_quality.json"
     raw = {int(key): value for key, value in json.loads(fixture.read_text()).items()}
+    additive = mode.startswith("additive-rule-")
+    after_marker = mode.startswith("additive-rule-after-t-")
+    failed_t = mode.startswith("additive-rule-after-t-fail-")
+    repaired_t = mode.endswith("repaired-r")
+    repair_accept_time = "2026-12-05T18:50:10Z"
+    repair_decision = None
+    live_revision = REPAIR_R if repaired_t else POST_MARKER_T
+    marker_decision = None
+    post_accept_time = "2026-12-05T18:46:03Z"
+    h_attempt = bridge.NativeQualityAttempt(47547473291, 1, "PASS", 145759253046, HEAD, HEAD, None)
+    current_default = DEPLOYED_MARKER_RULE if additive else DEFAULT
+    no_ingress = additive and mode not in (
+        "additive-rule-marker",
+        "additive-rule-ready",
+        "additive-rule-code-save",
+    )
     direct_ready = mode.startswith("direct-ready")
     third = mode == "direct-ready-third-slice-after-renewal"
     old = mode == "old-frontier" or (direct_ready and not third)
@@ -163,6 +210,8 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
             "Worker-Result-SHA256": hashlib.sha256(as_json).hexdigest(),
             "Application-Intent-B64": base64.b64encode(as_json).decode(),
         }
+        if after_marker and request in (MARKER, POST_MARKER_INGRESS):
+            replacements["Authorization-Revision"] = current_default
         return "\n".join(
             f"{name}: {replacements[name]}"
             if (name := line.partition(":")[0]) in replacements
@@ -236,6 +285,15 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         worker["evidence_ref"] = f"https://github.com/{REPOSITORY}/commit/{HEAD}"
         worker["requested_effects"] = []
 
+    if mode == "additive-rule-ready":
+        worker["result_kind"] = "ready"
+        worker["evidence_ref"] = f"https://github.com/{REPOSITORY}/commit/{HEAD}"
+        worker["requested_effects"] = []
+    if mode == "additive-rule-code-save":
+        save = worker["requested_effects"][0]
+        payload = json.loads(save["payload_json"])
+        payload["files"][0]["path"] = "src/investment_strategy/example.py"
+        save["payload_json"] = json.dumps(payload)
     request_template = raw[ORIGINAL]
     own_at = "2026-12-05T18:45:55Z"
     own = {
@@ -324,7 +382,117 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 "updated_at": "2026-12-05T18:46:05Z",
             }
 
-    shard = (dispatch, own)
+    shard: tuple[dict[str, Any], ...]
+    if after_marker:
+        marker_body = own["body"]
+        attempts = [asdict(h_attempt)]
+        marker_intent = {
+            **worker,
+            "_native_development_predecessor": {
+                "request_comment_id": ORIGINAL,
+                "accepted_decision_sha256": hashlib.sha256(
+                    raw[ORIGINAL_DECISION]["body"].encode()
+                ).hexdigest(),
+                "revision": HEAD,
+                "branch": BRANCH,
+                "workflow_blob": "f" * 40,
+                "obligation_id": "a" * 64,
+                "authorization_revision": current_default,
+                "attempts": attempts,
+            },
+        }
+        rendered = render_decision(marker_body, marker_intent, MARKER)
+        raw[MARKER_ACCEPTED] = {
+            **original_accepted_template,
+            "id": MARKER_ACCEPTED,
+            "body": rendered,
+            "created_at": post_accept_time,
+            "updated_at": post_accept_time,
+        }
+        marker_decision = bridge.parse_application_decision(rendered)
+        assert marker_decision is not None
+        assert marker_decision.authorization_revision == current_default
+        current_dispatch = {
+            **dispatch,
+            "id": POST_MARKER_DISPATCH,
+            "body": "DISPATCH_REQUEST\nRequested-At: 2026-12-05T18:49:00Z",
+            "created_at": "2026-12-05T18:49:00Z",
+            "updated_at": "2026-12-05T18:49:00Z",
+        }
+        shard = (dispatch, own, current_dispatch)
+        if mode.endswith(
+            ("repair", "repaired-r", "wrong-head", "replay-marker", "premature-ready")
+        ):
+            effect = not mode.endswith("premature-ready")
+            future = {
+                **worker,
+                "result_kind": "more-implementation-required" if effect else "ready",
+                "result_content": "Use only an independently qualified predecessor at T.",
+                "evidence_ref": f"https://github.com/{REPOSITORY}/commit/{POST_MARKER_T}",
+                "requested_effects": worker["requested_effects"] if effect else [],
+            }
+            if effect:
+                save = future["requested_effects"][0]
+                payload = json.loads(save["payload_json"])
+                payload["base_sha"] = HEAD if mode.endswith("wrong-head") else POST_MARKER_T
+                if mode.endswith(("repair", "repaired-r", "wrong-head")):
+                    payload["files"][0]["path"] = "tests/test_exact_t_repair.py"
+                save["payload_json"] = json.dumps(payload)
+            own = {
+                **own,
+                "id": POST_MARKER_INGRESS,
+                "body": "WORKER_RESULT\n" + json.dumps(future),
+                "created_at": "2026-12-05T18:50:00Z",
+                "updated_at": "2026-12-05T18:50:00Z",
+            }
+            shard += (own,)
+            if repaired_t:
+                repair_intent = {
+                    **future,
+                    "_native_development_predecessor": {
+                        "request_comment_id": MARKER,
+                        "accepted_decision_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                        "revision": POST_MARKER_T,
+                        "branch": BRANCH,
+                        "workflow_blob": "f" * 40,
+                        "obligation_id": "c" * 64,
+                        "authorization_revision": current_default,
+                        "attempts": [
+                            asdict(
+                                bridge.NativeQualityAttempt(
+                                    47547473301,
+                                    1,
+                                    "PYTEST_STEP_FAILURE",
+                                    145759253051,
+                                    POST_MARKER_T,
+                                    POST_MARKER_T,
+                                    None,
+                                )
+                            )
+                        ],
+                    },
+                }
+                repair_body = render_decision(own["body"], repair_intent, POST_MARKER_INGRESS)
+                repair_decision = bridge.parse_application_decision(repair_body)
+                assert repair_decision is not None
+                raw[REPAIR_ACCEPTED] = {
+                    **raw[MARKER_ACCEPTED],
+                    "id": REPAIR_ACCEPTED,
+                    "body": repair_body,
+                    "created_at": repair_accept_time,
+                    "updated_at": repair_accept_time,
+                }
+                shard += (
+                    {
+                        **current_dispatch,
+                        "id": REPAIR_DISPATCH,
+                        "body": "DISPATCH_REQUEST\nRequested-At: 2026-12-05T18:52:00Z",
+                        "created_at": "2026-12-05T18:52:00Z",
+                        "updated_at": "2026-12-05T18:52:00Z",
+                    },
+                )
+    else:
+        shard = (dispatch,) if no_ingress else (dispatch, own)
     if later_slice:
         raw[PRIOR_SLICE] = {
             **raw[7443106210],
@@ -398,7 +566,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         "a" * 64,
         raw[7441946319]["created_at"],
         "main",
-        HEAD,
+        live_revision if after_marker else HEAD,
         PRE_MARKER_REVISION if dual_save else "ba2e59c2137aae0120704f218cc7e551bf20124b",
         marker_effect_revision=HEAD if ready else None,
         marker_normalized=dual_save,
@@ -411,9 +579,49 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         marker_normalized=False,
         accepted_at="2026-12-05T16:12:00Z",
     )
-    native = bridge.NativeQualityObservation(
-        "PASS",
-        (bridge.NativeQualityAttempt(47547473291, 1, "PASS", 145759253046, HEAD, HEAD, None),),
+    native = bridge.NativeQualityObservation("PASS", (h_attempt,))
+    t_obligation = replace(
+        obligation,
+        revision=POST_MARKER_T,
+        carrier_revision=live_revision,
+        carrier_base=HEAD,
+        accepted_at=post_accept_time,
+        obligation_id="c" * 64,
+        marker_normalized=not mode.endswith("disjoint"),
+        marker_effect_revision=POST_MARKER_T,
+    )
+    t_native = bridge.NativeQualityObservation(
+        "FAIL" if failed_t else "PASS",
+        (
+            bridge.NativeQualityAttempt(
+                47547473301,
+                1,
+                "PYTEST_STEP_FAILURE" if failed_t else "PASS",
+                145759253051,
+                POST_MARKER_T,
+                POST_MARKER_T,
+                None,
+            ),
+        ),
+    )
+    if mode.endswith("neutral-repair"):
+        assert t_native.attempts is not None
+        t_native = replace(
+            t_native,
+            attempts=(
+                *t_native.attempts,
+                bridge.NativeQualityAttempt(47547473302, 1, "NO_VERDICT"),
+            ),
+        )
+    repaired_obligation = replace(
+        t_obligation,
+        revision=REPAIR_R,
+        carrier_revision=REPAIR_R,
+        carrier_base=POST_MARKER_T,
+        accepted_at=repair_accept_time,
+        marker_normalized=False,
+        marker_effect_revision=None,
+        obligation_id="e" * 64,
     )
     visits: list[int] = []
     verdict_visits: list[int] = []
@@ -622,6 +830,8 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
 
     def read(_repo: str, _token: str, url: str) -> dict[str, Any]:
+        if additive and url == f"compare/{DEFAULT}...{DEPLOYED_MARKER_RULE}":
+            return compare(_repo, _token, url)
         if not url:
             return {"full_name": REPOSITORY, "default_branch": "main"}
         if url == f"issues/{ISSUE}":
@@ -638,7 +848,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                     }
                 ],
             }
-        if url == f"issues/comments/{MARKER}":
+        if url in {f"issues/comments/{MARKER}", f"issues/comments/{POST_MARKER_INGRESS}"}:
             return own
         if url.startswith("issues/comments/"):
             return raw[int(url.rsplit("/", 1)[-1])]
@@ -662,6 +872,22 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 PRE_MARKER_REQUEST,
                 quality_obligation=historical_obligation,
             )
+        if repair_decision is not None and record == repair_decision:
+            return bridge.ApplicationCompletion(
+                "RESUMABLE",
+                "verification-obligation-pending",
+                POST_MARKER_INGRESS,
+                quality_obligation=repaired_obligation,
+            )
+        if marker_decision is not None and record == marker_decision:
+            if mode.endswith("missing-effect"):
+                return bridge.ApplicationCompletion("INVALID", "marker effect unobserved", MARKER)
+            return bridge.ApplicationCompletion(
+                "RESUMABLE",
+                "verification-obligation-pending",
+                MARKER,
+                quality_obligation=t_obligation,
+            )
         if record == accepted:
             if mode == "missing-original-witness":
                 return bridge.ApplicationCompletion("INVALID", "unknown physical witness", ORIGINAL)
@@ -676,8 +902,31 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
 
     def settle(*_: object, **kw: Any) -> bridge.ApplicationCompletion:
-        if kw["record"].request_comment_id == MARKER and accepted_ready:
-            return kw["completion"]
+        if repaired_t and kw["record"] == repair_decision:
+            result = kw["completion"]
+            verdict_visits.append(POST_MARKER_INGRESS)
+            assert result.quality_obligation == repaired_obligation
+            return replace(result, quality_observation=bridge.NativeQualityObservation("PENDING"))
+        if kw["record"].request_comment_id == MARKER and (accepted_ready or after_marker):
+            result = kw["completion"]
+            if not after_marker or result.quality_obligation is None:
+                return result
+            assert result.quality_obligation == t_obligation
+            verdict_visits.append(MARKER)
+            if mode.endswith("pending"):
+                return replace(
+                    result, quality_observation=bridge.NativeQualityObservation("PENDING")
+                )
+            return replace(
+                result,
+                state="COMPLETE",
+                reason="exact T verdict settled",
+                quality_obligation=None,
+                quality_observation=t_native,
+                settled_quality_obligation=t_obligation,
+                accepted_record=marker_decision,
+                accepted_decision_sha256=kw["accepted_decision_sha256"],
+            )
         assert kw["record"] == accepted
         verdict_visits.append(kw["record"].request_comment_id)
         original = kw["completion"]
@@ -703,9 +952,19 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
 
     def source(*_args: object, **kw: Any) -> bridge.DevelopmentDispatchSource:
         request = kw["request_comment_id"]
+        if request == POST_MARKER_INGRESS and repaired_t:
+            return bridge.DevelopmentDispatchSource(
+                POST_MARKER_DISPATCH,
+                request,
+                1,
+                request + 1,
+                request + 2,
+                "sha256:" + "1" * 64,
+                current_default,
+            )
         if request == MARKER:
             return bridge.DevelopmentDispatchSource(
-                DISPATCH, MARKER, 1, MARKER + 1, MARKER + 2, "sha256:" + "1" * 64, DEFAULT
+                DISPATCH, MARKER, 1, MARKER + 1, MARKER + 2, "sha256:" + "1" * 64, current_default
             )
         assert request in (new_original, BLOCKER, 7443209972, NEW_OWNER, PRE_MARKER_REQUEST)
         return bridge.DevelopmentDispatchSource(
@@ -722,6 +981,8 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 hour, minute = (16, 10)
             case 7443500002:
                 hour, minute = (18, 44)
+            case number if repaired_t and number == POST_MARKER_INGRESS:
+                return datetime(2026, 12, 5, 18, 49, 30, tzinfo=UTC)
             case 7443209972:
                 hour, minute = (18, 28)
             case 7443346801:
@@ -810,6 +1071,32 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
 
     def compare(*a: Any, **kw: Any) -> dict[str, object]:
         route = a[2] if len(a) > 2 else kw["path"]
+        if additive and route == f"compare/{DEFAULT}...{DEPLOYED_MARKER_RULE}":
+            paths = {
+                SPEC_PATH: "modified",
+                "src/investment_strategy/issue_comment_bridge.py": "modified",
+                "src/investment_strategy/scheduled_agent_application_bridge.py": "modified",
+                "src/investment_strategy/"
+                "scheduled_agent_application_materialization.py": "modified",
+                "src/investment_strategy/scheduled_agent_effects.py": "modified",
+                "src/investment_strategy/scheduled_agent_formal_qualification.py": "modified",
+                "src/investment_strategy/scheduled_agent_validation_resource.py": "modified",
+                "tests/fixtures/same_head_review_quality.json": "added",
+                "tests/test_marker_default_context.py": "added",
+                "tests/test_marker_delivery_continuity.py": "added",
+                "tests/test_same_head_review_quality.py": "added",
+                "tests/test_scheduled_agent_application_materialization.py": "modified",
+                "tests/test_scheduled_agent_effects.py": "modified",
+            }
+            if mode == "additive-rule-workflow-drift":
+                paths[".github/workflows/quality.yml"] = "modified"
+            return {
+                "base_commit": {"sha": DEFAULT},
+                "status": "ahead",
+                "ahead_by": 2,
+                "behind_by": 0,
+                "files": [{"filename": path, "status": status} for path, status in paths.items()],
+            }
         return {
             "base_commit": {"sha": route.removeprefix("compare/").partition("...")[0]},
             "status": "ahead",
@@ -828,6 +1115,34 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     monkeypatch.setattr(
         "investment_strategy.scheduled_agent_validation_resource._github_json", compare
     )
+    if additive:
+        # Stored actual D blob. Recover the sole additive change's prior byte image
+        # and verify the complete native A and D Git blob identities independently.
+        snapshot = fixture.with_name("marker_continuity_exact_d_spec.md.gz")
+        deployed = gzip.decompress(snapshot.read_bytes())
+        previous, marker, _ = deployed.partition(
+            b"\n### Requirement: Entitled saves share exact Git proof"
+        )
+        assert marker
+        for data, expected in (
+            (previous, "50b47ce1b3a2f83ac7f459b546c3cf43cb3c2e1a"),
+            (deployed, "4e6546dde7c3513a2f2659c685d920c1131ac3bc"),
+        ):
+            git_blob = f"blob {len(data)}\0".encode() + data
+            assert hashlib.sha1(git_blob, usedforsecurity=False).hexdigest() == expected
+
+        def exact_content(*_a: object, **kw: Any) -> str:
+            assert kw["path"] == SPEC_PATH
+            if kw["revision"] == DEFAULT:
+                return previous.decode()
+            assert kw["revision"] == DEPLOYED_MARKER_RULE
+            if mode == "additive-rule-canonical-drift":
+                return deployed.decode().replace(
+                    "MUST NOT accept the deployment", "MAY accept the deployment", 1
+                )
+            return deployed.decode()
+
+        monkeypatch.setattr(bridge, "_content_text_at", exact_content)
     if ready:
 
         def content(*_a: object, **kw: Any) -> str:
@@ -939,21 +1254,167 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 assert observed_binding is None
         return
 
+    if after_marker:
+
+        def historical_marker_predecessor(*_a: object, **kw: Any) -> bool:
+            if repaired_t and kw["obligation"] == t_obligation:
+                assert kw["boundary"] == datetime(2026, 12, 5, 18, 49, 30, tzinfo=UTC)
+                assert kw["evidence"]["attempts"] == [
+                    asdict(attempt) for attempt in t_native.attempts or ()
+                ]
+                return True
+            assert kw["obligation"] == obligation
+            assert kw["boundary"] == datetime(2026, 12, 5, 18, 44, tzinfo=UTC)
+            assert kw["evidence"]["attempts"] == [asdict(h_attempt)]
+            return not mode.endswith("unproved-h")
+
+        monkeypatch.setattr(
+            bridge, "_historical_development_verdict", historical_marker_predecessor
+        )
+
+    if mode == "additive-rule-after-t-fail-dispatch":
+        # Run the native Dispatch entry point: inject only preflight/read
+        # observations while preserving Binder and actual dispatch rendering.
+        binder = bridge.qualify_application_completion
+        monkeypatch.setattr(
+            bridge,
+            "qualify_application_completion",
+            lambda *_a, **kw: binder(
+                REPOSITORY,
+                "fixture",
+                read=read,
+                now=datetime(2026, 12, 5, 18, 50, tzinfo=UTC),
+                **kw,
+            ),
+        )
+        monkeypatch.setattr(bridge, "acquire_current_github_preflight", lambda *_a: None)
+        monkeypatch.setattr(
+            bridge,
+            "classify_dispatch",
+            lambda _a: bridge.DispatchDecision(
+                "COMPLETE",
+                ObservationProvenance.QUALIFIED,
+                (ISSUE,),
+                (),
+                ISSUE,
+                ("executor", "implement-change"),
+                "AUTHORIZE",
+                "existing current route",
+            ),
+        )
+        monkeypatch.setattr(bridge, "_completion_source", lambda *_a: SOURCE)
+        monkeypatch.setattr(bridge, "apply_derived_human_wait", lambda plan, **_kw: plan)
+        monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
+        monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+        event = tmp_path / "dispatch-event.json"
+        event.write_text(
+            json.dumps(
+                {
+                    "action": "created",
+                    "issue": {
+                        "number": 543,
+                        "title": checkin_title(date(2026, 12, 5)),
+                        "labels": [],
+                        "state": "open",
+                    },
+                    "comment": {
+                        "id": POST_MARKER_DISPATCH,
+                        "body": "DISPATCH_REQUEST\nRequested-At: 2026-12-05T18:49:00Z",
+                    },
+                }
+            )
+        )
+        outputs, payload = tmp_path / "native-outputs", tmp_path / "dispatch-result.json"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "bridge",
+                "--event-path",
+                str(event),
+                "--revision",
+                current_default,
+                "--github-output",
+                str(outputs),
+                "--result-payload",
+                str(payload),
+            ],
+        )
+        assert bridge.main() == 0
+        result_doc = bridge.parse_dispatch_result_document(payload.read_bytes())
+        assert result_doc.disposition == "AUTHORIZE", result_doc.reason
+        assert (result_doc.issue_number, result_doc.role, result_doc.action) == (
+            ISSUE,
+            "executor",
+            "implement-change",
+        )
+        assert result_doc.application_continuation is None and result_doc.qualified_carrier is None
+        assert verdict_visits == [MARKER]
+        return
+
     result = bridge.qualify_application_completion(
         REPOSITORY,
         "fixture",
         source=SOURCE,
-        current_revision=DEFAULT,
+        current_revision=current_default,
         read=read,
-        current_dispatch_request_comment_id=DISPATCH,
+        current_dispatch_request_comment_id=(
+            REPAIR_DISPATCH if repaired_t else POST_MARKER_DISPATCH if after_marker else DISPATCH
+        ),
         current_dispatch_issue_number=543,
-        phase_a_request_comment_id=MARKER,
+        phase_a_request_comment_id=(
+            POST_MARKER_INGRESS
+            if after_marker and not repaired_t and own["id"] == POST_MARKER_INGRESS
+            else None
+            if no_ingress
+            else MARKER
+        ),
         now=(
             datetime(2027, 1, 10, tzinfo=UTC)
             if mode == "handoff-older-than-lookback"
             else datetime(2026, 12, 5, 18, 46, tzinfo=UTC)
         ),
     )
+    if after_marker:
+        assert result.qualified_carrier is None
+        assert result.accepted_proof is None
+        assert result.recovery_artifact is None
+        assert result.qualified_delivery_evidence is None
+        assert MARKER in visits  # The real causal fold examined the marker ACCEPT.
+        if reusable:
+            if repaired_t:
+                assert verdict_visits == [POST_MARKER_INGRESS]
+                assert result.state == "RESUMABLE", result.reason
+                assert result.quality_obligation == repaired_obligation
+                assert result.request_comment_id == POST_MARKER_INGRESS
+                return
+            assert verdict_visits == [MARKER]
+            if mode.endswith("pending"):
+                assert result.state == "RESUMABLE", result.reason
+                assert result.quality_obligation == t_obligation
+                assert result.request_comment_id == MARKER
+            else:
+                assert result.state == "COMPLETE", result.reason
+                assert result.settled_quality_obligation == t_obligation
+                assert result.accepted_record == marker_decision
+                assert result.quality_observation == t_native
+                if mode.endswith("fail-repair"):
+                    projected = bridge.development_predecessor_evidence(result, current_default)
+                    assert projected is not None
+                    assert projected["request_comment_id"] == MARKER
+                    assert projected["revision"] == POST_MARKER_T
+                    assert projected["attempts"] == [
+                        asdict(attempt)
+                        for attempt in t_native.attempts or ()
+                        if attempt.outcome != "NO_VERDICT"
+                    ]
+                    assert result.request_comment_id is None and result.job_id is None
+        else:
+            assert result.state in {"AMBIGUOUS", "INVALID"}, result
+            assert result.settled_quality_obligation is None
+            assert result.quality_obligation is None
+            assert bridge.development_predecessor_evidence(result, current_default) is None
+        return
     assert result.qualified_carrier is None
     assert result.accepted_proof is None
     assert result.recovery_artifact is None
@@ -964,7 +1425,10 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         assert result.settled_quality_obligation == obligation
         assert result.quality_observation == native
         assert verdict_visits == [ORIGINAL]
-        predecessor = bridge.development_predecessor_evidence(result, DEFAULT)
+        if additive:
+            assert result.request_comment_id is None
+            assert result.job_id is None
+        predecessor = bridge.development_predecessor_evidence(result, current_default)
         assert predecessor is not None
         assert predecessor["request_comment_id"] == ORIGINAL
         assert (
@@ -973,7 +1437,9 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
     else:
         assert result.settled_quality_obligation is None
-        assert bridge.development_predecessor_evidence(result, DEFAULT) is None
+        assert bridge.development_predecessor_evidence(result, current_default) is None
+        if additive:
+            assert result.reason == "development-review-continuity-unqualified"
         if mode in {"competing-current-ingress", "unknown-current-ingress"}:
             assert result.state in {"INVALID", "RESUMABLE", "AMBIGUOUS"}
             assert ORIGINAL not in visits
