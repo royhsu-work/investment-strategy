@@ -6,7 +6,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from enum import StrEnum
@@ -669,6 +669,228 @@ def _fresh_rollover(
     return issues, plan_rollover(issues, today)
 
 
+_RERUN_ISSUES_QUERY = """query CheckinIssues($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issues(
+      states: [OPEN, CLOSED], first: 100, after: $cursor,
+      orderBy: {field: CREATED_AT, direction: ASC}
+    ) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id number title body state locked createdAt
+        labels(first: 100) {
+          totalCount
+          pageInfo { hasNextPage }
+          nodes { name }
+        }
+      }
+    }
+  }
+}"""
+
+
+def _rerun_issue_page(repository: str, token: str, cursor: str | None) -> Mapping[str, object]:
+    owner, name = repository.split("/")
+    request = Request(
+        "https://api.github.com/graphql",
+        data=json.dumps(
+            {
+                "query": _RERUN_ISSUES_QUERY,
+                "variables": {"owner": owner, "name": name, "cursor": cursor},
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "scheduled-agent-checkin"},
+        method="POST",
+    )
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    try:
+        # This fixed GraphQL document is a query, not a mutation or GET retry.
+        with urlopen(request, timeout=30) as response:  # noqa: S310 - fixed GitHub origin
+            document = json.loads(response.read())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("GitHub GraphQL Check-in inventory request failed") from exc
+    if not isinstance(document, Mapping) or "errors" in document:
+        raise RuntimeError("GitHub GraphQL Check-in inventory has errors")
+    data = document.get("data")
+    repo = data.get("repository") if isinstance(data, Mapping) else None
+    if not isinstance(repo, Mapping) or repo.get("nameWithOwner") != repository:
+        raise RuntimeError("GitHub GraphQL Check-in inventory repository disagrees")
+    connection = repo.get("issues")
+    if not isinstance(connection, Mapping):
+        raise RuntimeError("GitHub GraphQL Check-in inventory is unavailable")
+    return connection
+
+
+def _rerun_issue_node(raw: object) -> tuple[dict[str, object], datetime]:
+    if not isinstance(raw, Mapping):
+        raise RuntimeError("GitHub GraphQL Check-in Issue is malformed")
+    labels = raw.get("labels")
+    label_rows = labels.get("nodes") if isinstance(labels, Mapping) else None
+    label_page = labels.get("pageInfo") if isinstance(labels, Mapping) else None
+    names = _label_names(label_rows)
+    created = raw.get("createdAt")
+    if (
+        not _positive_issue_number(raw.get("number"))
+        or not isinstance(raw.get("id"), str)
+        or not raw["id"]
+        or not isinstance(raw.get("title"), str)
+        or not isinstance(raw.get("body"), str)
+        or type(raw.get("locked")) is not bool
+        or raw.get("state") not in ("OPEN", "CLOSED")
+        or not isinstance(created, str)
+        or not isinstance(labels, Mapping)
+        or not isinstance(label_page, Mapping)
+        or label_page.get("hasNextPage") is not False
+        or names is None
+        or len(set(names)) != len(names)
+        or type(labels.get("totalCount")) is not int
+        or len(names) != labels["totalCount"]
+    ):
+        raise RuntimeError("GitHub GraphQL Check-in Issue identity or labels are incomplete")
+    try:
+        created_at = datetime.fromisoformat(created)
+    except ValueError as exc:
+        raise RuntimeError("GitHub GraphQL Check-in Issue order is invalid") from exc
+    if created_at.tzinfo is None:
+        raise RuntimeError("GitHub GraphQL Check-in Issue order is invalid")
+    issue: dict[str, object] = {
+        "number": raw["number"],
+        "node_id": raw["id"],
+        "title": raw["title"],
+        "body": raw["body"],
+        "state": str(raw["state"]).lower(),
+        "locked": raw["locked"],
+        "labels": list(names),
+    }
+    return issue, created_at
+
+
+def _rerun_inventory(repository: str, token: str) -> tuple[Mapping[str, object], ...]:
+    """Never qualify a truncated, reordered or contradictory alternate inventory."""
+
+    issues: list[Mapping[str, object]] = []
+    numbers: set[object] = set()
+    identities: set[object] = set()
+    cursors: set[str] = set()
+    cursor: str | None = None
+    total: int | None = None
+    previous: datetime | None = None
+    while True:
+        page = _rerun_issue_page(repository, token, cursor)
+        count, nodes, page_info = page.get("totalCount"), page.get("nodes"), page.get("pageInfo")
+        if (
+            type(count) is not int
+            or count < 0
+            or (total is not None and count != total)
+            or not isinstance(nodes, list)
+            or len(nodes) > 100
+            or not isinstance(page_info, Mapping)
+            or type(page_info.get("hasNextPage")) is not bool
+        ):
+            raise RuntimeError("GitHub GraphQL Check-in inventory page is incomplete")
+        total = count
+        for raw in nodes:
+            issue, created_at = _rerun_issue_node(raw)
+            number, identity = issue["number"], issue["node_id"]
+            if (
+                number in numbers
+                or identity in identities
+                or (previous is not None and created_at < previous)
+            ):
+                raise RuntimeError("GitHub GraphQL Check-in inventory identity or order disagrees")
+            numbers.add(number)
+            identities.add(identity)
+            issues.append(issue)
+            previous = created_at
+        end = page_info.get("endCursor")
+        if nodes and (not isinstance(end, str) or not end or end in cursors):
+            raise RuntimeError("GitHub GraphQL Check-in inventory cursor is incomplete")
+        if not page_info["hasNextPage"]:
+            if len(issues) != total:
+                raise RuntimeError("GitHub GraphQL Check-in inventory total disagrees")
+            return tuple(issues)
+        if not nodes or len(issues) >= total or not isinstance(end, str):
+            raise RuntimeError("GitHub GraphQL Check-in inventory cannot advance")
+        cursors.add(end)
+        cursor = end
+
+
+def _same_rerun_issue_fields(
+    alternate: Mapping[str, object], observed: Mapping[str, object]
+) -> bool:
+    observed_labels = _label_names(observed.get("labels"))
+    alternate_labels = _label_names(alternate.get("labels"))
+    return (
+        "pull_request" not in observed
+        and type(observed.get("locked")) is bool
+        and all(
+            alternate[key] == observed.get(key)
+            for key in ("number", "node_id", "title", "body", "state", "locked")
+        )
+        and observed_labels is not None
+        and alternate_labels is not None
+        and sorted(observed_labels) == sorted(alternate_labels)
+    )
+
+
+def _require_same_rerun_shard(
+    alternate: Mapping[str, object], direct: Mapping[str, object]
+) -> None:
+    day = parse_checkin_day(alternate)
+    if (
+        day is None
+        or parse_checkin_day(direct) != day
+        or not _same_rerun_issue_fields(alternate, direct)
+        or direct.get("body") != checkin_body(day)
+        or direct.get("locked") is not False
+    ):
+        raise RuntimeError("GitHub Check-in rerun Issue identity or state disagrees")
+
+
+def _require_rerun_inventory_overlap(
+    primary: Sequence[Mapping[str, object]], alternate: Sequence[Mapping[str, object]]
+) -> None:
+    by_number = {row["number"]: row for row in alternate if _looks_like_runtime_issue(row)}
+    seen: set[int] = set()
+    for observed in primary:
+        number = _issue_number(observed.get("number"))
+        if not _looks_like_runtime_issue(observed) and number not in by_number:
+            continue
+        row = by_number.get(number)
+        if (
+            number is None
+            or number in seen
+            or row is None
+            or not _same_rerun_issue_fields(row, observed)
+        ):
+            raise RuntimeError("GitHub Check-in REST and GraphQL Runtime inventories disagree")
+        seen.add(number)
+
+
+def _observe_rerun_rollover(
+    repository: str,
+    token: str,
+    today: date,
+    source: int,
+    expected: Mapping[int, str],
+) -> tuple[tuple[Mapping[str, object], ...], RolloverPlan]:
+    issues = _rerun_inventory(repository, token)
+    plan = plan_rollover(issues, today)
+    _require_plan(plan)
+    if plan.current_issue_number is None:
+        raise RuntimeError("Check-in rerun cannot prove an existing current-day shard")
+    by_number = {row["number"]: row for row in issues}
+    required = {source, plan.current_issue_number, *plan.retire_issue_numbers, *expected}
+    for number in sorted(required):
+        alternate = by_number.get(number)
+        if alternate is None or (number in expected and alternate["node_id"] != expected[number]):
+            raise RuntimeError("Check-in rerun shard witness changed")
+        _require_same_rerun_shard(alternate, _github_issue(repository, token, number))
+    return issues, plan
+
+
 def _require_plan(plan: RolloverPlan) -> None:
     if plan.disposition is CheckinDisposition.FAIL_CLOSED:
         raise RuntimeError(plan.reason or "daily shard rollover failed closed")
@@ -681,11 +903,12 @@ def _retire_exact_targets(
     *,
     current_issue_number: int,
     target_issue_numbers: tuple[int, ...],
+    observe: Callable[[], tuple[tuple[Mapping[str, object], ...], RolloverPlan]] | None = None,
 ) -> list[int]:
     remaining = set(target_issue_numbers)
     retired: list[int] = []
     while remaining:
-        _, plan = _fresh_rollover(repository, token, today)
+        issues, plan = _fresh_rollover(repository, token, today) if observe is None else observe()
         _require_plan(plan)
         if (
             plan.current_issue_number != current_issue_number
@@ -694,6 +917,9 @@ def _retire_exact_targets(
             raise RuntimeError("daily shard rollover became stale before retirement")
         target = min(remaining)
         observed = _github_issue(repository, token, target)
+        if observe is not None:
+            alternate = next(row for row in issues if row["number"] == target)
+            _require_same_rerun_shard(alternate, observed)
         target_day = parse_checkin_day(observed)
         if (
             _issue_number(observed.get("number")) != target
@@ -717,6 +943,7 @@ def main() -> int:
         raise RuntimeError("GITHUB_REPOSITORY and GITHUB_TOKEN are required")
 
     today = taipei_day()
+    source = None
     if os.environ.get("GITHUB_EVENT_NAME") == "issue_comment":
         event_path = os.environ.get("GITHUB_EVENT_PATH")
         actor_login = os.environ.get("GITHUB_ACTOR")
@@ -737,14 +964,38 @@ def main() -> int:
             print(json.dumps({"event": "rollover-request-ignored"}, sort_keys=True))
             return 0
 
-    _, plan = _fresh_rollover(repository, token, today)
+    primary_issues, plan = _fresh_rollover(repository, token, today)
     _require_plan(plan)
 
+    observe: Callable[[], tuple[tuple[Mapping[str, object], ...], RolloverPlan]] | None = None
     created_issue: int | None = None
     retired: list[int] = []
     if plan.disposition is CheckinDisposition.CREATE:
-        created_issue = _create_or_reconcile_shard(repository, token, today)
-        plan = _observe_created_shard(repository, token, today, created_issue)
+        attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1") if source is not None else "1"
+        if not attempt.isascii() or not attempt.isdecimal() or attempt.startswith("0"):
+            raise RuntimeError("Check-in rollover attempt is invalid")
+        if attempt != "1" and source is not None:
+            recovery_source = source
+            issues, alternate_plan = _observe_rerun_rollover(
+                repository, token, today, recovery_source, {}
+            )
+            _require_rerun_inventory_overlap(primary_issues, issues)
+            if alternate_plan.retire_issue_numbers != plan.retire_issue_numbers:
+                raise RuntimeError("Check-in rerun retirement inventory disagrees")
+            plan = alternate_plan
+            exact_ids = {
+                cast(int, row["number"]): cast(str, row["node_id"])
+                for row in issues
+                if row["number"] in {source, plan.current_issue_number, *plan.retire_issue_numbers}
+            }
+
+            def observe_recovery() -> tuple[tuple[Mapping[str, object], ...], RolloverPlan]:
+                return _observe_rerun_rollover(repository, token, today, recovery_source, exact_ids)
+
+            observe = observe_recovery
+        else:
+            created_issue = _create_or_reconcile_shard(repository, token, today)
+            plan = _observe_created_shard(repository, token, today, created_issue)
     elif plan.disposition is CheckinDisposition.SELECTED:
         if plan.current_issue_number is None:
             raise RuntimeError("selected shard has no Issue number")
@@ -761,9 +1012,12 @@ def main() -> int:
             today,
             current_issue_number=plan.current_issue_number,
             target_issue_numbers=plan.retire_issue_numbers,
+            observe=observe,
         )
 
-    final_issues, final_plan = _fresh_rollover(repository, token, today)
+    final_issues, final_plan = (
+        _fresh_rollover(repository, token, today) if observe is None else observe()
+    )
     if (
         final_plan.disposition is not CheckinDisposition.SELECTED
         or final_plan.current_issue_number is None
@@ -772,6 +1026,8 @@ def main() -> int:
         raise RuntimeError("daily shard rollover postcondition was not observed")
     if created_issue is not None and final_plan.current_issue_number != created_issue:
         raise RuntimeError("created shard identity changed")
+    if observe is not None and final_plan.current_issue_number != plan.current_issue_number:
+        raise RuntimeError("Check-in rerun current-day shard identity changed")
     print(
         json.dumps(
             {
