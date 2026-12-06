@@ -80,6 +80,7 @@ class _MaterializationContext(TypedDict):
         "recovery-replacement-readback",
         "recovery-replacement-old-plan-digest",
         "recovery-replacement-r3-public",
+        "recovery-replacement-r3-public-after-main-advance",
         "recovery-replacement-r3-missing",
         "recovery-denied-native-planner",
         "recovery-prior-continuation",
@@ -2618,6 +2619,21 @@ def _assert_accepted_marker_base_recovery(
         )
     if r3:
         assert t_prime is not None
+        observed_default = d_prime
+        if case.endswith("after-main-advance"):
+            # The continuation and its exact artifacts remain at D′; only the
+            # observed default ref and the subsequent Dispatch checkout move.
+            unrelated = "docs/recovery-observation.md"
+            observed_default = git.commit(
+                {unrelated: "Unrelated main advance after the finished replacement\n"},
+                "Advance main after settled replacement",
+                (d_prime,),
+            )
+            git.git("update-ref", "refs/heads/main", observed_default, d_prime)
+            git.main = observed_default
+            assert git.git("diff", "--name-only", d_prime, observed_default) == unrelated
+            assert git.prs[0]["base"] == reported_base
+            assert git.git("rev-parse", ref) == t_prime
         observations = {"app": 0, "comments": 0, "quality": 0}
         older = {
             **old_decision,
@@ -2689,7 +2705,7 @@ def _assert_accepted_marker_base_recovery(
         final_run = {
             **prior_run,
             "id": final_run_id,
-            "head_sha": d_prime,
+            "head_sha": observed_default,
             "status": "in_progress",
             "conclusion": None,
             "display_title": bridge.render_dispatch_run_name(dispatch + 8),
@@ -2742,7 +2758,7 @@ def _assert_accepted_marker_base_recovery(
                             "id": final_run_id + 100,
                             "run_id": final_run_id,
                             "run_attempt": 1,
-                            "head_sha": d_prime,
+                            "head_sha": observed_default,
                             "name": "bridge",
                             "status": "in_progress",
                             "started_at": "2026-12-06T09:19:01Z",
@@ -2778,7 +2794,7 @@ def _assert_accepted_marker_base_recovery(
             git.repository,
             TOKEN,
             source=git.source,
-            current_revision=d_prime,
+            current_revision=observed_default,
             current_dispatch_request_comment_id=dispatch + 8,
             current_dispatch_issue_number=544,
             read=public_read,

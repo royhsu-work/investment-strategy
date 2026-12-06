@@ -6277,6 +6277,7 @@ def _application_job(
         owner = run.get("repository")
         head_owner = run.get("head_repository")
         created = _quality_time(run.get("created_at"))
+        producer_revision = run.get("head_sha")
         if (
             created is None
             or created < marker_origin[0]
@@ -6286,12 +6287,39 @@ def _application_job(
             or run.get("event") != "issue_comment"
             or run.get("path") != f".github/workflows/{_APPLICATION_WORKFLOW}"
             or record is None
-            or run.get("head_sha")
-            != (current_revision if transport_comment_ids else record.authorization_revision)
+            or not isinstance(producer_revision, str)
+            or _SHA.fullmatch(producer_revision) is None
+            or (not transport_comment_ids and producer_revision != record.authorization_revision)
             or not isinstance(owner, Mapping)
             or owner.get("full_name") != repository
             or not isinstance(head_owner, Mapping)
             or head_owner.get("full_name") != repository
+        ):
+            return ApplicationCompletion(
+                "INVALID", "application-completion-run-identity-incomplete", request_comment_id
+            )
+        if (
+            transport_comment_ids
+            and producer_revision != current_revision
+            and (
+                not marker_readback_only
+                or not isinstance(current_revision, str)
+                or _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=producer_revision,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                is None
+                or not _marker_governed_paths_preserved(
+                    repository,
+                    token,
+                    before=producer_revision,
+                    after=current_revision,
+                    fresh_marker_correction=True,
+                )
+            )
         ):
             return ApplicationCompletion(
                 "INVALID", "application-completion-run-identity-incomplete", request_comment_id
