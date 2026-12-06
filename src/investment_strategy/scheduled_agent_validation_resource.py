@@ -647,33 +647,43 @@ def _is_executor_config_authoring(
     )
 
 
-def _task_marker_delta(current: str, candidate: str) -> tuple[str, ...] | None:
-    """Return the ordered unchecked-to-checked task IDs in one candidate file."""
+@dataclass(frozen=True)
+class _TaskMarkerDelta:
+    checked: tuple[str, ...]
+    cleared: tuple[str, ...]
 
+
+def _task_marker_delta(current: str, candidate: str) -> _TaskMarkerDelta | None:
+    """Compare the complete task file; only individual task status bytes may change."""
     current_lines = current.splitlines(keepends=True)
     candidate_lines = candidate.splitlines(keepends=True)
     if len(current_lines) != len(candidate_lines):
         return None
 
-    changed_ids: list[str] = []
+    seen_ids: set[str] = set()
+    checked: list[str] = []
+    cleared: list[str] = []
     for current_line, candidate_line in zip(current_lines, candidate_lines, strict=True):
+        current_match = _TASK_LINE.match(current_line)
+        if current_match is not None:
+            task_id = current_match.group("id")
+            if task_id in seen_ids:
+                return None
+            seen_ids.add(task_id)
         if current_line == candidate_line:
             continue
-        current_match = _TASK_LINE.match(current_line)
         candidate_match = _TASK_LINE.match(candidate_line)
         if (
             current_match is None
             or candidate_match is None
-            or current_match.group("state") != " "
-            or candidate_match.group("state") != "x"
-            or current_match.group("id") != candidate_match.group("id")
-            or candidate_line != "- [x]" + current_line[5:]
+            or candidate_match.group("state") == current_match.group("state")
+            or candidate_line != f"- [{candidate_match.group('state')}]" + current_line[5:]
         ):
             return None
-        changed_ids.append(current_match.group("id"))
-    if not changed_ids or len(changed_ids) != len(set(changed_ids)):
-        return None
-    return tuple(changed_ids)
+        (cleared if candidate_match.group("state") == " " else checked).append(
+            current_match.group("id")
+        )
+    return _TaskMarkerDelta(tuple(checked), tuple(cleared)) if checked or cleared else None
 
 
 def _task_slices(content: str) -> tuple[tuple[tuple[str, bool], ...], ...] | None:
@@ -730,8 +740,8 @@ def _previous_completed_slice_task_ids(content: str) -> tuple[str, ...] | None:
     return tuple(task_id for task_id, _checked in slices[-1])
 
 
-def _task_marker_update_is_monotonic(current: str, candidate: str) -> bool:
-    """Accept only a non-empty, checkbox-only monotonic task update."""
+def _task_marker_update_is_checkbox_only(current: str, candidate: str) -> bool:
+    """Accept only a non-empty update confined to task checkbox bytes."""
 
     return _task_marker_delta(current, candidate) is not None
 
@@ -764,18 +774,24 @@ def task_checkpoint_is_exact(
         candidate = _blob_text(repository, token, file.blob_sha)
     except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError):
         return False
-    changed_ids = _task_marker_delta(current, candidate)
-    if changed_ids is None:
+    delta = _task_marker_delta(current, candidate)
+    if delta is None:
         return (
             current == candidate
             and _previous_completed_slice_task_ids(current) == completed_task_ids
         )
-    first_incomplete_ids = _first_incomplete_slice_task_ids(current)
-    return (
-        first_incomplete_ids is not None
-        and changed_ids == completed_task_ids
-        and completed_task_ids == first_incomplete_ids
-    )
+    if delta.cleared:
+        return False
+    slices = _task_slices(current)
+    if slices is None:
+        return False
+    for group in slices:
+        pending = tuple(task_id for task_id, checked in group if not checked)
+        if pending:
+            return delta.checked == pending and completed_task_ids == tuple(
+                task_id for task_id, _ in group
+            )
+    return False
 
 
 def completed_task_bookkeeping_is_current(
@@ -1719,7 +1735,7 @@ def _native_clean_integration_tree(
                 _verify_git_blob_identity(file.blob_sha, data)
                 if marker_only:
                     original = native_blob(entry[2])
-                    if not _task_marker_update_is_monotonic(
+                    if not _task_marker_update_is_checkbox_only(
                         original.decode("utf-8"), data.decode("utf-8")
                     ):
                         raise RuntimeError("native integration task update is not checkbox-only")
@@ -2133,7 +2149,7 @@ def openspec_review_revision_applies(
     reviewed_revision: str,
     head_revision: str,
 ) -> bool:
-    """Reuse ancestry and monotonic task-marker proof for semantic review applicability."""
+    """Reuse ancestry and exact checkbox-only proof for semantic review applicability."""
 
     if not _valid_sha(reviewed_revision) or not _valid_sha(head_revision):
         return False
@@ -2151,7 +2167,7 @@ def openspec_review_revision_applies(
             return False
         reviewed = _content_text_at(repository, token, path=task_path, revision=reviewed_revision)
         current = _content_text_at(repository, token, path=task_path, revision=head_revision)
-        return _task_marker_update_is_monotonic(reviewed, current)
+        return _task_marker_update_is_checkbox_only(reviewed, current)
     except (HTTPError, OSError, RuntimeError, ValueError):
         return False
 
@@ -2910,10 +2926,10 @@ def _construct_work_product(
                 revision=expected_content_revision,
             )
             candidate = _blob_text(repository, token, file.blob_sha)
-            if current != candidate and not _task_marker_update_is_monotonic(current, candidate):
-                raise RuntimeError(
-                    "work-product task marker update must be a monotonic checkbox-only update"
-                )
+            if current != candidate and not _task_marker_update_is_checkbox_only(
+                current, candidate
+            ):
+                raise RuntimeError("work-product task marker update must be checkbox-only")
 
     tree_base_revision = (
         authorization_revision if reconcile_replacement_from_default else current_head

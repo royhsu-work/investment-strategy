@@ -167,8 +167,12 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _ancestor_comparison_paths,
     _content_sha_at,
     _content_text_at,
-    _task_marker_update_is_monotonic,
+    _read_exact_ingress_blob,
+    _task_marker_delta,
+    _task_marker_update_is_checkbox_only,
     _task_slices,
+    _TaskMarkerDelta,
+    _verify_git_blob_identity,
     native_quality_job_timing,
     native_quality_setup_failure_index,
     native_quality_witness_matches,
@@ -6433,14 +6437,20 @@ def _application_job(
             or upload_window is None
             or not saved.marker_normalized
             or saved.marker_effect_revision != saved.revision
-            or saved.carrier_revision != saved.revision
         ):
             return ApplicationCompletion(
                 "INVALID", "development-current-marker-readback-unqualified"
             )
+        # The exact replacement is immutable even when the observed carrier
+        # advanced. Only the ordinary settled prefix can recognize a later
+        # accepted save; this witness never supplies its verification.
         return ApplicationCompletion(
             "RESUMABLE",
-            "verification-obligation-pending",
+            (
+                "verification-obligation-pending"
+                if saved.carrier_revision == saved.revision
+                else "application-completion-historical-save-unsettled"
+            ),
             request_comment_id=request_comment_id,
             job_id=job_id,
             quality_obligation=replace(
@@ -10830,7 +10840,7 @@ def _marker_governed_path_scope(
                     continue
         elif (
             path == task_path
-            and _task_marker_update_is_monotonic(
+            and _task_marker_update_is_checkbox_only(
                 _content_text_at(repository, token, path=path, revision=before),
                 _content_text_at(repository, token, path=path, revision=after),
             )
@@ -10895,7 +10905,7 @@ def _review_renewal_scope(
     active = {path for path in paths if path.startswith(f"openspec/changes/{change}/")}
     if active and (
         active != {task_path}
-        or not _task_marker_update_is_monotonic(
+        or not _task_marker_update_is_checkbox_only(
             _content_text_at(repository, token, path=task_path, revision=original.revision),
             _content_text_at(repository, token, path=task_path, revision=renewed.revision),
         )
@@ -11003,6 +11013,7 @@ def _qualified_review_delivery_history(
     current_revision: str,
     read: GitHubReader,
     proposed_clarification: FindingScopeClarification | None = None,
+    allow_open_progress: bool = False,
 ) -> (
     tuple[
         list[Mapping[str, object] | None],
@@ -11095,6 +11106,7 @@ def _qualified_review_delivery_history(
             if (
                 finding_binding is not None
                 or latest_event.result_kind != "ready"
+                or event.revision is None
                 or latest_event.revision != event.revision
             ):
                 return None
@@ -11106,7 +11118,7 @@ def _qualified_review_delivery_history(
                 finding=event,
                 comments=comments,
                 slices=slices,
-                revision=revision,
+                revision=event.revision if allow_open_progress else revision,
                 current_revision=current_revision,
                 read=read,
             )
@@ -11167,7 +11179,7 @@ def _qualified_review_delivery_history(
                 original=original,
                 path=f"openspec/changes/{frontier.change}/tasks.md",
                 round_revision=round_revision,
-                revision=revision,
+                revision=round_revision if allow_open_progress else revision,
             )
             if remaining is None:
                 return None
@@ -11202,16 +11214,36 @@ def _qualified_review_delivery_history(
             return None
         index = matching[0]
         original_scope = original[index]
-        if original_scope is None or any(
-            occurrence.get(key) != original_scope.get(key)
+        if original_scope is None:
+            return None
+        original_marker_retained = all(
+            occurrence.get(key) == original_scope.get(key)
             for key in (
                 "marker_request_comment_id",
                 "marker_accepted_decision_sha256",
                 "marker_revision",
                 "marker_blob",
             )
-        ):
-            return None
+        )
+        if not original_marker_retained:
+            marker_revision = occurrence.get("marker_revision")
+            if (
+                not isinstance(marker_revision, str)
+                or _SHA.fullmatch(marker_revision) is None
+                or marker_revision == round_revision
+                or _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=round_revision,
+                    current_revision=marker_revision,
+                    read=read,
+                )
+                is None
+                or not remaining
+                or index != remaining[0]
+                or any(occurrence.get(key) != value for key, value in finding_binding.items())
+            ):
+                return None
         if any(key in occurrence for key in finding_binding):
             if (
                 not remaining
@@ -11636,6 +11668,7 @@ def _reviewed_correction_marker(
     revision: str,
     current_revision: str,
     read: GitHubReader,
+    allow_open_progress: bool = False,
 ) -> (
     tuple[
         FormalLifecycleEvent,
@@ -11652,7 +11685,9 @@ def _reviewed_correction_marker(
     """Reuse the next affected approved group's delivered marker."""
     if (
         not slices
-        or not all(checked for group in slices for _, checked in group)
+        or (
+            not allow_open_progress and not all(checked for group in slices for _, checked in group)
+        )
         or not isinstance(frontier.event, FormalLifecycleEvent)
         or not frontier.event.valid
     ):
@@ -11745,12 +11780,22 @@ def _reviewed_correction_marker(
         revision=revision,
         current_revision=current_revision,
         read=read,
+        allow_open_progress=allow_open_progress,
     )
     if history is None:
         return None
     original_evidence, latest_delivery, finding_binding, remaining_indices = history
     if not remaining_indices or not finding_binding:
         return None
+    if allow_open_progress:
+        path = f"openspec/changes/{frontier.change}/tasks.md"
+        at_finding = _content_text_at(repository, token, path=path, revision=finding.revision)
+        current = _content_text_at(repository, token, path=path, revision=revision)
+        if at_finding != current:
+            delta = _task_marker_delta(at_finding, current)
+            scope = {task_id for task_id, _ in slices[remaining_indices[0]]}
+            if delta is None or not set(delta.checked + delta.cleared).issubset(scope):
+                return None
     correction_kind = "more-implementation-required" if len(remaining_indices) > 1 else "ready"
     evidence = original_evidence[remaining_indices[0]]
     if evidence is None:
@@ -12067,7 +12112,7 @@ def observe_fresh_marker_ordinary_quality(
 
 @dataclass(frozen=True)
 class FreshMarkerAdmission:
-    """Invocation-local proof for an independently authorized positive task marker."""
+    """Invocation-local proof for an independently authorized task marker."""
 
     repository: str
     source: WorkerRequest
@@ -12075,7 +12120,22 @@ class FreshMarkerAdmission:
     request_body_sha256: str
     dispatch: DevelopmentDispatchSource
     materialization: MaterializationProof
-    quality: NativeQualityObservation
+    quality: NativeQualityObservation | None
+    delta: _TaskMarkerDelta | None = None
+
+
+def _read_marker_delta(
+    repository: str, token: str, request: MaterializationRequest
+) -> _TaskMarkerDelta | None:
+    """Read the immutable preimage and desired task blob, not a worker's direction claim."""
+    (file,) = request.files
+    if file.expected_sha is None:
+        return None
+    old = _read_exact_ingress_blob(repository, token, file.expected_sha)
+    desired = _read_exact_ingress_blob(repository, token, file.blob_sha)
+    _verify_git_blob_identity(file.expected_sha, old)
+    _verify_git_blob_identity(file.blob_sha, desired)
+    return _task_marker_delta(old.decode("utf-8"), desired.decode("utf-8"))
 
 
 def qualify_fresh_marker_admission(
@@ -12092,7 +12152,7 @@ def qualify_fresh_marker_admission(
     log_read: Callable[[str, str, int], str] = _github_job_log,
     observe_current_git: Callable[[MaterializationProof], None] | None = None,
 ) -> FreshMarkerAdmission | None:
-    """Read one positive marker and its current scope; never settle old history.
+    """Read one marker and its current scope; never settle old history.
 
     A consumer still has to attribute a new ACCEPT and exact Carrier/Quality
     obligations to this invocation. This proof neither changes the ref nor
@@ -12185,40 +12245,43 @@ def qualify_fresh_marker_admission(
             proof.disposition != "INCOMPLETE"
             or proof.application_request != request
             or proof.carrier_plan is not None
-            or not _qualify_marker_save_scope(
-                repository,
-                token,
-                request=request,
-                source=source,
-                current_revision=current_revision,
-                default_branch=default_branch,
-                scope_renewal=None,
-                read=read,
-                marker_normalization=normalization,
-                fresh_marker_correction=True,
-            )
         ):
             return None
-        quality = observe_fresh_marker_ordinary_quality(
+        delta = _read_marker_delta(repository, token, request)
+        if delta is None or not _qualify_marker_save_scope(
             repository,
             token,
             request=request,
+            source=source,
             current_revision=current_revision,
             default_branch=default_branch,
+            scope_renewal=None,
             read=read,
-            log_read=log_read,
-        )
-        if (
-            quality.outcome != "PASS"
-            or not any(
+            marker_normalization=normalization,
+            fresh_marker_correction=True,
+            delta=delta,
+        ):
+            return None
+        quality = None
+        if delta.checked:
+            quality = observe_fresh_marker_ordinary_quality(
+                repository,
+                token,
+                request=request,
+                current_revision=current_revision,
+                default_branch=default_branch,
+                read=read,
+                log_read=log_read,
+            )
+            if quality.outcome != "PASS" or not any(
                 row.outcome == "PASS"
                 and row.checkout_revision == request.base_sha
                 and row.source_comment_id is None
                 and row.job_id is not None
                 for row in quality.attempts or ()
-            )
-            or matching_ingress() != ingress
-        ):
+            ):
+                return None
+        if matching_ingress() != ingress:
             return None
         current_issue = read(repository, token, f"issues/{source.issue_number}")
         current = (
@@ -12241,6 +12304,7 @@ def qualify_fresh_marker_admission(
             receipt,
             proof,
             quality,
+            delta,
         )
     except (OSError, RuntimeError, ValueError, TypeError):
         return None
@@ -12335,6 +12399,7 @@ def _qualify_marker_save_scope(
     marker_normalization: NativeMarkerNormalization | None,
     allow_marker_recovery: bool = False,
     fresh_marker_correction: bool = False,
+    delta: _TaskMarkerDelta | None = None,
 ) -> bool:
     if request.pr_number is None or (fresh_marker_correction and allow_marker_recovery):
         return False
@@ -12448,19 +12513,70 @@ def _qualify_marker_save_scope(
         scope_renewal=scope_renewal,
         semantic_context=semantic_context,
     )
+    correcting = scoped is None
     if scoped is None:
-        return False
-    _, index = scoped
-    if any(checked for group in slices[index:] for _, checked in group):
-        return False
-    return task_checkpoint_is_exact(
-        repository,
-        token,
-        expected_change=request.change,
-        base_sha=request.base_sha,
-        file=file,
-        completed_task_ids=tuple(task_id for task_id, _ in slices[index]),
-    ) and bool(
+        # An independently authorized implementation-review correction owns
+        # only the next affected group, never arbitrary historical tasks.
+        if not fresh_marker_correction or delta is None:
+            return False
+        reviewed = _reviewed_correction_marker(
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            comments=comments,
+            lifecycle=lifecycle,
+            slices=slices,
+            branch=request.branch,
+            revision=request.base_sha,
+            current_revision=current_revision,
+            read=read,
+            allow_open_progress=True,
+        )
+        if reviewed is None or reviewed[2].pr_number != request.pr_number:
+            return False
+        review, _, _, _, prior_scope, _, _, _ = reviewed
+        scope = prior_scope.get("scope_task_ids")
+        if not isinstance(scope, list) or not all(isinstance(item, str) for item in scope):
+            return False
+        indices = _reviewed_task_group_indices(slices, tuple(scope))
+        if indices is None or len(indices) != 1:
+            return False
+        if semantic_context is None or not semantic_context(review, tuple(scope)):
+            return False
+        index = next(iter(indices))
+    else:
+        _, index = scoped
+    scope_ids = tuple(task_id for task_id, _ in slices[index])
+    if delta is not None and delta.cleared:
+        if not fresh_marker_correction or not set(delta.checked + delta.cleared).issubset(
+            scope_ids
+        ):
+            return False
+        if not delta.checked:
+            return True
+        # Exactly the positive delta a normal first-incomplete-slice mark
+        # could make. The clear keeps the resulting slice open.
+        pending = tuple(task_id for task_id, checked in slices[index] if not checked)
+        first_incomplete = next(
+            (number for number, group in enumerate(slices) if not all(done for _, done in group)),
+            None,
+        )
+        if first_incomplete != index or delta.checked != pending:
+            return False
+    else:
+        if not correcting and any(checked for group in slices[index + 1 :] for _, checked in group):
+            return False
+        if not task_checkpoint_is_exact(
+            repository,
+            token,
+            expected_change=request.change,
+            base_sha=request.base_sha,
+            file=file,
+            completed_task_ids=scope_ids,
+        ):
+            return False
+    return bool(
         _native_strict_marker_evidence(
             repository,
             token,
@@ -12663,16 +12779,40 @@ def _ordinary_marker_publication_binding(
         scope_renewal=scope_renewal,
         semantic_context=applicable,
     )
+    finding_binding: Mapping[str, object] = {}
     if scoped is None:
+        if not fresh_marker_correction:
+            return None
+        correction = _reviewed_correction_marker(
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            comments=comments,
+            lifecycle=lifecycle,
+            slices=slices,
+            branch=marker.branch,
+            revision=revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        if correction is None or correction[2].pr_number != marker.pr_number:
+            return None
+        review, _, _, _, original_scope, _, expected_kind, finding_binding = correction
+        wanted_scope = original_scope.get("scope_task_ids")
+        matching = [group for group in slices if [task_id for task_id, _ in group] == wanted_scope]
+        if len(matching) != 1 or not applicable(review, ()):
+            return None
+        group = matching[0]
+    else:
+        review, index = scoped
+        if any(checked for group in slices[index + 1 :] for _, checked in group):
+            return None
+        expected_kind = "ready" if index == len(slices) - 1 else "more-implementation-required"
+        group = slices[index]
+    if not all(checked for _, checked in group) or result_kind != expected_kind:
         return None
-    review, index = scoped
-    if (
-        not all(checked for _, checked in slices[index])
-        or any(checked for group in slices[index + 1 :] for _, checked in group)
-        or result_kind != ("ready" if index == len(slices) - 1 else "more-implementation-required")
-    ):
-        return None
-    scope = tuple(task_id for task_id, _ in slices[index])
+    scope = tuple(task_id for task_id, _ in group)
     file = marker.files[0]
     digest = _accepted_decision_sha256(record, comments)
     if (
@@ -12744,6 +12884,7 @@ def _ordinary_marker_publication_binding(
         [list(attempt) for attempt in strict] if accepted_boundary is None else accepted_strict
     )
     return {
+        **finding_binding,
         "scope_task_ids": list(scope),
         "revision": revision,
         "pr_number": marker.pr_number,
@@ -14581,6 +14722,7 @@ def _retain_current_marker_carrier(
 
 def _observe_current_marker_owner(
     repository: str,
+    token: str,
     *,
     source: WorkerRequest,
     record: ApplicationDecisionRecord,
@@ -14663,29 +14805,38 @@ def _observe_current_marker_owner(
         if not isinstance(own, Mapping):
             return None
         candidate = _development_phase_a_batch(own, source, record.change)
-        if result.fresh_marker_source is not None and decisive is not None and passed:
-            typed = candidate.typed_result
-            if (
-                candidate.effects
-                or typed is None
-                or typed.result.kind.value not in ("ready", "more-implementation-required")
-                or typed.result.evidence_ref
-                not in (
-                    obligation.revision,
-                    f"https://github.com/{repository}/commit/{obligation.revision}",
-                )
-            ):
-                return None
-            return replace(result, request_comment_id=None, job_id=None)
-        if not failure:
-            return None
-        # Caller still owns fresh Phase A authority and the ordinary physical
-        # guards. An exact ordinary FAIL only supplies its predecessor evidence.
-        if not _implementation_development_save(candidate, include_task_markers=False):
-            return None
         old_request = find_materialization_payload(
             json.loads(original.effects[0].payload_json), source
         )
+        reopened = False
+        if marker and result.fresh_marker_source is not None and passed:
+            if old_request is None:
+                return None
+            delta = _read_marker_delta(repository, token, old_request)
+            if delta is None:
+                return None
+            reopened = bool(delta.cleared)
+            if not reopened:
+                typed = candidate.typed_result
+                if (
+                    decisive is None
+                    or candidate.effects
+                    or typed is None
+                    or typed.result.kind.value not in ("ready", "more-implementation-required")
+                    or typed.result.evidence_ref
+                    not in (
+                        obligation.revision,
+                        f"https://github.com/{repository}/commit/{obligation.revision}",
+                    )
+                ):
+                    return None
+                return replace(result, request_comment_id=None, job_id=None)
+        if not (failure or reopened):
+            return None
+        # The next ordinary save still owns fresh Phase A and exact Git guards.
+        # A cleared criterion remains open even if generic Quality passed.
+        if not _implementation_development_save(candidate, include_task_markers=False):
+            return None
         request = find_materialization_payload(
             json.loads(candidate.effects[0].payload_json), source
         )
@@ -14698,7 +14849,7 @@ def _observe_current_marker_owner(
         ):
             return None
         return replace(result, request_comment_id=None, job_id=None)
-    except (OSError, TypeError, ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         return None
 
 
@@ -16411,6 +16562,7 @@ def qualify_application_completion(
         )
         observed_marker = _observe_current_marker_owner(
             repository,
+            token,
             source=source,
             record=record,
             result=result,
@@ -16442,6 +16594,7 @@ def qualify_application_completion(
         # read-only Quality, not publication, another marker, or replay.
         observed_marker = _observe_current_marker_owner(
             repository,
+            token,
             source=source,
             record=record,
             result=result,
@@ -16914,7 +17067,7 @@ def qualify_fresh_marker_preparation(
     read: GitHubReader,
     current_dispatch_identity: tuple[int, int] | None = None,
 ) -> bool | ApplicationCompletion:
-    """Read current positive-marker preparation; not a plan, receipt, or mutation."""
+    """Read current task-marker preparation; not a plan, receipt, or mutation."""
     if (
         (source.role, source.action) != ("executor", "implement-change")
         or not change
@@ -17029,18 +17182,48 @@ def qualify_fresh_marker_preparation(
             read=read,
             semantic_context=context,
         )
-        if scoped is None or any(checked for group in slices[scoped[1] :] for _, checked in group):
-            return False
+        if scoped is None:
+            correction = _reviewed_correction_marker(
+                repository,
+                token,
+                source=source,
+                frontier=frontier,
+                comments=comments,
+                lifecycle=lifecycle,
+                slices=slices,
+                branch=branch,
+                revision=head,
+                current_revision=current_revision,
+                read=read,
+                allow_open_progress=True,
+            )
+            if correction is None or correction[2].pr_number != pr:
+                return False
+            review, _, _, _, original_scope, _, _, _ = correction
+            matching = [
+                group
+                for group in slices
+                if [task_id for task_id, _ in group] == original_scope.get("scope_task_ids")
+            ]
+            if len(matching) != 1 or not context(review, ()):
+                return False
+            group = matching[0]
+        else:
+            _, index = scoped
+            if any(checked for group in slices[index + 1 :] for _, checked in group):
+                return False
+            group = slices[index]
         # An exact already-ACCEPTED marker is the current owner, not fresh
         # preparation. Use its declared materialization only to locate it;
         # all transport authority still comes from the native source proof.
         matches = []
+        possible_current_marker_blobs: set[str] = set()
         for record in _application_decisions(comments):
             if (
                 record.issue_number != source.issue_number
                 or record.change != change
                 or (marker := _fresh_marker_request(record)) is None
-                or (marker.pr_number, marker.branch, marker.base_sha) != (pr, branch, head)
+                or (marker.pr_number, marker.branch) != (pr, branch)
             ):
                 continue
             if record.authorization_revision != current_revision:
@@ -17056,6 +17239,15 @@ def qualify_fresh_marker_preparation(
                     committed, committed
                 ):
                     continue  # Same H is not the same deployed authority.
+            if marker.base_sha != head:
+                # This can be the already-written current marker, not a
+                # pending write from H. Leave its exact readback and Quality
+                # obligation with the existing Dispatch completion owner.
+                if marker.files and _belongs_to_current_frontier(
+                    record.request_comment_id, frontier
+                ):
+                    possible_current_marker_blobs.add(marker.files[0].blob_sha)
+                continue
             matches.append(record)
         if matches:
             if current_dispatch_identity is None:
@@ -17090,6 +17282,17 @@ def qualify_fresh_marker_preparation(
                 )
             if owners:
                 return owners[0]
+        # A checked task may need to reopen verification even on a RED H.
+        # This gives the current role its ordinary dispatch opportunity only;
+        # Phase A alone admits the actual exact checkbox-only mutation.
+        if any(checked for _, checked in group):
+            if (
+                possible_current_marker_blobs
+                and _content_sha_at(repository, token, path=path, revision=head)
+                in possible_current_marker_blobs
+            ):
+                return False  # Keep exact current Quality/readback on the ordinary path.
+            return read(repository, token, f"issues/{source.issue_number}") == issue
         # Reuse exact ordinary GREEN as a readiness signal, not as a write
         # gate or for the eventual authored result. Pending/RED H retains its
         # original Dispatch path. The observer brackets Quality with PR/refs.

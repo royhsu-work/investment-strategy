@@ -7,6 +7,7 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
@@ -52,6 +53,11 @@ STEPS = (
         "issue-rerouted",
         "phase-a-mounted",
         "phase-a-clear-task",
+        "phase-a-mixed-marker",
+        "mixed-marker-no-strict",
+        "mixed-marker-outside",
+        "clear-marker-outside",
+        "mixed-marker-partial-positive",
         "phase-a-stale-after-accept",
         "phase-a-raw",
         "phase-a-unknown-same-basis-accept",
@@ -70,10 +76,25 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     git.source = dispatch.WorkerRequest(322, "executor", "implement-change")
     git.routing = git.source.action
     git.path = f"openspec/changes/{_CHANGE}/tasks.md"
-    unmarked = "## 1. Implementation\n\n- [ ] 1.1 Work\n- [ ] 1.2 Other scope\n"
+    suffix = (
+        "## 2. Later authorized separately\n- [ ] 2.1 Out of scope\n"
+        if case in {"mixed-marker-outside", "clear-marker-outside"}
+        else ""
+    )
+    unmarked = "## 1. Implementation\n\n- [ ] 1.1 Work\n- [ ] 1.2 Other task\n" + suffix
+    if case == "mixed-marker-partial-positive":
+        unmarked += "- [ ] 1.3 Other unfinished task\n"
+    if case == "clear-marker-outside":
+        unmarked = unmarked.replace("[ ] 2.1", "[x] 2.1")
     marked = unmarked.replace("[ ] 1.1", "[x] 1.1")
-    clear = case == "phase-a-clear-task"
-    old, desired = (marked, unmarked) if clear else (unmarked, marked)
+    clear = case in {"phase-a-clear-task", "clear-marker-outside"}
+    mixed = "mixed-marker" in case
+    old, desired = (marked, unmarked) if clear or mixed else (unmarked, marked)
+    if mixed:
+        task_id = "2.1" if case == "mixed-marker-outside" else "1.2"
+        desired = desired.replace(f"[ ] {task_id}", f"[x] {task_id}")
+    if case == "clear-marker-outside":
+        desired = old.replace("[x] 2.1", "[ ] 2.1")
     shared_lines = "".join(f"readme line {position}\n" for position in range(20))
     observed_pr_base = git.commit(
         {".github/workflows/quality.yml": "name: Quality\n", "README.md": shared_lines},
@@ -379,6 +400,8 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
             return published[-1]
         if endpoint == "issues/322/comments":
             return [*prior, *published]
+        if endpoint == "issues/322/timeline":
+            return []
         if endpoint == "issues/321/comments":
             pytest.fail("new current raw marker consulted an unrelated unavailable Issue history")
         if endpoint == "issues/comments/1001":
@@ -532,7 +555,52 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
         scope_calls.append(request)
         return case != "unreviewed"
 
-    monkeypatch.setattr(dispatch, "_qualify_marker_save_scope", scope)
+    strict_calls = []
+    if clear or mixed:
+        # Supply an already qualified independent OpenSpec event. Do not
+        # replace current ordinary scope derivation or the actual marker gate.
+        review = dispatch.FormalLifecycleEvent(
+            500,
+            322,
+            _CHANGE,
+            "reviewer",
+            "review-openspec",
+            "pass",
+            prior_head,
+            git.main,
+            "review-fixture",
+            (git.source.role, git.source.action),
+            False,
+            True,
+        )
+        frontier = SimpleNamespace(change=_CHANGE, current_routing=review.successor, event=review)
+        monkeypatch.setattr(dispatch, "_derive_frontier", lambda **_: (frontier, True))
+        monkeypatch.setattr(
+            dispatch, "build_qualification_input", lambda **_: SimpleNamespace(events=(review,))
+        )
+
+        def semantic_context(*_: object, **kwargs: Any) -> bool:
+            normalized = kwargs["normalization"]
+            assert kwargs["review"] == review
+            assert (normalized.carrier_revision, normalized.default_revision) == (
+                git.base,
+                git.main,
+            )
+            assert kwargs["scope"] == (
+                ("1.1", "1.2", "1.3") if case == "mixed-marker-partial-positive" else ("1.1", "1.2")
+            )
+            scope_calls.append(True)
+            return True
+
+        def strict(*_: object, **kwargs: Any) -> tuple[tuple[int, int, int], ...]:
+            assert kwargs["revision"] == git.base
+            strict_calls.append(git.base)
+            return () if case == "mixed-marker-no-strict" else ((80, 1, 81),)
+
+        monkeypatch.setattr(dispatch, "_normalized_marker_review_context", semantic_context)
+        monkeypatch.setattr(dispatch, "_native_strict_marker_evidence", strict)
+    else:
+        monkeypatch.setattr(dispatch, "_qualify_marker_save_scope", scope)
 
     def unavailable_history(*_: object, **__: object) -> object:
         pytest.fail("fresh marker must never ask for old ACCEPT or Plan ownership")
@@ -604,11 +672,13 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
         persisted = json.loads(record.raw_worker_result)
         assert persisted["_native_development_dispatch"]["run_id"] == 70
         assert "_native_development_predecessor" not in persisted
-        assert scope_calls == [request]
+        assert scope_calls == ([True] if clear or mixed else [request])
         if clear:
-            assert not quality_seen  # A progress-only clear must not require old-head GREEN.
+            assert not quality_seen and not strict_calls
         else:
             assert len(quality_seen) == 1 and quality_seen[0][0] == "PASS"
+            if mixed:
+                assert strict_calls == [git.base]
         outputs = dict(
             line.split("=", 1) for line in output.read_text().splitlines() if "=" in line
         )
@@ -652,11 +722,22 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
         assert normalization.generated_blobs[readme_blob].decode() == shared_lines.replace(
             "readme line 0", "Default advance"
         ).replace("readme line 19", "Legitimate peer work to preserve")
+        assert witness.quality is not None
         assert witness.quality.attempts == (
             validation_resource.NativeQualityAttempt(80, 1, "PASS", 81, git.base, git.base),
         )
     else:
         assert witness is None
+    if case in {
+        "mixed-marker-no-strict",
+        "mixed-marker-outside",
+        "mixed-marker-partial-positive",
+        "clear-marker-outside",
+    }:
+        assert scope_calls == [True]
+        assert strict_calls == ([git.base] if case == "mixed-marker-no-strict" else [])
+        assert not quality_seen
+        assert not published and not git.mutations and git.head == git.base
     if case == "quality-conflict":
         assert len(quality_seen) == 1
         assert quality_seen[0][0] == "CONFLICT"
@@ -667,7 +748,7 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
         assert reason is not None and "conflict" in reason
     if case in {"qualified", "quality-conflict", "unreviewed", "ingress-edited", "issue-rerouted"}:
         assert scope_calls == [request]
-    else:
+    elif not (clear or mixed):
         assert not scope_calls
     assert not git.mutations
     assert all(method == "GET" for method, _ in calls)

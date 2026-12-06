@@ -2074,7 +2074,15 @@ class GitHubEffectAdapter:
             or qualification.dispatch.authorization_revision != self.authorization_revision
             or application_request_body is None
             or qualification.request_body_sha256 != _sha256_text(application_request_body)
-            or qualification.quality.outcome != "PASS"
+            or (
+                (qualification.quality is None or qualification.quality.outcome != "PASS")
+                and not (
+                    qualification.quality is None
+                    and qualification.delta is not None
+                    and qualification.delta.cleared
+                    and not qualification.delta.checked
+                )
+            )
             or materialization.disposition != "INCOMPLETE"
             or materialization.carrier_plan is not None
             or (

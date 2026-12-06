@@ -895,10 +895,10 @@ def test_executor_config_authoring_is_narrowly_bound() -> None:
     assert not resource._is_executor_config_authoring(reviewer, _CHANGE, (config_file,))
 
 
-def test_executor_task_marker_update_accepts_only_monotonic_checkbox_changes() -> None:
+def test_executor_task_marker_update_accepts_only_checkbox_changes_in_either_direction() -> None:
     current = "- [ ] 2.1 first implementation task\n- [ ] 2.2 second implementation task\n"
     valid = "- [x] 2.1 first implementation task\n- [ ] 2.2 second implementation task\n"
-    assert resource._task_marker_update_is_monotonic(current, valid)
+    assert resource._task_marker_update_is_checkbox_only(current, valid)
 
     invalid_candidates = (
         current,
@@ -912,13 +912,16 @@ def test_executor_task_marker_update_accepts_only_monotonic_checkbox_changes() -
         ("- [ ] 2.2 second implementation task\n- [x] 2.1 first implementation task\n"),
     )
     assert all(
-        not resource._task_marker_update_is_monotonic(current, candidate)
+        not resource._task_marker_update_is_checkbox_only(current, candidate)
         for candidate in invalid_candidates
     )
 
     previously_checked = valid
     unchecked = current
-    assert not resource._task_marker_update_is_monotonic(previously_checked, unchecked)
+    assert resource._task_marker_update_is_checkbox_only(previously_checked, unchecked)
+    assert resource._task_marker_update_is_checkbox_only(
+        previously_checked, unchecked.replace("[ ] 2.2", "[x] 2.2")
+    )
 
 
 def test_task_checkpoint_matches_only_first_incomplete_slice(
@@ -1018,7 +1021,7 @@ def test_task_checkpoint_accepts_standard_openspec_numbered_slices(
     )
 
 
-def test_constructor_apply_work_product_rejects_non_monotonic_task_marker_before_tree(
+def test_constructor_apply_work_product_rejects_task_text_edit_before_tree(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = WorkerRequest(138, "executor", "implement-change")
@@ -1078,7 +1081,7 @@ def test_constructor_apply_work_product_rejects_non_monotonic_task_marker_before
         raise AssertionError("task guard must run before GitHub tree construction")
 
     monkeypatch.setattr(resource, "_github_json", fail_github_json)
-    with pytest.raises(RuntimeError, match="monotonic checkbox-only"):
+    with pytest.raises(RuntimeError, match="checkbox-only"):
         resource._construct_work_product(
             plan,
             repository=_REPOSITORY,

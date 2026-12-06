@@ -262,7 +262,7 @@ def test_preparation_only_asks_about_the_exact_current_slice(
         checked = "x" if case == "already-marked" else " "
         return f"## 1. Implementation\n\n- [{checked}] 1.1 Restore the current marker\n"
 
-    frontier = SimpleNamespace(change=CHANGE)
+    frontier = SimpleNamespace(change=CHANGE, event=None)
     carrier = SimpleNamespace(
         disposition="RECONCILIATION_REQUIRED",
         reason=(
@@ -348,7 +348,9 @@ def test_preparation_only_asks_about_the_exact_current_slice(
         **({"current_dispatch_identity": (500, 22)} if case == "current-marker-owner" else {}),
     )
     assert result is (
-        retained if case == "current-marker-owner" else case in {"ready", "historical-same-h"}
+        retained
+        if case == "current-marker-owner"
+        else case in {"ready", "historical-same-h", "already-marked"}
     )
     assert quality_requested is (
         case

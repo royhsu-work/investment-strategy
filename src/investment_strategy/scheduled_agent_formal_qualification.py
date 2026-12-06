@@ -498,6 +498,7 @@ def marker_default_context_applies(
     from investment_strategy.scheduled_agent_validation_resource import (  # noqa: PLC0415
         _first_incomplete_slice_task_ids,
         _task_marker_delta,
+        _task_slices,
     )
 
     try:
@@ -505,9 +506,22 @@ def marker_default_context_applies(
         live_text = live_tasks.decode("utf-8")
     except UnicodeError:
         return False
+    delta = _task_marker_delta(approved_text, live_text)
+    scope_is_approved = (
+        any(
+            tuple(task_id for task_id, _ in group) == approved_scope
+            for group in _task_slices(live_text) or ()
+        )
+        if fresh_marker_correction
+        else _first_incomplete_slice_task_ids(live_text) == approved_scope
+    )
     return (
-        (approved_tasks == live_tasks or _task_marker_delta(approved_text, live_text) is not None)
-        and _first_incomplete_slice_task_ids(live_text) == approved_scope
+        (
+            approved_tasks == live_tasks
+            or delta is not None
+            and (fresh_marker_correction or not delta.cleared)
+        )
+        and scope_is_approved
         and _project_marker_archive(
             normalized,
             change,

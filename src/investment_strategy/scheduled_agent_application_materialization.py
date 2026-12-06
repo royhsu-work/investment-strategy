@@ -71,7 +71,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _replacement_branch,
     _review_openspec_required,
     _source_branch,
-    _task_marker_update_is_monotonic,
+    _task_marker_update_is_checkbox_only,
     _valid_branch,
     _valid_repo_path,
     _valid_sha,
@@ -1157,8 +1157,8 @@ def _verify_implementation_manifest_freshness(
         ):
             current = _content_text_at(repository, token, path=file.path, revision=carrier_head)
             candidate = _blob_text(repository, token, file.blob_sha)
-            if not _task_marker_update_is_monotonic(current, candidate):
-                raise RuntimeError("implementation task update must be monotonic checkbox-only")
+            if not _task_marker_update_is_checkbox_only(current, candidate):
+                raise RuntimeError("implementation task update must be checkbox-only")
 
 
 def _manifest_is_current(
@@ -1748,7 +1748,7 @@ def _physical_marker_entry(
     desired = _read_exact_ingress_blob(repository, token, file.blob_sha)
     _verify_git_blob_identity(file.expected_sha, old)
     _verify_git_blob_identity(file.blob_sha, desired)
-    if not _task_marker_update_is_monotonic(old.decode("utf-8"), desired.decode("utf-8")):
+    if not _task_marker_update_is_checkbox_only(old.decode("utf-8"), desired.decode("utf-8")):
         raise RuntimeError("physical marker save task update is not checkbox-only")
     return {"path": file.path, "mode": entry["mode"], "type": "blob", "sha": file.blob_sha}
 
