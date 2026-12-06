@@ -1023,6 +1023,33 @@ def test_fresh_independently_authorized_marker_enters_application(
                     assert fresh_after_refusal.application_continuation is None
                     assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
 
+                    # The exact refusal was recorded at the prior D′. A
+                    # second permitted base-only advance must not revive it.
+                    git.main = git.commit(
+                        {"second-release-note.txt": "Another legitimate default change"},
+                        "Advance current base again after the refusal",
+                        (git.main,),
+                    )
+                    cast(dict[str, object], git.prs[0]["base"])["sha"] = git.main
+                    native_dispatch_list = fixed[
+                        "actions/workflows/scheduled-agent-bridge.yml/runs"
+                    ]
+                    cast(list[dict[str, object]], native_dispatch_list["workflow_runs"])[0][
+                        "head_sha"
+                    ] = git.main
+                    dispatch_patch.setenv("GITHUB_WORKFLOW_SHA", git.main)
+                    dispatch_patch.setenv("GITHUB_SHA", git.main)
+                    sys.argv[4] = git.main
+                    assert dispatch.main() == 0
+                    after_second_advance = dispatch.parse_dispatch_result_document(
+                        dispatch_output.read_bytes()
+                    )
+                    assert after_second_advance.disposition == "AUTHORIZE"
+                    assert after_second_advance.default_branch_revision == git.main
+                    assert after_second_advance.qualified_carrier is None
+                    assert after_second_advance.application_continuation is None
+                    assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
+
                     # A decisive no-write does not fabricate a running job or
                     # authorize prep against RED H. Leave that case to the
                     # unchanged ordinary Quality/completion decision tail.
