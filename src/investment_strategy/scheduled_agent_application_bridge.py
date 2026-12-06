@@ -10480,6 +10480,12 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         document = json.loads(application_worker_result)
         if marker_only and parsed_materialization is not None:
             current_marker_git: list[MaterializationProof] = []
+            bounded_quality_checked = False
+
+            def mark_bounded_quality() -> None:
+                nonlocal bounded_quality_checked
+                bounded_quality_checked = True
+
             fresh_marker_admission = development_dispatch.qualify_fresh_marker_admission(
                 repository,
                 token,
@@ -10491,7 +10497,10 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 default_branch=args.default_branch,
                 read=_github_json,
                 observe_current_git=current_marker_git.append,
+                observe_bounded_quality=mark_bounded_quality,
             )
+            if bounded_quality_checked and fresh_marker_admission is None:
+                raise ValueError("current marker has no qualified exact preimage Quality verdict")
             if current_marker_git:
                 observed = current_marker_git[0]
                 if observed.disposition in {"UNKNOWN", "CONTRADICTORY"}:

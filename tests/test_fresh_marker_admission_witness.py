@@ -53,6 +53,9 @@ STEPS = (
         "issue-rerouted",
         "phase-a-mounted",
         "phase-a-clear-task",
+        "phase-a-called-quality",
+        "phase-a-called-quality-stale",
+        "phase-a-called-quality-unknown",
         "phase-a-mixed-marker",
         "mixed-marker-no-strict",
         "mixed-marker-outside",
@@ -89,6 +92,7 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     marked = unmarked.replace("[ ] 1.1", "[x] 1.1")
     clear = case in {"phase-a-clear-task", "clear-marker-outside"}
     mixed = "mixed-marker" in case
+    called_quality = case.startswith("phase-a-called-quality")
     old, desired = (marked, unmarked) if clear or mixed else (unmarked, marked)
     if mixed:
         task_id = "2.1" if case == "mixed-marker-outside" else "1.2"
@@ -323,7 +327,7 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
             quality_read = True
             query = parse_qs(parsed_path.query)
             assert query["head_sha"] == [git.base]
-            rows = [quality_run] if query["event"] == ["push"] else []
+            rows = [quality_run] if query["event"] == ["push"] and not called_quality else []
             return {"total_count": len(rows), "workflow_runs": rows}
         if endpoint in {"actions/runs/80/attempts/1", "actions/runs/80/attempts/2"}:
             failed = case == "quality-conflict" and endpoint.endswith("/1")
@@ -602,10 +606,68 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     else:
         monkeypatch.setattr(dispatch, "_qualify_marker_save_scope", scope)
 
-    def unavailable_history(*_: object, **__: object) -> object:
-        pytest.fail("fresh marker must never ask for old ACCEPT or Plan ownership")
+    bounded: list[dispatch.ApplicationCompletion] = []
 
-    monkeypatch.setattr(dispatch, "qualify_application_completion", unavailable_history)
+    def bounded_completion(*_: object, **kwargs: Any) -> dispatch.ApplicationCompletion:
+        assert called_quality, "fresh marker must not open unrelated ACCEPT history"
+        assert kwargs["_require_current_marker"] is True
+        assert kwargs["current_dispatch_request_comment_id"] == 60
+        assert kwargs["current_dispatch_issue_number"] == 50
+        assert kwargs["phase_a_request_comment_id"] == 61
+        kwargs["_observe_current_marker"](git.base, git.branch)  # It owns the exact current H.
+        if case.endswith("-unknown"):
+            result = dispatch.ApplicationCompletion(
+                "INVALID", "development-current-marker-readback-unqualified"
+            )
+        else:
+            previous_record = dispatch.ApplicationDecisionRecord(
+                52,
+                "2" * 64,
+                git.main,
+                322,
+                "executor",
+                "implement-change",
+                _CHANGE,
+                "more-implementation-required",
+                "ACCEPTED",
+                "1" * 64,
+                "{}",
+                "fixture",
+            )
+            preimage = prior_head if case.endswith("-stale") else git.base
+            previous = dispatch.NativeQualityObligation(
+                preimage,
+                git.branch,
+                git.blob("name: Quality\n"),
+                "bound-gate",
+                "2026-11-30T21:01:01Z",
+                "main",
+                preimage,
+                prior_head,
+                marker_effect_revision=preimage,
+            )
+            result = dispatch.ApplicationCompletion(
+                "COMPLETE",
+                "fixture: exact current native reducer",
+                settled_quality_obligation=previous,
+                accepted_record=previous_record,
+                accepted_decision_sha256="0" * 64,
+                fresh_marker_source=dispatch.DevelopmentDispatchSource(
+                    49, 50, 1, 51, 52, digest, git.main
+                ),
+                quality_observation=dispatch.NativeQualityObservation(
+                    "PASS",
+                    (
+                        validation_resource.NativeQualityAttempt(
+                            53, 1, "PASS", 54, preimage, git.main, 47
+                        ),
+                    ),
+                ),
+            )
+        bounded.append(result)
+        return result
+
+    monkeypatch.setattr(dispatch, "qualify_application_completion", bounded_completion)
     request = materialization.find_materialization_payload(correction, git.source)
     assert request is not None
     if case == "competing-ref":
@@ -643,6 +705,12 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
                 "main",
             ],
         )
+        if called_quality and case != "phase-a-called-quality":
+            with pytest.raises(ValueError, match="no qualified exact preimage Quality verdict"):
+                app.main()
+            assert len(bounded) == 1
+            assert not published and not git.mutations and git.head == git.base
+            return
         if case in {"phase-a-live-git-conflict", "phase-a-unknown-current-git"}:
             monkeypatch.setenv("GITHUB_RUN_ID", "901")
             monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
@@ -671,10 +739,22 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
         assert record is not None and record.disposition == "ACCEPTED"
         persisted = json.loads(record.raw_worker_result)
         assert persisted["_native_development_dispatch"]["run_id"] == 70
-        assert "_native_development_predecessor" not in persisted
+        if called_quality:
+            assert len(bounded) == 1
+            assert persisted["_native_development_predecessor"] == (
+                dispatch.development_predecessor_evidence(bounded[0], git.main)
+            )
+            assert (
+                persisted["_native_development_predecessor"]["attempts"][0]["source_comment_id"]
+                == 47
+            )
+        else:
+            assert "_native_development_predecessor" not in persisted
         assert scope_calls == ([True] if clear or mixed else [request])
         if clear:
             assert not quality_seen and not strict_calls
+        elif called_quality:
+            assert len(quality_seen) == 1 and quality_seen[0][0] == "NO_VERDICT"
         else:
             assert len(quality_seen) == 1 and quality_seen[0][0] == "PASS"
             if mixed:

@@ -4306,6 +4306,10 @@ class GitHubEffectAdapter:
                 decoded["_native_development_dispatch"] = asdict(
                     self._fresh_marker_admission.dispatch
                 )
+                if self._fresh_marker_admission.predecessor is not None:
+                    decoded["_native_development_predecessor"] = (
+                        self._fresh_marker_admission.predecessor
+                    )
             stored_worker_result = json.dumps(decoded, sort_keys=True, separators=(",", ":"))
         body = render_application_decision_body(
             request_comment_id=self.request_comment_id,

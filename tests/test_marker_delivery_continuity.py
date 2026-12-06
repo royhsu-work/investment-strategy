@@ -1337,7 +1337,48 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             )
             assert continued.state == "COMPLETE", continued
             assert bridge.development_predecessor_evidence(continued, d) == evidence
+            positive_marker = {
+                **ordinary_after_clear,
+                "requested_effects": [
+                    {
+                        "kind": "github-mutation",
+                        "payload_json": json.dumps(
+                            {
+                                **marker,
+                                "base_sha": t,
+                                "message": "Re-mark now verified task",
+                                "files": [
+                                    {
+                                        "path": git.path,
+                                        "expected_sha": git.entries(t)[git.path]["sha"],
+                                        "blob_sha": git.entries(h)[git.path]["sha"],
+                                    }
+                                ],
+                            }
+                        ),
+                    }
+                ],
+            }
+            repair_ingress = {
+                **ready_ingress,
+                "body": "WORKER_RESULT\n" + json.dumps(positive_marker),
+            }
+            remarked = bridge.qualify_application_completion(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                current_revision=d,
+                now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+                read=mounted_read,
+                current_dispatch_request_comment_id=801,
+                current_dispatch_issue_number=802,
+                phase_a_request_comment_id=804,
+                _require_current_marker=True,
+            )
+            assert remarked.state == "COMPLETE", remarked
+            assert bridge.development_predecessor_evidence(remarked, d) == evidence
             assert h not in observed[quality_before_clear_observation:]
+            assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
             return
         assert mounted_ready.state == "COMPLETE", mounted_ready
         assert bridge.development_predecessor_evidence(mounted_ready, d) == evidence
