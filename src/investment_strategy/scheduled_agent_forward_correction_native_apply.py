@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import asdict
 
 from investment_strategy import scheduled_agent_application_materialization as materialization
 from investment_strategy.scheduled_agent_carrier import (
@@ -38,6 +39,7 @@ def apply_approved_forward_correction(
     target, manifest = subject.target, subject.review.manifest
     if (
         subject.same_account_review is None
+        or not subject.audit.matches(manifest)
         or approved.decision_ref != prospective_decision_ref(subject)
         or type(approved.comment_id) is not int
         or approved.comment_id <= 0
@@ -57,13 +59,7 @@ def apply_approved_forward_correction(
             "branch": branch,
             "base_sha": target.parent,
             "message": manifest.message,
-            "files": [
-                {
-                    "path": manifest.path,
-                    "expected_sha": manifest.preimage,
-                    "blob_sha": manifest.postimage,
-                }
-            ],
+            "files": [asdict(file) for file in manifest.files],
         },
         source,
     )
@@ -88,7 +84,8 @@ def apply_approved_forward_correction(
                 subject.normalization_sha,
                 target.default_revision,
             )
-            and witness.desired_blobs == ((manifest.path, manifest.postimage),)
+            and witness.desired_blobs
+            == tuple((file.path, file.blob_sha) for file in manifest.files)
         )
 
     materialization._proof_forward_correction_objects(

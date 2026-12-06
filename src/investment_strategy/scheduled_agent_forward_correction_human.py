@@ -322,7 +322,8 @@ def _qualify_reserved_observables(
     labels = live_issue.get("labels")
     observation = normalize_github_issue(live_issue)
     if (
-        "pull_request" in live_issue
+        not subject.audit.matches(subject.review.manifest)
+        or "pull_request" in live_issue
         or observation is None
         or not observation.authoritative
         or observation.state != "open"

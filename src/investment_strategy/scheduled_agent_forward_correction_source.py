@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import cast
 
 from investment_strategy.native_closing_preflight import has_native_closing_reference
+from investment_strategy.scheduled_agent_validation_resource import WorkProductFile
 from investment_strategy.scheduled_agent_wire import LineWireContract
 
 PROSPECTIVE_CORRECTION_APPROVAL_WIRE = LineWireContract(
@@ -63,10 +64,23 @@ def _test_only_message(message: object, *, repository: str, issue: int) -> bool:
     )
 
 
-@dataclass(frozen=True, slots=True)
-class ProspectiveManifest:
-    """Reviewed expected topology: import N=[P,D], authored T=[actual N]."""
+def valid_prospective_files(files: tuple[WorkProductFile, ...]) -> bool:
+    """Only distinct replacements of existing allowed test files are eligible."""
+    return (
+        bool(files)
+        and all(
+            _fullmatch(_TEST_PATH, file.path)
+            and _fullmatch(_SHA, file.expected_sha)
+            and _fullmatch(_SHA, file.blob_sha)
+            and file.expected_sha != file.blob_sha
+            for file in files
+        )
+        and len({file.path for file in files}) == len(files)
+    )
 
+
+@dataclass(frozen=True, slots=True)
+class _ProspectiveManifestTarget:
     repository: str
     issue: int
     change: str
@@ -76,12 +90,8 @@ class ProspectiveManifest:
     default_revision: str
     import_tree: str
     target_tree: str
-    path: str
-    preimage: str
-    postimage: str
-    message: str
 
-    def __post_init__(self) -> None:
+    def _validate(self, message: str, files: tuple[WorkProductFile, ...]) -> None:
         if (
             not _fullmatch(_REPOSITORY, self.repository)
             or not _positive(self.issue)
@@ -91,63 +101,109 @@ class ProspectiveManifest:
             or self.ref != f"refs/heads/agent/{self.change}"
             or not all(
                 _fullmatch(_SHA, oid)
-                for oid in (
-                    self.parent,
-                    self.default_revision,
-                    self.import_tree,
-                    self.target_tree,
-                    self.preimage,
-                    self.postimage,
-                )
+                for oid in (self.parent, self.default_revision, self.import_tree, self.target_tree)
             )
             or self.parent == self.default_revision
             or self.import_tree == self.target_tree
-            or self.preimage == self.postimage
-            or not _fullmatch(_TEST_PATH, self.path)
-            or not _test_only_message(self.message, repository=self.repository, issue=self.issue)
+            or not valid_prospective_files(files)
+            or not _test_only_message(message, repository=self.repository, issue=self.issue)
         ):
             raise ValueError("invalid prospective physical test manifest")
 
-    @classmethod
-    def from_document(cls, document: Mapping[str, object]) -> ProspectiveManifest:
-        if set(document) != {
-            "repository",
-            "issue",
-            "change",
-            "pull_request",
-            "ref",
-            "parent",
-            "default_revision",
-            "import_tree",
-            "target_tree",
-            "path",
-            "preimage",
-            "postimage",
-            "message",
-        }:
-            raise ValueError("invalid prospective manifest fields")
-        return cls(
-            repository=cast(str, document["repository"]),
-            issue=cast(int, document["issue"]),
-            change=cast(str, document["change"]),
-            pull_request=cast(int, document["pull_request"]),
-            ref=cast(str, document["ref"]),
-            parent=cast(str, document["parent"]),
-            default_revision=cast(str, document["default_revision"]),
-            import_tree=cast(str, document["import_tree"]),
-            target_tree=cast(str, document["target_tree"]),
-            path=cast(str, document["path"]),
-            preimage=cast(str, document["preimage"]),
-            postimage=cast(str, document["postimage"]),
-            message=cast(str, document["message"]),
-        )
+    @property
+    def canonical_json(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     @property
     def sha256(self) -> str:
-        canonical = json.dumps(
-            asdict(self), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        return hashlib.sha256(self.canonical_json.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ProspectiveManifest(_ProspectiveManifestTarget):
+    """Legacy singleton wire form; preserve its original exact bytes and digest."""
+
+    path: str
+    preimage: str
+    postimage: str
+    message: str
+
+    @property
+    def files(self) -> tuple[WorkProductFile, ...]:
+        return (WorkProductFile(self.path, self.postimage, self.preimage),)
+
+    def __post_init__(self) -> None:
+        self._validate(self.message, self.files)
+
+
+@dataclass(frozen=True, slots=True)
+class CompleteProspectiveManifest(_ProspectiveManifestTarget):
+    """Canonical whole-manifest wire form, with one entry per distinct path."""
+
+    files: tuple[WorkProductFile, ...]
+    message: str
+
+    def __post_init__(self) -> None:
+        self._validate(self.message, self.files)
+        if len(self.files) < 2 or tuple(file.path for file in self.files) != tuple(
+            sorted(file.path for file in self.files)
+        ):
+            raise ValueError("invalid complete prospective test manifest order or scope")
+
+
+def parse_prospective_manifest(
+    content: str, expected_digest: str
+) -> ProspectiveManifest | CompleteProspectiveManifest:
+    """Decode exactly one canonical wire form and verify its unchanged raw digest."""
+    document = _mapping(json.loads(content))
+    identity_fields = (
+        "repository",
+        "issue",
+        "change",
+        "pull_request",
+        "ref",
+        "parent",
+        "default_revision",
+        "import_tree",
+        "target_tree",
+    )
+    common = {*identity_fields, "message"}
+    fields = tuple(document.get(name) for name in identity_fields)
+    identity = cast("tuple[str, int, str, int, str, str, str, str, str]", fields)
+    message = cast(str, document.get("message"))
+    manifest: ProspectiveManifest | CompleteProspectiveManifest
+    if set(document) == common | {"path", "preimage", "postimage"}:
+        manifest = ProspectiveManifest(
+            *identity,
+            cast(str, document["path"]),
+            cast(str, document["preimage"]),
+            cast(str, document["postimage"]),
+            message,
         )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    elif set(document) == common | {"files"} and isinstance(raw_files := document["files"], list):
+        files = []
+        for item in raw_files:
+            row = _mapping(item)
+            if set(row) != {"path", "expected_sha", "blob_sha"}:
+                raise ValueError("invalid prospective manifest file fields")
+            files.append(
+                WorkProductFile(
+                    cast(str, row["path"]),
+                    cast(str, row["blob_sha"]),
+                    cast(str, row["expected_sha"]),
+                )
+            )
+        manifest = CompleteProspectiveManifest(*identity, tuple(files), message)
+    else:
+        raise ValueError("invalid prospective manifest fields")
+    # Exact raw equality rejects both duplicate JSON keys (at any depth)
+    # and alternative encodings; never reserialize a recorded approval.
+    if (
+        content != manifest.canonical_json
+        or hashlib.sha256(content.encode("utf-8")).hexdigest() != expected_digest
+    ):
+        raise ValueError("invalid prospective manifest bytes or digest")
+    return manifest
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +218,14 @@ class AcceptedAudit:
     role: str
     action: str
     original_git_message: str
+    files: tuple[WorkProductFile, ...] | None = None
+
+    def matches(self, manifest: ProspectiveManifest | CompleteProspectiveManifest) -> bool:
+        return (
+            self.files is not None
+            and valid_prospective_files(self.files)
+            and frozenset(self.files) == frozenset(manifest.files)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +234,7 @@ class IndependentManifestReview:
 
     review_id: int
     reviewed_revision: str
-    manifest: ProspectiveManifest
+    manifest: ProspectiveManifest | CompleteProspectiveManifest
     submitted_at: str
 
 
@@ -298,6 +362,7 @@ def verify_prospective_source(
     if (
         issue_comment_inventory is None
         or not _positive(target.owner_id)
+        or not audit.matches(manifest)
         or not _positive(audit.request_comment_id)
         or not _positive(audit.issue)
         or not _positive(target.issue)

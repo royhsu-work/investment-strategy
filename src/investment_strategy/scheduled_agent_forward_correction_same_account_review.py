@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from urllib.request import Request, urlopen
 
@@ -20,13 +20,19 @@ from investment_strategy.scheduled_agent_forward_correction_human import (
     read_observed_reserved_prospective_approval,
     read_reserved_prospective_approval,
 )
-from investment_strategy.scheduled_agent_forward_correction_review import _id, _map, _time
+from investment_strategy.scheduled_agent_forward_correction_review import (
+    MAX_NATIVE_REVIEW_BODY_CHARS,
+    _id,
+    _map,
+    _time,
+    native_manifest_review_body,
+    parse_native_review_manifest,
+)
 from investment_strategy.scheduled_agent_forward_correction_source import (
     PROSPECTIVE_CORRECTION_APPROVAL_WIRE,
     AcceptedAudit,
     CurrentCorrectionTarget,
     IndependentManifestReview,
-    ProspectiveManifest,
 )
 from investment_strategy.scheduled_agent_validation_resource import _reconciliation_message
 from investment_strategy.scheduled_agent_wire import LineWireContract
@@ -112,8 +118,7 @@ def observe_same_account_manifest_review(
         or not isinstance(submitted, str)
         or _time(submitted) is None
         or _time(graph.get("submittedAt")) != _time(submitted)
-        or not isinstance(body, str)
-        or len(body) > 12_000
+        or not native_manifest_review_body(body)
         or graph.get("body") != body
     ):
         return None
@@ -132,33 +137,25 @@ def observe_same_account_manifest_review(
         or len({target.parent, target.default_revision, normalization_sha, target_sha}) != 4
     ):
         return None
-    encoded = fields["Manifest-JSON"]
-    try:
-        manifest = ProspectiveManifest.from_document(_map(json.loads(encoded)))
-    except (TypeError, ValueError):
+    manifest = parse_native_review_manifest(body, fields["Manifest-JSON"], expected_manifest_digest)
+    if manifest is None:
         return None
     if (
-        encoded
-        != json.dumps(asdict(manifest), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        or manifest.sha256 != expected_manifest_digest
-        or (
-            manifest.repository,
-            manifest.issue,
-            manifest.change,
-            manifest.pull_request,
-            manifest.ref,
-            manifest.parent,
-            manifest.default_revision,
-        )
-        != (
-            target.repository,
-            target.issue,
-            target.change,
-            target.pull_request,
-            target.ref,
-            target.parent,
-            target.default_revision,
-        )
+        manifest.repository,
+        manifest.issue,
+        manifest.change,
+        manifest.pull_request,
+        manifest.ref,
+        manifest.parent,
+        manifest.default_revision,
+    ) != (
+        target.repository,
+        target.issue,
+        target.change,
+        target.pull_request,
+        target.ref,
+        target.parent,
+        target.default_revision,
     ):
         return None
     return ObservedSameAccountManifestReview(
@@ -185,6 +182,11 @@ query ($id: ID!) {
 """
 
 
+# A code point can occupy two escaped UTF-16 units in the JSON envelope.
+# Allow the complete bounded review body plus the fixed query's metadata.
+_MAX_GRAPHQL_REVIEW_BYTES = MAX_NATIVE_REVIEW_BODY_CHARS * 12 + 16_384
+
+
 def _read_graphql_review(token: str, node_id: str) -> object:
     """Same existing GitHub credential, fixed endpoint, a read-only GraphQL query."""
     if not _NODE.fullmatch(node_id):
@@ -199,7 +201,10 @@ def _read_graphql_review(token: str, node_id: str) -> object:
     with urlopen(query, timeout=20) as response:  # noqa: S310 - fixed GitHub API endpoint
         if response.geturl() != "https://api.github.com/graphql":
             return None
-        result = _map(json.loads(response.read(64_000)))
+        raw = response.read(_MAX_GRAPHQL_REVIEW_BYTES + 1)
+    if len(raw) > _MAX_GRAPHQL_REVIEW_BYTES:
+        return None
+    result = _map(json.loads(raw))
     if result.get("errors"):
         return None
     return _map(result.get("data")).get("node")
