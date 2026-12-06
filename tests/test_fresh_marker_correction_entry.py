@@ -418,7 +418,10 @@ def test_fresh_independently_authorized_marker_enters_application(
         ):
             raise
         assert len(observed) == 1 and observed[0].accepted_record == old_accept
-        assert not published and not git.mutations and not output.exists()
+        # Native CI supplies a run ID, so the normal rejection path may write an
+        # EXECUTION_EXCEPTION report in the fake transport. It is not acceptance.
+        assert all(row["body"].startswith("EXECUTION_EXCEPTION\n") for row in published)
+        assert not git.mutations and not output.exists()
         assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
         pytest.fail(
             f"Independent correction rejected before fresh ACCEPT: {exc}",
