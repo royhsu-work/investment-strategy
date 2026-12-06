@@ -7513,6 +7513,9 @@ def _observe_accepted_post_effect_result(
             authorization_revision=record.authorization_revision,
             allow_pending_continuation=True,
             accepted_intent=True,
+            physical_marker_save=record.result_kind == "more-implementation-required"
+            and _implementation_development_save(batch)
+            and not _implementation_development_save(batch, include_task_markers=False),
             accepted_correction_observer=_accepted_correction_observer_for_batch(
                 record=record,
                 source=source,
@@ -7950,6 +7953,9 @@ def classify_accepted_read_only_effects(
             authorization_revision=record.authorization_revision,
             allow_pending_continuation=True,
             accepted_intent=True,
+            physical_marker_save=record.result_kind == "more-implementation-required"
+            and _implementation_development_save(original)
+            and not _implementation_development_save(original, include_task_markers=False),
             pending_application_correlation=formal_application_correlation(
                 source,
                 change=record.change,
@@ -9830,6 +9836,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             accepted_intent=True,
             accepted_successor_routing=(None if committed_result is None else committed_result[2]),
             committed_formal_result=committed_result is not None,
+            physical_marker_save=marker_only,
         )
         if checkpoint_proof.disposition == "COMPLETE":
             target = checkpoint_proof.target
@@ -10045,7 +10052,19 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             accepted_original = semantic_worker_result
             if accepted_intent is None:
                 raise RuntimeError("post-effect recovery lost its immutable accepted intent")
-            if requires_validation:
+            if marker_only:
+                # Unlike formal delivery, the accepted physical marker has
+                # no derived suffix. Keep its only original Effect read-only.
+                original = _qualified_physical_original_accepted_effects(
+                    record=accepted_intent,
+                    source=plan.source,
+                    repository=repository,
+                    token=token,
+                )
+                if original is None or original.effects != projected_batch.effects:
+                    raise RuntimeError("accepted marker original Effect is unavailable")
+                uncertain_effect_index = 0
+            elif requires_validation:
                 # Keep the existing exact first-activation proof/validation gate.
                 original_identity = _accepted_activation_effect_identity(
                     accepted_original,
@@ -10324,7 +10343,9 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         options: _ApplyOptions = {}
         if accepted_intent is not None:
             options["accepted_intent"] = True
-        if predecessor_disposition == "INDETERMINATE":
+        if predecessor_disposition == "INDETERMINATE" or (
+            accepted_intent is not None and marker_only
+        ):
             options["reconcile_only"] = True
             if original_effect_count == 0:
                 options["proven_empty_original_effects"] = True

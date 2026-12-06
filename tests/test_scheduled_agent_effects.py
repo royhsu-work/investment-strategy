@@ -1211,6 +1211,353 @@ def test_marker_only_save_uses_shared_guard_without_formal_delivery(
     assert guarded == [applied[0], applied[0]]
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "qualified",
+        "disjoint",
+        "scope-rejected",
+        "accept-unobserved",
+        "changed-after-accept",
+        "accepted-unobserved",
+    ],
+)
+def test_phase_a_marker_uses_the_same_projection_at_accept_and_carrier_handoff(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Exercise the real guarded runner; stub the existing proof owners at their boundary."""
+
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy import scheduled_agent_merge_acceptance as merge_acceptance
+
+    repository = "royhsu-work/investment-strategy"
+    source = WorkerRequest(138, "executor", "implement-change")
+    raw = _raw(
+        result_kind="more-implementation-required",
+        requested_effects=_implementation_checkpoint_effects()[:1],
+    )
+    branch = f"agent/{_CHANGE}"
+    target = "9" * 40
+    preread = None if case == "disjoint" else SimpleNamespace(tree="1" * 40)
+    changed = SimpleNamespace(tree="2" * 40)
+    carrier = make_carrier_plan(
+        repository=repository,
+        issue_number=138,
+        change=_CHANGE,
+        action=source.action,
+        authorization_revision=_REVISION,
+        operation="pull-request-head-update",
+        target={"pull_request_number": 178, "ref": f"refs/heads/{branch}"},
+        expected={"ref_sha": _REVISION},
+        requested={"sha": target, "expected_head_sha": _REVISION, "force": False},
+        expected_postcondition={"ref_sha": target},
+    )
+    seen: list[str] = []
+
+    def prove(
+        payload: Mapping[str, object], request_source: WorkerRequest, **kwargs: object
+    ) -> object:
+        assert request_source == source
+        if kwargs.get("physical_marker_save") is not True:
+            return MaterializationProof("CONTRADICTORY", reason="native marker proof not supplied")
+        previous = "accept" in seen
+        seen.append("prove")
+        return SimpleNamespace(
+            disposition="INCOMPLETE",
+            application_request=effects.find_materialization_payload(payload, source),
+            marker_normalization=changed
+            if previous and case == "changed-after-accept"
+            else preread,
+        )
+
+    def qualify(*_args: object, **kwargs: object) -> bool:
+        assert kwargs["marker_normalization"] is preread
+        assert kwargs["source"] == source
+        assert kwargs["request_comment_id"] == _REQUEST_COMMENT_ID
+        assert kwargs["current_revision"] == _REVISION
+        seen.append("qualify")
+        return case != "scope-rejected"
+
+    def persist(
+        _adapter: GitHubEffectAdapter,
+        *,
+        body: str,
+        marker: str,
+        fresh_decision_request_id: int | None,
+    ) -> bool:
+        assert fresh_decision_request_id == _REQUEST_COMMENT_ID
+        record = effects.parse_application_decision(body)
+        assert marker == "APPLICATION_DECISION"
+        assert record is not None and record.disposition == "ACCEPTED"
+        assert record.request_comment_id == _REQUEST_COMMENT_ID
+        seen.append("accept")
+        return case != "accept-unobserved"
+
+    def apply(_payload: object, _source: object, **kwargs: object) -> object:
+        assert kwargs["physical_marker_save"] is True
+        assert kwargs["expected_marker_normalization"] is preread
+        assert kwargs["accepted_intent"] is True
+        assert kwargs["accepted_authorization_revision"] == _REVISION
+        assert seen == ["prove", "qualify", "accept", "prove"]
+        seen.append("carrier")
+        raise CarrierRequired(carrier)
+
+    def github(_repository: str, _token: str, path: str, **kwargs: object) -> object:
+        assert kwargs.get("method", "GET") == "GET"
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": _REVISION}}
+        if path == "issues/138":
+            return {
+                "number": 138,
+                "state": "open",
+                "created_at": "2026-09-03T00:00:00Z",
+                "body": f"Change: {_CHANGE}",
+                "labels": [{"name": "action:implement-change"}],
+            }
+        raise AssertionError(path)
+
+    monkeypatch.setattr(
+        merge_acceptance, "acquire_current_github_preflight", lambda *_args: _preflight()
+    )
+    monkeypatch.setattr(effects, "_github_json", github)
+    monkeypatch.setattr(effects, "prove_materialization", prove)
+    monkeypatch.setattr(effects, "apply_materialization", apply)
+    monkeypatch.setattr(dispatch, "qualify_initial_marker_save", qualify)
+    monkeypatch.setattr(effects, "_paged_github_list", lambda *_args: ())
+    monkeypatch.setattr(GitHubEffectAdapter, "_persist_application_evidence_comment", persist)
+    accepted = case == "accepted-unobserved"
+
+    def run() -> tuple[EffectBatch, effects.ApplyResult]:
+        return merge_acceptance.run_guarded_effect_application(
+            raw,
+            source=source,
+            repository=repository,
+            token=_TEST_TOKEN,
+            current_revision=_REVISION,
+            request_comment_id=_REQUEST_COMMENT_ID,
+            application_request_body="fixture worker result",
+            authorization_revision=_REVISION,
+            accepted_intent=accepted,
+            reconcile_only=accepted,
+        )
+
+    if case in {"qualified", "disjoint"}:
+        with pytest.raises(CarrierRequired) as raised:
+            run()
+        assert raised.value.plan == carrier
+        assert seen == ["prove", "qualify", "accept", "prove", "carrier"]
+    else:
+        _, result = run()
+        assert not result.applied
+        assert (
+            seen
+            == {
+                "scope-rejected": ["prove", "qualify"],
+                "accept-unobserved": ["prove", "qualify", "accept"],
+                "changed-after-accept": ["prove", "qualify", "accept", "prove"],
+                "accepted-unobserved": ["prove"],
+            }[case]
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["ordinary-dedup", "marker-duplicate", "marker-other-decision", "marker-posted"]
+)
+def test_marker_accept_persistence_does_not_claim_an_intervening_decision(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Stub transport only; an exact existing receipt is not this marker's new write."""
+
+    repository = "royhsu-work/investment-strategy"
+    source = WorkerRequest(138, "executor", "implement-change")
+    raw = _raw(
+        result_kind="more-implementation-required",
+        requested_effects=_implementation_checkpoint_effects()[:1],
+    )
+    decision = _protocol_decision()
+    decision = replace(
+        decision,
+        result=replace(
+            decision.result, result=TypedResult(ResultKind.MORE_IMPLEMENTATION_REQUIRED)
+        ),
+        successor=Action.IMPLEMENT_CHANGE,
+        successor_role=role_for(Action.IMPLEMENT_CHANGE),
+    )
+    request_body = "fixture WORKER_RESULT"
+    reason = "application accepted"
+    exact_body = effects.render_application_decision_body(
+        request_comment_id=_REQUEST_COMMENT_ID,
+        request_body=request_body,
+        authorization_revision=_REVISION,
+        decision=decision,
+        disposition="ACCEPTED",
+        raw_worker_result=effects.semantic_intent_payload(raw),
+        reason=reason,
+    )
+    native = {
+        "id": 1240,
+        "body": (
+            exact_body.replace("Reason: application accepted", "Reason: earlier invocation")
+            if case == "marker-other-decision"
+            else exact_body
+        ),
+        "user": {"login": "github-actions[bot]"},
+        "performed_via_github_app": {"slug": "github-actions"},
+    }
+    transport: list[str] = []
+
+    def comments(_repository: str, _token: str, path: str) -> tuple[Mapping[str, object], ...]:
+        if path.endswith("sort=created&direction=asc"):
+            transport.append("first-list")
+            return ()
+        assert path.endswith("sort=created")
+        transport.append("adjacent-list")
+        return () if case == "marker-posted" else (native,)
+
+    def github(_repository: str, _token: str, path: str, **kwargs: object) -> object:
+        assert case == "marker-posted", "an intervening ACCEPT must block another POST"
+        if kwargs.get("method") == "POST":
+            assert path == "issues/138/comments"
+            assert kwargs.get("payload") == {"body": exact_body}
+            transport.append("post")
+            return native
+        assert path == "issues/comments/1240"
+        transport.append("readback")
+        return native
+
+    monkeypatch.setattr(effects, "_paged_github_list", comments)
+    monkeypatch.setattr(effects, "_github_json", github)
+    marker = case != "ordinary-dedup"
+    adapter = GitHubEffectAdapter(
+        repository,
+        _TEST_TOKEN,
+        source,
+        authorized_change=_CHANGE,
+        current_revision=_REVISION,
+        request_comment_id=_REQUEST_COMMENT_ID,
+        expected_result_kind="more-implementation-required",
+        authorization_revision=_REVISION,
+        physical_marker_save=marker,
+    )
+    if marker:
+        monkeypatch.setattr(
+            adapter, "_qualified_marker_proof", MaterializationProof("INCOMPLETE"), raising=False
+        )
+    assert adapter.persist_application_decision(
+        decision,
+        disposition="ACCEPTED",
+        reason=reason,
+        request_body=request_body,
+        authorization_revision=_REVISION,
+        raw_worker_result=raw,
+    ) is (case in {"ordinary-dedup", "marker-posted"})
+    assert transport == (
+        ["first-list", "adjacent-list", "post", "readback"]
+        if case == "marker-posted"
+        else ["first-list", "adjacent-list"]
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "retained",
+        "missing",
+        "changed",
+        "observed-without-continuity",
+        "observed-with-continuity",
+    ],
+)
+def test_accepted_marker_publication_still_requires_the_shared_binder(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from investment_strategy import issue_comment_bridge as dispatch
+
+    repository = "royhsu-work/investment-strategy"
+    source = WorkerRequest(138, "executor", "implement-change")
+    marker_head = "b" * 40
+    evidence = {
+        "revision": marker_head,
+        "result_kind": "ready",
+        "marker_request_comment_id": 789,
+        "review_comment_id": 456,
+    }
+    document = json.loads(_raw(result_kind="ready"))
+    document["_native_implementation_delivery"] = evidence
+    decision = _protocol_decision()
+    decision = replace(
+        decision,
+        result=replace(decision.result, result=TypedResult(ResultKind.READY, "verified-delivery")),
+        successor=Action.REVIEW_IMPLEMENTATION,
+        successor_role=role_for(Action.REVIEW_IMPLEMENTATION),
+    )
+    persisted = effects.render_application_decision_body(
+        request_comment_id=_REQUEST_COMMENT_ID,
+        request_body="fixture READY ingress",
+        authorization_revision=_REVISION,
+        decision=decision,
+        disposition="ACCEPTED",
+        raw_worker_result=json.dumps(document),
+        reason="application accepted",
+    )
+    native = {
+        "id": 1240,
+        "body": persisted,
+        "user": {"login": "github-actions[bot]"},
+        "performed_via_github_app": {"slug": "github-actions"},
+    }
+    observations: list[str] = []
+
+    def github(_repository: str, _token: str, path: str, **kwargs: object) -> object:
+        assert kwargs.get("method", "GET") == "GET"
+        if path == "issues/comments/1240":
+            return native
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": _REVISION}}
+        raise AssertionError(path)
+
+    def bind(_repository: str, _token: str, **kwargs: object) -> dict[str, object] | None:
+        record = kwargs["record"]
+        assert record == effects.parse_application_decision(persisted)
+        assert kwargs["source"] == source
+        assert kwargs["current_revision"] == _REVISION
+        observations.append("binder")
+        if case in {"missing", "observed-without-continuity"}:
+            return None
+        return {**evidence, "review_comment_id": 999} if case == "changed" else evidence
+
+    monkeypatch.setattr(effects, "_github_json", github)
+    monkeypatch.setattr(effects, "_paged_github_list", lambda *_args: (native,))
+    monkeypatch.setattr(dispatch, "qualify_retained_implementation_delivery", bind, raising=False)
+    adapter = GitHubEffectAdapter(
+        repository,
+        _TEST_TOKEN,
+        source,
+        authorized_change=_CHANGE,
+        current_revision=_REVISION,
+        request_comment_id=_REQUEST_COMMENT_ID,
+        expected_result_kind="ready",
+        authorization_revision=_REVISION,
+        accepted_intent=True,
+    )
+    observed = case.startswith("observed-")
+    monkeypatch.setattr(adapter, "_delivery_carrier_matches", lambda: not observed)
+    monkeypatch.setattr(adapter, "_existing_issue_comment", lambda _body: 999 if observed else None)
+    publication = StagedEffect(
+        "issue-comment",
+        json.dumps({"issue_number": 138, "body": f"ACTION_RESULT\nRevision: {marker_head}"}),
+    )
+
+    assert adapter.validate_implementation_delivery(publication) is (
+        case in {"retained", "observed-with-continuity"}
+    )
+    assert observations == ["binder"]
+
+
 @pytest.mark.parametrize("wrapper", ["standard", "guarded"])
 @pytest.mark.parametrize("result_kind", ["more-implementation-required", "ready"])
 def test_verified_publication_only_uses_native_delivery_guard(

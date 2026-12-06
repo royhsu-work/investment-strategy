@@ -8347,12 +8347,19 @@ def test_ordinary_native_normalization_has_one_exact_carrier_effect(
 
 
 @pytest.mark.parametrize(
-    "changed_marker_preimage",
-    [False, True],
-    ids=["unchanged-marker-preimage", "changed-marker-preimage"],
+    "case",
+    [
+        "unchanged-marker-preimage",
+        "changed-marker-preimage",
+        "disjoint-marker",
+        "changed-mode-only",
+        "authored-normative-drift",
+        "protected-overlap",
+        "workflow-default-import",
+    ],
 )
 def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
-    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, changed_marker_preimage: bool
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """Materialization only: Dispatch/Phase A's prior exact-H GREEN and authority are separate."""
     import subprocess
@@ -8368,7 +8375,11 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     unchecked = "## 1. Implementation\n\n- [ ] 1.1 Return the caller value unchanged\n"
     checked = unchecked.replace("- [ ] 1.1", "- [x] 1.1")
     advanced_tasks = unchecked + "\nThe acceptance check uses an empty caller value as well.\n"
-    overlap = "src/overlap.py"
+    overlap = "agents/protected.py" if case == "protected-overlap" else "src/overlap.py"
+    workflow = ".github/workflows/default-owned.yml"
+    expected_mode = (
+        "100755" if case in {"unchanged-marker-preimage", "disjoint-marker"} else "100644"
+    )
     context = "".join(f"# Unchanged context {i}\n" for i in range(10))
     carrier_before = "def preserve(value):\n    return None\n"
     carrier_after = "def preserve(value):\n    return value\n"
@@ -8378,46 +8389,71 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
         {overlap: carrier_before + context + default_before, proof_git.path: unchecked},
         "Common",
         (proof_git.base,),
+        modes={proof_git.path: expected_mode},
     )
-    h = proof_git.commit(
-        {
-            overlap: carrier_after + context + default_before,
-            f"openspec/changes/{_CHANGE}/design.md": "Approved design: return the caller value.\n",
-        },
-        "Existing implementation of approved task",
+    prior = proof_git.commit(
+        {f"openspec/changes/{_CHANGE}/design.md": "Approved design: return the caller value.\n"},
+        "Existing independent OpenSpec design",
         (fork,),
     )
-    default_changes = {overlap: carrier_before + context + default_after}
-    if changed_marker_preimage:
+    prior_save_message = "Existing implementation of approved task"
+    h = proof_git.commit(
+        {overlap: carrier_after + context + default_before},
+        prior_save_message,
+        (prior,),
+    )
+    default_changes = (
+        {"docs/disjoint.txt": default_after}
+        if case == "disjoint-marker"
+        else {overlap: carrier_before + context + default_after}
+    )
+    if case == "changed-marker-preimage":
         default_changes[proof_git.path] = advanced_tasks
-    d = proof_git.commit(default_changes, "Default advance", (fork,))
+    if case == "changed-mode-only":
+        default_changes[proof_git.path] = unchecked
+    if case == "workflow-default-import":
+        default_changes[workflow] = "name: Default-owned workflow"
+    d = proof_git.commit(
+        default_changes,
+        "Default advance",
+        (fork,),
+        modes={proof_git.path: "100755" if case == "changed-mode-only" else expected_mode},
+    )
     proof_git.base = h
     proof_git.main = proof_git.authorization = d
     proof_git.set_head(h)
     proof_git.prs[0].update(mergeable=True, draft=False)
     cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = fork
     proof_git.git("update-ref", "refs/heads/main", d)
-    proof_git.desired = proof_git.blob(checked)
+    candidate = (
+        checked + "\nUnapproved normative edit.\n"
+        if case == "authored-normative-drift"
+        else checked
+    )
+    proof_git.desired = proof_git.blob(candidate)
     payload = proof_git.payload()
 
     # The same outside file changed independently in both branches and merges
     # cleanly in both cases. Only the negative variant changes the marker preimage.
     assert proof_git.git("merge-base", "--all", h, d) == fork
     assert overlap in proof_git.git("diff", "--name-only", fork, h).splitlines()
-    assert overlap in proof_git.git("diff", "--name-only", fork, d).splitlines()
+    assert (overlap in proof_git.git("diff", "--name-only", fork, d).splitlines()) == (
+        case != "disjoint-marker"
+    )
     g = proof_git.git("merge-tree", "--write-tree", h, d)
     assert proof_git.git("rev-parse", f"{g}:{overlap}") == proof_git.blob(
-        carrier_after + context + default_after
+        carrier_after + context + (default_before if case == "disjoint-marker" else default_after)
     )
     assert proof_git.entries(h)[proof_git.path] == {
         "path": proof_git.path,
-        "mode": "100644",
+        "mode": expected_mode,
         "type": "blob",
         "sha": proof_git.blob(unchecked),
     }
     assert proof_git.entries(g)[proof_git.path] == {
         **proof_git.entries(h)[proof_git.path],
-        "sha": proof_git.blob(advanced_tasks if changed_marker_preimage else unchecked),
+        "mode": "100755" if case == "changed-mode-only" else expected_mode,
+        "sha": proof_git.blob(advanced_tasks if case == "changed-marker-preimage" else unchecked),
     }
 
     # Replace transport only. Observe the PR file list and Git bytes exactly;
@@ -8467,7 +8503,24 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     monkeypatch.setattr(validation_resource, "_run_candidate_command", local_fetch)
     proof_git.allow_writes = True
 
-    def apply() -> ValidationResourceTarget:
+    def observe(
+        default: str = d, *, marker: bool = True, accepted: bool = False
+    ) -> materialization.MaterializationProof:
+        return materialization.prove_materialization(
+            payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=default,
+            default_branch="main",
+            accepted_authorization_revision=d,
+            accepted_intent=accepted,
+            physical_marker_save=marker,
+        )
+
+    def apply(
+        expected: materialization.NativeMarkerNormalization | None = None,
+    ) -> ValidationResourceTarget:
         return materialization.apply_materialization(
             payload,
             proof_git.source,
@@ -8476,10 +8529,13 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
             current_revision=d,
             default_branch="main",
             accepted_authorization_revision=d,
+            accepted_intent=True,
+            physical_marker_save=True,
+            expected_marker_normalization=expected,
         )
 
     ref = f"refs/heads/{proof_git.branch}"
-    if changed_marker_preimage:
+    if case == "changed-marker-preimage":
         # Replacing the whole file with the requested blob could erase D's edit
         # and look identical to the positive final tree. Exact H/N preimages
         # still disagree, so no handoff or writes are permitted.
@@ -8489,6 +8545,8 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
             overlap: proof_git.entries(g)[overlap],
             proof_git.path: marked_entry,
         }
+    if case not in {"unchanged-marker-preimage", "disjoint-marker"}:
+        assert observe().disposition == "CONTRADICTORY"
         with pytest.raises(RuntimeError) as refused:
             apply()
         assert not isinstance(refused.value, CarrierRequired)
@@ -8496,8 +8554,57 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
         assert proof_git.git("rev-parse", ref) == h
         return
 
-    with pytest.raises(CarrierRequired) as required:
+    prepared = observe()
+    assert prepared.disposition == "INCOMPLETE", prepared
+    if case == "disjoint-marker":
+        assert prepared.marker_normalization is None
+        with pytest.raises(CarrierRequired) as disjoint:
+            apply()
+        plan = disjoint.value.plan
+        assert plan.expected["ref_sha"] == plan.requested["expected_head_sha"] == h
+        t = cast(str, plan.requested["sha"])
+        assert proof_git.git("show", "-s", "--format=%P", t).split() == [h]
+        assert proof_git.entries(t) == {
+            **proof_git.entries(h),
+            proof_git.path: {**proof_git.entries(h)[proof_git.path], "sha": proof_git.desired},
+        }
+        proof_git.set_head(t)
+        settled = observe(accepted=True)
+        assert settled.disposition == "COMPLETE", settled
+        assert settled.witness is not None and settled.witness.revision == t
+        assert settled.witness.revisions.authored_parent is None
+        later = proof_git.commit(
+            {overlap: carrier_before + context + default_after},
+            "Subsequent unrelated default change",
+            (d,),
+        )
+        proof_git.main = later
+        assert observe(later, accepted=True).disposition == "COMPLETE"
+        return
+
+    normalization = prepared.marker_normalization
+    assert normalization is not None
+    assert (normalization.carrier_revision, normalization.default_revision, normalization.tree) == (
+        h,
+        d,
+        g,
+    )
+    assert normalization.entries[proof_git.path] == (
+        expected_mode,
+        "blob",
+        proof_git.blob(unchecked),
+    )
+    assert observe(marker=False).marker_normalization is None
+    assert proof_git.mutations == []
+
+    with pytest.raises(RuntimeError, match="qualified native marker normalization is required"):
         apply()
+    with pytest.raises(RuntimeError, match="qualified native marker normalization changed"):
+        apply(replace(normalization, tree=h))
+    assert proof_git.mutations == []
+
+    with pytest.raises(CarrierRequired) as required:
+        apply(normalization)
     plan = required.value.plan
     assert plan.operation == "pull-request-head-update"
     assert plan.target["ref"] == plan.requested["ref"] == ref
@@ -8516,3 +8623,92 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     }
     assert proof_git.git("rev-parse", ref) == h
     assert all(not path.startswith("git/refs") for path in proof_git.mutations)
+
+    # Reconstruct the same acceptance after an isolated simulated Carrier effect.
+    # This does not execute any hosted ref operation or prove source authority.
+    forged_n = proof_git.git("commit-tree", g, "-p", h, "-p", d, stdin="Unrelated merge")
+    forged_t = proof_git.git(
+        "commit-tree",
+        cast(str, plan.requested["commit_tree_sha"]),
+        "-p",
+        forged_n,
+        stdin=proof_git.message,
+    )
+    copied_marker = proof_git.commit(
+        {proof_git.path: candidate}, proof_git.message, (h,), modes={proof_git.path: expected_mode}
+    )
+    mixed_marker = proof_git.git(
+        "commit-tree",
+        cast(str, plan.requested["commit_tree_sha"]),
+        "-p",
+        h,
+        "-p",
+        d,
+        stdin=proof_git.message,
+    )
+    for forged in (forged_t, copied_marker, mixed_marker):
+        proof_git.set_head(forged)
+        readback = observe(accepted=True)
+        assert readback.disposition == "CONTRADICTORY", readback
+        assert readback.reason == "physical marker witness lacks required native normalization"
+    proof_git.set_head(t)
+    mutations = list(proof_git.mutations)
+    settled = observe(accepted=True)
+    assert settled.disposition == "COMPLETE", settled
+    assert settled.witness is not None and settled.witness.revision == t
+    assert settled.witness.revisions.authored_parent == n
+    assert settled.witness.revisions.mutation_preimage == h
+    assert settled.witness.native_marker_normalized
+
+    prior_payload = {
+        **payload,
+        "base_sha": prior,
+        "message": prior_save_message,
+        "files": [
+            {
+                "path": overlap,
+                "expected_sha": proof_git.entries(prior)[overlap]["sha"],
+                "blob_sha": proof_git.entries(h)[overlap]["sha"],
+            }
+        ],
+    }
+
+    def original_development(
+        *, original_only: bool, accepted: bool = True
+    ) -> materialization.MaterializationProof:
+        return materialization.prove_materialization(
+            prior_payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=d,
+            default_branch="main",
+            accepted_authorization_revision=fork,
+            accepted_intent=accepted,
+            original_development_witness=original_only,
+        )
+
+    # The previous operation proves only its own physical W (H here), not
+    # the semantics of the later, independently proved N/T operation.
+    assert original_development(original_only=False).disposition == "CONTRADICTORY"
+    assert original_development(original_only=True, accepted=False).disposition == "CONTRADICTORY"
+    saved = original_development(original_only=True)
+    assert saved.disposition == "COMPLETE", saved
+    assert saved.target is not None and saved.target.revision == h
+    assert saved.witness is not None and saved.witness.revision == h
+    assert saved.witness.observed_carrier_revision == t
+    assert saved.witness.revisions.accepted_authorization == fork
+    assert not saved.witness.native_marker_normalized
+    assert apply(normalization).revision == t
+    with pytest.raises(RuntimeError, match="qualified native marker normalization changed"):
+        apply(replace(normalization, tree=h))
+    assert observe(marker=False, accepted=True).disposition == "CONTRADICTORY"
+    assert observe(accepted=False).disposition == "CONTRADICTORY"
+    later = proof_git.commit({"docs/later.txt": "after T"}, "Later default", (d,))
+    proof_git.main = later
+    later_settled = observe(later, accepted=True)
+    assert later_settled.disposition == "COMPLETE", later_settled
+    assert later_settled.witness == replace(
+        settled.witness, revisions=replace(settled.witness.revisions, current_default=later)
+    )
+    assert proof_git.mutations == mutations
