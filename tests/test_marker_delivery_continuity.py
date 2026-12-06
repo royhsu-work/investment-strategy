@@ -11,7 +11,7 @@ import hashlib
 import json
 import subprocess
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
@@ -55,7 +55,17 @@ class _MaterializationContext(TypedDict):
     accepted_intent: bool
 
 
-@pytest.mark.parametrize("case", ["exact-t", "earlier-slice", "h-is-not-t", "same-path-drift"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exact-t",
+        "earlier-slice",
+        "h-is-not-t",
+        "same-path-drift",
+        "repaired-fresh",
+        "repaired-retained",
+    ],
+)
 def test_exact_native_quality_follows_the_one_physical_marker_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -694,6 +704,295 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     assert publication_binding(other_result) is None
     assert git.git("rev-parse", ref) == t
     assert tuple(git.mutations) == writes
+
+    if case.startswith("repaired-"):
+        # Keep the real, uniquely accepted native N→T marker and append a
+        # detached ordinary repair to its live carrier. The repair owns current
+        # Quality, not the marker effect.
+        r = git.commit(
+            {overlap: after + new_label + "# fixed exact T Quality\n"}, "Correct exact T", (t,)
+        )
+        git.set_head(r)
+        native[704] = (r, r)
+        green_r = quality(r, 704)
+        assert (green_r.outcome, green_r.checkout_revision) == ("PASS", r)
+        marker_witness = prove_marker()
+        assert marker_witness.target is not None and marker_witness.target.revision == r
+        assert marker_witness.witness is not None and marker_witness.witness.revision == t
+        assert marker_witness.witness.native_marker_normalized
+
+        r_review = {
+            **review,
+            "body": cast(str, review["body"]).replace(f"Revision: {t}", f"Revision: {r}"),
+        }
+        r_event = bridge.parse_formal_result(r_review, current_revision=d)
+        assert r_event is not None and r_event.valid
+        r_frontier = replace(frontier, event=r_event)
+        marker_obligation = replace(settled, carrier_revision=r)
+        repair_obligation = replace(
+            settled,
+            revision=r,
+            carrier_revision=r,
+            carrier_base=t,
+            obligation_id="b" * 64,
+            accepted_at="2026-10-04T06:00:12Z",
+            marker_normalized=False,
+            marker_effect_revision=None,
+        )
+        failed_t = replace(green_t, outcome="PYTEST_STEP_FAILURE")
+        receipts = {
+            709: source_receipt,
+            721: bridge.DevelopmentDispatchSource(
+                720, 7211, 1, 7212, 7213, "sha256:" + "c" * 64, d
+            ),
+            731: bridge.DevelopmentDispatchSource(
+                730, 7311, 1, 7312, 7313, "sha256:" + "d" * 64, d
+            ),
+        }
+
+        def internal_record(
+            request: int, accepted_id: int, intent: dict[str, object], second: int
+        ) -> tuple[bridge.ApplicationDecisionRecord, dict[str, object]]:
+            typed_json = json.dumps(intent, sort_keys=True, separators=(",", ":"))
+            raw_body = "WORKER_RESULT\n" + typed_json
+            body = cast(str, accept["body"])
+            replacements = {
+                "Request-Comment": str(request),
+                "Request-Body-SHA256": hashlib.sha256(raw_body.encode()).hexdigest(),
+                "Result-Kind": str(intent["result_kind"]),
+                "Worker-Result-SHA256": hashlib.sha256(typed_json.encode()).hexdigest(),
+                "Application-Intent-B64": base64.b64encode(typed_json.encode()).decode(),
+            }
+            body = "\n".join(
+                f"{name}: {replacements[name]}"
+                if (name := line.partition(":")[0]) in replacements
+                else line
+                for line in body.splitlines()
+            )
+            row = comment(accepted_id, body, second)
+            record = bridge.parse_application_decision(body)
+            assert record is not None
+            return record, row
+
+        marker_evidence = {
+            "request_comment_id": 709,
+            "accepted_decision_sha256": accepted_digest,
+            "revision": t,
+            "branch": git.branch,
+            "workflow_blob": settled.workflow_blob,
+            "obligation_id": settled.obligation_id,
+            "authorization_revision": d,
+            "attempts": [asdict(failed_t)],
+        }
+        repair_payload = {
+            **marker,
+            "base_sha": t,
+            "message": "Repair exact native T",
+            "files": [
+                {
+                    "path": overlap,
+                    "expected_sha": git.entries(t)[overlap]["sha"],
+                    "blob_sha": git.entries(r)[overlap]["sha"],
+                }
+            ],
+        }
+        repair_record, repair_comment = internal_record(
+            721,
+            722,
+            {
+                **value,
+                "evidence_ref": f"https://github.com/{git.repository}/commit/{r}",
+                "requested_effects": [
+                    {"kind": "github-mutation", "payload_json": json.dumps(repair_payload)}
+                ],
+                "_native_development_predecessor": marker_evidence,
+            },
+            12,
+        )
+        repair_digest = hashlib.sha256(cast(str, repair_comment["body"]).encode()).hexdigest()
+        repair_quality = {
+            **marker_evidence,
+            "request_comment_id": 721,
+            "accepted_decision_sha256": repair_digest,
+            "revision": r,
+            "obligation_id": repair_obligation.obligation_id,
+            "attempts": [asdict(green_r)],
+        }
+        publication = {
+            **binding,
+            "revision": r,
+            "reviewed_revision": r,
+            "quality": repair_quality,
+            "dispatch": asdict(receipts[731]),
+        }
+        publish_record, publish_comment = internal_record(
+            731,
+            732,
+            {
+                **value,
+                "result_kind": "ready",
+                "evidence_ref": f"https://github.com/{git.repository}/commit/{r}",
+                "requested_effects": [],
+                "_native_implementation_delivery": publication,
+            },
+            56,
+        )
+        evidence_comments = (old_review, accept, repair_comment, r_review, publish_comment)
+        current_issue = {"number": 322, "state": "open"}
+
+        def read_r(repo: str, token: str, route: str) -> object:
+            if route == "issues/322":
+                return current_issue
+            if route == "issues/comments/731":
+                return {
+                    **comment(731, "WORKER_RESULT", 55),
+                    "issue_url": f"https://api.github.com/repos/{git.repository}/issues/802",
+                }
+            return publication_read(repo, token, route)
+
+        def observe_record(
+            accepted: bridge.ApplicationDecisionRecord,
+            _source: WorkerRequest,
+        ) -> bridge.ApplicationCompletion:
+            bound = (
+                marker_obligation
+                if accepted == decision
+                else repair_obligation
+                if accepted == repair_record
+                else None
+            )
+            return bridge.ApplicationCompletion(
+                "RESUMABLE",
+                "exact physical/native observation",
+                accepted.request_comment_id,
+                quality_obligation=bound,
+            )
+
+        def time_at(second: int) -> datetime:
+            return datetime(2026, 10, 4, 6, 0, second, tzinfo=UTC)
+
+        monkeypatch.setattr(
+            bridge,
+            "_development_acceptance_source",
+            lambda *_a, **kw: receipts[kw["record"].request_comment_id],
+        )
+        monkeypatch.setattr(
+            bridge,
+            "_development_planning_boundary",
+            lambda *_a, **kw: time_at(10 if kw["receipt"].run_id == 7211 else 54),
+        )
+        monkeypatch.setattr(
+            bridge,
+            "_historical_development_verdict",
+            lambda *_a, **kw: (
+                (kw["obligation"] == marker_obligation and kw["evidence"] == marker_evidence)
+                or (kw["obligation"] == repair_obligation and kw["evidence"] == repair_quality)
+            ),
+        )
+        monkeypatch.setattr(
+            bridge,
+            "_qualified_physical_original_accepted_effects",
+            lambda **kw: bridge.parse_effect_batch(
+                kw["record"].raw_worker_result,
+                kw["source"],
+                authorized_change=git.issue_change,
+            ),
+        )
+        monkeypatch.setattr(
+            bridge,
+            "_native_strict_marker_evidence",
+            lambda *_a, **kw: ((703, 1, 7031),) if kw["revision"] == r else (),
+        )
+        monkeypatch.setattr(bridge, "_derive_frontier", lambda **_kw: (r_frontier, True))
+        monkeypatch.setattr(
+            bridge,
+            "_paged_list",
+            lambda *_a, **_kw: evidence_comments if "comments" in _a[2] else (),
+        )
+        monkeypatch.setattr(
+            bridge, "qualify_development_dispatch_source", lambda *_a, **_kw: receipts[731]
+        )
+
+        def completion_for_publication(*_a: object, **kw: object) -> bridge.ApplicationCompletion:
+            accepted_ready = kw.get("_publication_probe") is not None
+            records = [decision, repair_record] + ([publish_record] if accepted_ready else [])
+            folded = bridge._settled_development_prefix(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                accepted=records,
+                decision_times={
+                    709: time_at(5).isoformat(),
+                    721: time_at(12).isoformat(),
+                    731: time_at(56).isoformat(),
+                },
+                ingress_times={
+                    709: time_at(4).isoformat(),
+                    721: time_at(11).isoformat(),
+                    731: time_at(55).isoformat(),
+                },
+                issue_comments=evidence_comments,
+                accepted_state=observe_record,
+                current_revision=d,
+                dispatch_request_id=730,
+                phase_a=not accepted_ready,
+                current_issue=current_issue,
+                lifecycle_events=(),
+                read=read_r,
+                publication_frontier=r_frontier,
+            )
+            if folded is None:
+                return bridge.ApplicationCompletion("INVALID", "repaired publication fold rejected")
+            owner, result_at_head = folded
+            if accepted_ready:
+                assert owner == publish_record
+                return result_at_head
+            assert owner == repair_record
+            return replace(
+                result_at_head,
+                state="COMPLETE",
+                quality_obligation=None,
+                accepted_record=repair_record,
+                accepted_decision_sha256=repair_digest,
+                settled_quality_obligation=repair_obligation,
+                quality_observation=bridge.NativeQualityObservation("PASS", (green_r,)),
+            )
+
+        monkeypatch.setattr(bridge, "qualify_application_completion", completion_for_publication)
+        try:
+            if case == "repaired-fresh":
+                assert (
+                    bridge.qualify_initial_implementation_delivery(
+                        git.repository,
+                        TOKEN,
+                        source=git.source,
+                        change=git.issue_change,
+                        revision=r,
+                        result_kind="ready",
+                        request_comment_id=731,
+                        current_revision=d,
+                        default_branch="main",
+                        read=read_r,
+                    )
+                    == publication
+                )
+            else:
+                assert (
+                    bridge.qualify_retained_implementation_delivery(
+                        git.repository,
+                        TOKEN,
+                        source=git.source,
+                        record=publish_record,
+                        current_revision=d,
+                        default_branch="main",
+                        read=read_r,
+                    )
+                    == publication
+                )
+        finally:
+            assert git.git("rev-parse", ref) == r
+            assert tuple(git.mutations) == writes
+        return
 
     # Independently qualify the lead's zero-ref-write native validation
     # occurrence. A later completion is not evidence at a prior handoff.

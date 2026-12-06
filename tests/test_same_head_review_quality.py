@@ -63,6 +63,7 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
         ("additive-rule-after-t-green", True),
         ("additive-rule-after-t-fail-dispatch", True),
         ("additive-rule-after-t-fail-repair", True),
+        ("additive-rule-after-t-fail-neutral-repair", True),
         ("additive-rule-after-t-fail-repaired-r", True),
         ("additive-rule-after-t-fail-wrong-head", False),
         ("additive-rule-after-t-fail-replay-marker", False),
@@ -603,6 +604,15 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
             ),
         ),
     )
+    if mode.endswith("neutral-repair"):
+        assert t_native.attempts is not None
+        t_native = replace(
+            t_native,
+            attempts=(
+                *t_native.attempts,
+                bridge.NativeQualityAttempt(47547473302, 1, "NO_VERDICT"),
+            ),
+        )
     repaired_obligation = replace(
         t_obligation,
         revision=REPAIR_R,
@@ -1394,7 +1404,9 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                     assert projected["request_comment_id"] == MARKER
                     assert projected["revision"] == POST_MARKER_T
                     assert projected["attempts"] == [
-                        asdict(attempt) for attempt in t_native.attempts or ()
+                        asdict(attempt)
+                        for attempt in t_native.attempts or ()
+                        if attempt.outcome != "NO_VERDICT"
                     ]
                     assert result.request_comment_id is None and result.job_id is None
         else:
