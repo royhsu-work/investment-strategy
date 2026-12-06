@@ -1393,7 +1393,9 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                     assert projected is not None
                     assert projected["request_comment_id"] == MARKER
                     assert projected["revision"] == POST_MARKER_T
-                    assert projected["attempts"] == [asdict(t_native.attempts[0])]
+                    assert projected["attempts"] == [
+                        asdict(attempt) for attempt in t_native.attempts or ()
+                    ]
                     assert result.request_comment_id is None and result.job_id is None
         else:
             assert result.state in {"AMBIGUOUS", "INVALID"}, result
