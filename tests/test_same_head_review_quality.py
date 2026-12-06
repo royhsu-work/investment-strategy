@@ -39,6 +39,10 @@ PREVIOUS_SLICE = NEW_REVIEW + 10
 PRE_MARKER_REVISION = "e" * 40
 PRE_MARKER_REQUEST = 7441000001
 PRE_MARKER_ACCEPTED = 7441000002
+POST_MARKER_T = "d" * 40
+MARKER_ACCEPTED = MARKER + 1
+POST_MARKER_DISPATCH = MARKER + 10
+POST_MARKER_INGRESS = MARKER + 11
 MARKER_BLOB = "2" * 40
 ORIGINAL_DECISION = 7441946319
 TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
@@ -50,6 +54,13 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
         ("old-frontier", True),
         ("same-head-renewal", True),
         ("additive-rule-dispatch", True),
+        ("additive-rule-after-t-pending", True),
+        ("additive-rule-after-t-green", True),
+        ("additive-rule-after-t-coordinate", True),
+        ("additive-rule-after-t-missing-effect", False),
+        ("additive-rule-after-t-unproved-h", False),
+        ("additive-rule-after-t-replay-marker", False),
+        ("additive-rule-after-t-premature-ready", False),
         ("additive-rule-marker", True),
         ("additive-rule-ready", False),
         ("additive-rule-code-save", False),
@@ -98,6 +109,10 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     fixture = Path(__file__).with_name("fixtures") / "same_head_review_quality.json"
     raw = {int(key): value for key, value in json.loads(fixture.read_text()).items()}
     additive = mode.startswith("additive-rule-")
+    after_marker = mode.startswith("additive-rule-after-t-")
+    marker_decision = None
+    post_accept_time = "2026-12-05T18:46:03Z"
+    h_attempt = bridge.NativeQualityAttempt(47547473291, 1, "PASS", 145759253046, HEAD, HEAD, None)
     current_default = DEPLOYED_MARKER_RULE if additive else DEFAULT
     no_ingress = additive and mode not in (
         "additive-rule-marker",
@@ -179,6 +194,8 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
             "Worker-Result-SHA256": hashlib.sha256(as_json).hexdigest(),
             "Application-Intent-B64": base64.b64encode(as_json).decode(),
         }
+        if after_marker and request == MARKER:
+            replacements["Authorization-Revision"] = current_default
         return "\n".join(
             f"{name}: {replacements[name]}"
             if (name := line.partition(":")[0]) in replacements
@@ -349,7 +366,69 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 "updated_at": "2026-12-05T18:46:05Z",
             }
 
-    shard = (dispatch,) if no_ingress else (dispatch, own)
+    shard: tuple[dict[str, Any], ...]
+    if after_marker:
+        marker_body = own["body"]
+        attempts = [asdict(h_attempt)]
+        marker_intent = {
+            **worker,
+            "_native_development_predecessor": {
+                "request_comment_id": ORIGINAL,
+                "accepted_decision_sha256": hashlib.sha256(
+                    raw[ORIGINAL_DECISION]["body"].encode()
+                ).hexdigest(),
+                "revision": HEAD,
+                "branch": BRANCH,
+                "workflow_blob": "f" * 40,
+                "obligation_id": "a" * 64,
+                "authorization_revision": current_default,
+                "attempts": attempts,
+            },
+        }
+        rendered = render_decision(marker_body, marker_intent, MARKER)
+        raw[MARKER_ACCEPTED] = {
+            **original_accepted_template,
+            "id": MARKER_ACCEPTED,
+            "body": rendered,
+            "created_at": post_accept_time,
+            "updated_at": post_accept_time,
+        }
+        marker_decision = bridge.parse_application_decision(rendered)
+        assert marker_decision is not None
+        assert marker_decision.authorization_revision == current_default
+        current_dispatch = {
+            **dispatch,
+            "id": POST_MARKER_DISPATCH,
+            "body": "DISPATCH_REQUEST\nRequested-At: 2026-12-05T18:49:00Z",
+            "created_at": "2026-12-05T18:49:00Z",
+            "updated_at": "2026-12-05T18:49:00Z",
+        }
+        shard = (dispatch, own, current_dispatch)
+        if mode.endswith(("coordinate", "replay-marker", "premature-ready")):
+            token = "spec-blocker" if mode.endswith("coordinate") else "ready"
+            effect = mode.endswith("replay-marker")
+            future = {
+                **worker,
+                "result_kind": "more-implementation-required" if effect else token,
+                "result_content": "Native T requires independent semantic review.",
+                "evidence_ref": f"https://github.com/{REPOSITORY}/commit/{POST_MARKER_T}",
+                "requested_effects": worker["requested_effects"] if effect else [],
+            }
+            if effect:
+                save = future["requested_effects"][0]
+                payload = json.loads(save["payload_json"])
+                payload["base_sha"] = POST_MARKER_T
+                save["payload_json"] = json.dumps(payload)
+            own = {
+                **own,
+                "id": POST_MARKER_INGRESS,
+                "body": "WORKER_RESULT\n" + json.dumps(future),
+                "created_at": "2026-12-05T18:50:00Z",
+                "updated_at": "2026-12-05T18:50:00Z",
+            }
+            shard += (own,)
+    else:
+        shard = (dispatch,) if no_ingress else (dispatch, own)
     if later_slice:
         raw[PRIOR_SLICE] = {
             **raw[7443106210],
@@ -423,7 +502,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         "a" * 64,
         raw[7441946319]["created_at"],
         "main",
-        HEAD,
+        POST_MARKER_T if after_marker else HEAD,
         PRE_MARKER_REVISION if dual_save else "ba2e59c2137aae0120704f218cc7e551bf20124b",
         marker_effect_revision=HEAD if ready else None,
         marker_normalized=dual_save,
@@ -436,9 +515,24 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         marker_normalized=False,
         accepted_at="2026-12-05T16:12:00Z",
     )
-    native = bridge.NativeQualityObservation(
+    native = bridge.NativeQualityObservation("PASS", (h_attempt,))
+    t_obligation = replace(
+        obligation,
+        revision=POST_MARKER_T,
+        carrier_revision=POST_MARKER_T,
+        carrier_base=HEAD,
+        accepted_at=post_accept_time,
+        obligation_id="c" * 64,
+        marker_normalized=True,
+        marker_effect_revision=POST_MARKER_T,
+    )
+    t_native = bridge.NativeQualityObservation(
         "PASS",
-        (bridge.NativeQualityAttempt(47547473291, 1, "PASS", 145759253046, HEAD, HEAD, None),),
+        (
+            bridge.NativeQualityAttempt(
+                47547473301, 1, "PASS", 145759253051, POST_MARKER_T, POST_MARKER_T, None
+            ),
+        ),
     )
     visits: list[int] = []
     verdict_visits: list[int] = []
@@ -665,7 +759,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                     }
                 ],
             }
-        if url == f"issues/comments/{MARKER}":
+        if url in {f"issues/comments/{MARKER}", f"issues/comments/{POST_MARKER_INGRESS}"}:
             return own
         if url.startswith("issues/comments/"):
             return raw[int(url.rsplit("/", 1)[-1])]
@@ -689,6 +783,15 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 PRE_MARKER_REQUEST,
                 quality_obligation=historical_obligation,
             )
+        if marker_decision is not None and record == marker_decision:
+            if mode.endswith("missing-effect"):
+                return bridge.ApplicationCompletion("INVALID", "marker effect unobserved", MARKER)
+            return bridge.ApplicationCompletion(
+                "RESUMABLE",
+                "verification-obligation-pending",
+                MARKER,
+                quality_obligation=t_obligation,
+            )
         if record == accepted:
             if mode == "missing-original-witness":
                 return bridge.ApplicationCompletion("INVALID", "unknown physical witness", ORIGINAL)
@@ -703,8 +806,26 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
 
     def settle(*_: object, **kw: Any) -> bridge.ApplicationCompletion:
-        if kw["record"].request_comment_id == MARKER and accepted_ready:
-            return kw["completion"]
+        if kw["record"].request_comment_id == MARKER and (accepted_ready or after_marker):
+            result = kw["completion"]
+            if not after_marker or result.quality_obligation is None:
+                return result
+            assert result.quality_obligation == t_obligation
+            verdict_visits.append(MARKER)
+            if mode.endswith("pending"):
+                return replace(
+                    result, quality_observation=bridge.NativeQualityObservation("PENDING")
+                )
+            return replace(
+                result,
+                state="COMPLETE",
+                reason="exact T verdict settled",
+                quality_obligation=None,
+                quality_observation=t_native,
+                settled_quality_obligation=t_obligation,
+                accepted_record=marker_decision,
+                accepted_decision_sha256=kw["accepted_decision_sha256"],
+            )
         assert kw["record"] == accepted
         verdict_visits.append(kw["record"].request_comment_id)
         original = kw["completion"]
@@ -732,7 +853,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         request = kw["request_comment_id"]
         if request == MARKER:
             return bridge.DevelopmentDispatchSource(
-                DISPATCH, MARKER, 1, MARKER + 1, MARKER + 2, "sha256:" + "1" * 64, DEFAULT
+                DISPATCH, MARKER, 1, MARKER + 1, MARKER + 2, "sha256:" + "1" * 64, current_default
             )
         assert request in (new_original, BLOCKER, 7443209972, NEW_OWNER, PRE_MARKER_REQUEST)
         return bridge.DevelopmentDispatchSource(
@@ -1020,21 +1141,62 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 assert observed_binding is None
         return
 
+    if after_marker:
+
+        def historical_marker_predecessor(*_a: object, **kw: Any) -> bool:
+            assert kw["obligation"] == obligation
+            assert kw["boundary"] == datetime(2026, 12, 5, 18, 44, tzinfo=UTC)
+            assert kw["evidence"]["attempts"] == [asdict(h_attempt)]
+            return not mode.endswith("unproved-h")
+
+        monkeypatch.setattr(
+            bridge, "_historical_development_verdict", historical_marker_predecessor
+        )
+
     result = bridge.qualify_application_completion(
         REPOSITORY,
         "fixture",
         source=SOURCE,
         current_revision=current_default,
         read=read,
-        current_dispatch_request_comment_id=DISPATCH,
+        current_dispatch_request_comment_id=POST_MARKER_DISPATCH if after_marker else DISPATCH,
         current_dispatch_issue_number=543,
-        phase_a_request_comment_id=None if no_ingress else MARKER,
+        phase_a_request_comment_id=(
+            POST_MARKER_INGRESS
+            if after_marker and own["id"] == POST_MARKER_INGRESS
+            else None
+            if no_ingress
+            else MARKER
+        ),
         now=(
             datetime(2027, 1, 10, tzinfo=UTC)
             if mode == "handoff-older-than-lookback"
             else datetime(2026, 12, 5, 18, 46, tzinfo=UTC)
         ),
     )
+    if after_marker:
+        assert result.qualified_carrier is None
+        assert result.accepted_proof is None
+        assert result.recovery_artifact is None
+        assert result.qualified_delivery_evidence is None
+        assert MARKER in visits  # The real causal fold examined the marker ACCEPT.
+        if reusable:
+            assert verdict_visits == [MARKER]
+            if mode.endswith("pending"):
+                assert result.state == "RESUMABLE", result.reason
+                assert result.quality_obligation == t_obligation
+                assert result.request_comment_id == MARKER
+            else:
+                assert result.state == "COMPLETE", result.reason
+                assert result.settled_quality_obligation == t_obligation
+                assert result.accepted_record == marker_decision
+                assert result.quality_observation == t_native
+        else:
+            assert result.state in {"AMBIGUOUS", "INVALID"}, result
+            assert result.settled_quality_obligation is None
+            assert result.quality_obligation is None
+            assert bridge.development_predecessor_evidence(result, current_default) is None
+        return
     assert result.qualified_carrier is None
     assert result.accepted_proof is None
     assert result.recovery_artifact is None
