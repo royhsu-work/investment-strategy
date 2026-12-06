@@ -162,6 +162,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     }
     # Actual local blob is recognized through native fixture run/job/log reads.
     native: dict[int, tuple[str, str]] = {701: (h, h)}
+    failing_native: set[int] = set()
     observed: list[str] = []
 
     def read(repo: str, token: str, route: str, **kw: object) -> object:
@@ -193,11 +194,15 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                             "head_sha": target,
                             "name": "quality",
                             "status": "completed",
-                            "conclusion": "success",
-                            "started_at": "2026-10-04T06:00:32Z"
+                            "conclusion": "failure" if run in failing_native else "success",
+                            "started_at": "2026-10-04T06:00:59Z"
+                            if run == 705
+                            else "2026-10-04T06:00:32Z"
                             if fresh and run == 702
                             else "2026-10-04T06:00:18Z",
-                            "completed_at": "2026-10-04T06:00:36Z"
+                            "completed_at": "2026-10-04T06:01:00Z"
+                            if run == 705
+                            else "2026-10-04T06:00:36Z"
                             if fresh and run == 702
                             else "2026-10-04T06:00:24Z",
                             "steps": [
@@ -205,7 +210,9 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                                     "name": name,
                                     "number": index,
                                     "status": "completed",
-                                    "conclusion": "success",
+                                    "conclusion": "failure"
+                                    if run in failing_native and name == "Run tests"
+                                    else "success",
                                 }
                                 for index, name in enumerate(QUALITY_STEPS, 1)
                             ],
@@ -223,9 +230,17 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 "head_branch": git.branch,
                 "head_sha": target,
                 "status": "completed",
-                "conclusion": "success",
-                "created_at": "2026-10-04T06:00:17Z" if run == 701 else "2026-10-04T06:00:31Z",
-                "updated_at": "2026-10-04T06:00:25Z" if run == 701 else "2026-10-04T06:00:37Z",
+                "conclusion": "failure" if run in failing_native else "success",
+                "created_at": "2026-10-04T06:00:59Z"
+                if run == 705
+                else "2026-10-04T06:00:17Z"
+                if run == 701
+                else "2026-10-04T06:00:31Z",
+                "updated_at": "2026-10-04T06:01:01Z"
+                if run == 705
+                else "2026-10-04T06:00:25Z"
+                if run == 701
+                else "2026-10-04T06:00:37Z",
             }
         if route.startswith("git/blobs/"):
             oid = route.removeprefix("git/blobs/")
@@ -671,6 +686,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         },
     }
 
+    strict_queries: list[str] = []
+
     def publication_read(repo: str, token: str, route: str) -> object:
         url = urlsplit(route)
         if not route:
@@ -747,7 +764,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             return {"total_count": len(rows), "workflow_runs": rows}
         if url.path == f"contents/{strict_path}":
             ref_sha = parse_qs(url.query)["ref"][0]
-            assert ref_sha in {t, d}
+            assert ref_sha in {t, d} | {revision for revision, _ in native.values()}
             return {
                 "path": strict_path,
                 "type": "file",
@@ -755,8 +772,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             }
         if url.path == "actions/workflows/openspec-validate.yml/runs":
             query = parse_qs(url.query)
-            assert query["head_sha"] == [t]
-            rows = [official_run] if query["event"] == ["push"] else []
+            strict_queries.append(query["head_sha"][0])
+            rows = [official_run] if query["head_sha"] == [t] and query["event"] == ["push"] else []
             return {"total_count": len(rows), "workflow_runs": rows}
         if url.path == "actions/runs/703/attempts/1":
             return official_run
@@ -947,6 +964,27 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
 
         with_ready = False
         ready_acceptance: dict[str, object] | None = None
+        repair_ingress: dict[str, object] | None = None
+        repair_acceptance: dict[str, object] | None = None
+        repair_followup = False
+        followup_stamp = "2026-10-04T06:01:02Z"
+        followup = {
+            **dispatch_request,
+            "id": 808,
+            "body": f"DISPATCH_REQUEST\nRequested-At: {followup_stamp}",
+            "created_at": followup_stamp,
+            "updated_at": followup_stamp,
+        }
+        followup_run = {
+            **dispatch_run,
+            "id": 812,
+            "display_title": bridge.render_dispatch_run_name(808),
+            "status": "in_progress",
+            "conclusion": None,
+            "created_at": followup_stamp,
+            "updated_at": "2026-10-04T06:01:08Z",
+        }
+
         source_content = bridge._content_text_at
 
         def read_fixture_content(repo: str, token: str, *, path: str, revision: str) -> str:
@@ -962,9 +1000,48 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         def mounted_read(repo: str, token: str, route: str) -> object:
             parts = urlsplit(route)
             endpoint = parts.path
+            if repair_followup:
+                if endpoint == "actions/runs/812/attempts/1":
+                    return followup_run
+                if endpoint == "issues/comments/808":
+                    return followup
+                if endpoint == "actions/workflows/scheduled-agent-bridge.yml/runs":
+                    since = parse_qs(parts.query).get("created")
+                    assert since is not None
+                    cutoff = since[0].removeprefix(">=")
+                    rows = [
+                        row
+                        for row in (admission_run, dispatch_run, followup_run)
+                        if str(row["created_at"]) >= cutoff
+                    ]
+                    return {"total_count": len(rows), "workflow_runs": rows}
+                if endpoint == "actions/runs/812/attempts/1/jobs":
+                    return {
+                        "total_count": 1,
+                        "jobs": [
+                            {
+                                "id": 8121,
+                                "run_id": 812,
+                                "run_attempt": 1,
+                                "head_sha": d,
+                                "name": "bridge",
+                                "status": "in_progress",
+                                "conclusion": None,
+                                "started_at": "2026-10-04T06:01:03Z",
+                                "steps": [
+                                    {
+                                        "name": "Plan exact correlated machine dispatch decision",
+                                        "started_at": "2026-10-04T06:01:05Z",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
             if endpoint == "issues/322/comments":
-                return [old_review, older, accept] + (
-                    [ready_acceptance] if ready_acceptance else []
+                return (
+                    [old_review, older, accept]
+                    + ([ready_acceptance] if ready_acceptance else [])
+                    + ([repair_acceptance] if repair_acceptance else [])
                 )
             if endpoint == "issues/322/timeline":
                 return []
@@ -973,17 +1050,51 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                     assert parse_qs(parts.query).get("since") in (
                         ["2026-10-04T06:00:27Z"],
                         ["2026-10-04T06:00:28Z"],
+                        ["2026-10-04T06:00:58Z"],
                     )
-                return [admission_comment, admission_ingress, dispatch_request] + (
-                    [ready_ingress] if with_ready else []
+                return (
+                    [admission_comment, admission_ingress, dispatch_request]
+                    + ([ready_ingress] if with_ready else [])
+                    + ([repair_ingress] if repair_ingress else [])
+                    + ([followup] if repair_followup else [])
                 )
             if endpoint == "issues/comments/804":
-                return ready_ingress
+                return repair_ingress or ready_ingress
+            if endpoint == "issues/comments/806" and repair_acceptance:
+                return repair_acceptance
             if endpoint == "issues/comments/707":
                 raise AssertionError("older UNKNOWN transport must not be read")
             if endpoint == "actions/workflows/scheduled-agent-application.yml/runs":
-                assert parse_qs(parts.query).get("created") == [">=2026-10-04T06:00:27Z"]
-                return {"total_count": 1, "workflow_runs": [observed_app_run]}
+                at = parse_qs(parts.query).get("created")
+                assert at in ([">=2026-10-04T06:00:27Z"], [">=2026-10-04T06:00:55Z"])
+                rows = [observed_app_run] if at == [">=2026-10-04T06:00:27Z"] else []
+                if repair_ingress:
+                    rows.append(
+                        {
+                            **observed_app_run,
+                            "id": 811,
+                            "display_title": bridge.render_application_run_name(804),
+                            "created_at": "2026-10-04T06:00:56Z",
+                            "run_started_at": "2026-10-04T06:00:56Z",
+                            "updated_at": "2026-10-04T06:00:59Z",
+                        }
+                    )
+                return {"total_count": len(rows), "workflow_runs": rows}
+            if endpoint == "actions/runs/811/attempts/1/jobs":
+                return {
+                    "total_count": 1,
+                    "jobs": [
+                        {
+                            "id": 8111,
+                            "run_id": 811,
+                            "run_attempt": 1,
+                            "name": "apply",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "steps": [],
+                        },
+                    ],
+                }
             if endpoint == "actions/jobs/8101":
                 return {
                     "id": 8101,
@@ -1134,6 +1245,162 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         ready_acceptance = retained_ready
         with_ready = True
         assert ready_acceptance is not None
+        # An unrecognized peer descendant cannot consume T's already green
+        # verification, request auxiliary Quality on T, or publish READY.
+        peer = git.commit(
+            {"docs/peer.md": "Intervening authorized peer content\n"}, "Peer content", (t,)
+        )
+        with_ready = False
+        ready_acceptance = None
+        git.set_head(peer)
+        assert git.git("rev-parse", ref) == peer
+        moved = bridge.qualify_application_completion(
+            git.repository,
+            TOKEN,
+            source=git.source,
+            current_revision=d,
+            now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+            read=mounted_read,
+        )
+        assert moved.state == "INVALID"
+        assert moved.quality_obligation is None and moved.settled_quality_obligation is None
+        git.set_head(t)
+        with_ready = True
+        ready_acceptance = retained_ready
+        assert ready_acceptance is not None
+        # An independently accepted ordinary repair on top of the marker
+        # retains real peer content; only this revision can own current Quality.
+        repair_head = git.commit(
+            {overlap: after + new_label + "# repair after exact T failure\n"},
+            "Ordinary repair",
+            (t,),
+        )
+        git.set_head(repair_head)
+        failing_native.add(702)
+        failed_t = quality(t, 702)
+        assert failed_t.outcome == "PYTEST_STEP_FAILURE"
+        repair_payload = {
+            **marker,
+            "base_sha": t,
+            "message": "Ordinary repair",
+            "files": [
+                {
+                    "path": overlap,
+                    "expected_sha": git.entries(t)[overlap]["sha"],
+                    "blob_sha": git.entries(repair_head)[overlap]["sha"],
+                }
+            ],
+        }
+        repair_worker = {
+            **value,
+            "evidence_ref": f"https://github.com/{git.repository}/commit/{repair_head}",
+            "requested_effects": [
+                {"kind": "github-mutation", "payload_json": json.dumps(repair_payload)}
+            ],
+        }
+        repair_worker.pop("_native_development_dispatch", None)
+        original_repair = "WORKER_RESULT\n" + json.dumps(repair_worker)
+        repair_ingress = {**ready_ingress, "body": original_repair}
+        repair_receipt = bridge.DevelopmentDispatchSource(
+            801,
+            803,
+            1,
+            8031,
+            8038,
+            "sha256:" + hashlib.sha256(ready_planner_result).hexdigest(),
+            d,
+        )
+        repair_intent = json.dumps(
+            {
+                **repair_worker,
+                "_native_development_dispatch": asdict(repair_receipt),
+                "_native_development_predecessor": {**evidence, "attempts": [asdict(failed_t)]},
+            }
+        )
+        repair_acceptance = comment(
+            806,
+            cast(str, accept["body"])
+            .replace("Request-Comment: 709", "Request-Comment: 804")
+            .replace(
+                hashlib.sha256(worker.encode()).hexdigest(),
+                hashlib.sha256(original_repair.encode()).hexdigest(),
+            )
+            .replace(
+                hashlib.sha256(raw.encode()).hexdigest(),
+                hashlib.sha256(repair_intent.encode()).hexdigest(),
+            )
+            .replace(
+                base64.b64encode(raw.encode()).decode(),
+                base64.b64encode(repair_intent.encode()).decode(),
+            ),
+            58,
+        )
+        with_ready = False
+        ready_acceptance = None
+        repaired = bridge.qualify_application_completion(
+            git.repository,
+            TOKEN,
+            source=git.source,
+            current_revision=d,
+            now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+            read=mounted_read,
+        )
+        assert repaired.state == "RESUMABLE", repaired
+        assert repaired.quality_obligation is not None
+        assert repaired.quality_obligation.revision == repair_head
+        assert repaired.settled_quality_obligation is None and repaired.quality_observation is None
+        assert repaired.normalized_marker_repair_origin is not None
+        assert repaired.normalized_marker_repair_origin[0] == decision
+        repair_followup = True
+        native[705] = repair_head, repair_head
+        verified_repair = bridge.qualify_application_completion(
+            git.repository,
+            TOKEN,
+            source=git.source,
+            current_revision=d,
+            now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+            read=mounted_read,
+            current_dispatch_request_comment_id=808,
+            current_dispatch_issue_number=802,
+        )
+        assert verified_repair.state == "COMPLETE", verified_repair
+        assert verified_repair.settled_quality_obligation == repaired.quality_obligation
+        assert verified_repair.quality_observation is not None
+        assert verified_repair.quality_observation.outcome == "PASS"
+        assert [
+            row.checkout_revision for row in verified_repair.quality_observation.attempts or ()
+        ] == [repair_head]
+        # Even exact R Quality cannot substitute for strict validation of R.
+        # Fixture publisher still has only T's native Strict. Its exact source
+        # must not satisfy the ordinary marker publication binder for R.
+        assert verified_repair.settled_quality_obligation is not None
+        assert (
+            bridge._ordinary_marker_publication_binding(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                frontier=scoped_frontier,
+                record=decision,
+                obligation=verified_repair.settled_quality_obligation,
+                result_kind="ready",
+                comments=(old_review, accept),
+                lifecycle=(),
+                current_revision=d,
+                scope_renewal=None,
+                read=mounted_read,
+                marker_obligation=repaired.normalized_marker_repair_origin[1],
+                fresh_marker_correction=True,
+            )
+            is None
+        )
+        assert repair_head in strict_queries
+        repair_followup = False
+        git.set_head(t)
+        failing_native.clear()
+        repair_ingress = repair_acceptance = None
+        ready_acceptance = retained_ready
+        assert ready_acceptance is not None
+        with_ready = True
         # A valid-shaped READY must not redirect the fresh owner's T/Quality
         # evidence to the unrelated older accepted marker.
         tampered = {**delivery, "marker_request_comment_id": 707}

@@ -930,6 +930,176 @@ def test_fresh_independently_authorized_marker_enters_application(
             assert repeated.reason == "application-completion-carrier-outcome-missing"
             assert repeated.qualified_carrier is None and repeated.application_continuation is None
             assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
+
+            if not advance_after_accept:
+                # A positive exact refusal (not current H or no ACK alone)
+                # retires the old grant under fresh distinct D′.
+                before_terminal = fixed.copy()
+                old_main, old_base = git.main, cast(dict[str, object], git.prs[0]["base"])["sha"]
+                git.main = git.commit(
+                    {"release-note.txt": "Fresh current definition after prior grant"},
+                    "Advance exact provider base before existing Carrier reads",
+                    (old_main,),
+                )
+                cast(dict[str, object], git.prs[0]["base"])["sha"] = git.main
+                report = carrier_core.CarrierOutcomeReport(
+                    repository=git.repository,
+                    issue_number=322,
+                    request_comment_id=61,
+                    accepted_decision_sha256=transport.accepted_decision_sha256,
+                    continuation_correlation=transport.continuation_correlation,
+                    predecessor_run_id=transport.predecessor_run_id,
+                    predecessor_run_attempt=transport.predecessor_run_attempt,
+                    predecessor_job_id=transport.predecessor_job_id,
+                    recovery_artifact_id=transport.predecessor_artifact_id,
+                    recovery_artifact_digest=transport.predecessor_artifact_digest,
+                    failure_evidence_sha256=transport.failure_evidence_sha256,
+                    recovery_episode_sha256=transport.recovery_episode_sha256,
+                    carrier_artifact_id=qualified.artifact_id,
+                    carrier_artifact_digest=qualified.artifact_digest,
+                    plan_id=qualified.plan.plan_id,
+                    operation=qualified.plan.operation,
+                    outcome="REFUSED",
+                    mutation_status="NO_WRITE",
+                    precondition="MISMATCH",
+                    observed_precondition_json=json.dumps(
+                        {
+                            **qualified.plan.expected,
+                            "pull_request": carrier_core.carrier_pr_identity(git.prs[0]),
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    postcondition="INCOMPLETE",
+                    unfinished_boundary="precondition-read",
+                    failure_code="precondition-mismatch",
+                    failure_summary="Exact PR base changed",
+                )
+                report_stamp = "2026-11-30T23:06:15Z"
+                refusal_note = {
+                    **current_request,
+                    "id": 65,
+                    "body": carrier_core.render_carrier_outcome_report(report),
+                    "created_at": report_stamp,
+                    "updated_at": report_stamp,
+                }
+                fixed["issues/comments"] = [
+                    dispatch_comment,
+                    ingress,
+                    *published,
+                    current_request,
+                    refusal_note,
+                    later_request,
+                ]
+                fixed["actions/workflows/scheduled-agent-bridge.yml/runs"] = {
+                    "total_count": 5,
+                    "workflow_runs": [
+                        {**later_run, "head_sha": git.main},
+                        first_run,
+                        unrelated,
+                        {**run, "workflow_id": 1},
+                        stale,
+                    ],
+                }
+                dispatch_patch.setenv("GITHUB_WORKFLOW_SHA", git.main)
+                dispatch_patch.setenv("GITHUB_SHA", git.main)
+                argv = sys.argv.copy()
+                sys.argv[4] = git.main
+                try:
+                    assert dispatch.main() == 0
+                    fresh_after_refusal = dispatch.parse_dispatch_result_document(
+                        dispatch_output.read_bytes()
+                    )
+                    assert fresh_after_refusal.disposition == "AUTHORIZE", (
+                        fresh_after_refusal,
+                        calls[-40:],
+                    )
+                    assert fresh_after_refusal.default_branch_revision == git.main
+                    assert (
+                        fresh_after_refusal.issue_number == 322
+                        and fresh_after_refusal.action == "implement-change"
+                    )
+                    assert fresh_after_refusal.qualified_carrier is None
+                    assert fresh_after_refusal.application_continuation is None
+                    assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
+
+                    # A decisive no-write does not fabricate a running job or
+                    # authorize prep against RED H. Leave that case to the
+                    # unchanged ordinary Quality/completion decision tail.
+                    ordinary_failure = dispatch.ApplicationCompletion(
+                        "INVALID", "application-completion-native-quality-failed"
+                    )
+                    with dispatch_patch.context() as red_patch:
+                        red_patch.setattr(
+                            dispatch,
+                            "observe_fresh_marker_ordinary_quality",
+                            lambda *_, **__: dispatch.NativeQualityObservation("FAIL"),
+                        )
+                        red_patch.setattr(
+                            dispatch,
+                            "qualify_application_completion",
+                            lambda *_, **__: ordinary_failure,
+                        )
+                        assert dispatch.main() == 0
+                        with_red = dispatch.parse_dispatch_result_document(
+                            dispatch_output.read_bytes()
+                        )
+                        assert with_red.disposition == "FAIL_CLOSED"
+                        assert with_red.reason == ordinary_failure.reason
+                        assert (
+                            with_red.qualified_carrier is None
+                            and with_red.application_continuation is None
+                        )
+                finally:
+                    sys.argv[:] = argv
+                    git.main = old_main
+                    cast(dict[str, object], git.prs[0]["base"])["sha"] = old_base
+                    dispatch_patch.setenv("GITHUB_WORKFLOW_SHA", git.main)
+                    dispatch_patch.setenv("GITHUB_SHA", git.main)
+                    fixed.clear()
+                    fixed.update(before_terminal)
+
+            # If the exact correlation has since entered Application on a
+            # continuation, Dispatch must observe that leaf, not reprepare or
+            # abandon the source merely because a continuation exists.
+            continuation_at = "2026-11-30T23:06:18Z"
+            continuation_note = {
+                **current_request,
+                "id": 64,
+                "body": handoff.application_continuation,
+                "created_at": continuation_at,
+                "updated_at": continuation_at,
+            }
+            leaf_run = {
+                **app_run,
+                "id": 204,
+                "head_sha": git.main,
+                "display_title": dispatch.render_application_run_name(64),
+                "status": "in_progress",
+                "conclusion": None,
+                "created_at": "2026-11-30T23:06:22Z",
+                "run_started_at": "2026-11-30T23:06:24Z",
+                "updated_at": "2026-11-30T23:06:24Z",
+            }
+            fixed["issues/comments"] = [
+                dispatch_comment,
+                ingress,
+                *published,
+                current_request,
+                continuation_note,
+                later_request,
+            ]
+            fixed["issues/comments/64"] = continuation_note
+            fixed["actions/workflows/scheduled-agent-application.yml/runs"] = {
+                "total_count": 2,
+                "workflow_runs": [leaf_run, app_run],
+            }
+            assert dispatch.main() == 0
+            waiting = dispatch.parse_dispatch_result_document(dispatch_output.read_bytes())
+            assert waiting.reason == "application-completion-in-progress"
+            assert waiting.qualified_carrier is None and waiting.application_continuation is None
+            assert git.git("rev-parse", f"refs/heads/{git.branch}") == git.base
+
         fixed.clear()
         fixed.update(original_fixed)
         git.main = producer_definition
