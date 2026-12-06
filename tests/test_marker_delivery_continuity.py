@@ -1461,6 +1461,9 @@ def _assert_accepted_marker_base_recovery(
         if route == "":
             return {"full_name": git.repository, "default_branch": "main"}
         path = urlsplit(route).path
+        if path == f"contents/{QUALITY}":
+            blob = git.api(repo, token, route)
+            return {**blob, "path": QUALITY} if isinstance(blob, Mapping) else blob
         if path == "actions/workflows/scheduled-agent-application.yml/runs":
             return {"total_count": 1, "workflow_runs": [app_run]}
         if path == "actions/workflows/scheduled-agent-bridge.yml/runs":
