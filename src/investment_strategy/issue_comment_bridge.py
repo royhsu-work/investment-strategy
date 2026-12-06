@@ -76,7 +76,12 @@ from investment_strategy.scheduled_agent_application_carrier import qualify_impl
 from investment_strategy.scheduled_agent_application_materialization import (
     MaterializationProof,
     MaterializationRequest,
+    NativeMarkerNormalization,
+    _proof_ancestry,
+    _proof_commit,
     _proof_witness,
+    _revision_tree_snapshot,
+    _tree_entry_identity,
     find_materialization_payload,
     prove_materialization,
 )
@@ -119,11 +124,19 @@ from investment_strategy.scheduled_agent_effects import (
     parse_effect_batch,
 )
 from investment_strategy.scheduled_agent_formal_qualification import (
+    _MARKER_REQUIREMENT,
+    _MARKER_SPEC_PATH,
+    _PROTECTED_AUTHORITY_PATHS,
     CurrentFrontier,
+    MarkerContextTree,
+    QualificationDecision,
     QualificationInput,
+    _canonical_sections,
+    _has_exact_marker_rule,
     bind_initial_source_admission,
     build_qualification_input,
     derive_current_frontier,
+    marker_default_context_applies,
     qualify_current_formal_consequence,
 )
 from investment_strategy.scheduled_agent_formal_result import (
@@ -143,8 +156,10 @@ from investment_strategy.scheduled_agent_runtime import (
 from investment_strategy.scheduled_agent_validation_resource import (
     NativeQualityAttempt,
     NativeQualityJobTiming,
+    _ancestor_comparison_paths,
     _content_sha_at,
     _content_text_at,
+    _task_marker_update_is_monotonic,
     _task_slices,
     native_quality_job_timing,
     native_quality_setup_failure_index,
@@ -164,6 +179,7 @@ from investment_strategy.scheduled_agent_worker import (
 from investment_strategy.workflow_dispatch import (
     DispatchDecision,
     DispatchPreflight,
+    ObservationProvenance,
     classify_dispatch,
     pending_continuation_candidate,
 )
@@ -243,6 +259,8 @@ class NativeQualityObligation:
     carrier_base: str
     forward_correction_comment_id: int | None = None
     quality_not_before: str | None = None
+    marker_normalized: bool = False
+    marker_effect_revision: str | None = None
 
     @property
     def quality_boundary(self) -> str:
@@ -267,6 +285,9 @@ class ApplicationCompletion:
     quality_observation: NativeQualityObservation | None = None
     settled_quality_obligation: NativeQualityObligation | None = None
     settled_development_records: tuple[ApplicationDecisionRecord, ...] = ()
+    scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None = None
+    qualified_delivery_evidence: Mapping[str, object] | None = None
+    review_ready_at: datetime | None = None
 
 
 # The canonical proof owns permission. This Bridge-only table preserves the
@@ -434,7 +455,9 @@ def _recovery_review_receipt(body: object) -> dict[str, str] | None:
     return fields
 
 
-def _recovery_review_log_proves_checkout(log: str, repository: str, revision: str) -> bool:
+def _recovery_review_log_proves_checkout(
+    log: str, repository: str, revision: str, *, target_field: str = "validation_target_sha"
+) -> bool:
     """Require executed checkout identity and successful strict validation output."""
 
     def exact_output(field: str, value: str) -> bool:
@@ -446,7 +469,7 @@ def _recovery_review_log_proves_checkout(log: str, repository: str, revision: st
 
     return (
         exact_output("validation_target_repository", repository)
-        and exact_output("validation_target_sha", revision)
+        and exact_output(target_field, revision)
         and exact_output("validator_checkout_head", revision)
         and "Run openspec validate --all --strict --json --no-interactive" in log
         and re.search(r'"totals"\s*:\s*\{', log) is not None
@@ -3800,6 +3823,7 @@ def qualify_development_dispatch_source(
     read: GitHubReader = _github_json,
     expected_source: Mapping[str, object] | None = None,
     historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
+    review_handoff: bool = False,
 ) -> DevelopmentDispatchSource | None:
     """Qualify the original native dispatch for one physical development ingress.
 
@@ -3812,7 +3836,14 @@ def qualify_development_dispatch_source(
         _positive_int(request_comment_id) is None
         or _SHA.fullmatch(current_revision) is None
         or not default_branch
-        or (source.role, source.action) != ("executor", "implement-change")
+        or (
+            (source.role, source.action) != ("executor", "implement-change")
+            and not (
+                review_handoff
+                and (source.role, source.action)
+                in {("lead", "resolve-question"), ("reviewer", "review-openspec")}
+            )
+        )
     ):
         return None
 
@@ -5224,6 +5255,8 @@ def _saved_development_quality_obligation(
     ):
         return None
     payload = json.loads(original.effects[0].payload_json)
+    physical_marker = not _implementation_development_save(original, include_task_markers=False)
+
     correction_id = None
     quality_not_before = None
     if prospective_only:
@@ -5289,6 +5322,8 @@ def _saved_development_quality_obligation(
             default_branch=default_branch,
             accepted_authorization_revision=record.authorization_revision,
             accepted_intent=True,
+            physical_marker_save=physical_marker,
+            original_development_witness=not physical_marker and not resumed,
         )
     target, witness = proof.target, proof.witness
     if (
@@ -5351,10 +5386,12 @@ def _saved_development_quality_obligation(
         ),
         accepted_at,
         default_branch,
-        target.revision,
+        witness.observed_carrier_revision or target.revision,
         witness.revisions.carrier_base,
         forward_correction_comment_id=correction_id,
         quality_not_before=quality_not_before,
+        marker_normalized=witness.native_marker_normalized,
+        marker_effect_revision=witness.revision if physical_marker else None,
     )
 
 
@@ -6029,12 +6066,15 @@ def _application_runs(
     *,
     read: GitHubReader,
     transport_comment_ids: tuple[int, ...] = (),
+    require_count: bool = False,
 ) -> tuple[Mapping[str, object], ...] | None:
     """Read every transport run bound to an exact request, if observable."""
 
     transport_ids = transport_comment_ids or (request_comment_id,)
     titles = {render_application_run_name(comment_id) for comment_id in transport_ids}
-    runs = _complete_workflow_runs(repository, token, _APPLICATION_WORKFLOW, read=read)
+    runs = _complete_workflow_runs(
+        repository, token, _APPLICATION_WORKFLOW, read=read, require_count=require_count
+    )
     if runs is None:
         return None
     return tuple(run for run in runs if run.get("display_title") in titles)
@@ -8518,6 +8558,7 @@ def _native_strict_marker_evidence(
     branch: str,
     current_revision: str,
     read: GitHubReader,
+    accepted_boundary: tuple[datetime, frozenset[tuple[int, int, int]]] | None = None,
 ) -> tuple[tuple[int, int, int], ...]:
     """Qualify an ordinary native strict PASS, including the executed checkout."""
     path = ".github/workflows/openspec-validate.yml"
@@ -8549,79 +8590,111 @@ def _native_strict_marker_evidence(
         "Show active changes",
         "Validate all OpenSpec artifacts",
     )
-    observed: list[tuple[int, int, int]] = []
-    for event in ("push", "pull_request"):
-        runs = _complete_workflow_runs(
-            repository,
-            token,
-            "openspec-validate.yml",
-            read=read,
-            event=event,
-            head_sha=revision,
-            require_count=True,
-        )
-        if runs is None:
-            return ()
-        for run in runs:
-            if run.get("head_branch") != branch:
-                continue
-            run_id = _positive_int(run.get("id"))
-            attempt = _positive_int(run.get("run_attempt"))
-            if run_id is None or attempt is None:
+    action_events = ("push", "pull_request")
+    targets: list[tuple[str | None, int, int, int | None]] = []
+    if accepted_boundary is not None:
+        # The exact re-read of each cited attempt binds repository, workflow,
+        # trigger, branch, checkout and unique job. An uncited later run or
+        # retry neither changes membership nor reopens an immutable verdict.
+        targets.extend((None, *identity) for identity in sorted(accepted_boundary[1]))
+    else:
+        for event in action_events:
+            runs = _complete_workflow_runs(
+                repository,
+                token,
+                "openspec-validate.yml",
+                read=read,
+                event=event,
+                head_sha=revision,
+                require_count=True,
+            )
+            if runs is None:
                 return ()
-            for number in range(1, attempt + 1):
-                row = read(repository, token, f"actions/runs/{run_id}/attempts/{number}")
-                if not isinstance(row, Mapping):
+            for run in runs:
+                if run.get("head_branch") != branch:
+                    continue
+                run_id = _positive_int(run.get("id"))
+                attempt = _positive_int(run.get("run_attempt"))
+                if run_id is None or attempt is None:
                     return ()
-                repo = row.get("repository")
-                head_repo = row.get("head_repository")
-                if (
-                    row.get("id") != run_id
-                    or row.get("run_attempt") != number
-                    or row.get("path") != path
-                    or row.get("event") != event
-                    or row.get("head_sha") != revision
-                    or row.get("head_branch") != branch
-                    or not isinstance(repo, Mapping)
-                    or repo.get("full_name") != repository
-                    or not isinstance(head_repo, Mapping)
-                    or head_repo.get("full_name") != repository
-                    or row.get("status") != "completed"
-                    or row.get("conclusion") != "success"
-                ):
-                    return ()
-                jobs = github_complete_job_inventory(
-                    repository, token, run_id=run_id, run_attempt=number, read=read
-                )
-                if jobs is None or len(jobs) != 1:
-                    return ()
-                job = jobs[0]
-                job_id = _positive_int(job.get("id"))
-                steps = job.get("steps")
-                if (
-                    job_id is None
-                    or job.get("name") != "validate"
-                    or job.get("run_id") != run_id
-                    or job.get("run_attempt") != number
-                    or job.get("head_sha") != revision
-                    or job.get("status") != "completed"
-                    or job.get("conclusion") != "success"
-                    or not isinstance(steps, list)
-                ):
-                    return ()
-                executed = tuple(
-                    step.get("name")
-                    for step in steps
-                    if isinstance(step, Mapping)
-                    and step.get("name") in required_steps
-                    and step.get("status") == "completed"
-                    and step.get("conclusion") == "success"
-                )
-                if executed != required_steps or not _recovery_review_log_proves_checkout(
-                    _github_job_log(repository, token, job_id), repository, revision
-                ):
-                    return ()
-                observed.append((run_id, number, job_id))
+                targets.extend((event, run_id, number, None) for number in range(1, attempt + 1))
+
+    observed: list[tuple[int, int, int]] = []
+    for expected_event, run_id, number, cited_job in targets:
+        row = read(repository, token, f"actions/runs/{run_id}/attempts/{number}")
+        if not isinstance(row, Mapping):
+            return ()
+        repo = row.get("repository")
+        head_repo = row.get("head_repository")
+        if (
+            row.get("id") != run_id
+            or row.get("run_attempt") != number
+            or row.get("path") != path
+            or row.get("event") not in action_events
+            or (expected_event is not None and row.get("event") != expected_event)
+            or row.get("head_sha") != revision
+            or row.get("head_branch") != branch
+            or not isinstance(repo, Mapping)
+            or repo.get("full_name") != repository
+            or not isinstance(head_repo, Mapping)
+            or head_repo.get("full_name") != repository
+            or row.get("status") != "completed"
+            or row.get("conclusion") != "success"
+        ):
+            return ()
+        jobs = github_complete_job_inventory(
+            repository, token, run_id=run_id, run_attempt=number, read=read
+        )
+        if jobs is None or len(jobs) != 1:
+            return ()
+        job = jobs[0]
+        job_id = _positive_int(job.get("id"))
+        steps = job.get("steps")
+        if (
+            job_id is None
+            or (cited_job is not None and job_id != cited_job)
+            or job.get("name") != "validate"
+            or job.get("run_id") != run_id
+            or job.get("run_attempt") != number
+            or job.get("head_sha") != revision
+            or job.get("status") != "completed"
+            or job.get("conclusion") != "success"
+            or not isinstance(steps, list)
+        ):
+            return ()
+        executed = tuple(
+            step
+            for step in steps
+            if isinstance(step, Mapping)
+            and step.get("name") in required_steps
+            and step.get("status") == "completed"
+            and step.get("conclusion") == "success"
+        )
+        if tuple(step.get("name") for step in executed) != required_steps:
+            return ()
+        identity = run_id, number, job_id
+        if accepted_boundary is not None:
+            # A successful attempt today cannot backdate the accepted
+            # publication's original native validation verdict.
+            cutoff = accepted_boundary[0]
+            job_start = _quality_time(job.get("started_at"))
+            job_end = _quality_time(job.get("completed_at"))
+            strict_start = _quality_time(executed[-1].get("started_at"))
+            strict_end = _quality_time(executed[-1].get("completed_at"))
+            if (
+                job_start is None
+                or job_end is None
+                or strict_start is None
+                or strict_end is None
+                or not job_start <= strict_start <= strict_end <= job_end
+                or strict_end >= cutoff
+            ):
+                return ()
+        if not _recovery_review_log_proves_checkout(
+            _github_job_log(repository, token, job_id), repository, revision
+        ):
+            return ()
+        observed.append(identity)
     return tuple(observed)
 
 
@@ -8750,6 +8823,17 @@ def _bound_legacy_delivery_scope(
     )
 
 
+def _native_delivery_formal_matches(evidence: Mapping[str, object], body: object) -> bool:
+    if not isinstance(body, str):
+        return False
+    digest = hashlib.sha256(
+        json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return [line for line in body.splitlines() if line.startswith("Evidence:")] == [
+        f"Evidence: native-delivery:{digest}"
+    ]
+
+
 def _bound_native_delivery_scope(
     repository: str,
     token: str,
@@ -8833,13 +8917,7 @@ def _bound_native_delivery_scope(
         or evidence.get("review_comment_id") != review.comment_id
     ):
         return False
-    digest = hashlib.sha256(
-        json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    body = cast(str, formal[0]["body"])
-    if [line for line in body.splitlines() if line.startswith("Evidence:")] != [
-        f"Evidence: native-delivery:{digest}"
-    ]:
+    if not _native_delivery_formal_matches(evidence, formal[0].get("body")):
         return False
     marker_id = _positive_int(evidence.get("marker_request_comment_id"))
     marker_records = [item for item in decisions if item.request_comment_id == marker_id]
@@ -8942,6 +9020,56 @@ def _bound_native_delivery_scope(
     )
 
 
+_OPENSPEC_PASS = ("reviewer", "review-openspec", "pass")
+_SCOPE_REVIEW_HANDOFF = (
+    ("executor", "implement-change", "spec-blocker"),
+    ("lead", "resolve-question", "ready-for-openspec-review"),
+    _OPENSPEC_PASS,
+)
+
+
+def _scope_review_origin(
+    repository: str,
+    token: str,
+    *,
+    change: str,
+    events: tuple[FormalLifecycleEvent, ...],
+    latest_review_index: int,
+) -> FormalLifecycleEvent:
+    """Retain already delivered groups across prior no-scope-change review cycles."""
+    index = latest_review_index
+    while (
+        index >= 3
+        and tuple(
+            (item.role, item.action, item.result_kind) for item in events[index - 2 : index + 1]
+        )
+        == _SCOPE_REVIEW_HANDOFF
+    ):
+        prior_review_index = next(
+            (
+                number
+                for number in range(index - 3, -1, -1)
+                if (events[number].role, events[number].action, events[number].result_kind)
+                == _OPENSPEC_PASS
+            ),
+            None,
+        )
+        if prior_review_index is None:
+            break
+        renewed = events[index]
+        if renewed.default_branch_revision is None or not _review_renewal_preserves_scope(
+            repository,
+            token,
+            change=change,
+            original=events[prior_review_index],
+            renewed=renewed,
+            current_revision=renewed.default_branch_revision,
+        ):
+            break
+        index = prior_review_index
+    return events[index]
+
+
 def _ordinary_implementation_scope(
     repository: str,
     token: str,
@@ -8956,6 +9084,8 @@ def _ordinary_implementation_scope(
     revision: str,
     current_revision: str,
     read: GitHubReader,
+    scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None = None,
+    semantic_context: Callable[[FormalLifecycleEvent, tuple[str, ...]], bool] | None = None,
 ) -> tuple[FormalLifecycleEvent, int] | None:
     """Derive the first undelivered slice from the qualified formal history."""
     event = frontier.event
@@ -8972,51 +9102,84 @@ def _ordinary_implementation_scope(
     )
     if not qualification.events or qualification.events[-1] != event:
         return None
-    deliveries: list[FormalLifecycleEvent] = []
-    review = None
-    for item in reversed(qualification.events):
-        if (
-            not item.valid
-            or item.issue_number != source.issue_number
-            or item.change != frontier.change
-        ):
+    deliveries: list[tuple[FormalLifecycleEvent, FormalLifecycleEvent]] = []
+    events = qualification.events
+    if scope_renewal is None:
+        previous_delivery: list[FormalLifecycleEvent] = []
+        review = None
+        for item in reversed(events):
+            if (
+                not item.valid
+                or item.issue_number != source.issue_number
+                or item.change != frontier.change
+            ):
+                return None
+            identity = item.role, item.action, item.result_kind
+            if identity == ("reviewer", "review-openspec", "pass"):
+                review = item
+                break
+            if identity == ("executor", "implement-change", "more-implementation-required"):
+                previous_delivery.append(item)
+                continue
+            iteration_routes = {("executor", "implement-change"), ("lead", "resolve-question")}
+            if (item.role, item.action) in iteration_routes and item.successor in iteration_routes:
+                continue
             return None
-        identity = (item.role, item.action, item.result_kind)
-        if identity == ("reviewer", "review-openspec", "pass"):
-            review = item
-            break
-        if identity == ("executor", "implement-change", "more-implementation-required"):
-            deliveries.append(item)
-            continue
-        # The canonical frontier has already qualified these transitions.
-        # A question, its resolution, or a blocked iteration can return to
-        # implementation without delivering another slice. Preserve the
-        # earlier scope and still require the reviewed plan to apply at HEAD.
-        iteration_routes = {("executor", "implement-change"), ("lead", "resolve-question")}
-        if (item.role, item.action) in iteration_routes and item.successor in iteration_routes:
-            continue
+        if review is not None:
+            deliveries = [(item, review) for item in reversed(previous_delivery)]
+            prior_scope_review = _scope_review_origin(
+                repository,
+                token,
+                change=frontier.change,
+                events=events,
+                latest_review_index=events.index(review),
+            )
+            if prior_scope_review != review:
+                scope_renewal = prior_scope_review, review
+    if scope_renewal is not None:
+        deliveries = []
+        original, latest = scope_renewal
+        if events.count(original) != 1 or events.count(latest) != 1:
+            return None
+        review = original
+        for item in events[events.index(original) + 1 :]:
+            if (
+                not item.valid
+                or item.issue_number != source.issue_number
+                or item.change != frontier.change
+            ):
+                return None
+            identity = item.role, item.action, item.result_kind
+            if identity == ("reviewer", "review-openspec", "pass"):
+                review = item
+            elif identity == ("executor", "implement-change", "more-implementation-required"):
+                deliveries.append((item, review))
+        if review != latest:
+            return None
+
+    if review is None or len(deliveries) >= len(slices):
         return None
-    if (
-        review is None
-        or review.revision is None
-        or len(deliveries) >= len(slices)
-        or not openspec_review_revision_applies(
+    applicable = review if scope_renewal is None else scope_renewal[1]
+    if applicable.revision is None or not (
+        semantic_context(applicable, tuple(task_id for task_id, _ in slices[len(deliveries)]))
+        if semantic_context is not None
+        else openspec_review_revision_applies(
             repository,
             token,
             change=frontier.change,
-            reviewed_revision=review.revision,
+            reviewed_revision=applicable.revision,
             head_revision=revision,
         )
     ):
         return None
-    for group, delivery in zip(slices, reversed(deliveries), strict=False):
+    for group, (delivery, owner_review) in zip(slices, deliveries, strict=False):
         if not all(checked for _, checked in group) or not _bound_native_delivery_scope(
             repository,
             token,
             source=source,
             frontier=frontier,
             event=delivery,
-            review=review,
+            review=owner_review,
             scope=tuple(task_id for task_id, _ in group),
             comments=comments,
             branch=branch,
@@ -9026,7 +9189,7 @@ def _ordinary_implementation_scope(
             read=read,
         ):
             return None
-    return review, len(deliveries)
+    return applicable, len(deliveries)
 
 
 def _reviewed_task_group_indices(
@@ -9221,6 +9384,263 @@ def _qualified_scope_coordination_worker(
     if len(expected) != 1 or observed != expected:
         return None
     return _application_worker_for_record(record, source)
+
+
+def _renewal_native_application(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    default_branch: str,
+    formal_at: datetime,
+    ingress_at: datetime,
+    accepted_at: datetime,
+    validation_revision: str | None,
+    read: GitHubReader,
+    runs: tuple[Mapping[str, object], ...] | None,
+) -> datetime | None:
+    """Require a uniquely attributed, zero-ref-write native apply attempt."""
+    matching = tuple(
+        run
+        for run in runs or ()
+        if run.get("display_title") == render_application_run_name(record.request_comment_id)
+    )
+    if len(matching) != 1:
+        return None
+    run = matching[0]
+    run_id = _positive_int(run.get("id"))
+    attempt = _positive_int(run.get("run_attempt"))
+    if run_id is None or attempt != 1:
+        # A previous attempt would need its own terminal effect proof.
+        return None
+    exact = read(repository, token, f"actions/runs/{run_id}/attempts/{attempt}")
+    if not isinstance(exact, Mapping) or any(
+        exact.get(key) != value
+        for key, value in (
+            ("id", run_id),
+            ("run_attempt", attempt),
+            ("path", f".github/workflows/{_APPLICATION_WORKFLOW}"),
+            ("display_title", render_application_run_name(record.request_comment_id)),
+            ("event", "issue_comment"),
+            ("head_branch", default_branch),
+            ("head_sha", record.authorization_revision),
+            ("status", "completed"),
+            ("conclusion", "success"),
+        )
+    ):
+        return None
+    for key in ("repository", "head_repository"):
+        origin = exact.get(key)
+        if not isinstance(origin, Mapping) or origin.get("full_name") != repository:
+            return None
+    jobs = github_complete_job_inventory(
+        repository, token, run_id=run_id, run_attempt=attempt, read=read
+    )
+    if jobs is None:
+        return None
+    apply = [item for item in jobs if item.get("name") == "apply"]
+    if len(apply) != 1:
+        return None
+    job = apply[0]
+    job_id = _positive_int(job.get("id"))
+    started_at = _quality_time(job.get("started_at"))
+    completed_at = _quality_time(job.get("completed_at"))
+    if (
+        job_id is None
+        or job.get("run_id") != run_id
+        or job.get("run_attempt") != attempt
+        or job.get("head_sha") != record.authorization_revision
+        or job.get("status") != "completed"
+        or job.get("conclusion") != "success"
+        or started_at is None
+        or completed_at is None
+        or not ingress_at <= started_at <= accepted_at < formal_at <= completed_at
+        or not isinstance(job.get("steps"), list)
+    ):
+        return None
+    steps = cast(list[object], job["steps"])
+    # The ordinary recovery upload is also emitted by successful no-ref
+    # Application stages; it is neither a Carrier plan nor a write witness.
+    regular_uploads = (
+        ("Upload exact application recovery evidence", ("success", "skipped")),
+        (
+            "Upload final exact application recovery evidence",
+            ("success", "skipped") if validation_revision is not None else ("skipped",),
+        ),
+    )
+    for name, allowed in regular_uploads:
+        upload = [step for step in steps if isinstance(step, Mapping) and step.get("name") == name]
+        if len(upload) != 1 or upload[0].get("conclusion") not in allowed:
+            return None
+    required_times: dict[str, tuple[datetime, datetime]] = {}
+    for name, conclusion in (
+        ("Record exact checked-out default-branch revision", "success"),
+        ("Freshly authorize and apply repository-owned effects", "success"),
+        ("Persist exact external carrier plan", "skipped"),
+        ("Upload exact external carrier plan", "skipped"),
+        ("End invocation at CarrierRequired boundary", "skipped"),
+        ("Upload pre-ACCEPT or interrupted application exception evidence", "skipped"),
+        ("Upload post-validation application exception evidence", "skipped"),
+        *(
+            (name, "success" if validation_revision is not None else "skipped")
+            for name in (
+                "Select the exact application-owned validation target",
+                "Checkout exact validation target",
+                "Verify exact validation checkout revision",
+                "Validate exact OpenSpec target strictly",
+                "Persist the derived successor after exact validation",
+            )
+        ),
+    ):
+        steps_named = [
+            item for item in steps if isinstance(item, Mapping) and item.get("name") == name
+        ]
+        if len(steps_named) != 1 or steps_named[0].get("conclusion") != conclusion:
+            return None
+        if conclusion == "success":
+            row = steps_named[0]
+            began = _quality_time(row.get("started_at"))
+            ended = _quality_time(row.get("completed_at"))
+            if (
+                row.get("status") != "completed"
+                or began is None
+                or ended is None
+                or not started_at <= began <= ended <= completed_at
+            ):
+                return None
+            required_times[name] = began, ended
+    apply_start, apply_end = required_times["Freshly authorize and apply repository-owned effects"]
+    if not apply_start <= accepted_at <= apply_end:
+        return None
+    if validation_revision is None:
+        return apply_end if apply_start <= formal_at <= apply_end else None
+    target_order = tuple(
+        required_times[name]
+        for name in (
+            "Select the exact application-owned validation target",
+            "Checkout exact validation target",
+            "Verify exact validation checkout revision",
+            "Validate exact OpenSpec target strictly",
+            "Persist the derived successor after exact validation",
+        )
+    )
+    persisted_start, persisted_end = target_order[-1]
+    if (
+        apply_end > target_order[0][0]
+        or any(
+            previous[1] > following[0]
+            for previous, following in zip(target_order[:-1], target_order[1:], strict=True)
+        )
+        or not persisted_start <= formal_at <= persisted_end
+        or not _recovery_review_log_proves_checkout(
+            _github_job_log(repository, token, job_id),
+            repository,
+            validation_revision,
+            target_field="validation_target_revision",
+        )
+    ):
+        return None
+    return persisted_end
+
+
+def _marker_governed_paths_preserved(
+    repository: str,
+    token: str,
+    *,
+    before: str,
+    after: str,
+    task_path: str | None = None,
+    unused_marker_rule: bool = False,
+) -> bool:
+    """Exact complete governed body applicability for physical marker delivery."""
+    if before == after:
+        return True
+
+    def body(path: str, sha: str) -> bytes:
+        return (
+            _content_text_at(repository, token, path=path, revision=sha)
+            .replace("\r\n", "\n")
+            .encode()
+        )
+
+    for path in _ancestor_comparison_paths(repository, token, base_sha=before, revision=after):
+        if path.startswith("openspec/specs/") and path.endswith("/spec.md"):
+            previous, current = body(path, before), body(path, after)
+            if previous.rstrip(b"\n") == current.rstrip(b"\n"):
+                continue
+            prior, observed = _canonical_sections(previous), _canonical_sections(current)
+            if (
+                prior is not None
+                and observed is not None
+                and (
+                    prior == observed
+                    or (
+                        unused_marker_rule
+                        and path == _MARKER_SPEC_PATH
+                        and _MARKER_REQUIREMENT not in prior[1]
+                        and _has_exact_marker_rule(observed[1])
+                        and prior[0] == observed[0]
+                        and prior[1]
+                        == {
+                            name: block
+                            for name, block in observed[1].items()
+                            if name != _MARKER_REQUIREMENT
+                        }
+                    )
+                )
+            ):
+                continue
+        elif (
+            path == task_path
+            and _task_marker_update_is_monotonic(
+                _content_text_at(repository, token, path=path, revision=before),
+                _content_text_at(repository, token, path=path, revision=after),
+            )
+            or (
+                not path.startswith(("openspec/", "agents/", ".github/"))
+                and path not in _PROTECTED_AUTHORITY_PATHS
+            )
+        ):
+            continue
+        return False
+    return True
+
+
+def _review_renewal_preserves_scope(
+    repository: str,
+    token: str,
+    *,
+    change: str,
+    original: FormalLifecycleEvent,
+    renewed: FormalLifecycleEvent,
+    current_revision: str,
+) -> bool:
+    """Review renewal may not redefine the already-approved change or authority."""
+    if (
+        original.revision is None
+        or renewed.revision is None
+        or renewed.default_branch_revision is None
+    ):
+        return False
+    task_path = f"openspec/changes/{change}/tasks.md"
+    paths = _ancestor_comparison_paths(
+        repository, token, base_sha=original.revision, revision=renewed.revision
+    )
+    active = {path for path in paths if path.startswith(f"openspec/changes/{change}/")}
+    if active and (
+        active != {task_path}
+        or not _task_marker_update_is_monotonic(
+            _content_text_at(repository, token, path=task_path, revision=original.revision),
+            _content_text_at(repository, token, path=task_path, revision=renewed.revision),
+        )
+    ):
+        return False
+    return _marker_governed_paths_preserved(
+        repository,
+        token,
+        before=renewed.default_branch_revision,
+        after=current_revision,
+    )
 
 
 def _clarified_finding_indices(
@@ -10091,6 +10511,180 @@ def _reviewed_correction_marker(
     )
 
 
+def _normalized_marker_review_context(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    frontier: CurrentFrontier,
+    review: FormalLifecycleEvent,
+    scope: tuple[str, ...],
+    normalization: NativeMarkerNormalization,
+    default_branch: str,
+    comments: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+) -> bool:
+    """Observe exact prior scope and deployed canonical default, not release approval."""
+    revision, historical = review.revision, review.default_branch_revision
+    head, default = normalization.carrier_revision, normalization.default_revision
+    if revision is None or historical is None:
+        return False
+
+    if historical == default:
+        _, head_commit_entries = _revision_tree_snapshot(repository, token, head)
+        head_governed = {
+            path: _tree_entry_identity(entry)
+            for path, entry in head_commit_entries.items()
+            if entry.get("type") != "tree" and path.startswith("openspec/")
+        }
+        normalized_governed = {
+            path: identity
+            for path, identity in normalization.entries.items()
+            if path.startswith("openspec/")
+        }
+        return head_governed == normalized_governed and openspec_review_revision_applies(
+            repository,
+            token,
+            change=frontier.change,
+            reviewed_revision=revision,
+            head_revision=head,
+        )
+
+    decisions = _application_decisions(comments)
+    owner = _frontier_application_decisions(decisions, replace(frontier, event=review))
+    if len(owner) != 1:
+        return False
+    record = owner[0]
+    if (
+        (record.role, record.action, record.result_kind, record.disposition)
+        != ("reviewer", "review-openspec", "pass", "ACCEPTED")
+        or sum(item.request_comment_id == record.request_comment_id for item in decisions) != 1
+        or record.authorization_revision != historical
+        or _accepted_decision_sha256(record, comments) is None
+        or review.application_correlation
+        != (
+            f"application:{record.request_comment_id}:{source.issue_number}:"
+            f"{record.change}:{record.role}:{record.action}:pass:{historical}"
+        )
+    ):
+        return False
+    reviewer = WorkerRequest(source.issue_number, "reviewer", "review-openspec")
+    original = _qualified_physical_original_accepted_effects(
+        record=record, source=reviewer, repository=repository, token=token, read=read
+    )
+    if (
+        original is None
+        or original.effects
+        or original.typed_result is None
+        or original.typed_result.result.evidence_ref
+        != f"https://github.com/{repository}/commit/{revision}"
+    ):
+        return False
+
+    formal = [row for row in comments if row.get("id") == review.comment_id]
+    accepted = [
+        row
+        for row in comments
+        if is_github_actions_comment(row) and parse_application_decision(row.get("body")) == record
+    ]
+    ingress = read(repository, token, f"issues/comments/{record.request_comment_id}")
+    formal_at = _quality_time(_comment_time(formal[0])) if len(formal) == 1 else None
+    accepted_at = _quality_time(_comment_time(accepted[0])) if len(accepted) == 1 else None
+    ingress_at = _quality_time(_comment_time(ingress)) if isinstance(ingress, Mapping) else None
+    if (
+        formal_at is None
+        or accepted_at is None
+        or ingress_at is None
+        or not ingress_at < accepted_at < formal_at
+        or any(row.get("updated_at") != row.get("created_at") for row in (formal[0], accepted[0]))
+        or not _renewal_native_application(
+            repository,
+            token,
+            record=record,
+            default_branch=default_branch,
+            formal_at=formal_at,
+            ingress_at=ingress_at,
+            accepted_at=accepted_at,
+            validation_revision=None,
+            read=read,
+            runs=_application_runs(
+                repository, token, record.request_comment_id, read=read, require_count=True
+            ),
+        )
+    ):
+        return False
+    ref = read(repository, token, f"git/ref/heads/{quote(default_branch, safe='/')}")
+    referent = ref.get("object") if isinstance(ref, Mapping) else None
+    if (
+        not isinstance(ref, Mapping)
+        or ref.get("ref") != f"refs/heads/{default_branch}"
+        or not isinstance(referent, Mapping)
+        or referent.get("type") != "commit"
+        or referent.get("sha") != default
+    ):
+        return False
+
+    _proof_ancestry(repository, token, historical, default)
+    bodies_by_blob: dict[str, bytes] = dict(normalization.generated_blobs)
+    snapshots_by_revision: dict[str, MarkerContextTree] = {}
+
+    def snapshot(
+        sha: str, *, projected: NativeMarkerNormalization | None = None
+    ) -> MarkerContextTree:
+        cached = snapshots_by_revision.get(sha)
+        if cached is not None:
+            return cached
+        if projected is None:
+            commit, _ = _proof_commit(repository, token, sha)
+            tree, entries = _revision_tree_snapshot(repository, token, sha, exact_commit=commit)
+            leaves = {
+                name: (cast(str, entry["mode"]), cast(str, entry["type"]), cast(str, entry["sha"]))
+                for name, entry in entries.items()
+                if entry.get("type") != "tree"
+            }
+        else:
+            tree, leaves = projected.tree, dict(projected.entries)
+        prefix = f"openspec/changes/{frontier.change}/"
+        bodies = {}
+        for path, (_, kind, oid) in leaves.items():
+            if not (
+                path.startswith("openspec/specs/")
+                and path.endswith("/spec.md")
+                or path == prefix + "tasks.md"
+                or path.startswith(prefix + "specs/")
+                and path.endswith("/spec.md")
+            ):
+                continue
+            if kind != "blob":
+                raise ValueError("marker semantic body is not an exact blob")
+            if oid not in bodies_by_blob:
+                row = read(repository, token, f"git/blobs/{oid}")
+                content = row.get("content") if isinstance(row, Mapping) else None
+                if (
+                    not isinstance(row, Mapping)
+                    or row.get("sha") != oid
+                    or row.get("encoding") != "base64"
+                    or not isinstance(content, str)
+                ):
+                    raise ValueError("marker semantic body has no complete observation")
+                bodies_by_blob[oid] = base64.b64decode("".join(content.split()), validate=True)
+            bodies[path] = bodies_by_blob[oid]
+        result = MarkerContextTree(sha, tree, leaves, bodies)
+        snapshots_by_revision[sha] = result
+        return result
+
+    return marker_default_context_applies(
+        change=frontier.change,
+        approved_scope=scope,
+        historical_default=snapshot(historical),
+        actual_default=snapshot(default),
+        reviewed=snapshot(revision),
+        head=snapshot(head),
+        normalized=snapshot(normalization.tree, projected=normalization),
+        historical_default_is_ancestor=True,
+    )
+
+
 def qualify_initial_marker_save(
     repository: str,
     token: str,
@@ -10101,6 +10695,7 @@ def qualify_initial_marker_save(
     current_revision: str,
     default_branch: str,
     read: GitHubReader = _github_json,
+    marker_normalization: NativeMarkerNormalization | None = None,
 ) -> bool:
     """Qualify the first undelivered scope without a checkpoint publication."""
     if (
@@ -10161,7 +10756,12 @@ def qualify_initial_marker_save(
             read=read,
         )
         if (
-            carrier.disposition != "QUALIFIED"
+            carrier.disposition
+            not in (
+                ("QUALIFIED",)
+                if marker_normalization is None
+                else ("QUALIFIED", "RECONCILIATION_REQUIRED")
+            )
             or carrier.branch != request.branch
             or carrier.head_sha != request.base_sha
         ):
@@ -10187,6 +10787,30 @@ def qualify_initial_marker_save(
         )
         if not qualified or frontier is None or frontier.change != request.change:
             return False
+        normalization = marker_normalization
+        semantic_context: Callable[[FormalLifecycleEvent, tuple[str, ...]], bool] | None = None
+        if normalization is not None:
+            if (normalization.carrier_revision, normalization.default_revision) != (
+                request.base_sha,
+                current_revision,
+            ):
+                return False
+
+            def context(review: FormalLifecycleEvent, scope: tuple[str, ...]) -> bool:
+                return _normalized_marker_review_context(
+                    repository,
+                    token,
+                    source=source,
+                    frontier=frontier,
+                    review=review,
+                    scope=scope,
+                    normalization=normalization,
+                    default_branch=default_branch,
+                    comments=comments,
+                    read=read,
+                )
+
+            semantic_context = context
         file = request.files[0]
         content = _content_text_at(repository, token, path=file.path, revision=request.base_sha)
         slices = _task_slices(content)
@@ -10205,6 +10829,8 @@ def qualify_initial_marker_save(
             revision=request.base_sha,
             current_revision=current_revision,
             read=read,
+            scope_renewal=completion.scope_renewal,
+            semantic_context=semantic_context,
         )
         if scoped is None:
             return False
@@ -10326,6 +10952,186 @@ def _observe_same_head_correction_quality(
     )
 
 
+def _ordinary_marker_publication_binding(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    frontier: CurrentFrontier,
+    record: ApplicationDecisionRecord,
+    obligation: NativeQualityObligation,
+    result_kind: str,
+    comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None,
+    read: GitHubReader,
+    accepted_strict: object = None,
+    accepted_strict_before: datetime | None = None,
+) -> dict[str, object] | None:
+    """Bind the actual settled marker to the same approved scope for either publication path."""
+    revision = obligation.revision
+    if obligation.carrier_revision != revision or record.change != frontier.change:
+        return None
+    original = parse_effect_batch(
+        record.raw_worker_result, source, authorized_change=frontier.change
+    )
+    if not _implementation_development_save(original) or _implementation_development_save(
+        original, include_task_markers=False
+    ):
+        return None
+    marker = find_materialization_payload(json.loads(original.effects[0].payload_json), source)
+    if marker is None or marker.pr_number is None or marker.branch != obligation.branch:
+        return None
+    path = f"openspec/changes/{frontier.change}/tasks.md"
+    slices = _task_slices(_content_text_at(repository, token, path=path, revision=revision))
+    if slices is None:
+        return None
+
+    def applicable(review: FormalLifecycleEvent, _: tuple[str, ...]) -> bool:
+        if review.revision is None or review.default_branch_revision is None:
+            return False
+        # If this witness required native normalization through the new
+        # marker rule, a review predating it cannot cover that use. A genuinely
+        # disjoint marker did not rely on the new rule at all.
+        unused_marker_rule = not obligation.marker_normalized
+        return _marker_governed_paths_preserved(
+            repository,
+            token,
+            before=review.default_branch_revision,
+            after=current_revision,
+            unused_marker_rule=unused_marker_rule,
+        ) and (
+            openspec_review_revision_applies(
+                repository,
+                token,
+                change=frontier.change,
+                reviewed_revision=review.revision,
+                head_revision=revision,
+            )
+            or _marker_governed_paths_preserved(
+                repository,
+                token,
+                before=review.revision,
+                after=revision,
+                task_path=path,
+                unused_marker_rule=unused_marker_rule,
+            )
+        )
+
+    scoped = _ordinary_implementation_scope(
+        repository,
+        token,
+        source=source,
+        frontier=frontier,
+        comments=comments,
+        lifecycle=lifecycle,
+        slices=slices,
+        branch=marker.branch,
+        pr_number=marker.pr_number,
+        revision=revision,
+        current_revision=current_revision,
+        read=read,
+        scope_renewal=scope_renewal,
+        semantic_context=applicable,
+    )
+    if scoped is None:
+        return None
+    review, index = scoped
+    if (
+        not all(checked for _, checked in slices[index])
+        or any(checked for group in slices[index + 1 :] for _, checked in group)
+        or result_kind != ("ready" if index == len(slices) - 1 else "more-implementation-required")
+    ):
+        return None
+    scope = tuple(task_id for task_id, _ in slices[index])
+    file = marker.files[0]
+    digest = _accepted_decision_sha256(record, comments)
+    if (
+        digest is None
+        or _content_sha_at(repository, token, path=path, revision=revision) != file.blob_sha
+        or not task_checkpoint_is_exact(
+            repository,
+            token,
+            expected_change=frontier.change,
+            base_sha=marker.base_sha,
+            file=file,
+            completed_task_ids=scope,
+        )
+    ):
+        return None
+    marker_effect_revision = obligation.marker_effect_revision
+    if marker_effect_revision is None:
+        # Older correction bindings retain an earlier physical marker
+        # witness, distinct from the currently verified carrier/Quality target.
+        payload = json.loads(original.effects[0].payload_json)
+        proof = prove_materialization(
+            payload,
+            source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=obligation.default_branch,
+            accepted_authorization_revision=record.authorization_revision,
+            accepted_intent=True,
+        )
+        if (
+            proof.disposition != "COMPLETE"
+            or proof.target is None
+            or proof.witness is None
+            or (proof.target.revision, proof.target.branch) != (revision, marker.branch)
+            or proof.witness.desired_blobs != ((path, file.blob_sha),)
+        ):
+            return None
+        marker_effect_revision = proof.witness.revision
+    accepted_boundary = None
+    if accepted_strict_before is not None or accepted_strict is not None:
+        if (
+            accepted_strict_before is None
+            or not isinstance(accepted_strict, list)
+            or not accepted_strict
+            or any(
+                not isinstance(attempt, list)
+                or len(attempt) != 3
+                or any(_positive_int(item) is None for item in attempt)
+                for attempt in accepted_strict
+            )
+        ):
+            return None
+        cited = frozenset((attempt[0], attempt[1], attempt[2]) for attempt in accepted_strict)
+        if len(cited) != len(accepted_strict):
+            return None
+        accepted_boundary = accepted_strict_before, cited
+    strict = _native_strict_marker_evidence(
+        repository,
+        token,
+        revision=revision,
+        branch=marker.branch,
+        current_revision=current_revision,
+        read=read,
+        accepted_boundary=accepted_boundary,
+    )
+    if not strict or accepted_boundary is not None and not accepted_boundary[1].issubset(strict):
+        return None
+    strict_binding = (
+        [list(attempt) for attempt in strict] if accepted_boundary is None else accepted_strict
+    )
+    return {
+        "scope_task_ids": list(scope),
+        "revision": revision,
+        "pr_number": marker.pr_number,
+        "branch": marker.branch,
+        "reviewed_revision": review.revision,
+        "review_comment_id": review.comment_id,
+        "marker_request_comment_id": record.request_comment_id,
+        "marker_accepted_decision_sha256": digest,
+        "marker_revision": marker_effect_revision,
+        "marker_blob": file.blob_sha,
+        "strict": strict_binding,
+        "result_kind": result_kind,
+    }
+
+
 def qualify_initial_implementation_delivery(
     repository: str,
     token: str,
@@ -10422,11 +11228,6 @@ def qualify_initial_implementation_delivery(
                 )
             ):
                 return None
-        path = f"openspec/changes/{change}/tasks.md"
-        content = _content_text_at(repository, token, path=path, revision=revision)
-        slices = _task_slices(content)
-        if slices is None:
-            return None
         markers: list[tuple[ApplicationDecisionRecord, MaterializationRequest, dict[str, object]]]
         markers = []
         for record in completion.settled_development_records:
@@ -10442,86 +11243,94 @@ def qualify_initial_implementation_delivery(
             if request is None:
                 return None
             markers.append((record, request, payload))
-        reviewed_correction = not markers
-        expected_kind = "ready"
-        finding_binding: Mapping[str, object] = {}
-        if not markers:
-            correction = _reviewed_correction_marker(
+        if len(markers) == 1:
+            record, _, _ = markers[0]
+            quality = development_predecessor_evidence(completion, current_revision)
+            if (
+                obligation is None
+                or obligation.revision != revision
+                or obligation.default_branch != default_branch
+                or completion.quality_observation is None
+                or completion.quality_observation.outcome != "PASS"
+                or quality is None
+            ):
+                return None
+            binding = _ordinary_marker_publication_binding(
                 repository,
                 token,
                 source=source,
                 frontier=frontier,
+                record=record,
+                obligation=obligation,
+                result_kind=result_kind,
                 comments=comments,
                 lifecycle=lifecycle,
-                slices=slices,
-                branch=obligation.branch if obligation is not None else None,
-                revision=revision,
                 current_revision=current_revision,
+                scope_renewal=completion.scope_renewal,
                 read=read,
             )
-            if correction is None:
+            if binding is None:
                 return None
-            (
-                event,
-                record,
-                marker,
-                payload,
-                historical,
-                latest_delivery,
-                expected_kind,
-                finding_binding,
-            ) = correction
-            if evidence_only:
-                observed = _observe_same_head_correction_quality(
-                    repository,
-                    token,
-                    source=source,
-                    frontier=frontier,
-                    comments=comments,
-                    historical_delivery=latest_delivery,
-                    marker=marker,
-                    revision=revision,
-                    current_revision=current_revision,
-                    default_branch=default_branch,
-                    receipt=receipt,
-                    read=read,
-                )
-                if observed is None:
-                    return None
-                completion = observed
-                obligation = completion.settled_quality_obligation
-            matching_indices = [
-                i
-                for i, group in enumerate(slices)
-                if [task_id for task_id, _ in group] == historical.get("scope_task_ids")
-            ]
-            if len(matching_indices) != 1:
-                return None
-            index = matching_indices[0]
-        elif len(markers) == 1:
-            record, marker, payload = markers[0]
-            if marker.pr_number is None:
-                return None
-            scoped = _ordinary_implementation_scope(
-                repository,
-                token,
-                source=source,
-                frontier=frontier,
-                comments=comments,
-                lifecycle=lifecycle,
-                slices=slices,
-                branch=marker.branch,
-                pr_number=marker.pr_number,
-                revision=revision,
-                current_revision=current_revision,
-                read=read,
-            )
-            if scoped is None:
-                return None
-            event, index = scoped
-            expected_kind = "ready" if index == len(slices) - 1 else "more-implementation-required"
-        else:
+            return {**binding, "quality": quality, "dispatch": asdict(receipt)}
+        if markers:
             return None
+        path = f"openspec/changes/{change}/tasks.md"
+        content = _content_text_at(repository, token, path=path, revision=revision)
+        slices = _task_slices(content)
+        if slices is None:
+            return None
+        correction = _reviewed_correction_marker(
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            comments=comments,
+            lifecycle=lifecycle,
+            slices=slices,
+            branch=obligation.branch if obligation is not None else None,
+            revision=revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        if correction is None:
+            return None
+        (
+            event,
+            record,
+            marker,
+            payload,
+            historical,
+            latest_delivery,
+            expected_kind,
+            finding_binding,
+        ) = correction
+        if evidence_only:
+            observed = _observe_same_head_correction_quality(
+                repository,
+                token,
+                source=source,
+                frontier=frontier,
+                comments=comments,
+                historical_delivery=latest_delivery,
+                marker=marker,
+                revision=revision,
+                current_revision=current_revision,
+                default_branch=default_branch,
+                receipt=receipt,
+                read=read,
+            )
+            if observed is None:
+                return None
+            completion = observed
+            obligation = completion.settled_quality_obligation
+        matching_indices = [
+            i
+            for i, group in enumerate(slices)
+            if [task_id for task_id, _ in group] == historical.get("scope_task_ids")
+        ]
+        if len(matching_indices) != 1:
+            return None
+        index = matching_indices[0]
         quality = development_predecessor_evidence(completion, current_revision)
         if (
             obligation is None
@@ -10535,14 +11344,7 @@ def qualify_initial_implementation_delivery(
             or marker.branch != obligation.branch
         ):
             return None
-        if (
-            not all(checked for _, checked in slices[index])
-            or (
-                not reviewed_correction
-                and any(checked for group in slices[index + 1 :] for _, checked in group)
-            )
-            or result_kind != expected_kind
-        ):
+        if not all(checked for _, checked in slices[index]) or result_kind != expected_kind:
             return None
         scope = tuple(task_id for task_id, _ in slices[index])
         file = marker.files[0]
@@ -10552,7 +11354,6 @@ def qualify_initial_implementation_delivery(
             digest is None
             or file.expected_sha == file.blob_sha
             or current_task_blob is None
-            or (not reviewed_correction and current_task_blob != file.blob_sha)
             or not task_checkpoint_is_exact(
                 repository,
                 token,
@@ -10932,6 +11733,9 @@ def _settled_development_prefix(
     read: GitHubReader,
     coordination: Mapping[int, FormalLifecycleEvent] | None = None,
     scope_started_at: datetime | None = None,
+    publication_frontier: CurrentFrontier | None = None,
+    publication_comments: tuple[Mapping[str, object], ...] | None = None,
+    scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None = None,
     historical_accepted_state: Callable[
         [ApplicationDecisionRecord, WorkerRequest, HistoricalCorrectionObservation],
         ApplicationCompletion,
@@ -10951,6 +11755,16 @@ def _settled_development_prefix(
                 repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
             )
         return historical_inventory
+
+    # Review/validation Application owners share only one counted native
+    # inventory for this causal interval, never one another's run proof.
+    handoff_ids = tuple(
+        request_id
+        for request_id, event in (coordination or {}).items()
+        if (event.role, event.action)
+        in {("lead", "resolve-question"), ("reviewer", "review-openspec")}
+    )
+    handoff_runs: tuple[Mapping[str, object], ...] | None = None
 
     def reject(gate: str) -> None:
         # Statically assigned gate and sorted ordinal only, never source data.
@@ -11000,6 +11814,129 @@ def _settled_development_prefix(
                 if formal_at is None or stamp >= formal_at or retired_publication is not None:
                     reject("coordination-formal-time")
                     return None
+                if (event.role, event.action) in {
+                    ("lead", "resolve-question"),
+                    ("reviewer", "review-openspec"),
+                }:
+                    read_gate = "coordination-review-continuity"
+                    if prior is None or scope_renewal is None:
+                        reject(read_gate)
+                        return None
+                    previous, old, _, previous_stamp = prior
+                    if (
+                        old.forward_correction_comment_id is not None
+                        or event.revision != old.revision
+                        or event.default_branch_revision != record.authorization_revision
+                        or not previous_stamp < ingress
+                        or event.issue_number != source.issue_number
+                        or event.change != previous.change
+                        or event.application_correlation
+                        != (
+                            f"application:{record.request_comment_id}:{source.issue_number}:"
+                            f"{record.change}:{record.role}:{record.action}:{record.result_kind}:"
+                            f"{record.authorization_revision}"
+                        )
+                    ):
+                        reject(read_gate)
+                        return None
+                    actor = WorkerRequest(record.issue_number, record.role, record.action)
+                    physical = _qualified_physical_original_accepted_effects(
+                        record=record, source=actor, repository=repository, token=token, read=read
+                    )
+                    if physical is None or physical.typed_result is None:
+                        reject(read_gate)
+                        return None
+                    validation_revision = None
+                    if actor.role == "lead":
+                        prior_batch = parse_effect_batch(
+                            previous.raw_worker_result, source, authorized_change=previous.change
+                        )
+                        request = (
+                            find_materialization_payload(
+                                json.loads(prior_batch.effects[0].payload_json), source
+                            )
+                            if _implementation_development_save(prior_batch)
+                            else None
+                        )
+                        validation = (
+                            find_materialization_payload(
+                                json.loads(physical.effects[0].payload_json), actor
+                            )
+                            if len(physical.effects) == 1
+                            and physical.effects[0].kind == "github-mutation"
+                            else None
+                        )
+                        if (
+                            request is None
+                            or request.pr_number is None
+                            or validation is None
+                            or validation.files
+                            or (validation.pr_number, validation.branch)
+                            != (request.pr_number, old.branch)
+                            or validation.base_sha != old.revision
+                            or validation.expected_change != previous.change
+                            or validation.change != previous.change
+                        ):
+                            reject(read_gate)
+                            return None
+                        validation_revision = old.revision
+                    elif physical.effects or physical.typed_result.result.evidence_ref != (
+                        f"https://github.com/{repository}/commit/{old.revision}"
+                    ):
+                        reject(read_gate)
+                        return None
+                    if handoff_runs is None:
+                        handoff_runs = _application_runs(
+                            repository,
+                            token,
+                            record.request_comment_id,
+                            read=read,
+                            transport_comment_ids=handoff_ids,
+                            require_count=True,
+                        )
+                    route_ready = _renewal_native_application(
+                        repository,
+                        token,
+                        record=record,
+                        default_branch=old.default_branch,
+                        formal_at=formal_at,
+                        ingress_at=ingress,
+                        accepted_at=stamp,
+                        validation_revision=validation_revision,
+                        read=read,
+                        runs=handoff_runs,
+                    )
+                    handoff_source = qualify_development_dispatch_source(
+                        repository,
+                        token,
+                        source=actor,
+                        request_comment_id=record.request_comment_id,
+                        current_revision=record.authorization_revision,
+                        default_branch=old.default_branch,
+                        read=read,
+                        historical_runs=read_historical_runs,
+                        review_handoff=True,
+                    )
+                    boundary = (
+                        _development_planning_boundary(
+                            repository, token, receipt=handoff_source, read=read
+                        )
+                        if handoff_source is not None
+                        else None
+                    )
+                    if (
+                        route_ready is None
+                        or handoff_source is None
+                        or boundary is None
+                        or handoff_source.dispatch_request_comment_id in seen_dispatch
+                        or scope_started_at is None
+                        or not scope_started_at < boundary < ingress
+                    ):
+                        reject(read_gate)
+                        return None
+                    seen_dispatch.add(handoff_source.dispatch_request_comment_id)
+                    scope_started_at = route_ready
+                    continue
                 if prior is not None:
                     read_gate = "coordination-dispatch-source"
                     previous, old, previous_digest, previous_stamp = prior
@@ -11068,7 +12005,10 @@ def _settled_development_prefix(
                         observation_revision=current_revision,
                     )
                     if (
-                        historical_observation.outcome not in ("PASS", "FAIL", "CONFLICT")
+                        historical_observation.outcome
+                        not in (
+                            ("PASS",) if scope_renewal is not None else ("PASS", "FAIL", "CONFLICT")
+                        )
                         or historical_observation.attempts is None
                         or not _quality_verdicts_precede(
                             repository,
@@ -11088,6 +12028,7 @@ def _settled_development_prefix(
             completion = accepted_state(record, source)
             obligation = completion.quality_obligation
             publication: Mapping[str, object] | None = None
+            marker_row = obligation is not None and obligation.marker_effect_revision is not None
             digest = _accepted_decision_sha256(record, issue_comments)
             if digest is None or completion.request_comment_id != record.request_comment_id:
                 reject("accepted-owner-binding")
@@ -11271,6 +12212,9 @@ def _settled_development_prefix(
                     if materialization is None:
                         reject("original-save-materialization")
                         return None
+                    marker_row = not _implementation_development_save(
+                        original, include_task_markers=False
+                    )
                     carrier_branch = materialization.branch
                     carrier_base = materialization.base_sha
             else:
@@ -11358,7 +12302,7 @@ def _settled_development_prefix(
                 if not isinstance(evidence, Mapping):
                     reject("predecessor-quality-binding")
                     return None
-                if publication is not None:
+                if publication is not None or marker_row:
                     attempts = evidence.get("attempts")
                     if (
                         not isinstance(attempts, list)
@@ -11567,6 +12511,59 @@ def _settled_development_prefix(
                         return record, replace(
                             completion, reason="application-completion-read-only-observing"
                         )
+            if publication is not None and publication_frontier is not None:
+                if (
+                    prior is None
+                    or _positive_int(publication.get("marker_request_comment_id"))
+                    != prior[0].request_comment_id
+                ):
+                    reject("publication-physical-marker-predecessor")
+                    return None
+                accepted_rows = [
+                    comment
+                    for comment in issue_comments
+                    if is_github_actions_comment(comment)
+                    and parse_application_decision(comment.get("body")) == record
+                ]
+                if (
+                    len(accepted_rows) != 1
+                    or _quality_time(accepted_rows[0].get("created_at")) != stamp
+                    or accepted_rows[0].get("created_at") != accepted_rows[0].get("updated_at")
+                    or accepted_rows[0].get("issue_url")
+                    != github_repository_api_url(repository, f"issues/{source.issue_number}")
+                ):
+                    reject("publication-acceptance-boundary")
+                    return None
+                binding = _ordinary_marker_publication_binding(
+                    repository,
+                    token,
+                    source=source,
+                    frontier=publication_frontier,
+                    record=prior[0],
+                    obligation=prior[1],
+                    result_kind=record.result_kind,
+                    comments=publication_comments
+                    if publication_comments is not None
+                    else issue_comments,
+                    lifecycle=lifecycle_events,
+                    current_revision=current_revision,
+                    scope_renewal=scope_renewal,
+                    accepted_strict=publication.get("strict"),
+                    accepted_strict_before=stamp,
+                    read=read,
+                )
+                if binding is None:
+                    reject("publication-semantic-and-physical-binding")
+                    return None
+                derived = {
+                    **binding,
+                    "quality": publication.get("quality"),
+                    "dispatch": asdict(receipt),
+                }
+                if publication != derived:
+                    reject("publication-exact-delivery-evidence")
+                    return None
+                completion = replace(completion, qualified_delivery_evidence=derived)
             if obligation is None:
                 return record, completion
             seen_dispatch.add(receipt.dispatch_request_comment_id)
@@ -11585,6 +12582,8 @@ def _settled_development_prefix(
         return prior[0], replace(
             prior_completion,
             settled_development_records=tuple(settled_records),
+            scope_renewal=scope_renewal,
+            review_ready_at=scope_started_at if scope_renewal is not None else None,
         )
     except (OSError, RuntimeError, TypeError, ValueError, LookupError):
         reject(read_gate)
@@ -11689,6 +12688,8 @@ def _current_development_completion(
         started = _quality_time(planner.get("started_at"))
         if boundary is None or started is None or boundary < started:
             return indeterminate("completion-planner-step-time")
+        if completion.review_ready_at is not None and boundary <= completion.review_ready_at:
+            return indeterminate("completion-review-successor-not-yet-qualified")
         observation = plan_native_quality_verification(
             repository,
             token,
@@ -11759,6 +12760,66 @@ def _application_correlation_fields(correlation: str) -> tuple[str, ...] | None:
     return fields if len(fields) == 8 and fields[0] == "application" else None
 
 
+def qualify_retained_implementation_delivery(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    current_revision: str,
+    default_branch: str,
+    read: GitHubReader = _github_json,
+) -> Mapping[str, object] | None:
+    """Reobserve the original accepted publication against the same causal Binder."""
+    if (source.issue_number, source.role, source.action) != (
+        record.issue_number,
+        record.role,
+        record.action,
+    ) or record.disposition != "ACCEPTED":
+        return None
+    try:
+        ingress = read(repository, token, f"issues/comments/{record.request_comment_id}")
+        prefix = github_repository_api_url(repository, "issues/")
+        url = ingress.get("issue_url") if isinstance(ingress, Mapping) else None
+        if not isinstance(url, str) or not url.startswith(prefix):
+            return None
+        shard = _positive_int_string(url.removeprefix(prefix))
+        document = json.loads(record.raw_worker_result)
+        evidence = (
+            document.get("_native_implementation_delivery") if isinstance(document, dict) else None
+        )
+        claimed_dispatch = evidence.get("dispatch") if isinstance(evidence, Mapping) else None
+        dispatch = (
+            _positive_int(claimed_dispatch.get("dispatch_request_comment_id"))
+            if isinstance(claimed_dispatch, Mapping)
+            else None
+        )
+        repository_info = read(repository, token, "")
+        if (
+            shard is None
+            or dispatch is None
+            or not isinstance(repository_info, Mapping)
+            or repository_info.get("full_name") != repository
+            or repository_info.get("default_branch") != default_branch
+        ):
+            return None
+        completion = qualify_application_completion(
+            repository,
+            token,
+            source=source,
+            current_revision=current_revision,
+            read=read,
+            current_dispatch_request_comment_id=dispatch,
+            current_dispatch_issue_number=shard,
+            _publication_probe=record,
+        )
+        if completion.request_comment_id != record.request_comment_id:
+            return None
+        return completion.qualified_delivery_evidence
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def qualify_application_completion(
     repository: str,
     token: str,
@@ -11770,6 +12831,7 @@ def qualify_application_completion(
     current_dispatch_issue_number: int | None = None,
     phase_a_request_comment_id: int | None = None,
     now: datetime | None = None,
+    _publication_probe: ApplicationDecisionRecord | None = None,
 ) -> ApplicationCompletion:
     """Return one exhaustive consequence disposition from durable evidence."""
 
@@ -11785,6 +12847,7 @@ def qualify_application_completion(
     # Recovery lineage can cross midnight and Runtime shards. Keep the global
     # observation window open from the current ACCEPTED intent, even when the
     # intent is older than the ordinary 30-day ingress lookback.
+    earliest_acceptance: str | None = None
     for comment in issue_comments:
         if not is_github_actions_comment(comment):
             continue
@@ -11798,6 +12861,30 @@ def qualify_application_completion(
             observed_at = _comment_time(comment)
             if observed_at is not None:
                 since = min(since, observed_at)
+                earliest_acceptance = min(earliest_acceptance or observed_at, observed_at)
+    if earliest_acceptance is not None and (source.role, source.action) == (
+        "executor",
+        "implement-change",
+    ):
+        # If an exact review anchors the accepted interval, the global
+        # ingress sample must include events between that review and ACCEPT.
+        # Use the nearest preceding attributed PASS, not a new fixed horizon.
+        boundary = max(
+            (
+                stamp
+                for comment in issue_comments
+                if (stamp := _comment_time(comment)) is not None
+                and stamp < earliest_acceptance
+                and (event := parse_formal_result(comment, current_revision=current_revision))
+                is not None
+                and event.valid
+                and event.issue_number == source.issue_number
+                and (event.role, event.action, event.result_kind)
+                == ("reviewer", "review-openspec", "pass")
+            ),
+            default=earliest_acceptance,
+        )
+        since = min(since, boundary)
     recent = _paged_list(
         repository,
         token,
@@ -11842,6 +12929,12 @@ def qualify_application_completion(
                 "application-completion-carrier-history-incomplete",
             )
     decisions = _application_decisions(issue_comments)
+    if _publication_probe is not None and (
+        decisions.count(_publication_probe) != 1
+        or _publication_probe.disposition != "ACCEPTED"
+        or _accepted_decision_sha256(_publication_probe, issue_comments) is None
+    ):
+        return ApplicationCompletion("INVALID", "development-publication-owner-unqualified")
     relevant_decisions = [
         record
         for record in decisions
@@ -11850,6 +12943,7 @@ def qualify_application_completion(
         and record.action == source.action
     ]
     candidates: dict[int, _IngressCandidate] = {}
+    other_role_candidates: dict[int, tuple[WorkerRequest, _IngressCandidate]] = {}
     invalid_request_ids: set[int] = set()
     ingress_created_at: dict[int, str | None] = {}
     unbound_request_ids: set[int] = set()
@@ -11874,6 +12968,7 @@ def qualify_application_completion(
             )
     # Phase A has independently qualified its native dispatch source. Exclude
     # only that in-flight ingress, not other live or unqualified transports.
+    own: object = None
     if phase_a_request_comment_id is not None:
         own_id = _positive_int(phase_a_request_comment_id)
         shard_id = _positive_int(current_dispatch_issue_number)
@@ -11982,6 +13077,30 @@ def qualify_application_completion(
                 request = parse_application_request(body)
             except ValueError:
                 request = None
+        # Explicitly attributed legacy transports for another role on the
+        # same Issue are not unbound. Keep their identity so a qualified
+        # cross-role review interval can reuse the same reducer for them.
+        hinted = source_hint or legacy_source_hint
+        if hinted is not None and hinted != source and hinted.issue_number == source.issue_number:
+            foreign = (
+                hinted,
+                _IngressCandidate(
+                    request_comment_id=comment_id,
+                    body=body,
+                    created_at=_comment_time(comment),
+                    authorization_revision=None
+                    if request is None
+                    else request.authorization_revision,
+                    request=request,
+                ),
+            )
+            observed_foreign = other_role_candidates.get(comment_id)
+            if observed_foreign is not None and observed_foreign != foreign:
+                invalid_request_ids.add(comment_id)
+                other_role_candidates.pop(comment_id, None)
+            elif comment_id not in invalid_request_ids:
+                other_role_candidates[comment_id] = foreign
+            continue
         source_bound = False
         if source_hint is not None:
             if source_hint != source:
@@ -12062,6 +13181,15 @@ def qualify_application_completion(
         accepted_source: WorkerRequest,
         historical_correction: HistoricalCorrectionObservation | None = None,
     ) -> ApplicationCompletion:
+        if accepted_record == _publication_probe:
+            # This read-only proof is requested by the original Application.
+            # It observes historical dependencies of its own Effect, not its
+            # executing job or permission to apply a missing Effect.
+            return ApplicationCompletion(
+                "RESUMABLE",
+                "development-publication-observation",
+                request_comment_id=accepted_record.request_comment_id,
+            )
         return _accepted_application_state(
             repository=repository,
             token=token,
@@ -12097,6 +13225,144 @@ def qualify_application_completion(
         current_revision=current_revision,
         read=read,
     )
+    publication_comments = issue_comments
+    publication_cutoff: int | None = None
+    publication_cutoff_at: datetime | None = None
+    if _publication_probe is not None:
+        issue_state = normalize_github_issue(issue)
+        route = None if issue_state is None else issue_state.routing
+        projection = json.loads(_publication_probe.raw_worker_result)
+        delivery = (
+            projection.get("_native_implementation_delivery")
+            if isinstance(projection, dict)
+            else None
+        )
+        if route is None or not isinstance(delivery, Mapping):
+            return ApplicationCompletion("INVALID", "development-publication-owner-unqualified")
+        expected = (
+            f"application:{_publication_probe.request_comment_id}:{source.issue_number}:"
+            f"{_publication_probe.change}:{source.role}:{source.action}:"
+            f"{_publication_probe.result_kind}:"
+        )
+        formal_results = [
+            event
+            for item in issue_comments
+            if (event := parse_formal_result(item, current_revision=current_revision)) is not None
+            and isinstance(event.application_correlation, str)
+            and event.application_correlation.startswith(expected)
+        ]
+        if formal_results:
+            if (
+                len(formal_results) != 1
+                or not formal_results[0].valid
+                or formal_results[0].revision != delivery.get("revision")
+            ):
+                return ApplicationCompletion(
+                    "INVALID", "development-publication-formal-unqualified"
+                )
+            observed_result = formal_results[0]
+            known = [
+                item for item in issue_comments if item.get("id") == observed_result.comment_id
+            ]
+            if (
+                len(known) != 1
+                or known[0].get("created_at") != known[0].get("updated_at")
+                or not _native_delivery_formal_matches(delivery, known[0].get("body"))
+            ):
+                return ApplicationCompletion(
+                    "INVALID", "development-publication-formal-unqualified"
+                )
+            actual_frontier, actual_qualified = _derive_frontier(
+                repository=repository,
+                token=token,
+                source=WorkerRequest(source.issue_number, *route),
+                current_issue=issue,
+                issue_comments=issue_comments,
+                lifecycle_events=lifecycle,
+                current_revision=current_revision,
+                read=read,
+            )
+            worker = _application_worker_for_record(_publication_probe, source)
+            ancestry = _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=_publication_probe.authorization_revision,
+                current_revision=current_revision,
+                read=read,
+            )
+            already_observed = (
+                actual_qualified
+                and actual_frontier is not None
+                and (actual_frontier.event == observed_result)
+            )
+            pending = (
+                not already_observed
+                and route == (source.role, source.action)
+                and worker is not None
+                and ancestry is not None
+                and _formal_consequence(
+                    repository=repository,
+                    token=token,
+                    source=source,
+                    record=_publication_probe,
+                    worker=worker,
+                    issue_comments=issue_comments,
+                    lifecycle_events=lifecycle,
+                    current_issue=issue,
+                    current_revision=current_revision,
+                    read=read,
+                    mode="pending",
+                    authorization_ancestry=ancestry,
+                )
+            )
+            qualifier = build_qualification_input(
+                issue_number=source.issue_number,
+                change=_publication_probe.change,
+                state="open",
+                current_routing=route,
+                comments=issue_comments,
+                current_revision=current_revision,
+                lifecycle_events=lifecycle,
+            )
+            if (
+                not (already_observed or pending)
+                or len(qualifier.events) < 2
+                or qualifier.events[-1] != observed_result
+                or observed_result.comment_id is None
+            ):
+                return ApplicationCompletion(
+                    "INVALID", "development-publication-formal-unqualified"
+                )
+            # Observe the exact previously accepted interval before the
+            # canonical formal result. This view does not supply fresh authority.
+            predecessor = qualifier.events[-2]
+            if not predecessor.valid or predecessor.successor != (source.role, source.action):
+                return ApplicationCompletion(
+                    "INVALID", "development-publication-formal-unqualified"
+                )
+            if actual_frontier is None:
+                frontier = CurrentFrontier(
+                    source.issue_number,
+                    _publication_probe.change,
+                    (source.role, source.action),
+                    predecessor,
+                    QualificationDecision(
+                        ObservationProvenance.QUALIFIED,
+                        "already-observed-accepted-publication-predecessor",
+                        predecessor,
+                    ),
+                )
+            else:
+                frontier = replace(
+                    actual_frontier, event=predecessor, current_routing=(source.role, source.action)
+                )
+            frontier_qualified = True
+            publication_cutoff = observed_result.comment_id
+            publication_cutoff_at = _quality_time(_comment_time(known[0]))
+            publication_comments = tuple(
+                item for item in issue_comments if item.get("id") != observed_result.comment_id
+            )
+
     if not frontier_qualified:
         # A durable ACCEPTED intent is the source of truth for its immutable
         # application job.  A legacy/unqualified ACTION_RESULT may leave the
@@ -12226,6 +13492,7 @@ def qualify_application_completion(
     evidence_frontier = frontier
     coordination: dict[int, FormalLifecycleEvent] = {}
     scope_started_at: datetime | None = None
+    scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None = None
     if (
         (source.role, source.action) == ("executor", "implement-change")
         and frontier is not None
@@ -12237,7 +13504,7 @@ def qualify_application_completion(
             change=frontier.change,
             state="open",
             current_routing=frontier.current_routing,
-            comments=issue_comments,
+            comments=publication_comments,
             current_revision=current_revision,
             lifecycle_events=lifecycle,
         )
@@ -12294,6 +13561,231 @@ def qualify_application_completion(
                         return ApplicationCompletion("INVALID", "development-history-unqualified")
                     coordination[owners[0].request_comment_id] = item
                 evidence_frontier = earlier
+
+    if (
+        (source.role, source.action) == ("executor", "implement-change")
+        and frontier is not None
+        and isinstance(frontier.event, FormalLifecycleEvent)
+        and (
+            (frontier.event.role, frontier.event.action, frontier.event.result_kind)
+            == ("reviewer", "review-openspec", "pass")
+            or _scope_non_delivery_recurrence(frontier.event)
+        )
+    ):
+        qualification = build_qualification_input(
+            issue_number=source.issue_number,
+            change=frontier.change,
+            state="open",
+            current_routing=frontier.current_routing,
+            comments=publication_comments,
+            current_revision=current_revision,
+            lifecycle_events=lifecycle,
+        )
+        events = qualification.events
+        progress = _last_scope_progress_index(events)
+        index = progress if progress is not None else -1
+        while (
+            index >= 3
+            and tuple(
+                (item.role, item.action, item.result_kind) for item in events[index - 2 : index + 1]
+            )
+            == _SCOPE_REVIEW_HANDOFF
+        ):
+            index -= 3
+        if progress is not None and 0 <= index < progress and events[-1] == frontier.event:
+            anchor = events[index]
+            latest = events[progress]
+            chain_events = events[index + 1 :]
+            first_review = next(
+                (
+                    number
+                    for number in range(index, -1, -1)
+                    if (events[number].role, events[number].action, events[number].result_kind)
+                    == _OPENSPEC_PASS
+                ),
+                None,
+            )
+            original = None if first_review is None else events[first_review]
+            anchor_id = _positive_int(anchor.comment_id)
+            end_id = _positive_int(frontier.event.comment_id)
+            first_blocker = _positive_int(chain_events[0].comment_id)
+            if (
+                original is not None
+                and anchor_id is not None
+                and end_id is not None
+                and first_blocker is not None
+                and any(
+                    record.disposition == "ACCEPTED"
+                    and record.result_kind == "more-implementation-required"
+                    and anchor_id < record.request_comment_id < first_blocker
+                    for record in relevant_decisions
+                )
+            ):
+                try:
+                    if first_review is None:
+                        raise ValueError("missing reviewed implementation scope")
+                    original = _scope_review_origin(
+                        repository,
+                        token,
+                        change=frontier.change,
+                        events=events,
+                        latest_review_index=first_review,
+                    )
+                    chain_owners: dict[int, FormalLifecycleEvent] = {}
+                    previous_formal_at: datetime | None = None
+                    previous_formal_id = 0
+                    for event in (anchor, *chain_events):
+                        formal = [
+                            item for item in issue_comments if item.get("id") == event.comment_id
+                        ]
+                        formal_at = (
+                            _quality_time(_comment_time(formal[0])) if len(formal) == 1 else None
+                        )
+                        formal_id = _positive_int(event.comment_id)
+                        if (
+                            not event.valid
+                            or event.issue_number != source.issue_number
+                            or event.change != frontier.change
+                            or formal_at is None
+                            or formal_id is None
+                            or formal[0].get("created_at") != formal[0].get("updated_at")
+                            or formal_id <= previous_formal_id
+                        ):
+                            raise ValueError("invalid formal continuity")
+                        if event == anchor:
+                            observed_since = _quality_time(since)
+                            if observed_since is None or observed_since > formal_at:
+                                raise ValueError("incomplete scope evidence observation")
+                            scope_started_at = formal_at
+                        else:
+                            owners = _frontier_application_decisions(
+                                decisions, replace(frontier, event=event)
+                            )
+                            if len(owners) != 1:
+                                raise ValueError("ambiguous formal continuity owner")
+                            owner_record = owners[0]
+                            request_id = owner_record.request_comment_id
+                            ingress_at = _quality_time(ingress_created_at.get(request_id))
+                            accepted_at = _quality_time(decision_created_at.get(request_id))
+                            if (
+                                owner_record.disposition != "ACCEPTED"
+                                or request_id in conflicting_decision_ids
+                                or request_id in chain_owners
+                                or _accepted_decision_sha256(owner_record, issue_comments) is None
+                                or not previous_formal_id < request_id < formal_id
+                                or previous_formal_at is None
+                                or ingress_at is None
+                                or accepted_at is None
+                                or not previous_formal_at < ingress_at < accepted_at < formal_at
+                                or (
+                                    _authorization_ancestry(
+                                        repository,
+                                        token,
+                                        authorization_revision=owner_record.authorization_revision,
+                                        current_revision=current_revision,
+                                        read=read,
+                                    )
+                                    is None
+                                )
+                            ):
+                                raise ValueError("invalid formal owner order")
+                            if (
+                                event.role == "executor"
+                                and _qualified_scope_coordination_worker(
+                                    repository,
+                                    token,
+                                    frontier=frontier,
+                                    event=event,
+                                    comments=issue_comments,
+                                    current_revision=current_revision,
+                                    read=read,
+                                )
+                                is None
+                            ):
+                                raise ValueError("invalid scope coordination effect")
+                            chain_owners[request_id] = event
+                        previous_formal_at, previous_formal_id = formal_at, formal_id
+                    for lifecycle_row in lifecycle:
+                        kind = lifecycle_row.get("event")
+                        label = lifecycle_row.get("label")
+                        name = label.get("name") if isinstance(label, Mapping) else None
+                        if (
+                            kind
+                            in (
+                                "closed",
+                                "reopened",
+                                "transferred",
+                                "blocked_by",
+                                "unblocked_by",
+                                "blocking",
+                                "unblocking",
+                            )
+                            or isinstance(name, str)
+                            and name.startswith(("human:", "change:"))
+                        ):
+                            at = _quality_time(lifecycle_row.get("created_at"))
+                            if (
+                                at is None
+                                or scope_started_at is None
+                                or (
+                                    at >= scope_started_at
+                                    and (
+                                        publication_cutoff_at is None or at <= publication_cutoff_at
+                                    )
+                                )
+                            ):
+                                raise ValueError("intervening authority or scope change")
+                    if any(
+                        record.disposition == "ACCEPTED"
+                        and anchor_id < record.request_comment_id
+                        and (
+                            publication_cutoff is None
+                            or record.request_comment_id < publication_cutoff
+                        )
+                        and record.request_comment_id not in chain_owners
+                        and (record.role, record.action) != (source.role, source.action)
+                        for record in decisions
+                    ) or not _review_renewal_preserves_scope(
+                        repository,
+                        token,
+                        change=frontier.change,
+                        original=original,
+                        renewed=latest,
+                        current_revision=current_revision,
+                    ):
+                        raise ValueError("expanded or conflicting review scope")
+                    for foreign_id, (actor, candidate_other) in other_role_candidates.items():
+                        if (
+                            foreign_id > anchor_id
+                            and (publication_cutoff is None or foreign_id < publication_cutoff)
+                            and foreign_id not in chain_owners
+                            and _classify_ingress_candidate(
+                                repository=repository,
+                                token=token,
+                                source=actor,
+                                candidate=candidate_other,
+                                decisions_by_request=decisions_by_request,
+                                issue_comments=issue_comments,
+                                current_revision=current_revision,
+                                read=read,
+                                current_issue=issue,
+                            )
+                            not in {"REJECTED", "TERMINAL_NO_ACCEPT"}
+                        ):
+                            raise ValueError("unsettled scope contender")
+                except (OSError, RuntimeError, TypeError, ValueError, LookupError):
+                    return ApplicationCompletion(
+                        "INVALID", "development-review-continuity-unqualified"
+                    )
+                coordination = chain_owners
+                evidence_frontier = replace(frontier, event=anchor)
+                scope_renewal = original, latest
+                relevant_decisions.extend(
+                    record
+                    for record in decisions
+                    if record.request_comment_id in coordination
+                    and (record.role, record.action) != (source.role, source.action)
+                )
 
     # Reconstruct all accepted and unresolved requests in the evidence interval.
     # The completed coordination owners are consumed by the causal prefix fold,
@@ -12404,9 +13896,9 @@ def qualify_application_completion(
             "application-completion-consequence-without-acceptance",
             request_comment_id=frontier_request_id,
         )
-    settled_prefix: tuple[ApplicationDecisionRecord, ApplicationCompletion] | None = None
-    if len(accepted) > 1 or coordination:
-        settled_prefix = _settled_development_prefix(
+
+    def fold_development() -> tuple[ApplicationDecisionRecord, ApplicationCompletion] | None:
+        return _settled_development_prefix(
             repository,
             token,
             source=source,
@@ -12423,8 +13915,17 @@ def qualify_application_completion(
             read=read,
             coordination=coordination,
             scope_started_at=scope_started_at,
+            scope_renewal=scope_renewal,
+            publication_frontier=frontier
+            if _publication_probe is not None or scope_renewal is not None
+            else None,
+            publication_comments=publication_comments,
             historical_accepted_state=accepted_state,
         )
+
+    settled_prefix: tuple[ApplicationDecisionRecord, ApplicationCompletion] | None = None
+    if scope_renewal is None and (len(accepted) > 1 or coordination):
+        settled_prefix = fold_development()
         if settled_prefix is None:
             return ApplicationCompletion("AMBIGUOUS", "application-completion-accepted-ambiguous")
         accepted = [settled_prefix[0]]
@@ -12480,6 +13981,15 @@ def qualify_application_completion(
         if record.disposition == "REJECTED"
     )
 
+    if scope_renewal is not None and live_request_ids:
+        return ApplicationCompletion(
+            "AMBIGUOUS", "application-completion-request-binding-ambiguous"
+        )
+    if scope_renewal is not None and (len(accepted) > 1 or coordination):
+        settled_prefix = fold_development()
+        if settled_prefix is None:
+            return ApplicationCompletion("AMBIGUOUS", "application-completion-accepted-ambiguous")
+        accepted = [settled_prefix[0]]
     if not accepted:
         if len(live_request_ids) > 1:
             return ApplicationCompletion(
@@ -12525,7 +14035,7 @@ def qualify_application_completion(
     # replay worker semantics; the exact accepted record remains the only
     # resumable payload.
     completion = accepted_state(record, source) if settled_prefix is None else settled_prefix[1]
-    return _current_development_completion(
+    result = _current_development_completion(
         repository,
         token,
         source=source,
@@ -12536,6 +14046,58 @@ def qualify_application_completion(
         phase_a=phase_a_request_comment_id is not None,
         accepted_decision_sha256=_accepted_decision_sha256(record, issue_comments),
         read=read,
+    )
+    if scope_renewal is None or _belongs_to_current_frontier(record.request_comment_id, frontier):
+        return result
+    obligation = result.settled_quality_obligation or result.quality_obligation
+    if obligation is None or obligation.revision != obligation.carrier_revision:
+        return ApplicationCompletion("INVALID", "development-review-continuity-unqualified")
+    if isinstance(own, Mapping):
+        body = own.get("body")
+        try:
+            if not isinstance(body, str):
+                raise ValueError("current ingress missing")
+            if body.startswith("WORKER_RESULT\n"):
+                raw_candidate = body.partition("\n")[2]
+            else:
+                candidate_request = parse_application_request(body)
+                if candidate_request is None:
+                    raise ValueError("current candidate not source-bound")
+                raw_candidate = candidate_request.raw_worker_result
+            new_batch = parse_effect_batch(raw_candidate, source, authorized_change=record.change)
+            if _implementation_development_save(new_batch):
+                new_materialization = find_materialization_payload(
+                    json.loads(new_batch.effects[0].payload_json), source
+                )
+                if new_materialization is None or (
+                    new_materialization.branch,
+                    new_materialization.base_sha,
+                ) != (
+                    obligation.branch,
+                    obligation.revision,
+                ):
+                    raise ValueError("current candidate does not match the observed carrier")
+            elif (
+                new_batch.effects
+                or new_batch.typed_result is None
+                or new_batch.typed_result.result.kind.value
+                not in ("ready", "more-implementation-required")
+                or new_batch.typed_result.result.evidence_ref
+                not in (
+                    obligation.revision,
+                    f"https://github.com/{repository}/commit/{obligation.revision}",
+                )
+            ):
+                raise ValueError("current ingress does not qualify for settled evidence")
+        except (OSError, TypeError, ValueError):
+            return ApplicationCompletion("INVALID", "development-review-continuity-unqualified")
+    return replace(
+        result,
+        request_comment_id=None,
+        job_id=None,
+        qualified_carrier=None,
+        recovery_artifact=None,
+        accepted_proof=None,
     )
 
 

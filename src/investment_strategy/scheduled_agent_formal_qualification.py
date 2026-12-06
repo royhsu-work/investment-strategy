@@ -51,6 +51,375 @@ _EXCEPTION_322_REQUEST_PREFIX = (
 )
 
 
+_MARKER_SPEC_PATH = "openspec/specs/scheduled-agent-workflow/spec.md"
+_MARKER_REQUIREMENT = b"Entitled saves share exact Git proof without sharing effect authority"
+# The full reviewed Requirement and every Scenario, not a title/version check.
+_MARKER_REQUIREMENT_SHA256 = "92b04fa1902a1419a950d1429df20f01d8b9d598816870d3e002da4e023c5b80"
+_CANONICAL_SPEC = re.compile(r"openspec/specs/[a-z0-9][a-z0-9-]*/spec\.md")
+_REQ_HEADING = re.compile(rb"(?m)^### Requirement: ([^\r\n]+)\n")
+_SECTION_HEADING = re.compile(rb"(?m)^## ([^\r\n]+)\n")
+_ARCHIVE_DELTA = {b"ADDED Requirements", b"MODIFIED Requirements"}
+# Existing protected documents, native execution definition, and authority
+# primitives. The implementations consuming them may change in the release.
+_PROTECTED_AUTHORITY_PATHS = frozenset(
+    {
+        "AGENTS.md",
+        "src/investment_strategy/human_authority.py",
+        "src/investment_strategy/scheduled_agent_action_model.py",
+        "src/investment_strategy/scheduled_agent_effect_contract.py",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MarkerContextTree:
+    """Complete exact Git tree plus required bodies from already bound native evidence.
+
+    Entry identity uses the native integration proof's order (mode, type, oid)
+    and contains only flattened leaves. Projected N has a tree but need not
+    have a commit yet; in that case the tree SHA is also its revision field.
+    """
+
+    revision: str
+    tree_sha: str
+    entries: Mapping[str, tuple[str, str, str]]
+    bodies: Mapping[str, bytes]
+
+
+def _git_object_oid(kind: bytes, body: bytes) -> str:
+    return hashlib.sha1(  # noqa: S324 - exact repository Git object identity, not a security hash
+        kind + f" {len(body)}\0".encode("ascii") + body
+    ).hexdigest()
+
+
+def _marker_tree_is_complete(snapshot: MarkerContextTree) -> bool:
+    if not _valid_sha(snapshot.revision) or not _valid_sha(snapshot.tree_sha):
+        return False
+    leaves: dict[str, list[tuple[bytes, bytes]]] = {"": []}
+    for path, (mode, kind, oid) in snapshot.entries.items():
+        parts = path.split("/")
+        if (
+            any(part in {"", ".", ".."} or "\0" in part for part in parts)
+            or not _valid_sha(oid)
+            or (mode, kind)
+            not in {
+                ("100644", "blob"),
+                ("100755", "blob"),
+                ("120000", "blob"),
+                ("160000", "commit"),
+            }
+        ):
+            return False
+        directory = "/".join(parts[:-1])
+        try:
+            name = parts[-1].encode("utf-8")
+        except UnicodeError:
+            return False
+        leaves.setdefault(directory, []).append(
+            (name, f"{mode} ".encode("ascii") + name + b"\0" + bytes.fromhex(oid))
+        )
+        while directory:
+            directory = directory.rpartition("/")[0]
+            leaves.setdefault(directory, [])
+    for directory in sorted(leaves, key=lambda path: path.count("/") + bool(path), reverse=True):
+        records = leaves[directory]
+        oid = _git_object_oid(b"tree", b"".join(record for _, record in sorted(records)))
+        if not directory:
+            return oid == snapshot.tree_sha
+        parent, _, basename = directory.rpartition("/")
+        if directory in snapshot.entries:
+            return False  # A leaf and directory cannot share a name.
+        try:
+            name = basename.encode("utf-8")
+        except UnicodeError:
+            return False
+        leaves[parent].append((name + b"/", b"40000 " + name + b"\0" + bytes.fromhex(oid)))
+    return False
+
+
+def _marker_blob(snapshot: MarkerContextTree, path: str) -> bytes | None:
+    body = snapshot.bodies.get(path)
+    if body is None or snapshot.entries.get(path) != (
+        "100644",
+        "blob",
+        _git_object_oid(b"blob", body),
+    ):
+        return None
+    return body
+
+
+def _canonical_marker_bodies(snapshot: MarkerContextTree) -> dict[str, bytes] | None:
+    result: dict[str, bytes] = {}
+    for path in snapshot.entries:
+        if path.startswith("openspec/specs/"):
+            body = _marker_blob(snapshot, path)
+            if _CANONICAL_SPEC.fullmatch(path) is None or body is None:
+                return None
+            result[path] = body
+    return result if _MARKER_SPEC_PATH in result else None
+
+
+def _requirement_blocks(body: bytes) -> dict[bytes, bytes] | None:
+    headings = list(_REQ_HEADING.finditer(body))
+    if not headings or body[: headings[0].start()].strip():
+        return None
+    blocks = {}
+    for index, heading in enumerate(headings):
+        name = heading[1]
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
+        block = body[heading.end() : end].rstrip(b"\n")
+        if (
+            name != b" ".join(name.split())
+            or name in blocks
+            or not block.strip()
+            or re.search(rb"(?m)^#{1,3}(?: |$)", block) is not None
+        ):
+            return None
+        blocks[name] = block
+    return blocks
+
+
+def _canonical_sections(body: bytes) -> tuple[bytes, dict[bytes, bytes]] | None:
+    headings = list(_SECTION_HEADING.finditer(body))
+    if (
+        b"\r" in body
+        or len(headings) != 2
+        or [heading[1] for heading in headings] != [b"Purpose", b"Requirements"]
+        or re.fullmatch(rb"# [^\n]+\n\n", body[: headings[0].start()]) is None
+    ):
+        return None
+    purpose = body[: headings[1].start()].rstrip(b"\n")
+    if not body[headings[0].end() : headings[1].start()].strip():
+        return None
+    requirements = _requirement_blocks(body[headings[1].end() :])
+    return None if requirements is None else (purpose, requirements)
+
+
+def _has_exact_marker_rule(requirements: Mapping[bytes, bytes]) -> bool:
+    block = requirements.get(_MARKER_REQUIREMENT)
+    if block is None:
+        return False
+    exact = b"### Requirement: " + _MARKER_REQUIREMENT + b"\n" + block + b"\n"
+    return hashlib.sha256(exact).hexdigest() == _MARKER_REQUIREMENT_SHA256
+
+
+def project_marker_archive(
+    normalized: MarkerContextTree, *, change: str
+) -> dict[str, bytes] | None:
+    """Compute only the archive's canonical body projection; write nothing.
+
+    This narrow existing-capability ADDED/MODIFIED proof is calibrated against
+    pinned OpenSpec archive mechanics. No other delta shapes receive the
+    marker exception or affect the later archive owner's validation.
+    """
+
+    if (
+        re.fullmatch(r"[a-z0-9][a-z0-9-]*", change) is None
+        or change in {"archive", "unset"}
+        or not _marker_tree_is_complete(normalized)
+    ):
+        return None
+    canonical = _canonical_marker_bodies(normalized)
+    return None if canonical is None else _project_marker_archive(normalized, change, canonical)
+
+
+def _project_marker_archive(
+    normalized: MarkerContextTree, change: str, canonical: Mapping[str, bytes]
+) -> dict[str, bytes] | None:
+    marker_context = _canonical_sections(canonical[_MARKER_SPEC_PATH])
+    if marker_context is None or not _has_exact_marker_rule(marker_context[1]):
+        return None
+    prefix = f"openspec/changes/{change}/specs/"
+    archive = dict(canonical)
+    for path in normalized.entries:
+        if not path.startswith(prefix):
+            continue
+        target = "openspec/specs/" + path.removeprefix(prefix)
+        raw = _marker_blob(normalized, path)
+        if target not in canonical or raw is None or b"\r" in raw:
+            return None
+        prior = _canonical_sections(canonical[target])
+        sections = list(_SECTION_HEADING.finditer(raw))
+        if (
+            prior is None
+            or not sections
+            or raw[: sections[0].start()].strip()
+            or len(sections) != len({heading[1] for heading in sections})
+            or not {heading[1] for heading in sections} <= _ARCHIVE_DELTA
+        ):
+            return None
+        expected = dict(prior[1])
+        applied: set[bytes] = set()
+        for index, section in enumerate(sections):
+            end = sections[index + 1].start() if index + 1 < len(sections) else len(raw)
+            blocks = _requirement_blocks(raw[section.end() : end])
+            if blocks is None:
+                return None
+            for name, block in blocks.items():
+                if name == _MARKER_REQUIREMENT or name in applied:
+                    return None
+                applied.add(name)
+                if section[1] == b"MODIFIED Requirements":
+                    if name not in prior[1]:
+                        return None
+                elif name in prior[1] and prior[1][name] != block:
+                    return (
+                        None  # The pinned CLI only tolerates an exact idempotent ADDED collision.
+                    )
+                expected[name] = block
+        if expected != prior[1]:
+            archive[target] = (
+                prior[0]
+                + b"\n\n## Requirements\n\n"
+                + b"\n\n".join(
+                    b"### Requirement: " + name + b"\n" + block for name, block in expected.items()
+                )
+                + b"\n"
+            )
+    return archive
+
+
+def marker_default_context_applies(
+    *,
+    change: str,
+    approved_scope: tuple[str, ...],
+    historical_default: MarkerContextTree,
+    actual_default: MarkerContextTree,
+    reviewed: MarkerContextTree,
+    head: MarkerContextTree,
+    normalized: MarkerContextTree,
+    historical_default_is_ancestor: bool,
+) -> bool:
+    """Prove only that old approved slice semantics apply to this marker write.
+
+    Caller must first bind the original attributed independent PASS, A/S,
+    Issue/Change, source scope and dependencies, observe D as the actual
+    current default ref with native A→D ancestry, bind live H and prove N,
+    and supply the approved active delta bodies for the complete archive projection.
+    This function confers no effect authority and never qualifies READY.
+    """
+
+    if (
+        re.fullmatch(r"[a-z0-9][a-z0-9-]*", change) is None
+        or change in {"archive", "unset"}
+        or historical_default_is_ancestor is not True
+        or historical_default.revision == actual_default.revision
+        or not approved_scope
+        or not all(
+            _marker_tree_is_complete(snapshot)
+            for snapshot in (
+                historical_default,
+                actual_default,
+                reviewed,
+                head,
+                normalized,
+            )
+        )
+    ):
+        return False
+    change_prefix = f"openspec/changes/{change}/"
+    task_path = change_prefix + "tasks.md"
+
+    old_canonical = _canonical_marker_bodies(historical_default)
+    default_canonical = _canonical_marker_bodies(actual_default)
+    if (
+        old_canonical is None
+        or default_canonical is None
+        or old_canonical.keys() != default_canonical.keys()
+        or _canonical_marker_bodies(reviewed) != old_canonical
+        or _canonical_marker_bodies(head) != old_canonical
+        or _canonical_marker_bodies(normalized) != default_canonical
+        or any(
+            body != default_canonical[path]
+            for path, body in old_canonical.items()
+            if path != _MARKER_SPEC_PATH
+        )
+    ):
+        return False
+
+    old = old_canonical[_MARKER_SPEC_PATH]
+    new = default_canonical[_MARKER_SPEC_PATH]
+    parsed_old = _canonical_sections(old)
+    parsed_new = _canonical_sections(new)
+    if (
+        parsed_old is None
+        or parsed_new is None
+        or _MARKER_REQUIREMENT in parsed_old[1]
+        or not _has_exact_marker_rule(parsed_new[1])
+        or not new.startswith(
+            old.rstrip(b"\n") + b"\n\n### Requirement: " + _MARKER_REQUIREMENT + b"\n"
+        )
+        or parsed_old[0] != parsed_new[0]
+        or parsed_old[1]
+        != {name: block for name, block in parsed_new[1].items() if name != _MARKER_REQUIREMENT}
+    ):
+        return False
+
+    def protected(snapshot: MarkerContextTree) -> dict[str, tuple[str, str, str]]:
+        return {
+            path: identity
+            for path, identity in snapshot.entries.items()
+            if path in _PROTECTED_AUTHORITY_PATHS
+            or path.startswith((".github/", "agents/"))
+            or (
+                path.startswith("openspec/")
+                and not path.startswith(
+                    ("openspec/specs/", change_prefix, "openspec/changes/archive/")
+                )
+            )
+        }
+
+    protected_at_review = protected(historical_default)
+    if not protected_at_review or any(
+        protected(snapshot) != protected_at_review
+        for snapshot in (actual_default, reviewed, head, normalized)
+    ):
+        return False
+
+    def change_entries(snapshot: MarkerContextTree) -> dict[str, tuple[str, str, str]]:
+        return {
+            path: identity
+            for path, identity in snapshot.entries.items()
+            if path.startswith(change_prefix) and path != task_path
+        }
+
+    approved_change = change_entries(reviewed)
+    if (
+        not {change_prefix + "proposal.md", change_prefix + "design.md"} <= approved_change.keys()
+        or any(identity[:2] != ("100644", "blob") for identity in approved_change.values())
+        or change_entries(head) != approved_change
+        or change_entries(normalized) != approved_change
+    ):
+        return False
+
+    approved_tasks = _marker_blob(reviewed, task_path)
+    live_tasks = _marker_blob(head, task_path)
+    if (
+        approved_tasks is None
+        or live_tasks is None
+        or live_tasks != _marker_blob(normalized, task_path)
+    ):
+        return False
+    # Reuse the existing task contract rather than adding a second task parser.
+    # Import locally because validation resources already import the formal
+    # qualifier through the Runtime.
+    from investment_strategy.scheduled_agent_validation_resource import (  # noqa: PLC0415
+        _first_incomplete_slice_task_ids,
+        _task_marker_delta,
+    )
+
+    try:
+        approved_text = approved_tasks.decode("utf-8")
+        live_text = live_tasks.decode("utf-8")
+    except UnicodeError:
+        return False
+    return (
+        (approved_tasks == live_tasks or _task_marker_delta(approved_text, live_text) is not None)
+        and _first_incomplete_slice_task_ids(live_text) == approved_scope
+        and _project_marker_archive(normalized, change, default_canonical) is not None
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class IssueLifecycleEvent:
     """One relevant event from the GitHub Issue timeline."""
@@ -1048,7 +1417,10 @@ def _formal_interval_is_bound(
             _same_application_intent(previous, current)
             and previous.successor == current.successor
             and _formal_interval_is_bound(
-                events, index - 1, lifecycle_events, initial_source_bound=initial_source_bound
+                events,
+                index - 1,
+                lifecycle_events,
+                initial_source_bound=initial_source_bound,
             )
         )
     return interval is not None and _interval_binds_successor(
@@ -1094,7 +1466,10 @@ def _qualify_administrative_recovery(
             for event in qualification.events
             if _comment_order_key(event, qualification.lifecycle_events) is not None
             and recovery_order is not None
-            and cast(tuple[str, int], _comment_order_key(event, qualification.lifecycle_events))
+            and cast(
+                tuple[str, int],
+                _comment_order_key(event, qualification.lifecycle_events),
+            )
             < recovery_order
         )
         last = preceding[-1] if preceding else None
@@ -1300,7 +1675,8 @@ def qualify_current_formal_consequence(
                 or (
                     _comment_order_key(event, qualification.lifecycle_events) is not None
                     and cast(
-                        tuple[str, int], _comment_order_key(event, qualification.lifecycle_events)
+                        tuple[str, int],
+                        _comment_order_key(event, qualification.lifecycle_events),
                     )
                     > recovery_order
                 )
@@ -1346,7 +1722,10 @@ def qualify_current_formal_consequence(
         if (
             last_recovery_order is not None
             and _comment_order_key(event, qualification.lifecycle_events) is not None
-            and cast(tuple[str, int], _comment_order_key(event, qualification.lifecycle_events))
+            and cast(
+                tuple[str, int],
+                _comment_order_key(event, qualification.lifecycle_events),
+            )
             < last_recovery_order
         ):
             break
@@ -1461,7 +1840,10 @@ def _qualify_lifecycle_projection(
             return _indeterminate("accepted-successor-lifecycle-binding-incomplete", latest)
     for index in range(len(suffix) - 1):
         if not _formal_interval_is_bound(
-            suffix, index, qualification.lifecycle_events, initial_source_bound=initial_source_bound
+            suffix,
+            index,
+            qualification.lifecycle_events,
+            initial_source_bound=initial_source_bound,
         ) and not _one_time_322_handoff_interval(qualification, suffix[index], suffix[index + 1]):
             return _indeterminate("issue-lifecycle-binding-incomplete", suffix[index])
 
@@ -1480,7 +1862,9 @@ def _qualify_lifecycle_projection(
     return _qualified("pending-successor-qualified", latest)
 
 
-def derive_current_frontier(qualification: QualificationInput) -> CurrentFrontier | None:
+def derive_current_frontier(
+    qualification: QualificationInput,
+) -> CurrentFrontier | None:
     """Derive the current frontier from the existing formal qualifier.
 
     Consumers must use the returned predecessor event to scope an application
@@ -1515,9 +1899,12 @@ __all__ = [
     "CurrentFrontier",
     "FormalLifecycleEvent",
     "IssueLifecycleEvent",
+    "MarkerContextTree",
     "QualificationDecision",
     "QualificationInput",
     "build_qualification_input",
     "derive_current_frontier",
+    "marker_default_context_applies",
+    "project_marker_archive",
     "qualify_current_formal_consequence",
 ]

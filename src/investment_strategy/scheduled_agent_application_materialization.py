@@ -64,6 +64,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _NativeIntegration,
     _open_pr_payload,
     _pending_source_is_current,
+    _read_exact_ingress_blob,
     _read_source_issue,
     _reconciliation_message,
     _ref_head_sha,
@@ -74,6 +75,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _valid_branch,
     _valid_repo_path,
     _valid_sha,
+    _verify_git_blob_identity,
     completed_task_bookkeeping_is_current,
     resolve_validation_resource_target,
     work_product_path_allowed,
@@ -136,6 +138,19 @@ class MaterializationWitness:
     revision: str
     desired_blobs: tuple[tuple[str, str], ...]
     revisions: MaterializationRevisions
+    observed_carrier_revision: str | None = None
+    native_marker_normalized: bool = False
+
+
+@dataclass(frozen=True)
+class NativeMarkerNormalization:
+    """Exact read-only H/D integration facts; never an authorization or settled effect."""
+
+    carrier_revision: str
+    default_revision: str
+    tree: str
+    entries: Mapping[str, tuple[str, str, str]]
+    generated_blobs: Mapping[str, bytes]
 
 
 @dataclass(frozen=True)
@@ -147,7 +162,20 @@ class MaterializationProof:
     application_request: MaterializationRequest | None = None
     carrier_plan: CarrierPlan | None = None
     historical_witness: MaterializationWitness | None = None
-    ordinary_native_save: _OrdinaryNativeSave | None = None
+    native_implementation_save: _NativeImplementationSave | None = None
+
+    @property
+    def marker_normalization(self) -> NativeMarkerNormalization | None:
+        save = self.native_implementation_save
+        if save is None or not save.marker_only or self.application_request is None:
+            return None
+        return NativeMarkerNormalization(
+            self.application_request.base_sha,
+            save.default_revision,
+            save.integration.tree,
+            save.integration.normalized,
+            save.integration.generated,
+        )
 
     def __post_init__(self) -> None:
         if self.disposition == "COMPLETE":
@@ -157,7 +185,7 @@ class MaterializationProof:
             raise ValueError("unproved materialization cannot carry a target or witness")
         elif self.disposition in {"CONTRADICTORY", "UNKNOWN"} and not self.reason:
             raise ValueError("unproved materialization requires a reason")
-        if self.ordinary_native_save is not None and (
+        if self.native_implementation_save is not None and (
             self.disposition != "INCOMPLETE" or self.application_request is None
         ):
             raise ValueError("only proven incomplete work may carry native normalization")
@@ -1666,10 +1694,12 @@ def _prove_default_owned_workflow_import(
 
 
 @dataclass(frozen=True)
-class _OrdinaryNativeSave:
+class _NativeImplementationSave:
     integration: _NativeIntegration
     authored: tuple[dict[str, object], ...]
+    default_revision: str
     bound_pr: Mapping[str, object] | None = None
+    marker_only: bool = False
 
 
 def _ordinary_native_scope(request: MaterializationRequest, source: WorkerRequest) -> bool:
@@ -1688,32 +1718,91 @@ def _ordinary_native_scope(request: MaterializationRequest, source: WorkerReques
     )
 
 
-def _ordinary_normalization_message(change: str) -> str:
-    return f"Reconcile native default-branch ancestry for {change}"
+def _physical_marker_scope(request: MaterializationRequest, source: WorkerRequest) -> bool:
+    return (
+        request.pr_number is not None
+        and request.expected_change == request.change != "unset"
+        and _is_executor_task_bookkeeping(source, request.change, request.files)
+        and request.files[0].expected_sha is not None
+        and request.files[0].blob_sha != request.files[0].expected_sha
+    )
 
 
-def _ordinary_native_save(
+def _physical_marker_entry(
+    request: MaterializationRequest, repository: str, token: str, *, head: str
+) -> dict[str, object]:
+    """Prove the complete, exact task preimage and retain its regular file mode."""
+    file = request.files[0]
+    commit, _parents = _proof_commit(repository, token, head)
+    _tree, entries = _revision_tree_snapshot(repository, token, head, exact_commit=commit)
+    entry = entries.get(file.path)
+    if (
+        entry is None
+        or entry["mode"] not in {"100644", "100755"}
+        or entry["type"] != "blob"
+        or entry["sha"] != file.expected_sha
+        or file.expected_sha is None
+    ):
+        raise RuntimeError("physical marker save has an unsafe or stale task preimage")
+    old = _read_exact_ingress_blob(repository, token, file.expected_sha)
+    desired = _read_exact_ingress_blob(repository, token, file.blob_sha)
+    _verify_git_blob_identity(file.expected_sha, old)
+    _verify_git_blob_identity(file.blob_sha, desired)
+    if not _task_marker_update_is_monotonic(old.decode("utf-8"), desired.decode("utf-8")):
+        raise RuntimeError("physical marker save task update is not checkbox-only")
+    return {"path": file.path, "mode": entry["mode"], "type": "blob", "sha": file.blob_sha}
+
+
+def _native_normalization_message(change: str, *, marker_only: bool = False) -> str:
+    qualifier = " for marker save" if marker_only else ""
+    return f"Reconcile native default-branch ancestry for {change}{qualifier}"
+
+
+def _native_integration_common(
     request: MaterializationRequest,
     *,
     repository: str,
     token: str,
     parent: str,
     default: str,
-) -> _OrdinaryNativeSave | None:
-    """Share native Git facts between missing-work proof, construction and readback."""
+) -> str | None:
     if parent == default or parent != request.base_sha:
         return None
     common, default_paths, carrier_paths = _divergence_inputs(
         repository, token, current_revision=default, carrier_revision=parent
     )
-    if not default_paths.intersection(carrier_paths | {file.path for file in request.files}):
+    if default_paths.intersection(carrier_paths | {file.path for file in request.files}):
+        return common
+    return None
+
+
+def _native_implementation_save(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    parent: str,
+    default: str,
+    marker_only: bool = False,
+) -> _NativeImplementationSave | None:
+    """Share native Git facts between missing-work proof, construction and readback."""
+    common = _native_integration_common(
+        request, repository=repository, token=token, parent=parent, default=default
+    )
+    if common is None:
         return None  # Preserve the existing disjoint path without a Git fetch.
-    if request.message == _ordinary_normalization_message(request.change):
+    if request.message == _native_normalization_message(request.change, marker_only=marker_only):
         raise RuntimeError(
             "ordinary native integration message is reserved for its detached parent"
         )
     native = _native_clean_integration_tree(
-        repository, token, carrier=parent, default=default, common=common, files=request.files
+        repository,
+        token,
+        carrier=parent,
+        default=default,
+        common=common,
+        files=request.files,
+        marker_only=marker_only,
     )
 
     for path in (
@@ -1744,12 +1833,12 @@ def _ordinary_native_save(
         }
         for file in request.files
     )
-    return _OrdinaryNativeSave(native, authored)
+    return _NativeImplementationSave(native, authored, default, marker_only=marker_only)
 
 
-def _prepare_native_ordinary_parent(
+def _prepare_native_implementation_parent(
     request: MaterializationRequest,
-    save: _OrdinaryNativeSave,
+    save: _NativeImplementationSave,
     *,
     repository: str,
     token: str,
@@ -1798,7 +1887,7 @@ def _prepare_native_ordinary_parent(
     if tree != native.tree:
         raise RuntimeError("ordinary native integration normalization tree contradicts")
     recheck()
-    message = _ordinary_normalization_message(request.change)
+    message = _native_normalization_message(request.change, marker_only=save.marker_only)
     normalization = create_exact_git_commit(
         lambda path, **kwargs: _github_json(repository, token, path, **kwargs),
         message=message,
@@ -1825,7 +1914,7 @@ def _prepare_native_ordinary_parent(
     return normalization, tree
 
 
-def _proof_ordinary_native_witness(
+def _proof_native_implementation_witness(
     request: MaterializationRequest,
     *,
     repository: str,
@@ -1833,19 +1922,23 @@ def _proof_ordinary_native_witness(
     authored: str,
     normalization: str,
     accepted_revision: str,
+    marker_only: bool = False,
 ) -> bool:
-    """Verify the specifically bound ordinary N→T witness, not a legacy merge."""
+    """Verify the specifically bound native N→T witness, not a legacy merge."""
     commit, parents = _proof_commit(repository, token, normalization)
-    if commit.get("message") != _ordinary_normalization_message(request.change):
+    if commit.get("message") != _native_normalization_message(
+        request.change, marker_only=marker_only
+    ):
         return False
     if parents != (request.base_sha, accepted_revision):
         raise RuntimeError("ordinary native integration witness parent identities contradict")
-    proof = _ordinary_native_save(
+    proof = _native_implementation_save(
         request,
         repository=repository,
         token=token,
         parent=request.base_sha,
         default=accepted_revision,
+        marker_only=marker_only,
     )
     if proof is None:
         raise RuntimeError("ordinary native integration witness has no matching scope")
@@ -1939,7 +2032,8 @@ def _materialize_implementation_target(
     settled_reconciliation_base: str | None = None,
     physical_development_save: bool = False,
     before_write: Callable[[], None] | None = None,
-    ordinary_native_save: _OrdinaryNativeSave | None = None,
+    native_implementation_save: _NativeImplementationSave | None = None,
+    physical_marker_save: bool = False,
 ) -> ValidationResourceTarget:
     if source.action != _IMPLEMENTATION_ACTION or source.role != "executor":
         raise RuntimeError("implementation carrier materialization source is invalid")
@@ -1953,7 +2047,12 @@ def _materialize_implementation_target(
         current_revision=current_revision,
     )
     current_head = cast(str, decision.head_sha)
-    if ordinary_native_save is None:
+    marker_entry = None
+    if physical_marker_save and native_implementation_save is None:
+        if not _physical_marker_scope(request, source) or request.base_sha != current_head:
+            raise RuntimeError("physical marker save current carrier is stale")
+        marker_entry = _physical_marker_entry(request, repository, token, head=current_head)
+    elif native_implementation_save is None:
         _verify_implementation_manifest_freshness(
             request,
             repository=repository,
@@ -1963,7 +2062,9 @@ def _materialize_implementation_target(
         )
     normalized_parent = None
     preserves_carrier_tree = False
-    expected_pr = ordinary_native_save.bound_pr if ordinary_native_save is not None else None
+    expected_pr = (
+        native_implementation_save.bound_pr if native_implementation_save is not None else None
+    )
 
     def recheck_pr() -> None:
         if expected_pr is not None:
@@ -1973,10 +2074,14 @@ def _materialize_implementation_target(
                     "ordinary native integration PR identity changed during construction"
                 )
 
-    if ordinary_native_save is not None:
+    if native_implementation_save is not None:
         if (
-            not _ordinary_native_scope(request, source)
-            or ordinary_native_save.bound_pr is None
+            not (
+                _physical_marker_scope(request, source)
+                if native_implementation_save.marker_only
+                else _ordinary_native_scope(request, source)
+            )
+            or native_implementation_save.bound_pr is None
             or request.base_sha != current_head
             or decision.disposition not in {"QUALIFIED", "RECONCILIATION_REQUIRED"}
         ):
@@ -1994,16 +2099,16 @@ def _materialize_implementation_target(
             )
             recheck_pr()
 
-        normalized_parent, base_tree_sha = _prepare_native_ordinary_parent(
+        normalized_parent, base_tree_sha = _prepare_native_implementation_parent(
             request,
-            ordinary_native_save,
+            native_implementation_save,
             repository=repository,
             token=token,
             current_head=current_head,
             current_revision=current_revision,
             recheck=recheck_normalization,
         )
-        tree_elements = list(ordinary_native_save.authored)
+        tree_elements = list(native_implementation_save.authored)
         parents = [normalized_parent]
         message = request.message
     elif decision.disposition == "RECONCILIATION_REQUIRED" and current_head != current_revision:
@@ -2097,10 +2202,26 @@ def _materialize_implementation_target(
         parents = [current_head]
         message = request.message
 
+    if marker_entry is not None:
+        # An entitled disjoint save still uses the existing construction path,
+        # but must not alter the task file's mode or import a reserved workflow.
+        if normalized_parent is not None and marker_entry != _physical_marker_entry(
+            request, repository, token, head=normalized_parent
+        ):
+            raise RuntimeError("physical marker save normalization changed the task entry")
+        if any(
+            cast(str, entry["path"]).startswith(".github/workflows/") for entry in tree_elements
+        ):
+            raise RuntimeError("physical marker save cannot import workflow changes")
+        tree_elements = [
+            marker_entry if entry["path"] == marker_entry["path"] else entry
+            for entry in tree_elements
+        ]
+
     def recheck_auth() -> None:
         if (
             normalized_parent is not None
-            and ordinary_native_save is None
+            and native_implementation_save is None
             and before_write is not None
         ):
             before_write()
@@ -2148,8 +2269,8 @@ def _materialize_implementation_target(
         )
 
     if (
-        ordinary_native_save is not None
-        and tree_sha != ordinary_native_save.integration.authored_tree
+        native_implementation_save is not None
+        and tree_sha != native_implementation_save.integration.authored_tree
     ):
         raise RuntimeError("ordinary native integration authored tree contradicts")
     recheck_auth()
@@ -2192,7 +2313,7 @@ def _materialize_implementation_target(
             repository, token, parent=normalized_parent, revision=revision, elements=tree_elements
         )
         recheck_auth()
-    elif preserves_carrier_tree:
+    elif preserves_carrier_tree or physical_marker_save:
         _proof_tree_overlay(
             repository, token, parent=current_head, revision=revision, elements=tree_elements
         )
@@ -2232,7 +2353,8 @@ def _existing_target(
     before_write: Callable[[], None] | None = None,
     settled_reconciliation_base: str | None = None,
     physical_development_save: bool = False,
-    ordinary_native_save: _OrdinaryNativeSave | None = None,
+    native_implementation_save: _NativeImplementationSave | None = None,
+    physical_marker_save: bool = False,
 ) -> ValidationResourceTarget:
     if request.pr_number is None:
         raise RuntimeError("existing Change materialization requires an exact PR")
@@ -2247,7 +2369,8 @@ def _existing_target(
             before_write=before_write,
             settled_reconciliation_base=settled_reconciliation_base,
             physical_development_save=physical_development_save,
-            ordinary_native_save=ordinary_native_save,
+            native_implementation_save=native_implementation_save,
+            physical_marker_save=physical_marker_save,
         )
     plan = WorkProductPlan(
         True,
@@ -2309,7 +2432,8 @@ def _construct_materialization(
     before_write: Callable[[], None] | None = None,
     settled_reconciliation_base: str | None = None,
     physical_development_save: bool = False,
-    ordinary_native_save: _OrdinaryNativeSave | None = None,
+    native_implementation_save: _NativeImplementationSave | None = None,
+    physical_marker_save: bool = False,
 ) -> ValidationResourceTarget:
     """Freshly authorize and apply one generic carrier/materialization effect."""
 
@@ -2448,7 +2572,8 @@ def _construct_materialization(
         before_write=before_write,
         settled_reconciliation_base=settled_reconciliation_base,
         physical_development_save=physical_development_save,
-        ordinary_native_save=ordinary_native_save,
+        native_implementation_save=native_implementation_save,
+        physical_marker_save=physical_marker_save,
     )
 
 
@@ -2465,10 +2590,22 @@ def apply_materialization(
     validated_revision: str | None = None,
     allow_pending_continuation: bool = False,
     accepted_intent: bool = False,
+    physical_marker_save: bool = False,
+    expected_marker_normalization: NativeMarkerNormalization | None = None,
     settled_reconciliation_base: str | None = None,
     physical_development_save: bool = False,
 ) -> ValidationResourceTarget:
-    """Only proven missing work reaches the constructor; fresh proof owns its result."""
+    """Only proven missing work reaches the constructor; fresh proof owns its result.
+
+    ``physical_marker_save`` is caller policy from the typed, qualified physical
+    intent, not a field of the Manifest or an approval issued here. If Phase A
+    qualified a native marker projection, the live proof cannot fall back to
+    disjoint construction.
+    """
+    if expected_marker_normalization is not None and not physical_marker_save:
+        raise RuntimeError("native marker normalization has no physical marker scope")
+    if physical_marker_save and (not accepted_intent or accepted_authorization_revision is None):
+        raise RuntimeError("physical marker construction requires its original acceptance")
     proof = prove_materialization(
         payload,
         source,
@@ -2479,9 +2616,34 @@ def apply_materialization(
         accepted_authorization_revision=accepted_authorization_revision,
         allow_pending_continuation=allow_pending_continuation,
         accepted_intent=accepted_intent,
+        physical_marker_save=physical_marker_save,
     )
     if proof.disposition in {"CONTRADICTORY", "UNKNOWN"}:
         raise RuntimeError(proof.reason)
+
+    def check_marker_binding(observation: MaterializationProof) -> None:
+        if expected_marker_normalization is None:
+            if observation.marker_normalization is not None:
+                raise RuntimeError("qualified native marker normalization is required")
+            return
+        if observation.disposition == "COMPLETE" and observation.witness is not None:
+            revisions = observation.witness.revisions
+            if (
+                revisions.authored_parent is not None
+                and revisions.mutation_preimage == expected_marker_normalization.carrier_revision
+                and revisions.accepted_authorization
+                == expected_marker_normalization.default_revision
+            ):
+                # COMPLETE independently proved the native / authored trees.
+                # Bind the exact N from that readback to Phase A's projection.
+                normalization, _parents = _proof_commit(
+                    repository, token, revisions.authored_parent
+                )
+                tree = _as_mapping(normalization["tree"])
+                if tree is not None and tree["sha"] == expected_marker_normalization.tree:
+                    return
+        if observation.marker_normalization != expected_marker_normalization:
+            raise RuntimeError("qualified native marker normalization changed")
 
     def before_write() -> None:
         fresh = prove_materialization(
@@ -2494,11 +2656,14 @@ def apply_materialization(
             accepted_authorization_revision=accepted_authorization_revision,
             allow_pending_continuation=allow_pending_continuation,
             accepted_intent=accepted_intent,
+            physical_marker_save=physical_marker_save,
         )
         if fresh.disposition != "INCOMPLETE":
             raise RuntimeError(fresh.reason or "materialization no longer requires mutation")
+        check_marker_binding(fresh)
 
     if proof.disposition == "INCOMPLETE":
+        check_marker_binding(proof)
         request = proof.application_request or parse_materialization_payload(payload, source)
         _construct_materialization(
             request,
@@ -2513,7 +2678,8 @@ def apply_materialization(
             before_write=before_write,
             settled_reconciliation_base=settled_reconciliation_base,
             physical_development_save=physical_development_save,
-            ordinary_native_save=proof.ordinary_native_save,
+            native_implementation_save=proof.native_implementation_save,
+            physical_marker_save=physical_marker_save,
         )
         # A successful API/constructor result is never completion authority.
         proof = prove_materialization(
@@ -2526,11 +2692,13 @@ def apply_materialization(
             accepted_authorization_revision=accepted_authorization_revision,
             allow_pending_continuation=allow_pending_continuation,
             accepted_intent=accepted_intent,
+            physical_marker_save=physical_marker_save,
         )
     if proof.disposition != "COMPLETE" or proof.target is None:
         raise RuntimeError(
             proof.reason or "materialization constructor postcondition is incomplete"
         )
+    check_marker_binding(proof)
     request = proof.application_request or parse_materialization_payload(payload, source)
     if promote_change and request.expected_change == "unset":
         # Promotion is a separate validated Issue consequence, not replay of
@@ -2922,8 +3090,9 @@ def _proof_witness(
     token: str,
     revision: str,
     current_revision: str,
-    ordinary_authorization_revision: str | None = None,
-    ordinary_witness: Callable[[str], None] | None = None,
+    native_authorization_revision: str | None = None,
+    native_witness: Callable[[str], None] | None = None,
+    physical_marker_save: bool = False,
 ) -> str | None:
     """Find accepted content in the complete carrier graph, never in a local API result."""
     comparison, commits, _paths = _proof_comparison(repository, token, request.base_sha, revision)
@@ -2947,22 +3116,80 @@ def _proof_witness(
             if commit.get("message") != request.message:
                 continue
             if (
-                ordinary_authorization_revision is not None
+                native_authorization_revision is not None
                 and len(parents) == 1
                 and parents[0] != request.base_sha
-                and _proof_ordinary_native_witness(
+                and _proof_native_implementation_witness(
                     request,
                     repository=repository,
                     token=token,
                     authored=sha,
                     normalization=parents[0],
-                    accepted_revision=ordinary_authorization_revision,
+                    accepted_revision=native_authorization_revision,
+                    marker_only=physical_marker_save,
                 )
             ):
-                if ordinary_witness is not None:
-                    ordinary_witness(parents[0])
+                if native_witness is not None:
+                    native_witness(parents[0])
                 witness = sha
                 continue
+            if physical_marker_save:
+                if native_authorization_revision is None:
+                    raise RuntimeError("physical marker witness has no accepted default")
+                if (
+                    _native_integration_common(
+                        request,
+                        repository=repository,
+                        token=token,
+                        parent=request.base_sha,
+                        default=native_authorization_revision,
+                    )
+                    is not None
+                ):
+                    raise RuntimeError(
+                        "physical marker witness lacks required native normalization"
+                    )
+                if len(parents) == 1 and parents[0] != request.base_sha:
+                    # A legacy disjoint constructor has a separate, exact
+                    # import-only witness. Never classify arbitrary parent
+                    # history or an ordinary normalization as this marker save.
+                    detached, detached_parents = _proof_commit(repository, token, parents[0])
+                    if detached_parents != (
+                        request.base_sha,
+                        native_authorization_revision,
+                    ) or detached.get("message") != _reconciliation_message(request.change):
+                        raise RuntimeError("physical marker witness has an unexpected write parent")
+                    _tree, imports = _import_only_implementation_overlay(
+                        request,
+                        repository=repository,
+                        token=token,
+                        carrier_head=request.base_sha,
+                        current_revision=native_authorization_revision,
+                    )
+                    _proof_tree_overlay(
+                        repository,
+                        token,
+                        parent=request.base_sha,
+                        revision=parents[0],
+                        elements=imports,
+                    )
+                elif len(parents) > 1 and parents != (
+                    request.base_sha,
+                    native_authorization_revision,
+                ):
+                    raise RuntimeError("physical marker witness has unexpected write parents")
+            if (
+                not physical_marker_save
+                and len(parents) == 1
+                and parents[0] != request.base_sha
+                and len(request.files) == 1
+                and request.files[0].path == f"openspec/changes/{request.change}/tasks.md"
+            ):
+                parent_commit, _parent_parents = _proof_commit(repository, token, parents[0])
+                if parent_commit.get("message") == _native_normalization_message(
+                    request.change, marker_only=True
+                ):
+                    raise RuntimeError("native marker witness has no physical marker scope")
             if parents[0] != request.base_sha:
                 parent_relation, _commits, parent_paths = _proof_comparison(
                     repository, token, request.base_sha, parents[0]
@@ -2984,6 +3211,27 @@ def _proof_witness(
                     raise RuntimeError("materialization write parent has stale content")
             if not _manifest_is_current(request, repository=repository, token=token, revision=sha):
                 raise RuntimeError("materialization accepted commit has wrong desired blobs")
+            if physical_marker_save:
+                entry = _physical_marker_entry(request, repository, token, head=request.base_sha)
+                if parents[0] != request.base_sha and entry != _physical_marker_entry(
+                    request, repository, token, head=parents[0]
+                ):
+                    raise RuntimeError("physical marker witness changed task preimage mode")
+                _tree, entries = _revision_tree_snapshot(
+                    repository, token, sha, exact_commit=commit
+                )
+                if _tree_entry_identity(entries.get(cast(str, entry["path"]))) != (
+                    _tree_entry_identity(entry)
+                ):
+                    raise RuntimeError("physical marker witness changed task postimage mode")
+                if len(parents) == 1:
+                    _proof_tree_overlay(
+                        repository, token, parent=parents[0], revision=sha, elements=[entry]
+                    )
+                else:
+                    delta = _proof_ancestry(repository, token, parents[0], sha)
+                    if any(path.startswith(".github/workflows/") for path in delta):
+                        raise RuntimeError("physical marker witness imports workflow changes")
             if len(parents) == 1:
                 delta = _proof_ancestry(repository, token, parents[0], sha)
                 if delta != _effective_materialization_paths(request):
@@ -3016,6 +3264,8 @@ def prove_materialization(
     accepted_successor_routing: tuple[str, str] | None = None,
     accepted_intent: bool = False,
     committed_formal_result: bool = False,
+    physical_marker_save: bool = False,
+    original_development_witness: bool = False,
 ) -> MaterializationProof:
     """The sole read-only owner of materialized durable consequence completion.
 
@@ -3023,6 +3273,11 @@ def prove_materialization(
     facts. Neither can independently manufacture a positive completion result.
     Only fully observed missing work returns INCOMPLETE; read failures and
     unreadable authoritative sources return UNKNOWN, distinct from proven conflicts.
+    A physical-marker opt-in must come from the qualified typed intent, including
+    when reconstructing an already accepted effect. The Binder may read an
+    attributed non-marker physical Original at its immutable W, with separate
+    live carrier observation. This does not qualify post-W work or authorize
+    any effect.
     """
     try:
         if committed_formal_result and (
@@ -3032,6 +3287,24 @@ def prove_materialization(
         ):
             raise RuntimeError("materialization committed result is not source-qualified")
         request = parse_materialization_payload(payload, source)
+        if original_development_witness and (
+            (source.role, source.action) != ("executor", _IMPLEMENTATION_ACTION)
+            or not accepted_intent
+            or accepted_authorization_revision is None
+            or request.pr_number is None
+            or request.change != request.expected_change
+            or request.change == "unset"
+            or not request.files
+            or any(file.path.startswith("openspec/") for file in request.files)
+            or physical_marker_save
+            or committed_formal_result
+            or accepted_successor_routing is not None
+        ):
+            raise RuntimeError("original development witness has no qualified physical scope")
+        if physical_marker_save and (
+            not _physical_marker_scope(request, source) or committed_formal_result
+        ):
+            raise RuntimeError("physical marker save has no exact marker-only scope")
         if (
             source.role == "executor"
             and source.action == _IMPLEMENTATION_ACTION
@@ -3343,14 +3616,22 @@ def prove_materialization(
         if merged and claimed:
             raise RuntimeError("materialization merged target has a competing active carrier")
         revision = cast(str, revision)
-        ordinary_scope = (
-            _ordinary_native_scope(request, source)
+        native_scope = (
+            (physical_marker_save or _ordinary_native_scope(request, source))
             and actual_change == request.change
             and request.pr_number == number
             and branch == request.branch
         )
 
-        observed_pr_identity = carrier_pr_identity(pr) if ordinary_scope else None
+        if original_development_witness and (
+            merged or request.pr_number != number or request.branch != branch
+        ):
+            raise RuntimeError("original development witness requires its exact open carrier")
+        observed_revision = revision
+        observed_pr_identity = (
+            carrier_pr_identity(pr) if native_scope or original_development_witness else None
+        )
+        effect_default = accepted_revision if original_development_witness else current_revision
 
         def recheck_native_carrier() -> None:
             latest = _as_mapping(_github_json(repository, token, f"pulls/{number}"))
@@ -3360,7 +3641,7 @@ def prove_materialization(
                 )
             if (
                 carrier_pr_identity(latest) != observed_pr_identity
-                or _ref_head_sha(repository, token, branch) != revision
+                or _ref_head_sha(repository, token, branch) != observed_revision
                 or _ref_head_sha(repository, token, default_branch) != current_revision
             ):
                 raise RuntimeError(
@@ -3382,34 +3663,44 @@ def prove_materialization(
                 repository=repository,
                 token=token,
                 revision=revision,
-                current_revision=current_revision,
-                ordinary_authorization_revision=accepted_revision if ordinary_scope else None,
-                ordinary_witness=note_native_witness,
+                current_revision=effect_default,
+                native_authorization_revision=accepted_revision if native_scope else None,
+                native_witness=note_native_witness,
+                physical_marker_save=physical_marker_save,
             )
         if witness_revision is None:
+            if original_development_witness:
+                raise RuntimeError("original development has no qualified write witness")
             if request.expected_change == "unset":
                 raise RuntimeError("materialization existing first carrier has no accepted witness")
             if (
                 not merged
-                and ordinary_scope
+                and native_scope
                 and accepted_revision == current_revision
                 and revision == request.base_sha
             ):
-                normalization = _ordinary_native_save(
+                normalization = _native_implementation_save(
                     request,
                     repository=repository,
                     token=token,
                     parent=revision,
                     default=current_revision,
+                    marker_only=physical_marker_save,
                 )
                 if normalization is not None:
                     recheck_native_carrier()
                     return MaterializationProof(
                         "INCOMPLETE",
                         application_request=request,
-                        ordinary_native_save=replace(normalization, bound_pr=observed_pr_identity),
+                        native_implementation_save=replace(
+                            normalization, bound_pr=observed_pr_identity
+                        ),
                     )
             if not merged:
+                if physical_marker_save and (
+                    revision != request.base_sha or accepted_revision != current_revision
+                ):
+                    raise RuntimeError("physical marker save current carrier or default is stale")
                 if revision != request.base_sha:
                     if request.base_sha != accepted_revision:
                         # Qualify B -> actual P before relying on the preimage at P.
@@ -3450,6 +3741,8 @@ def prove_materialization(
                     carrier_revision=revision,
                 ):
                     raise RuntimeError("materialization missing work overlaps default branch")
+                if physical_marker_save:
+                    _physical_marker_entry(request, repository, token, head=revision)
                 for file in request.files:
                     if _content_sha_at(repository, token, path=file.path, revision=revision) != (
                         file.expected_sha
@@ -3469,6 +3762,10 @@ def prove_materialization(
                         raise RuntimeError("materialization missing replacement preimage is stale")
                 return MaterializationProof("INCOMPLETE", application_request=request)
             raise RuntimeError("materialization accepted consequence has no qualified witness")
+        if physical_marker_save and (
+            not accepted_intent or accepted_authorization_revision is None
+        ):
+            raise RuntimeError("physical marker settlement requires its original acceptance")
         if merged:
             history = _historical_carriers(
                 repository,
@@ -3510,10 +3807,14 @@ def prove_materialization(
                     witness_carriers.append(historical_number)
             if not witness_carriers:
                 raise RuntimeError("materialization witness has no qualified same-Change carrier")
-        # The witness remains immutable. Legal descendants are proved per
-        # commit, so importing disjoint main history is not mistaken for a
-        # semantic edit by this source Action.
-        _proof_ancestry(repository, token, witness_revision, revision)
+        # The witness remains immutable. Ordinary readback qualifies any
+        # descendants too. The Binder's original-only view retains the
+        # source-qualified W→live ancestry established by _proof_witness
+        # but needs the later owner to prove the meaning of any descendants.
+        if original_development_witness:
+            revision = witness_revision
+        else:
+            _proof_ancestry(repository, token, witness_revision, revision)
         # A reconciliation after the accepted mutation must preserve the exact
         # application overlay, even when its final desired blobs were later changed.
         _lineage, descendants, _paths = _proof_comparison(
@@ -3668,7 +3969,11 @@ def prove_materialization(
             authored_parent,
         )
         immutable_witness = MaterializationWitness(
-            witness_revision, tuple((file.path, file.blob_sha) for file in request.files), revisions
+            witness_revision,
+            tuple((file.path, file.blob_sha) for file in request.files),
+            revisions,
+            observed_carrier_revision=observed_revision if original_development_witness else None,
+            native_marker_normalized=physical_marker_save and authored_parent is not None,
         )
         # The exact single-parent manifest witness preserves P's unrelated tree.
         # Divergent default-branch paths are an integration concern, not a
@@ -3701,30 +4006,32 @@ def prove_materialization(
                     request,
                     repository=repository,
                     token=token,
-                    current_revision=current_revision,
+                    current_revision=effect_default,
                     carrier_revision=revision,
                 )
             ):
                 raise RuntimeError("materialization carrier overlaps requested default paths")
-            if not committed_formal_result and default_advance.intersection(
-                file.path for file in request.files
+            if (
+                not committed_formal_result
+                and not original_development_witness
+                and default_advance.intersection(file.path for file in request.files)
             ):
                 _proof_ancestry(repository, token, witness_revision, current_revision)
             if (
                 not committed_formal_result
                 and not content_only_witness
-                and not (authored_parent is not None and accepted_revision == current_revision)
+                and not (authored_parent is not None and accepted_revision == effect_default)
             ):
                 # Compare current default against carrier history without confusing
                 # the mutation preimage with a historical default-branch base.
                 default_paths, carrier_paths = _divergent_path_evidence(
                     repository,
                     token,
-                    current_revision=current_revision,
+                    current_revision=effect_default,
                     carrier_revision=revision,
                 )
                 for path in default_paths & carrier_paths:
-                    if _content_sha_at(repository, token, path=path, revision=current_revision) != (
+                    if _content_sha_at(repository, token, path=path, revision=effect_default) != (
                         _content_sha_at(repository, token, path=path, revision=revision)
                     ):
                         raise RuntimeError(
@@ -3743,7 +4050,7 @@ def prove_materialization(
             return MaterializationProof(
                 "CONTRADICTORY", reason=str(error), historical_witness=immutable_witness
             )
-        if authored_parent is not None and not merged:
+        if (authored_parent is not None or original_development_witness) and not merged:
             recheck_native_carrier()
         return MaterializationProof(
             "COMPLETE",
@@ -4070,6 +4377,7 @@ def find_materialization_payload(
 
 __all__ = [
     "MaterializationRequest",
+    "NativeMarkerNormalization",
     "apply_materialization",
     "find_materialization_payload",
     "materialization_postcondition",

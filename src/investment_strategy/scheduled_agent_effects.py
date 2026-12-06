@@ -1811,6 +1811,10 @@ def _paged_github_list(
     )
 
 
+class _ApplicationDecisionAlreadyObserved(RuntimeError):
+    """A fresh marker must not claim an existing ACCEPT as this invocation's write."""
+
+
 def persist_native_application_evidence_comment(
     *,
     repository: str,
@@ -1820,6 +1824,7 @@ def persist_native_application_evidence_comment(
     errors: tuple[str, str, str, str],
     read: Callable[..., object | None],
     list_comments: Callable[[str, str, str], tuple[Mapping[str, object], ...]],
+    fresh_decision_request_id: int | None = None,
 ) -> int:
     """Single native comment lookup/write/fresh-proof owner for Application evidence.
 
@@ -1827,6 +1832,15 @@ def persist_native_application_evidence_comment(
     error contracts. Only durable GitHub Actions provenance can satisfy a write.
     """
     comments = list_comments(repository, token, f"issues/{issue_number}/comments?sort=created")
+    if fresh_decision_request_id is not None and any(
+        is_github_actions_comment(item)
+        and (record := parse_application_decision(item.get("body"))) is not None
+        and record.request_comment_id == fresh_decision_request_id
+        for item in comments
+    ):
+        # This is the mutation-adjacent list. A different body for the
+        # same request is just as ineligible as an identical prior ACCEPT.
+        raise _ApplicationDecisionAlreadyObserved("application marker decision already observed")
     matches = [
         item for item in comments if is_github_actions_comment(item) and item.get("body") == body
     ]
@@ -2018,7 +2032,8 @@ class GitHubEffectAdapter:
         self._physical_marker_save = physical_marker_save
         self._settled_reconciliation_base = settled_reconciliation_base
         self._physical_development_save = physical_development_save
-        self._qualified_marker_request: MaterializationRequest | None = None
+        self._qualified_marker_proof: MaterializationProof | None = None
+        self._marker_acceptance_observed = False
         self._qualified_delivery_evidence: dict[str, object] | None = None
         self._accepted_correction_observer = (
             accepted_correction_observer if accepted_intent else None
@@ -2254,6 +2269,7 @@ class GitHubEffectAdapter:
         """Qualify publication independently of legacy checkpoint materialization."""
         from investment_strategy.issue_comment_bridge import (
             qualify_initial_implementation_delivery,
+            qualify_retained_implementation_delivery,
         )
 
         current_revision = self.current_revision
@@ -2324,6 +2340,25 @@ class GitHubEffectAdapter:
                     or evidence.get("revision") != revision
                     or evidence.get("result_kind") != result_kind
                 ):
+                    return False
+                finding_fields = {
+                    "finding_application_correlation",
+                    "finding_accepted_decision_sha256",
+                    "finding_revision",
+                }
+                if not finding_fields.intersection(evidence):
+                    retained = qualify_retained_implementation_delivery(
+                        self.repository,
+                        self.token,
+                        source=self.source,
+                        record=record,
+                        current_revision=current_revision,
+                        default_branch=default_branch,
+                        read=_github_json,
+                    )
+                    if retained != evidence:
+                        return False
+                elif not finding_fields.issubset(evidence):
                     return False
                 self._qualified_delivery_evidence = evidence
                 return self._delivery_carrier_matches() or (
@@ -3201,6 +3236,10 @@ class GitHubEffectAdapter:
                 and self._default_branch_revision(default_branch) == current_revision
             ):
                 return False
+            if self._physical_marker_save and self.accepted_intent:
+                # The accepted marker's original effect is observed before
+                # mutation guards. A missing postcondition is not a new grant.
+                return False
             proof = prove_materialization(
                 payload,
                 self.source,
@@ -3211,6 +3250,7 @@ class GitHubEffectAdapter:
                 accepted_authorization_revision=self.authorization_revision,
                 allow_pending_continuation=self.allow_pending_continuation,
                 accepted_intent=self.accepted_intent,
+                physical_marker_save=self._physical_marker_save,
             )
             if proof.disposition in {"CONTRADICTORY", "UNKNOWN"}:
                 # Unavailable source evidence is not an observed failed
@@ -3235,28 +3275,32 @@ class GitHubEffectAdapter:
                     ),
                 )
                 return False
-            if self._physical_marker_save and not self.accepted_intent:
-                if proof.disposition != "INCOMPLETE":
+            if self._physical_marker_save:
+                if proof.disposition != "INCOMPLETE" or proof.application_request != request:
                     return False
-                if self._qualified_marker_request != request:
-                    # The first guard precedes ACCEPT. Later guards still prove
-                    # the physical preimage; do not reclassify our own ACCEPT
-                    # as a new predecessor within this invocation.
-                    from investment_strategy.issue_comment_bridge import (
-                        qualify_initial_marker_save,
-                    )
+                if self._qualified_marker_proof is not None:
+                    # After our own ACCEPT, repeat the mechanical proof, not
+                    # the ingress decision. A changed projection is not the
+                    # normalization or scope accepted in this invocation.
+                    return proof == self._qualified_marker_proof
 
-                    if self.request_comment_id is None or not qualify_initial_marker_save(
-                        self.repository,
-                        self.token,
-                        request=request,
-                        source=self.source,
-                        request_comment_id=self.request_comment_id,
-                        current_revision=current_revision,
-                        default_branch=default_branch,
-                    ):
-                        return False
-                    self._qualified_marker_request = request
+                from investment_strategy.issue_comment_bridge import (
+                    qualify_initial_marker_save,
+                )
+
+                if self.request_comment_id is None or not qualify_initial_marker_save(
+                    self.repository,
+                    self.token,
+                    request=request,
+                    source=self.source,
+                    request_comment_id=self.request_comment_id,
+                    current_revision=current_revision,
+                    default_branch=default_branch,
+                    read=_github_json,
+                    marker_normalization=proof.marker_normalization,
+                ):
+                    return False
+                self._qualified_marker_proof = proof
             return proof.disposition in {"COMPLETE", "INCOMPLETE"}
         if operation == "issue-label-add":
             return True
@@ -3792,6 +3836,19 @@ class GitHubEffectAdapter:
             default_branch = self._default_branch()
             if default_branch is None or self.current_revision is None:
                 raise RuntimeError("application materialization default branch is unavailable")
+            marker_proof = self._qualified_marker_proof
+            if self._physical_marker_save and (
+                self.accepted_intent
+                or marker_proof is None
+                or marker_proof.application_request
+                != find_materialization_payload(payload, self.source)
+            ):
+                raise RuntimeError("physical marker save has no fresh Phase-A proof")
+            marker_normalization = (
+                None if marker_proof is None else marker_proof.marker_normalization
+            )
+            if self._physical_marker_save and not self._marker_acceptance_observed:
+                raise RuntimeError("physical marker save lacks observed ACCEPT")
             target = apply_materialization(
                 payload,
                 self.source,
@@ -3803,9 +3860,11 @@ class GitHubEffectAdapter:
                 promote_change=self.materialization_promote_change,
                 validated_revision=self.validated_materialization_revision,
                 allow_pending_continuation=self.allow_pending_continuation,
-                accepted_intent=self.accepted_intent,
+                accepted_intent=self.accepted_intent or self._marker_acceptance_observed,
                 settled_reconciliation_base=self._settled_reconciliation_base,
                 physical_development_save=self._physical_development_save,
+                physical_marker_save=self._physical_marker_save,
+                expected_marker_normalization=marker_normalization,
             )
             self._materialization_targets[effect] = target
             if self.materialization_promote_change:
@@ -4109,22 +4168,27 @@ class GitHubEffectAdapter:
         *,
         body: str,
         marker: str,
+        fresh_decision_request_id: int | None = None,
     ) -> bool:
         """Reuse the same native comment owner as activation/recovery evidence."""
-        persist_native_application_evidence_comment(
-            repository=self.repository,
-            token=self.token,
-            issue_number=self.source.issue_number,
-            body=body,
-            errors=(
-                f"{marker} evidence is duplicated",
-                f"{marker} evidence postcondition was not observed",
-                f"{marker} evidence postcondition was not observed",
-                f"{marker} evidence fresh postcondition was not observed",
-            ),
-            read=_github_json,
-            list_comments=_paged_github_list,
-        )
+        try:
+            persist_native_application_evidence_comment(
+                repository=self.repository,
+                token=self.token,
+                issue_number=self.source.issue_number,
+                body=body,
+                errors=(
+                    f"{marker} evidence is duplicated",
+                    f"{marker} evidence postcondition was not observed",
+                    f"{marker} evidence postcondition was not observed",
+                    f"{marker} evidence fresh postcondition was not observed",
+                ),
+                read=_github_json,
+                list_comments=_paged_github_list,
+                fresh_decision_request_id=fresh_decision_request_id,
+            )
+        except _ApplicationDecisionAlreadyObserved:
+            return False
         return True
 
     def persist_application_decision(
@@ -4198,11 +4262,19 @@ class GitHubEffectAdapter:
             # retained as evidence in the decision record, but it must not be
             # replayed as an authority check or the accepted intent becomes
             # unable to resume once the original transport envelope is gone.
-            return True
-        return self._persist_application_evidence_comment(
+            # A competing or earlier ACCEPT is not proof that this
+            # invocation owns the physical marker's still-missing write.
+            return self._qualified_marker_proof is None
+        observed = self._persist_application_evidence_comment(
             body=body,
             marker=APPLICATION_DECISION_MARKER,
+            fresh_decision_request_id=(
+                self.request_comment_id if self._qualified_marker_proof is not None else None
+            ),
         )
+        if observed and disposition == "ACCEPTED" and self._qualified_marker_proof is not None:
+            self._marker_acceptance_observed = True
+        return observed
 
     def apply(self, effect: StagedEffect) -> None:
         payload = _effect_payload(effect)
@@ -4286,6 +4358,7 @@ class GitHubEffectAdapter:
             accepted_authorization_revision=self.authorization_revision,
             allow_pending_continuation=self.allow_pending_continuation,
             accepted_intent=self.accepted_intent,
+            physical_marker_save=self._physical_marker_save,
         )
 
     def _observe_github_mutation(

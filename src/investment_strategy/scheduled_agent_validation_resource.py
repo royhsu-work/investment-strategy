@@ -1581,6 +1581,7 @@ def _native_clean_integration_tree(
     default: str,
     common: str,
     files: tuple[WorkProductFile, ...],
+    marker_only: bool = False,
 ) -> _NativeIntegration:
     """Fetch exact object identities and let Git determine the complete integration."""
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None or not all(
@@ -1693,6 +1694,8 @@ def _native_clean_integration_tree(
         )
         git("read-tree", tree)
         qualified_desired: set[str] = set()
+        if marker_only and len(files) != 1:
+            raise RuntimeError("native integration requires an exact marker-only manifest")
         for file in files:
             entry = normalized.get(file.path)
             if (
@@ -1700,9 +1703,9 @@ def _native_clean_integration_tree(
                 or entry[:2] not in {("100644", "blob"), ("100755", "blob")}
                 or entry[2] != file.expected_sha
             ):
-                raise RuntimeError(
-                    "ordinary native integration manifest preimage is stale or unsafe"
-                )
+                raise RuntimeError("native integration manifest preimage is stale or unsafe")
+            if marker_only and before.get(file.path) != entry:
+                raise RuntimeError("native marker integration changed the exact carrier preimage")
             if file.blob_sha not in qualified_desired:
                 observed_kind = invoke("cat-file", "-t", file.blob_sha)
                 if observed_kind.returncode == 0:
@@ -1714,6 +1717,12 @@ def _native_clean_integration_tree(
                     # existing GitHub ingress. Try only the exact authorized OID.
                     data = _read_exact_ingress_blob(repository, token, file.blob_sha)
                 _verify_git_blob_identity(file.blob_sha, data)
+                if marker_only:
+                    original = native_blob(entry[2])
+                    if not _task_marker_update_is_monotonic(
+                        original.decode("utf-8"), data.decode("utf-8")
+                    ):
+                        raise RuntimeError("native integration task update is not checkbox-only")
                 qualified_desired.add(file.blob_sha)
             git("update-index", "--cacheinfo", entry[0], file.blob_sha, file.path)
         # The already proven blob may exist only on GitHub. Native Git still
