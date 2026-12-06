@@ -55,6 +55,11 @@ _MARKER_SPEC_PATH = "openspec/specs/scheduled-agent-workflow/spec.md"
 _MARKER_REQUIREMENT = b"Entitled saves share exact Git proof without sharing effect authority"
 # The full reviewed Requirement and every Scenario, not a title/version check.
 _MARKER_REQUIREMENT_SHA256 = "92b04fa1902a1419a950d1429df20f01d8b9d598816870d3e002da4e023c5b80"
+_MARKER_RECOVERY_REQUIREMENT = (
+    b"Ungranted normalized marker plan recovery preserves the accepted effect"
+)
+_MARKER_RECOVERY_SHA256 = "4257f9de480c58839eca16d84455e735b0165445da224471545fdf77d7dfe2bf"
+
 _CANONICAL_SPEC = re.compile(r"openspec/specs/[a-z0-9][a-z0-9-]*/spec\.md")
 _REQ_HEADING = re.compile(rb"(?m)^### Requirement: ([^\r\n]+)\n")
 _SECTION_HEADING = re.compile(rb"(?m)^## ([^\r\n]+)\n")
@@ -203,6 +208,30 @@ def _has_exact_marker_rule(requirements: Mapping[bytes, bytes]) -> bool:
     return hashlib.sha256(exact).hexdigest() == _MARKER_REQUIREMENT_SHA256
 
 
+def _exact_marker_recovery_addition(
+    prior: tuple[bytes, dict[bytes, bytes]],
+    observed: tuple[bytes, dict[bytes, bytes]],
+) -> bool:
+    """The exact released recovery amendment, not permission for new marker ingress."""
+    previous, current = prior[1], observed[1]
+    addition = current.get(_MARKER_RECOVERY_REQUIREMENT)
+    if (
+        prior[0] != observed[0]
+        or addition is None
+        or _MARKER_RECOVERY_REQUIREMENT in previous
+        or not _has_exact_marker_rule(current)
+        or hashlib.sha256(
+            b"### Requirement: " + _MARKER_RECOVERY_REQUIREMENT + b"\n" + addition
+        ).hexdigest()
+        != _MARKER_RECOVERY_SHA256
+    ):
+        return False
+    removed = {_MARKER_RECOVERY_REQUIREMENT}
+    if _MARKER_REQUIREMENT not in previous:
+        removed.add(_MARKER_REQUIREMENT)
+    return previous == {name: body for name, body in current.items() if name not in removed}
+
+
 def project_marker_archive(
     normalized: MarkerContextTree, *, change: str
 ) -> dict[str, bytes] | None:
@@ -289,6 +318,7 @@ def marker_default_context_applies(
     head: MarkerContextTree,
     normalized: MarkerContextTree,
     historical_default_is_ancestor: bool,
+    allow_marker_recovery: bool = False,
 ) -> bool:
     """Prove only that old approved slice semantics apply to this marker write.
 
@@ -341,10 +371,13 @@ def marker_default_context_applies(
     new = default_canonical[_MARKER_SPEC_PATH]
     parsed_old = _canonical_sections(old)
     parsed_new = _canonical_sections(new)
-    if (
-        parsed_old is None
-        or parsed_new is None
-        or _MARKER_REQUIREMENT in parsed_old[1]
+    if parsed_old is None or parsed_new is None:
+        return False
+    if allow_marker_recovery:
+        if not _exact_marker_recovery_addition(parsed_old, parsed_new):
+            return False
+    elif (
+        _MARKER_REQUIREMENT in parsed_old[1]
         or not _has_exact_marker_rule(parsed_new[1])
         or not new.startswith(
             old.rstrip(b"\n") + b"\n\n### Requirement: " + _MARKER_REQUIREMENT + b"\n"

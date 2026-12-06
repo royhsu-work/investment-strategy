@@ -16,7 +16,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, Never, TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -44,6 +44,7 @@ from investment_strategy.scheduled_agent_application_carrier import (
 from investment_strategy.scheduled_agent_application_materialization import (
     MaterializationProof,
     MaterializationRequest,
+    _materialize_implementation_target,
     find_materialization_payload,
     materialization_requires_validation,
     observe_materialization_target,
@@ -9428,6 +9429,110 @@ def _apply_native_reserved_forward_correction(
     return 0
 
 
+def _qualify_marker_replacement(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    continuation: ApplicationContinuationRequest,
+    trigger: int,
+    predecessor: ApplicationRecoveryArtifact,
+    materialization: MaterializationRequest,
+    current_revision: str,
+    default_branch: str,
+) -> Callable[[], Never]:
+    from investment_strategy.issue_comment_bridge import (
+        ApplicationCompletion,
+        _qualify_marker_save_scope,
+        qualify_application_completion,
+    )
+
+    source = WorkerRequest(record.issue_number, record.role, record.action)
+
+    def observe_supersession() -> ApplicationCompletion:
+        result = qualify_application_completion(
+            repository,
+            token,
+            source=source,
+            current_revision=current_revision,
+            read=_github_json,
+            _marker_continuation=(record, trigger, continuation),
+        )
+        if (
+            result.marker_transport is None
+            or result.marker_transport.disposition != "PLAN_SUPERSEDED"
+            or result.recovery_artifact != predecessor
+            or result.request_comment_id != record.request_comment_id
+            or result.qualified_carrier is not None
+            or result.quality_obligation is not None
+        ):
+            raise RuntimeError("original marker supersession is not independently qualified")
+        return result
+
+    result = observe_supersession()
+    if result.marker_transport is None:
+        raise RuntimeError("missing superseded marker plan")
+    original = result.marker_transport
+    proof = prove_materialization(
+        json.loads(
+            parse_effect_batch(record.raw_worker_result, source, authorized_change=record.change)
+            .effects[0]
+            .payload_json
+        ),
+        source,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        default_branch=default_branch,
+        accepted_authorization_revision=record.authorization_revision,
+        accepted_intent=True,
+        physical_marker_save=True,
+        superseded_marker_plan=original.carrier.plan,
+    )
+    normalization = proof.marker_normalization
+    if (
+        proof.disposition != "INCOMPLETE"
+        or proof.application_request != materialization
+        or proof.native_implementation_save is None
+        or normalization is None
+        or not _qualify_marker_save_scope(
+            repository,
+            token,
+            source=source,
+            request=materialization,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            scope_renewal=result.scope_renewal,
+            read=_github_json,
+            marker_normalization=normalization,
+            allow_marker_recovery=True,
+        )
+    ):
+        raise RuntimeError("replacement marker normalization or original scope is unqualified")
+
+    def construct() -> Never:
+        try:
+            _materialize_implementation_target(
+                materialization,
+                source,
+                repository=repository,
+                token=token,
+                current_revision=current_revision,
+                default_branch=default_branch,
+                physical_marker_save=True,
+                native_implementation_save=proof.native_implementation_save,
+            )
+        except CarrierRequired as exc:
+            if observe_supersession().marker_transport != original:
+                raise RuntimeError(
+                    "original marker evidence changed during replacement construction"
+                ) from exc
+            raise
+        raise RuntimeError("replacement marker did not stop at the existing Carrier boundary")
+
+    return construct
+
+
 def _main_unprotected(context: ApplicationExceptionContext) -> int:
     """Apply one worker result after fresh repository authorization."""
 
@@ -9802,12 +9907,57 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             parsed_materialization, plan.source
         )
 
+    marker_replacement = None
+    if (
+        marker_only
+        and parsed_materialization is not None
+        and accepted_intent is not None
+        and continuation is not None
+        and event_comment_id is not None
+        and accepted_intent.authorization_revision != args.revision
+        and isinstance(predecessor_evidence, ApplicationRecoveryArtifact)
+        and isinstance(failure := predecessor_evidence.document.get("failure_evidence"), Mapping)
+        and _accepted_recovery_boundary(failure) == "CARRIER"
+        and predecessor_evidence.recovery_attempt == 1
+        and predecessor_evidence.document.get("current_revision")
+        == accepted_intent.authorization_revision
+        # A completed physical effect never enters missing-effect construction.
+        and _fresh_branch_head(repository, token, parsed_materialization.branch)
+        == parsed_materialization.base_sha
+    ):
+        if (
+            args.run_attempt != 1
+            or args.validation_passed
+            or os.environ.get("GITHUB_EVENT_NAME") != "issue_comment"
+            or os.environ.get("GITHUB_WORKFLOW_SHA") != args.revision
+            or not _initial_test_save_native_invocation(
+                repository,
+                token,
+                comment_id=event_comment_id,
+                default_branch=args.default_branch,
+                revision=args.revision,
+            )
+        ):
+            raise RuntimeError("marker replacement is not an exact native invocation")
+        marker_replacement = _qualify_marker_replacement(
+            repository,
+            token,
+            record=accepted_intent,
+            continuation=continuation,
+            trigger=event_comment_id,
+            predecessor=predecessor_evidence,
+            materialization=parsed_materialization,
+            current_revision=args.revision,
+            default_branch=args.default_branch,
+        )
+
     # Re-observe the accepted carrier for both physical saves and historical
     # completion bundles. Only the latter can carry a formal result obligation.
     defer_accepted_checkpoint = False
     historical_formal_only = False
     if (
-        accepted_intent is not None
+        marker_replacement is None
+        and accepted_intent is not None
         and plan.source.role == "executor"
         and plan.source.action == "implement-change"
         and materialization is not None
@@ -10351,6 +10501,8 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 options["proven_empty_original_effects"] = True
         if settled_reconciliation_base is not None:
             options["settled_reconciliation_base"] = settled_reconciliation_base
+        if marker_replacement is not None:
+            marker_replacement()
         batch, result = run_guarded_effect_application(
             application_worker_result,
             source=plan.source,

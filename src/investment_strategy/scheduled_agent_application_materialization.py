@@ -1914,6 +1914,54 @@ def _prepare_native_implementation_parent(
     return normalization, tree
 
 
+def _marker_plan_objects(
+    repository: str,
+    request: MaterializationRequest,
+    source: WorkerRequest,
+    plan: CarrierPlan,
+) -> tuple[str, str, str] | None:
+    """Bind the exact marker plan to H, its detached authored parent N and T."""
+    ref = f"refs/heads/{request.branch}"
+    target, parents, tree = (
+        plan.requested.get("sha"),
+        plan.requested.get("commit_parents"),
+        plan.requested.get("commit_tree_sha"),
+    )
+    if (
+        plan.operation != "pull-request-head-update"
+        or plan.repository != repository
+        or plan.issue_number != source.issue_number
+        or plan.change != request.change
+        or plan.action != source.action
+        or plan.force
+        or plan.requested.get("force") is not False
+        or plan.target.get("repository") != repository
+        or plan.target.get("pull_request_number") != request.pr_number
+        or plan.target.get("ref") != ref
+        or plan.requested.get("ref") != ref
+        or plan.expected.get("ref_sha") != request.base_sha
+        or plan.requested.get("expected_head_sha") != request.base_sha
+        or plan.requested.get("commit_message") != request.message
+        or not isinstance(target, str)
+        or not _valid_sha(target)
+        or target == request.base_sha
+        or not isinstance(parents, list)
+        or len(parents) != 1
+        or not isinstance(parent := parents[0], str)
+        or not _valid_sha(parent)
+        or parent == request.base_sha
+        or not isinstance(tree, str)
+        or not _valid_sha(tree)
+        or plan.expected_postcondition.get("ref") != ref
+        or plan.expected_postcondition.get("ref_sha") != target
+        or plan.expected_postcondition.get("pull_request_number") != request.pr_number
+        or plan.expected_postcondition.get("pull_request_head_sha") != target
+        or plan.expected_postcondition.get("commit_tree_sha") != tree
+    ):
+        return None
+    return parent, target, tree
+
+
 def _proof_native_implementation_witness(
     request: MaterializationRequest,
     *,
@@ -3266,6 +3314,8 @@ def prove_materialization(
     committed_formal_result: bool = False,
     physical_marker_save: bool = False,
     original_development_witness: bool = False,
+    marker_producer_plan: CarrierPlan | None = None,
+    superseded_marker_plan: CarrierPlan | None = None,
 ) -> MaterializationProof:
     """The sole read-only owner of materialized durable consequence completion.
 
@@ -3312,6 +3362,26 @@ def prove_materialization(
         ):
             raise RuntimeError("work-product source has no required OpenSpec review gate")
         accepted_revision = accepted_authorization_revision or current_revision
+        marker_basis = accepted_revision
+        observed_marker = None
+        marker_plan = marker_producer_plan or superseded_marker_plan
+        if marker_plan is not None:
+            observed_marker = _marker_plan_objects(repository, request, source, marker_plan)
+            if (
+                observed_marker is None
+                or not physical_marker_save
+                or not accepted_intent
+                or accepted_authorization_revision is None
+                or (marker_producer_plan is not None and superseded_marker_plan is not None)
+                or (marker_plan.authorization_revision == accepted_revision)
+                != (superseded_marker_plan is not None)
+                or (superseded_marker_plan is not None and accepted_revision == current_revision)
+            ):
+                raise RuntimeError("accepted marker plan is not source-qualified")
+            if marker_producer_plan is not None:
+                marker_basis = marker_plan.authorization_revision
+                _proof_ancestry(repository, token, accepted_revision, marker_basis)
+                _proof_ancestry(repository, token, marker_basis, current_revision)
         if not all(
             _valid_sha(value)
             for value in (
@@ -3664,10 +3734,21 @@ def prove_materialization(
                 token=token,
                 revision=revision,
                 current_revision=effect_default,
-                native_authorization_revision=accepted_revision if native_scope else None,
+                native_authorization_revision=marker_basis if native_scope else None,
                 native_witness=note_native_witness,
                 physical_marker_save=physical_marker_save,
             )
+        if marker_producer_plan is not None and (
+            witness_revision is None
+            or authored_parent is None
+            or observed_marker
+            != (
+                authored_parent,
+                witness_revision,
+                _revision_tree_snapshot(repository, token, witness_revision)[0],
+            )
+        ):
+            raise RuntimeError("replacement marker readback differs from the exact producer")
         if witness_revision is None:
             if original_development_witness:
                 raise RuntimeError("original development has no qualified write witness")
@@ -3676,7 +3757,7 @@ def prove_materialization(
             if (
                 not merged
                 and native_scope
-                and accepted_revision == current_revision
+                and (accepted_revision == current_revision or superseded_marker_plan is not None)
                 and revision == request.base_sha
             ):
                 normalization = _native_implementation_save(
