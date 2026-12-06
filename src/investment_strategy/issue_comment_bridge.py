@@ -8590,99 +8590,111 @@ def _native_strict_marker_evidence(
         "Show active changes",
         "Validate all OpenSpec artifacts",
     )
-    observed: list[tuple[int, int, int]] = []
-    for event in ("push", "pull_request"):
-        runs = _complete_workflow_runs(
-            repository,
-            token,
-            "openspec-validate.yml",
-            read=read,
-            event=event,
-            head_sha=revision,
-            require_count=True,
-        )
-        if runs is None:
-            return ()
-        for run in runs:
-            if run.get("head_branch") != branch:
-                continue
-            run_id = _positive_int(run.get("id"))
-            attempt = _positive_int(run.get("run_attempt"))
-            if run_id is None or attempt is None:
+    action_events = ("push", "pull_request")
+    targets: list[tuple[str | None, int, int, int | None]] = []
+    if accepted_boundary is not None:
+        # The exact re-read of each cited attempt binds repository, workflow,
+        # trigger, branch, checkout and unique job. An uncited later run or
+        # retry neither changes membership nor reopens an immutable verdict.
+        targets.extend((None, *identity) for identity in sorted(accepted_boundary[1]))
+    else:
+        for event in action_events:
+            runs = _complete_workflow_runs(
+                repository,
+                token,
+                "openspec-validate.yml",
+                read=read,
+                event=event,
+                head_sha=revision,
+                require_count=True,
+            )
+            if runs is None:
                 return ()
-            for number in range(1, attempt + 1):
-                row = read(repository, token, f"actions/runs/{run_id}/attempts/{number}")
-                if not isinstance(row, Mapping):
+            for run in runs:
+                if run.get("head_branch") != branch:
+                    continue
+                run_id = _positive_int(run.get("id"))
+                attempt = _positive_int(run.get("run_attempt"))
+                if run_id is None or attempt is None:
                     return ()
-                repo = row.get("repository")
-                head_repo = row.get("head_repository")
-                if (
-                    row.get("id") != run_id
-                    or row.get("run_attempt") != number
-                    or row.get("path") != path
-                    or row.get("event") != event
-                    or row.get("head_sha") != revision
-                    or row.get("head_branch") != branch
-                    or not isinstance(repo, Mapping)
-                    or repo.get("full_name") != repository
-                    or not isinstance(head_repo, Mapping)
-                    or head_repo.get("full_name") != repository
-                    or row.get("status") != "completed"
-                    or row.get("conclusion") != "success"
-                ):
-                    return ()
-                jobs = github_complete_job_inventory(
-                    repository, token, run_id=run_id, run_attempt=number, read=read
-                )
-                if jobs is None or len(jobs) != 1:
-                    return ()
-                job = jobs[0]
-                job_id = _positive_int(job.get("id"))
-                steps = job.get("steps")
-                if (
-                    job_id is None
-                    or job.get("name") != "validate"
-                    or job.get("run_id") != run_id
-                    or job.get("run_attempt") != number
-                    or job.get("head_sha") != revision
-                    or job.get("status") != "completed"
-                    or job.get("conclusion") != "success"
-                    or not isinstance(steps, list)
-                ):
-                    return ()
-                executed = tuple(
-                    step
-                    for step in steps
-                    if isinstance(step, Mapping)
-                    and step.get("name") in required_steps
-                    and step.get("status") == "completed"
-                    and step.get("conclusion") == "success"
-                )
-                if tuple(step.get("name") for step in executed) != required_steps:
-                    return ()
-                identity = run_id, number, job_id
-                if accepted_boundary is not None and identity in accepted_boundary[1]:
-                    # A successful attempt today cannot backdate the accepted
-                    # publication's original native validation verdict.
-                    cutoff = accepted_boundary[0]
-                    job_start = _quality_time(job.get("started_at"))
-                    job_end = _quality_time(job.get("completed_at"))
-                    strict_start = _quality_time(executed[-1].get("started_at"))
-                    strict_end = _quality_time(executed[-1].get("completed_at"))
-                    if (
-                        job_start is None
-                        or job_end is None
-                        or strict_start is None
-                        or strict_end is None
-                        or not job_start <= strict_start <= strict_end <= job_end
-                        or strict_end >= cutoff
-                    ):
-                        return ()
-                if not _recovery_review_log_proves_checkout(
-                    _github_job_log(repository, token, job_id), repository, revision
-                ):
-                    return ()
-                observed.append(identity)
+                targets.extend((event, run_id, number, None) for number in range(1, attempt + 1))
+
+    observed: list[tuple[int, int, int]] = []
+    for expected_event, run_id, number, cited_job in targets:
+        row = read(repository, token, f"actions/runs/{run_id}/attempts/{number}")
+        if not isinstance(row, Mapping):
+            return ()
+        repo = row.get("repository")
+        head_repo = row.get("head_repository")
+        if (
+            row.get("id") != run_id
+            or row.get("run_attempt") != number
+            or row.get("path") != path
+            or row.get("event") not in action_events
+            or (expected_event is not None and row.get("event") != expected_event)
+            or row.get("head_sha") != revision
+            or row.get("head_branch") != branch
+            or not isinstance(repo, Mapping)
+            or repo.get("full_name") != repository
+            or not isinstance(head_repo, Mapping)
+            or head_repo.get("full_name") != repository
+            or row.get("status") != "completed"
+            or row.get("conclusion") != "success"
+        ):
+            return ()
+        jobs = github_complete_job_inventory(
+            repository, token, run_id=run_id, run_attempt=number, read=read
+        )
+        if jobs is None or len(jobs) != 1:
+            return ()
+        job = jobs[0]
+        job_id = _positive_int(job.get("id"))
+        steps = job.get("steps")
+        if (
+            job_id is None
+            or (cited_job is not None and job_id != cited_job)
+            or job.get("name") != "validate"
+            or job.get("run_id") != run_id
+            or job.get("run_attempt") != number
+            or job.get("head_sha") != revision
+            or job.get("status") != "completed"
+            or job.get("conclusion") != "success"
+            or not isinstance(steps, list)
+        ):
+            return ()
+        executed = tuple(
+            step
+            for step in steps
+            if isinstance(step, Mapping)
+            and step.get("name") in required_steps
+            and step.get("status") == "completed"
+            and step.get("conclusion") == "success"
+        )
+        if tuple(step.get("name") for step in executed) != required_steps:
+            return ()
+        identity = run_id, number, job_id
+        if accepted_boundary is not None:
+            # A successful attempt today cannot backdate the accepted
+            # publication's original native validation verdict.
+            cutoff = accepted_boundary[0]
+            job_start = _quality_time(job.get("started_at"))
+            job_end = _quality_time(job.get("completed_at"))
+            strict_start = _quality_time(executed[-1].get("started_at"))
+            strict_end = _quality_time(executed[-1].get("completed_at"))
+            if (
+                job_start is None
+                or job_end is None
+                or strict_start is None
+                or strict_end is None
+                or not job_start <= strict_start <= strict_end <= job_end
+                or strict_end >= cutoff
+            ):
+                return ()
+        if not _recovery_review_log_proves_checkout(
+            _github_job_log(repository, token, job_id), repository, revision
+        ):
+            return ()
+        observed.append(identity)
     return tuple(observed)
 
 
@@ -9447,6 +9459,19 @@ def _renewal_native_application(
     ):
         return None
     steps = cast(list[object], job["steps"])
+    # The ordinary recovery upload is also emitted by successful no-ref
+    # Application stages; it is neither a Carrier plan nor a write witness.
+    regular_uploads = (
+        ("Upload exact application recovery evidence", ("success", "skipped")),
+        (
+            "Upload final exact application recovery evidence",
+            ("success", "skipped") if validation_revision is not None else ("skipped",),
+        ),
+    )
+    for name, allowed in regular_uploads:
+        upload = [step for step in steps if isinstance(step, Mapping) and step.get("name") == name]
+        if len(upload) != 1 or upload[0].get("conclusion") not in allowed:
+            return None
     required_times: dict[str, tuple[datetime, datetime]] = {}
     for name, conclusion in (
         ("Record exact checked-out default-branch revision", "success"),
@@ -9455,8 +9480,6 @@ def _renewal_native_application(
         ("Upload exact external carrier plan", "skipped"),
         ("End invocation at CarrierRequired boundary", "skipped"),
         ("Upload pre-ACCEPT or interrupted application exception evidence", "skipped"),
-        ("Upload exact application recovery evidence", "skipped"),
-        ("Upload final exact application recovery evidence", "skipped"),
         ("Upload post-validation application exception evidence", "skipped"),
         *(
             (name, "success" if validation_revision is not None else "skipped")
