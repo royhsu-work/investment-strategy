@@ -8,11 +8,13 @@ import sys
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from investment_strategy import issue_comment_bridge as bridge
+from investment_strategy.scheduled_agent_carrier import make_carrier_plan
 from investment_strategy.scheduled_agent_checkin import checkin_title
 from investment_strategy.scheduled_agent_formal_qualification import QualificationDecision
 from investment_strategy.workflow_dispatch import ObservationProvenance
@@ -60,6 +62,14 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
         ("same-head-renewal", True),
         ("additive-rule-dispatch", True),
         ("additive-rule-after-t-pending", True),
+        ("additive-rule-after-t-carrier-ready", True),
+        ("additive-rule-after-t-carrier-complete", True),
+        ("additive-rule-after-t-carrier-wrong-source", False),
+        ("additive-rule-after-t-carrier-wrong-ref", False),
+        ("additive-rule-after-t-carrier-missing-recovery", False),
+        ("additive-rule-after-t-carrier-missing-plan", False),
+        ("additive-rule-after-t-carrier-wrong-digest", False),
+        ("additive-rule-after-t-carrier-unknown", False),
         ("additive-rule-after-t-green", True),
         ("additive-rule-after-t-fail-dispatch", True),
         ("additive-rule-after-t-fail-repair", True),
@@ -122,10 +132,17 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     additive = mode.startswith("additive-rule-")
     after_marker = mode.startswith("additive-rule-after-t-")
     failed_t = mode.startswith("additive-rule-after-t-fail-")
+    carrier_handoff = mode.startswith("additive-rule-after-t-carrier-")
     repaired_t = mode.endswith("repaired-r")
     repair_accept_time = "2026-12-05T18:50:10Z"
     repair_decision = None
-    live_revision = REPAIR_R if repaired_t else POST_MARKER_T
+    live_revision = (
+        REPAIR_R
+        if repaired_t
+        else HEAD
+        if carrier_handoff and not mode.endswith("carrier-complete")
+        else POST_MARKER_T
+    )
     marker_decision = None
     post_accept_time = "2026-12-05T18:46:03Z"
     h_attempt = bridge.NativeQualityAttempt(47547473291, 1, "PASS", 145759253046, HEAD, HEAD, None)
@@ -623,6 +640,104 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         marker_effect_revision=None,
         obligation_id="e" * 64,
     )
+    carrier_evidence: bridge.QualifiedCarrierPlan | None = None
+    recovery_evidence: bridge.ApplicationRecoveryArtifact | None = None
+    pr_preimage: dict[str, Any] = {}
+    if carrier_handoff:
+        ref = (
+            "refs/heads/agent/wrong-carrier"
+            if mode.endswith("wrong-ref")
+            else f"refs/heads/{BRANCH}"
+        )
+        normalized = "5" * 40
+        tree = "8" * 40
+        message = "Save qualified task markers"
+        pr_preimage = {
+            "number": 530,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "Exact implementation carrier",
+            "body": f"Change: {CHANGE}",
+            "head": {"ref": BRANCH, "sha": HEAD, "repo": {"full_name": REPOSITORY}},
+            "base": {"ref": "main", "sha": DEFAULT, "repo": {"full_name": REPOSITORY}},
+        }
+        plan = make_carrier_plan(
+            repository=REPOSITORY,
+            issue_number=ISSUE,
+            change=CHANGE,
+            action=SOURCE.action,
+            authorization_revision=current_default,
+            operation="pull-request-head-update",
+            target={"repository": REPOSITORY, "pull_request_number": 530, "ref": ref},
+            expected={
+                "ref": ref,
+                "ref_sha": HEAD,
+                "pull_request": bridge.carrier_pr_identity(pr_preimage),
+                "commit_parents": [normalized],
+                "commit_tree_sha": tree,
+                "commit_message": message,
+            },
+            requested={
+                "ref": ref,
+                "sha": POST_MARKER_T,
+                "force": False,
+                "pull_request_number": 530,
+                "expected_head_sha": HEAD,
+                "commit_parents": [normalized],
+                "commit_tree_sha": tree,
+                "commit_message": message,
+            },
+            expected_postcondition={
+                "ref": ref,
+                "ref_sha": POST_MARKER_T,
+                "pull_request_number": 530,
+                "pull_request_head_sha": POST_MARKER_T,
+                "state": "open",
+                "merged": False,
+                "commit_sha": POST_MARKER_T,
+                "commit_parents": [normalized],
+                "commit_tree_sha": tree,
+                "commit_message": message,
+                "base_ref": "main",
+            },
+        )
+        carrier_evidence = bridge.QualifiedCarrierPlan(
+            ORIGINAL if mode.endswith("wrong-source") else MARKER,
+            47636115196,
+            1,
+            15982264750,
+            "sha256:" + "4" * 64,
+            plan,
+        )
+        recovery_evidence = bridge.ApplicationRecoveryArtifact(
+            run_id=carrier_evidence.run_id,
+            run_attempt=1,
+            job_id=146051000001,
+            artifact_id=15982588120,
+            artifact_digest="sha256:" + "3" * 64,
+            request_comment_id=MARKER,
+            accepted_decision_sha256=(
+                "a" * 64
+                if mode.endswith("wrong-digest")
+                else hashlib.sha256(raw[MARKER_ACCEPTED]["body"].encode()).hexdigest()
+            ),
+            failure_evidence_sha256="b" * 64,
+            recovery_episode_sha256="c" * 64,
+            recovery_attempt=1,
+            continuation_eligible=True,
+            document={
+                "prior_failure_evidence_sha256": [],
+                "failure_evidence": {
+                    "unfinished_boundary": "carrier-required",
+                    "mutation_status": "not-complete",
+                    "reason": "carrier_required",
+                    "carrier_plan_id": plan.plan_id,
+                    "completed_effect_indexes": [],
+                    "completed_effect_sha256": [],
+                },
+            },
+        )
     visits: list[int] = []
     verdict_visits: list[int] = []
 
@@ -830,6 +945,22 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
 
     def read(_repo: str, _token: str, url: str) -> dict[str, Any]:
+        if carrier_handoff:
+            if url == "git/ref/heads/main":
+                return {
+                    "ref": "refs/heads/main",
+                    "object": {"type": "commit", "sha": current_default},
+                }
+            if url == f"git/ref/heads/{BRANCH}":
+                return {
+                    "ref": f"refs/heads/{BRANCH}",
+                    "object": {"type": "commit", "sha": live_revision},
+                }
+            if url == "pulls/530":
+                return {
+                    **pr_preimage,
+                    "head": {**pr_preimage["head"], "sha": live_revision},
+                }
         if additive and url == f"compare/{DEFAULT}...{DEPLOYED_MARKER_RULE}":
             return compare(_repo, _token, url)
         if not url:
@@ -880,6 +1011,117 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 quality_obligation=repaired_obligation,
             )
         if marker_decision is not None and record == marker_decision:
+            if carrier_handoff:
+                assert carrier_evidence is not None and recovery_evidence is not None
+                blocked = mode.endswith("unknown")
+                readback = mode.endswith("carrier-complete")
+                draft_recovery = None if mode.endswith("missing-recovery") else recovery_evidence
+                draft_carrier = None if mode.endswith("missing-plan") else carrier_evidence
+
+                # This reducer fixture has synthetic commit IDs; supply the
+                # canonical detached Git proof at the same boundary as its
+                # other native observations. Do not replace the Plan/live-PR
+                # classifier or infer completion from the mocked report.
+                def native_marker_witness(request: Any, **facts: Any) -> bool:
+                    assert request.base_sha == HEAD and request.branch == BRANCH
+                    assert (
+                        facts["authored"],
+                        facts["normalization"],
+                        facts["accepted_revision"],
+                    ) == (
+                        POST_MARKER_T,
+                        normalized,
+                        current_default,
+                    )
+                    assert facts["marker_only"] is True
+                    return True
+
+                def authored_commit(
+                    _repo: str, _token: str, revision: str
+                ) -> tuple[dict[str, object], tuple[str, ...]]:
+                    assert revision == POST_MARKER_T
+                    return {"sha": POST_MARKER_T, "tree": {"sha": tree}, "message": message}, (
+                        normalized,
+                    )
+
+                # Actual application completion classifier, with native
+                # Artifact/current-attempt verdicts at their read boundary.
+                with monkeypatch.context() as local:
+                    local.setattr(bridge, "_proof_commit", authored_commit)
+                    # The pre-change Binder does not have this proof import.
+                    if hasattr(bridge, "_proof_native_implementation_witness"):
+                        local.setattr(
+                            bridge, "_proof_native_implementation_witness", native_marker_witness
+                        )
+                    local.setattr(
+                        bridge,
+                        "_application_runs",
+                        lambda *_a, **_kw: (
+                            {
+                                **attempt_row(MARKER),
+                                "id": carrier_evidence.run_id,
+                                "head_sha": current_default,
+                            },
+                        ),
+                    )
+                    local.setattr(
+                        bridge,
+                        "github_complete_run_jobs",
+                        lambda *_a, **_kw: SimpleNamespace(
+                            single_apply=bridge.QualifiedApplicationJob(
+                                recovery_evidence.job_id,
+                                "completed",
+                                "success",
+                                (
+                                    ("Upload exact external carrier plan", "success"),
+                                    ("Upload exact application recovery evidence", "success"),
+                                ),
+                            )
+                        ),
+                    )
+                    local.setattr(
+                        bridge, "_saved_development_quality_obligation", lambda *_a, **_kw: None
+                    )
+                    local.setattr(
+                        bridge,
+                        "_qualified_unapplied_terminal_carrier_effect",
+                        lambda *_a, **_kw: False,
+                    )
+                    local.setattr(
+                        bridge,
+                        "read_application_recovery_artifact",
+                        lambda *_a, **_kw: draft_recovery,
+                    )
+                    local.setattr(
+                        bridge,
+                        "_qualified_carrier_for_application_run",
+                        lambda *_a, **_kw: draft_carrier,
+                    )
+                    local.setattr(
+                        bridge,
+                        "_carrier_outcome_status",
+                        lambda **_kw: (
+                            ("BLOCKED", "application-completion-carrier-outcome-missing")
+                            if blocked
+                            else ("COMPLETE", None)
+                            if readback
+                            else ("NONE", None)
+                        ),
+                    )
+                    local.setattr(bridge, "_prior_dispatch_handoff_reason", lambda *_a, **_kw: None)
+                    return bridge._application_job(
+                        REPOSITORY,
+                        "fixture",
+                        MARKER,
+                        read=read,
+                        record=record,
+                        accepted_decision_sha256=hashlib.sha256(
+                            raw[MARKER_ACCEPTED]["body"].encode()
+                        ).hexdigest(),
+                        current_revision=current_default,
+                        current_dispatch_request_comment_id=POST_MARKER_DISPATCH,
+                        issue_comments=ledger,
+                    )
             if mode.endswith("missing-effect"):
                 return bridge.ApplicationCompletion("INVALID", "marker effect unobserved", MARKER)
             return bridge.ApplicationCompletion(
@@ -1272,7 +1514,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
             bridge, "_historical_development_verdict", historical_marker_predecessor
         )
 
-    if mode == "additive-rule-after-t-fail-dispatch":
+    if mode == "additive-rule-after-t-fail-dispatch" or carrier_handoff:
         # Run the native Dispatch entry point: inject only preflight/read
         # observations while preserving Binder and actual dispatch rendering.
         binder = bridge.qualify_application_completion
@@ -1342,6 +1584,32 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
         assert bridge.main() == 0
         result_doc = bridge.parse_dispatch_result_document(payload.read_bytes())
+        if carrier_handoff:
+            assert visits.count(MARKER) == 1  # Actual causal prefix reaches original ACCEPT.
+            assert result_doc.disposition == "FAIL_CLOSED"
+            assert result_doc.issue_number is None and result_doc.action is None
+            if reusable:
+                readback = mode.endswith("carrier-complete")
+                assert result_doc.reason == (
+                    "application-completion-continuation-required"
+                    if readback
+                    else "application-completion-carrier-required"
+                )
+                assert result_doc.qualified_carrier == (None if readback else carrier_evidence)
+                assert result_doc.application_continuation is not None
+                continuation = bridge.parse_application_continuation_request(
+                    result_doc.application_continuation
+                )
+                assert continuation is not None and recovery_evidence is not None
+                assert continuation.original_request_comment_id == MARKER
+                assert (
+                    continuation.accepted_decision_sha256
+                    == recovery_evidence.accepted_decision_sha256
+                )
+            else:
+                assert result_doc.qualified_carrier is None
+                assert result_doc.application_continuation is None
+            return
         assert result_doc.disposition == "AUTHORIZE", result_doc.reason
         assert (result_doc.issue_number, result_doc.role, result_doc.action) == (
             ISSUE,
