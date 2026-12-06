@@ -1,6 +1,7 @@
 """Existing reducer contract for a native same-head validation/review renewal."""
 
 import base64
+import gzip
 import hashlib
 import json
 from dataclasses import asdict, replace
@@ -16,6 +17,8 @@ from investment_strategy.workflow_dispatch import ObservationProvenance
 
 REPOSITORY = "royhsu-work/investment-strategy"
 DEFAULT = "cc37cd7db2896c94ac98e0fb9f73ce63f7e9cda0"
+DEPLOYED_MARKER_RULE = "4f8726a5a16cbcf242e46875d5bf65c32ff8053f"
+SPEC_PATH = "openspec/specs/scheduled-agent-workflow/spec.md"
 HEAD = "7c0118ec67b876e9e173376f3a9aae507510ce29"
 ISSUE = 529
 CHANGE = "verify-complete-test-only-forward-correction"
@@ -46,6 +49,12 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
     [
         ("old-frontier", True),
         ("same-head-renewal", True),
+        ("additive-rule-dispatch", True),
+        ("additive-rule-marker", True),
+        ("additive-rule-ready", False),
+        ("additive-rule-code-save", False),
+        ("additive-rule-canonical-drift", False),
+        ("additive-rule-workflow-drift", False),
         ("native-lead-regular-recovery-uploads", True),
         ("native-reviewer-regular-recovery-upload", True),
         ("native-lead-exception-upload", False),
@@ -88,6 +97,13 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     """Use native ledger bytes; substitute external proof reads at their I/O boundary."""
     fixture = Path(__file__).with_name("fixtures") / "same_head_review_quality.json"
     raw = {int(key): value for key, value in json.loads(fixture.read_text()).items()}
+    additive = mode.startswith("additive-rule-")
+    current_default = DEPLOYED_MARKER_RULE if additive else DEFAULT
+    no_ingress = additive and mode not in (
+        "additive-rule-marker",
+        "additive-rule-ready",
+        "additive-rule-code-save",
+    )
     direct_ready = mode.startswith("direct-ready")
     third = mode == "direct-ready-third-slice-after-renewal"
     old = mode == "old-frontier" or (direct_ready and not third)
@@ -236,6 +252,15 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         worker["evidence_ref"] = f"https://github.com/{REPOSITORY}/commit/{HEAD}"
         worker["requested_effects"] = []
 
+    if mode == "additive-rule-ready":
+        worker["result_kind"] = "ready"
+        worker["evidence_ref"] = f"https://github.com/{REPOSITORY}/commit/{HEAD}"
+        worker["requested_effects"] = []
+    if mode == "additive-rule-code-save":
+        save = worker["requested_effects"][0]
+        payload = json.loads(save["payload_json"])
+        payload["files"][0]["path"] = "src/investment_strategy/example.py"
+        save["payload_json"] = json.dumps(payload)
     request_template = raw[ORIGINAL]
     own_at = "2026-12-05T18:45:55Z"
     own = {
@@ -324,7 +349,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 "updated_at": "2026-12-05T18:46:05Z",
             }
 
-    shard = (dispatch, own)
+    shard = (dispatch,) if no_ingress else (dispatch, own)
     if later_slice:
         raw[PRIOR_SLICE] = {
             **raw[7443106210],
@@ -622,6 +647,8 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
 
     def read(_repo: str, _token: str, url: str) -> dict[str, Any]:
+        if additive and url == f"compare/{DEFAULT}...{DEPLOYED_MARKER_RULE}":
+            return compare(_repo, _token, url)
         if not url:
             return {"full_name": REPOSITORY, "default_branch": "main"}
         if url == f"issues/{ISSUE}":
@@ -810,6 +837,32 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
 
     def compare(*a: Any, **kw: Any) -> dict[str, object]:
         route = a[2] if len(a) > 2 else kw["path"]
+        if additive and route == f"compare/{DEFAULT}...{DEPLOYED_MARKER_RULE}":
+            paths = {
+                SPEC_PATH: "modified",
+                "src/investment_strategy/issue_comment_bridge.py": "modified",
+                "src/investment_strategy/scheduled_agent_application_bridge.py": "modified",
+                "src/investment_strategy/"
+                "scheduled_agent_application_materialization.py": "modified",
+                "src/investment_strategy/scheduled_agent_effects.py": "modified",
+                "src/investment_strategy/scheduled_agent_formal_qualification.py": "modified",
+                "src/investment_strategy/scheduled_agent_validation_resource.py": "modified",
+                "tests/fixtures/same_head_review_quality.json": "added",
+                "tests/test_marker_default_context.py": "added",
+                "tests/test_marker_delivery_continuity.py": "added",
+                "tests/test_same_head_review_quality.py": "added",
+                "tests/test_scheduled_agent_application_materialization.py": "modified",
+                "tests/test_scheduled_agent_effects.py": "modified",
+            }
+            if mode == "additive-rule-workflow-drift":
+                paths[".github/workflows/quality.yml"] = "modified"
+            return {
+                "base_commit": {"sha": DEFAULT},
+                "status": "ahead",
+                "ahead_by": 2,
+                "behind_by": 0,
+                "files": [{"filename": path, "status": status} for path, status in paths.items()],
+            }
         return {
             "base_commit": {"sha": route.removeprefix("compare/").partition("...")[0]},
             "status": "ahead",
@@ -828,6 +881,34 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     monkeypatch.setattr(
         "investment_strategy.scheduled_agent_validation_resource._github_json", compare
     )
+    if additive:
+        # Stored actual D blob. Recover the sole additive change's prior byte image
+        # and verify the complete native A and D Git blob identities independently.
+        snapshot = fixture.with_name("marker_continuity_exact_d_spec.md.gz")
+        deployed = gzip.decompress(snapshot.read_bytes())
+        previous, marker, _ = deployed.partition(
+            b"\n### Requirement: Entitled saves share exact Git proof"
+        )
+        assert marker
+        for data, expected in (
+            (previous, "50b47ce1b3a2f83ac7f459b546c3cf43cb3c2e1a"),
+            (deployed, "4e6546dde7c3513a2f2659c685d920c1131ac3bc"),
+        ):
+            git_blob = f"blob {len(data)}\0".encode() + data
+            assert hashlib.sha1(git_blob, usedforsecurity=False).hexdigest() == expected
+
+        def exact_content(*_a: object, **kw: Any) -> str:
+            assert kw["path"] == SPEC_PATH
+            if kw["revision"] == DEFAULT:
+                return previous.decode()
+            assert kw["revision"] == DEPLOYED_MARKER_RULE
+            if mode == "additive-rule-canonical-drift":
+                return deployed.decode().replace(
+                    "MUST NOT accept the deployment", "MAY accept the deployment", 1
+                )
+            return deployed.decode()
+
+        monkeypatch.setattr(bridge, "_content_text_at", exact_content)
     if ready:
 
         def content(*_a: object, **kw: Any) -> str:
@@ -943,11 +1024,11 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         REPOSITORY,
         "fixture",
         source=SOURCE,
-        current_revision=DEFAULT,
+        current_revision=current_default,
         read=read,
         current_dispatch_request_comment_id=DISPATCH,
         current_dispatch_issue_number=543,
-        phase_a_request_comment_id=MARKER,
+        phase_a_request_comment_id=None if no_ingress else MARKER,
         now=(
             datetime(2027, 1, 10, tzinfo=UTC)
             if mode == "handoff-older-than-lookback"
@@ -964,7 +1045,10 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         assert result.settled_quality_obligation == obligation
         assert result.quality_observation == native
         assert verdict_visits == [ORIGINAL]
-        predecessor = bridge.development_predecessor_evidence(result, DEFAULT)
+        if additive:
+            assert result.request_comment_id is None
+            assert result.job_id is None
+        predecessor = bridge.development_predecessor_evidence(result, current_default)
         assert predecessor is not None
         assert predecessor["request_comment_id"] == ORIGINAL
         assert (
@@ -973,7 +1057,9 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
     else:
         assert result.settled_quality_obligation is None
-        assert bridge.development_predecessor_evidence(result, DEFAULT) is None
+        assert bridge.development_predecessor_evidence(result, current_default) is None
+        if additive:
+            assert result.reason == "development-review-continuity-unqualified"
         if mode in {"competing-current-ingress", "unknown-current-ingress"}:
             assert result.state in {"INVALID", "RESUMABLE", "AMBIGUOUS"}
             assert ORIGINAL not in visits
