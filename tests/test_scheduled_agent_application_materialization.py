@@ -8344,3 +8344,175 @@ def test_ordinary_native_normalization_has_one_exact_carrier_effect(
         assert witness.witness.revisions.accepted_authorization == d
         assert witness.witness.revisions.current_default == later
         assert calls == [(ref, p, t)]
+
+
+@pytest.mark.parametrize(
+    "changed_marker_preimage",
+    [False, True],
+    ids=["unchanged-marker-preimage", "changed-marker-preimage"],
+)
+def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
+    proof_git: _ProofGitRepository, monkeypatch: pytest.MonkeyPatch, changed_marker_preimage: bool
+) -> None:
+    """Materialization only: Dispatch/Phase A's prior exact-H GREEN and authority are separate."""
+    import subprocess
+
+    from investment_strategy import scheduled_agent_application_carrier as application_carrier
+
+    proof_git.source = WorkerRequest(322, "executor", "implement-change")
+    proof_git.routing = proof_git.source.action
+    proof_git.path = f"openspec/changes/{_CHANGE}/tasks.md"
+    proof_git.message = "Save completed task 1.1"
+    # Model an approved, satisfied task at the existing carrier. Source authority
+    # is the proof_git policy fixture; this is not evidence of native approval.
+    unchecked = "## 1. Implementation\n\n- [ ] 1.1 Return the caller value unchanged\n"
+    checked = unchecked.replace("- [ ] 1.1", "- [x] 1.1")
+    advanced_tasks = unchecked + "\nThe acceptance check uses an empty caller value as well.\n"
+    overlap = "src/overlap.py"
+    context = "".join(f"# Unchanged context {i}\n" for i in range(10))
+    carrier_before = "def preserve(value):\n    return None\n"
+    carrier_after = "def preserve(value):\n    return value\n"
+    default_before = "DEFAULT_LABEL = 'old'\n"
+    default_after = "DEFAULT_LABEL = 'current'\n"
+    fork = proof_git.commit(
+        {overlap: carrier_before + context + default_before, proof_git.path: unchecked},
+        "Common",
+        (proof_git.base,),
+    )
+    h = proof_git.commit(
+        {
+            overlap: carrier_after + context + default_before,
+            f"openspec/changes/{_CHANGE}/design.md": "Approved design: return the caller value.\n",
+        },
+        "Existing implementation of approved task",
+        (fork,),
+    )
+    default_changes = {overlap: carrier_before + context + default_after}
+    if changed_marker_preimage:
+        default_changes[proof_git.path] = advanced_tasks
+    d = proof_git.commit(default_changes, "Default advance", (fork,))
+    proof_git.base = h
+    proof_git.main = proof_git.authorization = d
+    proof_git.set_head(h)
+    proof_git.prs[0].update(mergeable=True, draft=False)
+    cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = fork
+    proof_git.git("update-ref", "refs/heads/main", d)
+    proof_git.desired = proof_git.blob(checked)
+    payload = proof_git.payload()
+
+    # The same outside file changed independently in both branches and merges
+    # cleanly in both cases. Only the negative variant changes the marker preimage.
+    assert proof_git.git("merge-base", "--all", h, d) == fork
+    assert overlap in proof_git.git("diff", "--name-only", fork, h).splitlines()
+    assert overlap in proof_git.git("diff", "--name-only", fork, d).splitlines()
+    g = proof_git.git("merge-tree", "--write-tree", h, d)
+    assert proof_git.git("rev-parse", f"{g}:{overlap}") == proof_git.blob(
+        carrier_after + context + default_after
+    )
+    assert proof_git.entries(h)[proof_git.path] == {
+        "path": proof_git.path,
+        "mode": "100644",
+        "type": "blob",
+        "sha": proof_git.blob(unchecked),
+    }
+    assert proof_git.entries(g)[proof_git.path] == {
+        **proof_git.entries(h)[proof_git.path],
+        "sha": proof_git.blob(advanced_tasks if changed_marker_preimage else unchecked),
+    }
+
+    # Replace transport only. Observe the PR file list and Git bytes exactly;
+    # local Git still executes the production candidate commands.
+    def read(repo: str, token: str, path: str, **kwargs: object) -> object:
+        if path.startswith("pulls/324/files?"):
+            return proof_git.comparison(fork, proof_git.head)["files"]
+        if path == f"contents/{proof_git.path}?ref={h}":
+            return {
+                "sha": proof_git.entries(h)[proof_git.path]["sha"],
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(unchecked.encode()).decode(),
+            }
+        if path.startswith("git/blobs/"):
+            oid = path.removeprefix("git/blobs/")
+            raw = subprocess.check_output(  # noqa: S603 - exact local fixture blob lookup
+                ["git", "-C", str(proof_git.directory), "cat-file", "blob", oid]  # noqa: S607
+            )
+            return {
+                "sha": oid,
+                "encoding": "base64",
+                "size": len(raw),
+                "content": base64.b64encode(raw).decode(),
+            }
+        if path == "git/blobs" and kwargs.get("method") == "POST":
+            blob = cast(dict[str, str], kwargs["payload"])
+            assert blob["encoding"] == "base64"
+            proof_git.mutations.append(path)
+            return {"sha": proof_git.blob(base64.b64decode(blob["content"]).decode())}
+        return proof_git.api(repo, token, path, **kwargs)
+
+    original_run = validation_resource._run_candidate_command
+
+    def local_fetch(
+        command: tuple[str, ...], *, cwd: Path, environment: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str] | None:
+        url = f"https://github.com/{proof_git.repository}.git"
+        return original_run(
+            tuple(proof_git.directory.resolve().as_uri() if arg == url else arg for arg in command),
+            cwd=cwd,
+            environment=environment,
+        )
+
+    for owner in (application_carrier, materialization, validation_resource):
+        monkeypatch.setattr(owner, "_github_json", read)
+    monkeypatch.setattr(validation_resource, "_run_candidate_command", local_fetch)
+    proof_git.allow_writes = True
+
+    def apply() -> ValidationResourceTarget:
+        return materialization.apply_materialization(
+            payload,
+            proof_git.source,
+            repository=proof_git.repository,
+            token=_TOKEN,
+            current_revision=d,
+            default_branch="main",
+            accepted_authorization_revision=d,
+        )
+
+    ref = f"refs/heads/{proof_git.branch}"
+    if changed_marker_preimage:
+        # Replacing the whole file with the requested blob could erase D's edit
+        # and look identical to the positive final tree. Exact H/N preimages
+        # still disagree, so no handoff or writes are permitted.
+        marked_entry = {**proof_git.entries(h)[proof_git.path], "sha": proof_git.desired}
+        assert {**proof_git.entries(g), proof_git.path: marked_entry} == {
+            **proof_git.entries(h),
+            overlap: proof_git.entries(g)[overlap],
+            proof_git.path: marked_entry,
+        }
+        with pytest.raises(RuntimeError) as refused:
+            apply()
+        assert not isinstance(refused.value, CarrierRequired)
+        assert proof_git.mutations == []
+        assert proof_git.git("rev-parse", ref) == h
+        return
+
+    with pytest.raises(CarrierRequired) as required:
+        apply()
+    plan = required.value.plan
+    assert plan.operation == "pull-request-head-update"
+    assert plan.target["ref"] == plan.requested["ref"] == ref
+    assert plan.target["pull_request_number"] == plan.requested["pull_request_number"] == 324
+    assert plan.expected["ref_sha"] == plan.requested["expected_head_sha"] == h
+    assert plan.requested["force"] is False and plan.force is False
+    t = cast(str, plan.requested["sha"])
+    (n,) = cast(list[str], plan.requested["commit_parents"])
+    assert proof_git.git("show", "-s", "--format=%P", n).split() == [h, d]
+    assert proof_git.git("rev-parse", f"{n}^{{tree}}") == g
+    assert proof_git.git("show", "-s", "--format=%P", t) == n
+    assert proof_git.git("rev-parse", f"{t}^{{tree}}") == plan.requested["commit_tree_sha"]
+    assert proof_git.entries(t) == {
+        **proof_git.entries(n),
+        proof_git.path: {**proof_git.entries(h)[proof_git.path], "sha": proof_git.desired},
+    }
+    assert proof_git.git("rev-parse", ref) == h
+    assert all(not path.startswith("git/refs") for path in proof_git.mutations)
