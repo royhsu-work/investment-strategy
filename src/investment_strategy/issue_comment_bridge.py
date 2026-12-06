@@ -288,6 +288,10 @@ class ApplicationCompletion:
     scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None = None
     qualified_delivery_evidence: Mapping[str, object] | None = None
     review_ready_at: datetime | None = None
+    # Invocation-local provenance reconstructed by the existing causal fold.
+    normalized_marker_repair_origin: (
+        tuple[ApplicationDecisionRecord, NativeQualityObligation] | None
+    ) = None
 
 
 # The canonical proof owns permission. This Bridge-only table preserves the
@@ -10995,6 +10999,7 @@ def _ordinary_marker_publication_binding(
     current_revision: str,
     scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None,
     read: GitHubReader,
+    marker_obligation: NativeQualityObligation | None = None,
     accepted_strict: object = None,
     accepted_strict_before: datetime | None = None,
 ) -> dict[str, object] | None:
@@ -11012,7 +11017,17 @@ def _ordinary_marker_publication_binding(
     marker = find_materialization_payload(json.loads(original.effects[0].payload_json), source)
     if marker is None or marker.pr_number is None or marker.branch != obligation.branch:
         return None
+    marker_witness = marker_obligation or obligation
+    if marker_obligation is not None and (
+        marker_witness.carrier_revision != revision
+        or marker_witness.branch != marker.branch
+        or marker_witness.default_branch != obligation.default_branch
+        or marker_witness.marker_effect_revision != marker_witness.revision
+    ):
+        return None
     path = f"openspec/changes/{frontier.change}/tasks.md"
+    marker_effect_revision = marker_witness.marker_effect_revision
+    marker_normalized = marker_witness.marker_normalized
     slices = _task_slices(_content_text_at(repository, token, path=path, revision=revision))
     if slices is None:
         return None
@@ -11023,7 +11038,7 @@ def _ordinary_marker_publication_binding(
         # If this witness required native normalization through the new
         # marker rule, a review predating it cannot cover that use. A genuinely
         # disjoint marker did not rely on the new rule at all.
-        unused_marker_rule = not obligation.marker_normalized
+        unused_marker_rule = not marker_normalized
         return _marker_governed_paths_preserved(
             repository,
             token,
@@ -11089,7 +11104,6 @@ def _ordinary_marker_publication_binding(
         )
     ):
         return None
-    marker_effect_revision = obligation.marker_effect_revision
     if marker_effect_revision is None:
         # Older correction bindings retain an earlier physical marker
         # witness, distinct from the currently verified carrier/Quality target.
@@ -11274,6 +11288,9 @@ def qualify_initial_implementation_delivery(
             markers.append((record, request, payload))
         if len(markers) == 1:
             record, _, _ = markers[0]
+            origin = completion.normalized_marker_repair_origin
+            if origin is not None and origin[0] != record:
+                return None
             quality = development_predecessor_evidence(completion, current_revision)
             if (
                 obligation is None
@@ -11297,6 +11314,7 @@ def qualify_initial_implementation_delivery(
                 current_revision=current_revision,
                 scope_renewal=completion.scope_renewal,
                 read=read,
+                marker_obligation=None if origin is None else origin[1],
             )
             if binding is None:
                 return None
@@ -11744,6 +11762,21 @@ def _historical_correction_before_successor(
     return HistoricalCorrectionObservation(cutoff, correction, target), receipt
 
 
+def _ordinary_failure_references(references: object, revision: str) -> bool:
+    """A causal set of already qualified ordinary failures, not a conflict."""
+    return (
+        isinstance(references, (list, tuple))
+        and bool(references)
+        and all(
+            isinstance(row, Mapping)
+            and row.get("outcome") in ("STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE")
+            and row.get("checkout_revision") == revision
+            and _positive_int(row.get("job_id")) is not None
+            for row in references
+        )
+    )
+
+
 def _settled_development_prefix(
     repository: str,
     token: str,
@@ -11818,6 +11851,9 @@ def _settled_development_prefix(
     prior: tuple[ApplicationDecisionRecord, NativeQualityObligation, str, datetime] | None = None
     prior_completion: ApplicationCompletion | None = None
     settled_records: list[ApplicationDecisionRecord] = []
+    normalized_marker_repair_origin: (
+        tuple[ApplicationDecisionRecord, NativeQualityObligation] | None
+    ) = None
     retired_publication: tuple[datetime, ApplicationRecoveryArtifact, str] | None = None
     seen_dispatch: set[int] = set()
     seen_revisions: set[str] = set()
@@ -12399,6 +12435,16 @@ def _settled_development_prefix(
                 ):
                     reject("predecessor-quality-proof")
                     return None
+                if publication is None:
+                    if (
+                        obligation is not None
+                        and not marker_row
+                        and _ordinary_failure_references(evidence.get("attempts"), old.revision)
+                    ):
+                        if old.marker_normalized and old.marker_effect_revision == old.revision:
+                            normalized_marker_repair_origin = previous, old
+                    else:
+                        normalized_marker_repair_origin = None
                 read_gate = "retired-publication-verdict"
                 if retired_publication is not None:
                     # A later accepted correction must independently prove the
@@ -12541,10 +12587,13 @@ def _settled_development_prefix(
                             completion, reason="application-completion-read-only-observing"
                         )
             if publication is not None and publication_frontier is not None:
+                if prior is None:
+                    reject("publication-physical-marker-predecessor")
+                    return None
+                marker_record, marker_obligation = normalized_marker_repair_origin or prior[:2]
                 if (
-                    prior is None
-                    or _positive_int(publication.get("marker_request_comment_id"))
-                    != prior[0].request_comment_id
+                    _positive_int(publication.get("marker_request_comment_id"))
+                    != marker_record.request_comment_id
                 ):
                     reject("publication-physical-marker-predecessor")
                     return None
@@ -12568,7 +12617,7 @@ def _settled_development_prefix(
                     token,
                     source=source,
                     frontier=publication_frontier,
-                    record=prior[0],
+                    record=marker_record,
                     obligation=prior[1],
                     result_kind=record.result_kind,
                     comments=publication_comments
@@ -12580,6 +12629,9 @@ def _settled_development_prefix(
                     accepted_strict=publication.get("strict"),
                     accepted_strict_before=stamp,
                     read=read,
+                    marker_obligation=marker_obligation
+                    if normalized_marker_repair_origin is not None
+                    else None,
                 )
                 if binding is None:
                     reject("publication-semantic-and-physical-binding")
@@ -12613,6 +12665,7 @@ def _settled_development_prefix(
             settled_development_records=tuple(settled_records),
             scope_renewal=scope_renewal,
             review_ready_at=scope_started_at if scope_renewal is not None else None,
+            normalized_marker_repair_origin=normalized_marker_repair_origin,
         )
     except (OSError, RuntimeError, TypeError, ValueError, LookupError):
         reject(read_gate)
@@ -12846,6 +12899,118 @@ def qualify_retained_implementation_delivery(
             return None
         return completion.qualified_delivery_evidence
     except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _development_phase_a_batch(
+    own: Mapping[object, object], source: WorkerRequest, change: str
+) -> EffectBatch:
+    body = own.get("body")
+    if not isinstance(body, str):
+        raise ValueError("current ingress missing")
+    if body.startswith("WORKER_RESULT\n"):
+        return parse_effect_batch(body.partition("\n")[2], source, authorized_change=change)
+    request = parse_application_request(body)
+    if request is None:
+        raise ValueError("current candidate not source-bound")
+    return parse_effect_batch(request.raw_worker_result, source, authorized_change=change)
+
+
+def _observe_current_marker_owner(
+    repository: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    result: ApplicationCompletion,
+    current_revision: str,
+    own: object,
+) -> ApplicationCompletion | None:
+    """Keep an exact relied-on marker or its causally qualified ordinary repair."""
+    obligation = result.settled_quality_obligation or result.quality_obligation
+    if (
+        obligation is None
+        or obligation.carrier_revision != obligation.revision
+        or result.request_comment_id != record.request_comment_id
+        or len(result.settled_development_records) < 2
+        or result.settled_development_records[-1] != record
+        or result.qualified_carrier is not None
+        or result.accepted_proof is not None
+        or result.recovery_artifact is not None
+        or result.qualified_delivery_evidence is not None
+    ):
+        return None
+    marker = (
+        obligation.marker_normalized and obligation.marker_effect_revision == obligation.revision
+    )
+    origin = result.normalized_marker_repair_origin
+    correction = (
+        origin is not None
+        and origin[1].revision != obligation.revision
+        and obligation.marker_effect_revision is None
+    )
+    if not (marker or correction):
+        return None
+    try:
+        original = parse_effect_batch(
+            record.raw_worker_result, source, authorized_change=record.change
+        )
+        if not _implementation_development_save(original, include_task_markers=marker) or (
+            marker and _implementation_development_save(original, include_task_markers=False)
+        ):
+            return None
+        if result.state == "RESUMABLE":
+            # Only Dispatch may observe/call the existing exact-head obligation.
+            return result if own is None and result.settled_quality_obligation is None else None
+
+        quality = result.quality_observation
+        if (
+            result.state != "COMPLETE"
+            or result.quality_obligation is not None
+            or result.accepted_record != record
+            or result.accepted_decision_sha256 is None
+            or quality is None
+        ):
+            return None
+        attempts = quality.attempts or ()
+        decisive = development_predecessor_evidence(result, current_revision)
+        failure = (
+            quality.outcome == "FAIL"
+            and decisive is not None
+            and _ordinary_failure_references(decisive.get("attempts"), obligation.revision)
+        )
+        passed = quality.outcome == "PASS" and any(
+            row.outcome == "PASS"
+            and row.checkout_revision == obligation.revision
+            and row.job_id is not None
+            for row in attempts
+        )
+        if not (failure or passed):
+            return None
+        if own is None:
+            return result
+        if not failure or not isinstance(own, Mapping):
+            return None
+        # Caller still owns fresh Phase A authority and the ordinary physical
+        # guards. An exact ordinary FAIL only supplies its predecessor evidence.
+        candidate = _development_phase_a_batch(own, source, record.change)
+        if not _implementation_development_save(candidate, include_task_markers=False):
+            return None
+        old_request = find_materialization_payload(
+            json.loads(original.effects[0].payload_json), source
+        )
+        request = find_materialization_payload(
+            json.loads(candidate.effects[0].payload_json), source
+        )
+        if (
+            old_request is None
+            or request is None
+            or request.pr_number is None
+            or request.pr_number != old_request.pr_number
+            or (request.branch, request.base_sha) != (obligation.branch, obligation.revision)
+        ):
+            return None
+        return replace(result, request_comment_id=None, job_id=None)
+    except (OSError, TypeError, ValueError):
         return None
 
 
@@ -14088,14 +14253,27 @@ def qualify_application_completion(
         read=read,
     )
     current_owner = _belongs_to_current_frontier(record.request_comment_id, frontier)
+    if marker_scope_only and current_owner:
+        # The exact marker and any causally bound repair own their own
+        # read-only Quality, not publication, another marker, or replay.
+        observed_marker = _observe_current_marker_owner(
+            repository,
+            source=source,
+            record=record,
+            result=result,
+            current_revision=current_revision,
+            own=own,
+        )
+        if observed_marker is None:
+            return ApplicationCompletion("INVALID", "development-review-continuity-unqualified")
+        return observed_marker
     if marker_scope_only:
         settled = result.settled_quality_obligation
         historical_quality = result.quality_observation
         # Historical proof only: do not start recovery, re-verify old work, or
         # admit an already consumed marker/publication under the old review.
         if (
-            current_owner
-            or result.state != "COMPLETE"
+            result.state != "COMPLETE"
             or settled is None
             or settled.marker_effect_revision is not None
             or result.quality_obligation is not None
@@ -14122,18 +14300,8 @@ def qualify_application_completion(
     if obligation is None or obligation.revision != obligation.carrier_revision:
         return ApplicationCompletion("INVALID", "development-review-continuity-unqualified")
     if isinstance(own, Mapping):
-        body = own.get("body")
         try:
-            if not isinstance(body, str):
-                raise ValueError("current ingress missing")
-            if body.startswith("WORKER_RESULT\n"):
-                raw_candidate = body.partition("\n")[2]
-            else:
-                candidate_request = parse_application_request(body)
-                if candidate_request is None:
-                    raise ValueError("current candidate not source-bound")
-                raw_candidate = candidate_request.raw_worker_result
-            new_batch = parse_effect_batch(raw_candidate, source, authorized_change=record.change)
+            new_batch = _development_phase_a_batch(own, source, record.change)
             if _implementation_development_save(new_batch):
                 new_materialization = find_materialization_payload(
                     json.loads(new_batch.effects[0].payload_json), source
