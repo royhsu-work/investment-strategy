@@ -12548,6 +12548,12 @@ def _qualify_marker_save_scope(
     else:
         _, index = scoped
     scope_ids = tuple(task_id for task_id, _ in slices[index])
+    if (
+        not correcting
+        and (delta is None or delta.checked)
+        and any(checked for group in slices[index + 1 :] for _, checked in group)
+    ):
+        return False
     if delta is not None and delta.cleared:
         if not fresh_marker_correction or not set(delta.checked + delta.cleared).issubset(
             scope_ids
@@ -12565,8 +12571,6 @@ def _qualify_marker_save_scope(
         if first_incomplete != index or delta.checked != pending:
             return False
     else:
-        if not correcting and any(checked for group in slices[index + 1 :] for _, checked in group):
-            return False
         if not task_checkpoint_is_exact(
             repository,
             token,
@@ -15143,27 +15147,32 @@ def _fresh_marker_settlement(
         )
         if receipt is None:
             return None
-        blob = _quality_workflow_blob(repository, token, receipt.authorization_revision, read=read)
-        if (
-            blob is None
-            or _quality_workflow_blob(repository, token, marker.base_sha, read=read) != blob
-        ):
+        delta = _read_marker_delta(repository, token, marker)
+        if delta is None:
             return None
-        history = read_native_quality_history(
-            repository,
-            token,
-            marker.base_sha,
-            branch=marker.branch,
-            workflow_blob=blob,
-            verdict_before=accepted_at,
-            read=read,
-            log_read=_github_job_log,
-        )
-        if reduce_native_quality_attempts(history) != "PASS":
-            return None
-        # After proving the exact saved T, an earlier physical intent aimed at
-        # its former H cannot own this obligation. Keep its acceptance immutable
-        # and do not classify its transport. Preserve all other contenders.
+        if delta.checked:
+            blob = _quality_workflow_blob(
+                repository, token, receipt.authorization_revision, read=read
+            )
+            if (
+                blob is None
+                or _quality_workflow_blob(repository, token, marker.base_sha, read=read) != blob
+            ):
+                return None
+            history = read_native_quality_history(
+                repository,
+                token,
+                marker.base_sha,
+                branch=marker.branch,
+                workflow_blob=blob,
+                verdict_before=accepted_at,
+                read=read,
+                log_read=_github_job_log,
+            )
+            if reduce_native_quality_attempts(history) != "PASS":
+                return None
+        # T owns its own obligation. Preserve earlier ACCEPTs as historical
+        # records, not write grants or a claim that their effects settled.
         prior = [
             item
             for item in decisions
@@ -15178,12 +15187,29 @@ def _fresh_marker_settlement(
                 other.request_comment_id, frontier
             ):
                 continue
-            if (older := _accepted_marker_request(other)) is None or (
-                older.pr_number,
-                older.branch,
-                older.base_sha,
-            ) != (marker.pr_number, marker.branch, marker.base_sha):
+            if other.change != record.change:
                 return None
+            original = parse_effect_batch(
+                other.raw_worker_result, source, authorized_change=other.change
+            )
+            if not _implementation_development_save(original):
+                return None
+            older = find_materialization_payload(
+                json.loads(original.effects[0].payload_json), source
+            )
+            if older is None or (older.pr_number, older.branch) != (
+                marker.pr_number,
+                marker.branch,
+            ):
+                return None
+            if older.base_sha == marker.base_sha:
+                if _implementation_development_save(original, include_task_markers=False):
+                    return None  # A different same-H owner is still a contender.
+            elif older.base_sha in (obligation.revision, obligation.carrier_revision):
+                return None  # Keep an earlier intent targeting today's head as a contender.
+            # An older intent for a different immutable preimage cannot claim
+            # this already verified non-force write. Retain its own history
+            # without requiring its run, effect, or older Git evidence.
             comments = [
                 row
                 for row in issue_comments
@@ -17210,14 +17236,18 @@ def qualify_fresh_marker_preparation(
             group = matching[0]
         else:
             _, index = scoped
-            if any(checked for group in slices[index + 1 :] for _, checked in group):
-                return False
             group = slices[index]
+            if not any(checked for _, checked in group) and any(
+                checked for later in slices[index + 1 :] for _, checked in later
+            ):
+                return False
         # An exact already-ACCEPTED marker is the current owner, not fresh
         # preparation. Use its declared materialization only to locate it;
         # all transport authority still comes from the native source proof.
         matches = []
-        possible_current_marker_blobs: set[str] = set()
+        possible_current_markers: list[
+            tuple[ApplicationDecisionRecord, MaterializationRequest]
+        ] = []
         for record in _application_decisions(comments):
             if (
                 record.issue_number != source.issue_number
@@ -17246,7 +17276,7 @@ def qualify_fresh_marker_preparation(
                 if marker.files and _belongs_to_current_frontier(
                     record.request_comment_id, frontier
                 ):
-                    possible_current_marker_blobs.add(marker.files[0].blob_sha)
+                    possible_current_markers.append((record, marker))
                 continue
             matches.append(record)
         if matches:
@@ -17286,12 +17316,45 @@ def qualify_fresh_marker_preparation(
         # This gives the current role its ordinary dispatch opportunity only;
         # Phase A alone admits the actual exact checkbox-only mutation.
         if any(checked for _, checked in group):
-            if (
-                possible_current_marker_blobs
-                and _content_sha_at(repository, token, path=path, revision=head)
-                in possible_current_marker_blobs
-            ):
-                return False  # Keep exact current Quality/readback on the ordinary path.
+            if possible_current_markers:
+                live_blob = _content_sha_at(repository, token, path=path, revision=head)
+                possible_current_markers = [
+                    (candidate, marker)
+                    for candidate, marker in possible_current_markers
+                    if marker.files[0].blob_sha == live_blob
+                ]
+            if possible_current_markers:
+                commit, parents = _proof_commit(repository, token, head)
+                marker_matches_at_head = [
+                    (candidate, marker)
+                    for candidate, marker in possible_current_markers
+                    if commit.get("message") == marker.message
+                ]
+                # Check the head's own authored delta before consulting any
+                # earlier base; marker-only bytes carried by later code are
+                # not an authored marker at this exact revision.
+                if marker_matches_at_head and (
+                    len(parents) != 1
+                    or _proof_ancestry(repository, token, parents[0], head) != {path}
+                ):
+                    marker_matches_at_head = []
+                for historical_record, historical_manifest in marker_matches_at_head:
+                    if (
+                        _proof_witness(
+                            historical_manifest,
+                            repository=repository,
+                            token=token,
+                            revision=head,
+                            current_revision=historical_record.authorization_revision,
+                            native_authorization_revision=historical_record.authorization_revision,
+                            physical_marker_save=True,
+                        )
+                        == head
+                    ):
+                        # Only the exact written T owns its existing obligation.
+                        # The same checkbox bytes in a later code save do not
+                        # force it back through historical marker transport.
+                        return False
             return read(repository, token, f"issues/{source.issue_number}") == issue
         # Reuse exact ordinary GREEN as a readiness signal, not as a write
         # gate or for the eventual authored result. Pending/RED H retains its

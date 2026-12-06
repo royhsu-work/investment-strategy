@@ -80,6 +80,8 @@ STRICT_STEPS = (
         "exact-t",
         "fresh-independent-successor",
         "fresh-direct-successor",
+        "fresh-clear-red-prior-marker",
+        "fresh-clear-red-prior-ordinary",
         "earlier-slice",
         "h-is-not-t",
         "same-path-drift",
@@ -105,6 +107,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     fresh = case.startswith("fresh-")
+    clear = case.startswith("fresh-clear-")
     direct = case == "fresh-direct-successor"
     git = _ProofGitRepository(tmp_path / "git")
     git.source = WorkerRequest(322, "executor", "implement-change")
@@ -147,7 +150,13 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         (fork,),
     )
     old_message = "Save implementation before marking"
-    h = git.commit({overlap: after + old_label}, old_message, (prior,))
+    implementation = git.commit({overlap: after + old_label}, old_message, (prior,))
+    earlier_mark_message = "Save previously verified progress"
+    h = (
+        git.commit({git.path: checked}, earlier_mark_message, (implementation,))
+        if clear
+        else implementation
+    )
     change = {
         overlap: before + new_label,
         governed_path: old_governed.replace("qualify the target", "qualify the exact target"),
@@ -163,8 +172,10 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     git.git("update-ref", "refs/heads/main", d)
     git.prs[0].update(mergeable=True, draft=False)
     cast(dict[str, object], git.prs[0]["base"])["sha"] = fork
-    git.message = "Mark the approved implementation task"
-    git.desired = git.blob(checked)
+    git.message = (
+        "Reopen exact task verification" if clear else "Mark the approved implementation task"
+    )
+    git.desired = git.blob(unchecked if clear else checked)
     marker = git.payload()
     ordinary = {
         **marker,
@@ -174,7 +185,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             {
                 "path": overlap,
                 "expected_sha": git.entries(prior)[overlap]["sha"],
-                "blob_sha": git.entries(h)[overlap]["sha"],
+                "blob_sha": git.entries(implementation)[overlap]["sha"],
             }
         ],
     }
@@ -356,8 +367,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         )
 
     saved_h = prove_original()
-    assert saved_h.target is not None and saved_h.target.revision == h, saved_h
-    green_h = quality(saved_h.target.revision, 701)
+    assert saved_h.target is not None and saved_h.target.revision == implementation, saved_h
+    green_h = quality(h, 701)
     assert (green_h.outcome, green_h.checkout_revision) == ("PASS", h)
     prepared = prove_marker()
     if case == "same-path-drift":
@@ -410,7 +421,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     assert git.git("diff", "--name-only", n, t) == git.path
     assert git.entries(n)[git.path] == git.entries(h)[git.path]
     saved = prove_original()
-    assert saved.target is not None and saved.target.revision == h, saved
+    assert saved.target is not None and saved.target.revision == implementation, saved
     assert saved.witness is not None and saved.witness.observed_carrier_revision == t
 
     native[702] = (proof.target.revision, h if case == "h-is-not-t" else t)
@@ -931,10 +942,13 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         )
 
     binding = publication_binding(result)
-    assert binding is not None
-    assert binding["scope_task_ids"] == ["1.1"] and binding["revision"] == t
-    assert binding["reviewed_revision"] == t and binding["marker_blob"] == git.desired
-    assert binding["strict"] == [[703, 1, 7031]]
+    if clear:
+        assert binding is None
+    else:
+        assert binding is not None
+        assert binding["scope_task_ids"] == ["1.1"] and binding["revision"] == t
+        assert binding["reviewed_revision"] == t and binding["marker_blob"] == git.desired
+        assert binding["strict"] == [[703, 1, 7031]]
     if not fresh:
         assert (
             bridge._ordinary_marker_publication_binding(
@@ -980,6 +994,53 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             cast(str, accept["body"]).replace("Request-Comment: 709", "Request-Comment: 707"),
             17,
         )
+        if clear:
+            earlier = (
+                ordinary
+                if case.endswith("-ordinary")
+                else {
+                    **marker,
+                    "base_sha": implementation,
+                    "message": earlier_mark_message,
+                    "files": [
+                        {
+                            "path": git.path,
+                            "expected_sha": git.entries(implementation)[git.path]["sha"],
+                            "blob_sha": git.entries(h)[git.path]["sha"],
+                        }
+                    ],
+                }
+            )
+            earlier_raw = json.dumps(
+                {
+                    **value,
+                    "requested_effects": [
+                        {"kind": "github-mutation", "payload_json": json.dumps(earlier)}
+                    ],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            older["body"] = (
+                cast(str, older["body"])
+                .replace(
+                    hashlib.sha256(raw.encode()).hexdigest(),
+                    hashlib.sha256(earlier_raw.encode()).hexdigest(),
+                )
+                .replace(
+                    base64.b64encode(raw.encode()).decode(),
+                    base64.b64encode(earlier_raw.encode()).decode(),
+                )
+            )
+            failing_native.add(701)
+            assert quality(h, 701).outcome == "PYTEST_STEP_FAILURE"
+            observe_ancestry = bridge._proof_ancestry
+
+            def no_older_ancestry(repo: str, token: str, base: str, after: str) -> frozenset[str]:
+                assert (base, after) != (earlier["base_sha"], h), "older Git evidence unavailable"
+                return observe_ancestry(repo, token, base, after)
+
+            monkeypatch.setattr(bridge, "_proof_ancestry", no_older_ancestry)
         ready_ingress = {
             **comment(804, successor(t)["body"], 55),
             "issue_url": admission_ingress["issue_url"],
@@ -1201,6 +1262,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 }
             return publication_read(repo, token, route)
 
+        quality_before_clear_observation = len(observed)
         mounted_result = bridge.qualify_application_completion(
             git.repository,
             TOKEN,
@@ -1211,6 +1273,10 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         )
         assert mounted_result.state == "RESUMABLE", mounted_result
         assert mounted_result.quality_obligation == obligation
+        if clear:
+            assert mounted_result.fresh_marker_source == source_receipt
+            assert h not in observed[quality_before_clear_observation:]
+            assert git.git("show", f"{t}:{git.path}") == unchecked.rstrip()
 
         with_ready = True
         mounted_ready = bridge.qualify_application_completion(
@@ -1224,6 +1290,55 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             current_dispatch_issue_number=802,
             phase_a_request_comment_id=804,
         )
+        if clear:
+            assert mounted_ready.state == "INVALID", mounted_ready
+            assert mounted_ready.qualified_delivery_evidence is None
+            assert h not in observed[quality_before_clear_observation:]
+            assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+            # The exact-T PASS can support the next ordinary implementation,
+            # not formal delivery and not a re-use of preimage H Quality.
+            with_ready = False
+            ordinary_after_clear = {
+                **value,
+                "requested_effects": [
+                    {
+                        "kind": "github-mutation",
+                        "payload_json": json.dumps(
+                            {
+                                **ordinary,
+                                "base_sha": t,
+                                "files": [
+                                    {
+                                        "path": overlap,
+                                        "expected_sha": git.entries(t)[overlap]["sha"],
+                                        "blob_sha": git.blob(after + new_label + "# Continue\n"),
+                                    }
+                                ],
+                            }
+                        ),
+                    }
+                ],
+            }
+            ordinary_after_clear.pop("_native_development_dispatch", None)
+            repair_ingress = {
+                **ready_ingress,
+                "body": "WORKER_RESULT\n" + json.dumps(ordinary_after_clear),
+            }
+            continued = bridge.qualify_application_completion(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                current_revision=d,
+                now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+                read=mounted_read,
+                current_dispatch_request_comment_id=801,
+                current_dispatch_issue_number=802,
+                phase_a_request_comment_id=804,
+            )
+            assert continued.state == "COMPLETE", continued
+            assert bridge.development_predecessor_evidence(continued, d) == evidence
+            assert h not in observed[quality_before_clear_observation:]
+            return
         assert mounted_ready.state == "COMPLETE", mounted_ready
         assert bridge.development_predecessor_evidence(mounted_ready, d) == evidence
 
@@ -1694,6 +1809,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             "obligation_id": repair_obligation.obligation_id,
             "attempts": [asdict(green_r)],
         }
+        assert binding is not None
         publication = {
             **binding,
             "revision": r,

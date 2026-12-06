@@ -16,6 +16,7 @@ from investment_strategy.scheduled_agent_runtime import (
     GitHubIssueObservation,
     acquire_dispatch_preflight,
 )
+from investment_strategy.scheduled_agent_validation_resource import WorkProductFile
 from investment_strategy.workflow_dispatch import ObservationProvenance, Routing
 
 D = "a" * 40
@@ -205,6 +206,9 @@ def test_native_dispatch_marker_preparation_has_no_new_wire(
         "duplicate-pr",
         "real-conflict",
         "already-marked",
+        "already-marked-code-successor",
+        "already-marked-exact-native",
+        "already-marked-same-message-code",
         "review-not-applicable",
         "quality-pending",
         "wrong-quality-checkout",
@@ -222,7 +226,23 @@ def test_preparation_only_asks_about_the_exact_current_slice(
     branch = f"agent/{CHANGE}"
     issue = {"number": 529, "state": "open"}
     authorization_revision = "d" * 40 if case == "historical-same-h" else D
-    marker = bridge.MaterializationRequest(529, CHANGE, CHANGE, branch, head, "Marker", (), 530)
+    old_marker_with_same_blob = case in {
+        "already-marked-code-successor",
+        "already-marked-exact-native",
+        "already-marked-same-message-code",
+    }
+    marker = bridge.MaterializationRequest(
+        529,
+        CHANGE,
+        CHANGE,
+        branch,
+        "a" * 40 if old_marker_with_same_blob else head,
+        "Marker",
+        (WorkProductFile(f"openspec/changes/{CHANGE}/tasks.md", "9" * 40, "8" * 40),)
+        if old_marker_with_same_blob
+        else (),
+        530,
+    )
     record = SimpleNamespace(
         issue_number=529,
         role="executor",
@@ -259,7 +279,7 @@ def test_preparation_only_asks_about_the_exact_current_slice(
             assert revision in (D, authorization_revision)
             return "candidate normative body" if revision == D else "legacy normative body"
         assert path == f"openspec/changes/{CHANGE}/tasks.md" and revision == head
-        checked = "x" if case == "already-marked" else " "
+        checked = "x" if case.startswith("already-marked") else " "
         return f"## 1. Implementation\n\n- [{checked}] 1.1 Restore the current marker\n"
 
     frontier = SimpleNamespace(change=CHANGE, event=None)
@@ -309,6 +329,31 @@ def test_preparation_only_asks_about_the_exact_current_slice(
             (bridge.NativeQualityAttempt(80, 1, "PASS", 81, checkout, head),),
         )
 
+    if old_marker_with_same_blob:
+        monkeypatch.setattr(bridge, "_belongs_to_current_frontier", lambda *_: True)
+        monkeypatch.setattr(bridge, "_content_sha_at", lambda *_, **__: "9" * 40)
+        monkeypatch.setattr(
+            bridge,
+            "_proof_commit",
+            lambda *_: (
+                {"message": "Next code save" if case.endswith("-successor") else "Marker"},
+                ("a" * 40,),
+            ),
+        )
+
+        def authored_delta(*_: object) -> frozenset[str]:
+            if case == "already-marked-same-message-code":
+                return frozenset(("src/ordinary.py",))
+            return frozenset((f"openspec/changes/{CHANGE}/tasks.md",))
+
+        monkeypatch.setattr(bridge, "_proof_ancestry", authored_delta)
+
+        def witness(*_: object, **kwargs: Any) -> str:
+            assert case == "already-marked-exact-native", "older marker proof must not be read"
+            assert kwargs["physical_marker_save"] and kwargs["revision"] == head
+            return head
+
+        monkeypatch.setattr(bridge, "_proof_witness", witness)
     monkeypatch.setattr(bridge, "_content_text_at", content)
     monkeypatch.setattr(bridge, "_canonical_sections", lambda body: body)
     monkeypatch.setattr(
@@ -330,7 +375,11 @@ def test_preparation_only_asks_about_the_exact_current_slice(
     monkeypatch.setattr(
         bridge,
         "_application_decisions",
-        lambda _: (record,) if case in {"current-marker-owner", "historical-same-h"} else (),
+        lambda _: (
+            (record,)
+            if old_marker_with_same_blob or case in {"current-marker-owner", "historical-same-h"}
+            else ()
+        ),
     )
     monkeypatch.setattr(
         bridge, "_accepted_marker_request", lambda value: marker if value == record else None
@@ -350,7 +399,14 @@ def test_preparation_only_asks_about_the_exact_current_slice(
     assert result is (
         retained
         if case == "current-marker-owner"
-        else case in {"ready", "historical-same-h", "already-marked"}
+        else case
+        in {
+            "ready",
+            "historical-same-h",
+            "already-marked",
+            "already-marked-code-successor",
+            "already-marked-same-message-code",
+        }
     )
     assert quality_requested is (
         case
