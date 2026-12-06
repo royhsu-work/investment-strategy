@@ -64,7 +64,7 @@ _MARKER_RECOVERY_SHA256 = "4257f9de480c58839eca16d84455e735b0165445da224471545fd
 # they never establish current execution authority.
 _FRESH_MARKER_REQUIREMENT = b"Authorized completion marking recovers through current PR delivery"
 _FRESH_MARKER_REQUIREMENT_SHA256 = (
-    "c31e57fad4f8644671a69558596c4914dd22a4206a3da5bff6e1cc27e92b0e24"
+    "964ca563499014147a279e988864bda45189456d6feda3221cc440a1f73cfd24"
 )
 
 _CANONICAL_SPEC = re.compile(r"openspec/specs/[a-z0-9][a-z0-9-]*/spec\.md")
