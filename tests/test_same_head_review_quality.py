@@ -642,6 +642,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     )
     carrier_evidence: bridge.QualifiedCarrierPlan | None = None
     recovery_evidence: bridge.ApplicationRecoveryArtifact | None = None
+    pr_preimage: dict[str, Any] = {}
     if carrier_handoff:
         ref = (
             "refs/heads/agent/wrong-carrier"
@@ -651,6 +652,16 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         normalized = "5" * 40
         tree = "8" * 40
         message = "Save qualified task markers"
+        pr_preimage = {
+            "number": 530,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "Exact implementation carrier",
+            "body": f"Change: {CHANGE}",
+            "head": {"ref": BRANCH, "sha": HEAD, "repo": {"full_name": REPOSITORY}},
+            "base": {"ref": "main", "sha": DEFAULT, "repo": {"full_name": REPOSITORY}},
+        }
         plan = make_carrier_plan(
             repository=REPOSITORY,
             issue_number=ISSUE,
@@ -662,6 +673,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
             expected={
                 "ref": ref,
                 "ref_sha": HEAD,
+                "pull_request": bridge.carrier_pr_identity(pr_preimage),
                 "commit_parents": [normalized],
                 "commit_tree_sha": tree,
                 "commit_message": message,
@@ -933,6 +945,22 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         )
 
     def read(_repo: str, _token: str, url: str) -> dict[str, Any]:
+        if carrier_handoff:
+            if url == "git/ref/heads/main":
+                return {
+                    "ref": "refs/heads/main",
+                    "object": {"type": "commit", "sha": current_default},
+                }
+            if url == f"git/ref/heads/{BRANCH}":
+                return {
+                    "ref": f"refs/heads/{BRANCH}",
+                    "object": {"type": "commit", "sha": live_revision},
+                }
+            if url == "pulls/530":
+                return {
+                    **pr_preimage,
+                    "head": {**pr_preimage["head"], "sha": live_revision},
+                }
         if additive and url == f"compare/{DEFAULT}...{DEPLOYED_MARKER_RULE}":
             return compare(_repo, _token, url)
         if not url:
@@ -989,9 +1017,42 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                 readback = mode.endswith("carrier-complete")
                 draft_recovery = None if mode.endswith("missing-recovery") else recovery_evidence
                 draft_carrier = None if mode.endswith("missing-plan") else carrier_evidence
+
+                # This reducer fixture has synthetic commit IDs; supply the
+                # canonical detached Git proof at the same boundary as its
+                # other native observations. Do not replace the Plan/live-PR
+                # classifier or infer completion from the mocked report.
+                def native_marker_witness(request: Any, **facts: Any) -> bool:
+                    assert request.base_sha == HEAD and request.branch == BRANCH
+                    assert (
+                        facts["authored"],
+                        facts["normalization"],
+                        facts["accepted_revision"],
+                    ) == (
+                        POST_MARKER_T,
+                        normalized,
+                        current_default,
+                    )
+                    assert facts["marker_only"] is True
+                    return True
+
+                def authored_commit(
+                    _repo: str, _token: str, revision: str
+                ) -> tuple[dict[str, object], tuple[str, ...]]:
+                    assert revision == POST_MARKER_T
+                    return {"sha": POST_MARKER_T, "tree": {"sha": tree}, "message": message}, (
+                        normalized,
+                    )
+
                 # Actual application completion classifier, with native
                 # Artifact/current-attempt verdicts at their read boundary.
                 with monkeypatch.context() as local:
+                    local.setattr(bridge, "_proof_commit", authored_commit)
+                    # The pre-change Binder does not have this proof import.
+                    if hasattr(bridge, "_proof_native_implementation_witness"):
+                        local.setattr(
+                            bridge, "_proof_native_implementation_witness", native_marker_witness
+                        )
                     local.setattr(
                         bridge,
                         "_application_runs",
@@ -1044,7 +1105,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                             if blocked
                             else ("COMPLETE", None)
                             if readback
-                            else ("ABSENT", None)
+                            else ("NONE", None)
                         ),
                     )
                     local.setattr(bridge, "_prior_dispatch_handoff_reason", lambda *_a, **_kw: None)
@@ -1058,6 +1119,7 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
                             raw[MARKER_ACCEPTED]["body"].encode()
                         ).hexdigest(),
                         current_revision=current_default,
+                        current_dispatch_request_comment_id=POST_MARKER_DISPATCH,
                         issue_comments=ledger,
                     )
             if mode.endswith("missing-effect"):
