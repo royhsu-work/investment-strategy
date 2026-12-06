@@ -3962,8 +3962,6 @@ The derived wait SHALL be invalidated by a newer qualifying Human decision or ma
 
 ### Requirement: Accepted-application rejection recovery is exact and evidence-deduplicated
 
-Only for the exact migrated marker within the separately specified single-writer cutover requirement, use existing APPLICATION_CONTINUATION with native original ACCEPT, unique predecessor run/attempt/job and original Plan/Recovery artifacts, exact causally bound scope and same current authority, but replace the old historical absence-of-Grant predicate with positive exclusion and settlement of possible in-flight writes. This replaces, not supplements, legacy marker PLAN_SUPERSEDED admission; specialized initial preconstruction/Test First, all other effects, and unchanged-refusal/replay/ambiguous link restrictions remain in force. Do not emit a new external CarrierRequired or reinterpret historical UNKNOWN.
-
 Accepted intent `I`, materialization/effect plan `P`, optional externally executable CarrierPlan `C` (which may be absent), and execution attempt `R` SHALL remain distinct. A failed effect SHALL NOT rewrite or replace `I`. Before an effect-precondition rejection is reduced to a generic batch outcome, the existing application/evidence owner SHALL preserve the exact failed effect and ordinal, operation/target, expected and observed preimage, guard reason, canonical completion proof, effects already proven complete, mutation status (`complete`, `not-complete`, or `unknown`), and unfinished boundary. Evidence SHALL bind the immutable accepted-decision digest and exact request/run/attempt/artifact and any plan ids that exist, and SHALL explicitly represent an absent CarrierPlan rather than guessing one. It SHALL not contain credentials or fabricate unobserved platform errors.
 
 Before any later write, recovery SHALL use current repository truth and fresh authorization. Unknown or lost write outcomes SHALL be reconciled read-only first. A complete canonical proof SHALL skip duplicate mutation. A stale/expired `P` or existing `C` MAY receive a `PLAN_SUPERSEDED` disposition only after its invalidation and already-completed effects are proven; this ends that plan's execution authority without changing `I`. A replacement `P` or `C` MAY be created only when the same accepted intent remains current and the canonical proof plus exact current preimages, lineage, authorization, and non-conflict checks prove the operation remains safe. Same-path overlap or an unresolvable expected/observed preimage conflict SHALL remain fail-closed with its exact blocker and the existing governed correction path; no automatic overwrite, force update, semantic replay, or guessed payload is allowed.
@@ -4898,8 +4896,6 @@ For acceptance of the delegated path, record fixed before/after publisher decisi
 
 ### Requirement: Entitled saves share exact Git proof without sharing effect authority
 
-The exact N−1 single-writer cutover Requirement may be recognized for the already-approved marker scope only after deployment and independent proof of the full applicable canonical deltas for exact continuation, Git-proof, marker-recovery and cutover bodies, preserving both general completion and Carrier outcome baseline rules. The narrowly stated precedence in the cutover requirement carries migration semantics rather than replacing shared archive targets. Bind allowed normative bodies/scenarios and applicable protected workflow changes to the exact independently reviewed and read-back default release; verify original adverse cases are unchanged. This narrow comparison must preserve every other applicable rule and complete source and cannot authorize a write from a candidate, headings, version labels, or a generalized protected-path exception. This permits the prior attributed PASS to support only unchanged task meaning at the same scope; it does not approve the cutover itself, authorize a mutation, recognize Quality at a different revision, or waive the existing applicable exact-T review.
-
 Existing Application, Materialization and Carrier owners SHALL share exact Git object, full-tree, lineage, expected-head non-force ref, effect readback and read-only unknown-effect reconciliation mechanics wherever an ordinary implementation, Test First, marker-only or authorized artifact save is already entitled to use them. Each effect SHALL retain its own action, owner, authority, Manifest, preimage, protection, effect-isolation, and review/validation policy. Ordinary disjoint saves retain their existing path. Test First SHALL preserve its test-only effect and existing outside-conflict no-import behavior; common proof does not confer permission to import default changes. Artifact saves SHALL NOT acquire authority to normalize, write, or import by analogy with ordinary saves.
 
 For a fresh physical-only Executor save that marks already satisfied tasks on the unique existing implementation PR, Application SHALL require an authorized exact marker-only Manifest, prior implementation gates at live carrier head H, satisfied criteria of the same approved slice, and unambiguous ownership. Qualification of any historical physical-only acceptance SHALL use its original source-bound acceptance, owner and immutable witness W (including the applicable exact-W native verdict and causal order); neither the current gate at H nor a verdict at the resulting T replaces W. Application SHALL separately qualify current authority, latest eligible task scope, current H/default D, protected paths, exact preimages and absence of live, unknown or competing effects in existing Phase A.
@@ -4931,71 +4927,33 @@ The existing Binder SHALL use that same continuity proof for fresh publication-o
 - THEN that equality cannot authorize a new write, a stale review, a fabricated settlement or a replay, even when the final blob or head matches
 - AND any possible prior write is reconciled read-only before another affected mutation is considered.
 
-### Requirement: Ungranted normalized marker plan recovery preserves the accepted effect
+### Requirement: Authorized completion marking recovers through current PR delivery
 
-The requirements and scenarios below are the legacy branch for effects that have not been positively migrated. In the exact migrated marker branch, qualify the same immutable accepted effect and original Plan/Recovery, exact historical Git normalization invalidation, preserved authorization, predecessor correlation and unchanged manifest semantics. Replace only the no-grant-ever and earlier-transport-history-as-exclusion predicates with positive current write exclusion and in-flight settlement. The existing Application computes the currently qualified Plan and calls the existing Carrier in its serialized owner, without exposing an executable external handoff. Recorded historical Grant cannot execute in the cutover path; actual inability of its issuer/consumer to mutate remains mandatory. If necessary original lineage evidence has been lost, this first slice does not infer missing or substitute an expired artifact; stop the write and preserve any independently qualified read-only settlement under the canonical proof.
+For completion marking on an existing governed implementation PR, Application SHALL keep accepted intent, physical effects already observed, historical uncertainty, and current execution authority distinct. It SHALL read the actual PR, ref, Git objects, and applicable evidence for the affected operation. A definitively present effect consistent with its authorized scope SHALL be recognized without another write. Qualification of existing Quality and review remains bound to the exact revision and their currently applicable scope.
 
-For a current entitled Executor marker-only effect on its unique existing implementation PR, the existing Dispatcher SHALL preserve a source-qualified valid original pending Carrier and recovery pair unchanged when the exact effect is independently proven missing and no competing grant exists. It SHALL NOT emit a completed Carrier again. Only independently proven completion may reach any otherwise permitted non-writing continuation or exact target Quality boundary.
+When the live candidate needs correction after a stale plan, competing update, incorrect effect, or failed verification, the existing entitled role MAY prepare a new scoped correction through the ordinary Git, Materialization, PR, and CI path. It SHALL have independently current authority for the same Issue, Change, and PR; use the current exact preimage and complete resulting tree; preserve intervening authorized content; and change only the authorized checkbox delta without changing normative task meaning. The existing non-force expected-head operation and full effect readback apply. It SHALL validate the actual resulting revision, including applicable independent review and exact native Quality, before normal publication. A material semantic change or a genuine content conflict follows the existing affected-work process.
 
-When actual authoritative default advancement changes a bound normalization precondition and invalidates the original plan, existing owners MAY supersede only a plan whose exact immutable accepted marker effect is proven missing and for which no executable grant was ever issued. They MUST independently establish the unique original ACCEPT and exact effect, plan and recovery identity, complete causally relevant Dispatch and native terminal attempt evidence, unchanged live head and manifest preimages, current same Issue/Change/Role/Action authority, and no live, competing, ambiguous or unknown write. Discovery SHALL cover all causally eligible Runtime sources and shards, including late jobs and rerun attempts, from first possible issuance through the fresh admission boundary. Requalify absence of any old, competing or duplicate grant both before supersession and before issuing the replacement. Its existing writer SHALL still perform the final fresh precondition read. An existing unsettled grant cannot be reissued. A matching head, missing artifact, failed status, changed plan ID, or unrelated default advance alone MUST NOT suffice. A previously granted, complete or uncertain effect SHALL NOT qualify for this reconstruction.
+For this fresh correction, incomplete unrelated history, the lack of proof that a historical Grant never existed, and the absence of repository-wide writer exclusion SHALL NOT block delivery. This correction is not supersession, reissuance or replay of a historical plan or ACCEPT; those records and their known or unknown effects remain unchanged. Historical transport evidence requirements continue to apply to recognizing or exercising that transport, not to authorizing this independently qualified correction. The correction does not create an alternate writer or bypass current ownership, review, release or exact Git qualification.
 
-Treat actual D′ and the GitHub PR-base field as separate observations. When the PR-base field has not changed, invalidation MUST be proven from the original exact Plan's N parents, full tree and authored target, exact D→D′ ancestry and complete path/tree evidence, and an actual outside-Manifest intersection in the complete D→D′ and D→detached T changed paths that the existing exact-carrier qualification predicate necessarily rejects. Prove this without a live T ref, hypothetical accepted review, or a test write. Under this bounded rule that original Plan is ineligible for a new grant; a changed default SHA, assertion of conflict, or clean mergeability alone cannot invalidate or authorize it.
+After a lost or interrupted response, the owner SHALL reconcile the affected current effect read-only before deciding whether a correction is needed. A missing acknowledgment or expired artifact SHALL NOT prove that a write did not occur. If live state still cannot be observed well enough to qualify a write, the affected write SHALL wait; unrelated work may continue. A later ref change invalidates the stale write input and triggers current-state reevaluation, not an automatic overwrite. If an erroneous result was already published, existing owners SHALL use the ordinary reviewed fix or revert PR and exact native validation to restore intended behavior without rolling back intervening valid work.
 
-The existing same-ACCEPT continuation MUST independently requalify the original exact marker scope and current default. For this accepted effect only, the existing full governed-marker evidence may recognize the exact independently deployed addition of this recovery Requirement alongside the unchanged original marker Requirement; it MUST reject all other applicable normative changes and keep the old independent PASS limited to the original task scope and criteria. The immutable accepted marker manifest SHALL retain exact preimages on H and detached conflict-free N′ with exact parents [H,D′], and T′ SHALL be the sole authored marker successor of N′ with the exact authorized delta. Old ACCEPT and plan evidence remain immutable; the existing Carrier alone may move H→T′ once through the existing non-force operation after fresh qualification. No intermediate ref, second ACCEPT, replay, new writer, state or gate is permitted. Bind the original accepted-decision digest and exact effect ordinal/digest, old Plan and Recovery artifact digests, the existing unique continuation correlation, and exact actual checkout D′ to the replacement request, run, attempt, job and digest-verified replacement Plan/production receipt. Then verify the complete expected and observed PR/ref/head, T′ tree and N′ ordered parents. Retain original authorization D as historical provenance.
+#### Scenario: Repair an incorrect candidate after an intervening valid update
 
-#### Scenario: A still-valid original plan is not replaced
+- GIVEN an incorrect completion effect and a later valid change on the same governed PR
+- WHEN the entitled owner qualifies a scoped correction against the current Git preimage
+- THEN the existing non-force write preserves the valid change and exact readback verifies the correction
+- AND fresh native Quality and applicable review allow the same PR to continue through merge and archive without proving the absence of old Grants.
 
-- GIVEN the original immutable marker and a qualified valid pending plan, current prerequisites and a proven missing effect with no competing grant
-- WHEN the existing Dispatcher processes the current accepted owner
-- THEN the same valid plan is exposed without creating a replacement or claiming Quality.
+#### Scenario: Reconcile a lost response without replay
 
-#### Scenario: Authoritative default drift invalidates an ungranted plan
+- GIVEN the response to an attempted completion write was lost
+- WHEN current exact readback proves the effect present
+- THEN no duplicate write is requested and missing applicable verification is obtained for the observed revision
+- AND the historical response remains unknown if it cannot independently be established.
 
-- GIVEN the original effect, source-bound no-grant history, actual base invalidation and unchanged scope all qualify
-- WHEN existing same-ACCEPT continuation and fresh Carrier independently qualify the current native Git proof and the one non-force update
-- THEN actual T′ is read back with the precise original marker effect and contains that actual default
-- AND exact Quality, strict validation, applicable no-ref review and formal publication retain their distinct authority and evidence.
+#### Scenario: Stale head or failed checks can be corrected
 
-#### Scenario: Completed or ambiguous effects cannot be written again
-
-- GIVEN any prior grant, incomplete evidence, unknown or complete effect, changed scope or preimages, stale authority or true conflict
-- WHEN existing owners evaluate reconstruction
-- THEN no replacement plan or ref write is granted
-- AND an independently complete effect settles read-only without another grant.
-
-### Requirement: Governed PR-head effects use one enforceable current write boundary
-
-This N−1 rule covers only one already accepted Executor / implement-change physical-only completion marker effect on its unique existing implementation PR, where the original exact normalized Plan has become invalid under independently proven default-branch normalization drift, and the immutable authored delta consists solely of the already accepted checkbox changes in the same active Change tasks file. It excludes Lead artifact saves, ordinary code/Test First saves, other effect ordinals, independently authorized prospective Forward Correction, mixed effects, a still-valid Plan, any new approval/Route/scope, and the initial preconstruction exception. Excluded operations retain their existing contract. For the above effect after a qualified handover, Application SHALL own current effect qualification and execute through the existing Carrier on the one positively isolated current write boundary. It SHALL preserve immutable accepted intent and current role authority as separate facts. Classify physical effect via existing canonical COMPLETE(T,W), INCOMPLETE, UNKNOWN or CONTRADICTORY. INCOMPLETE is not a write permit; it must show the exact effect missing and the exclusive write and settled-in-flight predicates must independently pass. When the existing writer cannot prove applicable present exclusion of superseded or competing write paths and settlement or authoritative rejection of their possible in-flight effects, it SHALL NOT write or remove any applicable historical safeguard. For proven migrated operations it MUST NOT require an unbounded historical never-issued Grant proof merely to establish current exclusion. Unaffected routes retain their existing contracts.
-
-For this cutover only, where general rules conflict, this requirement takes narrow precedence over the external CarrierRequired invocation exit, external carrier re-actuation, and prior-Dispatch-history-as-write-exclusion clauses in “Application consequence completion is reconstructable across interruption” and “Durable qualified carrier outcome gates continuation.” Keep both requirement bodies in place; they govern all unaffected paths. Application must still bind immutable accepted effect, unique positive predecessor and recovery evidence, exact current Plan, observable reconciliation, and invocation exit. Existing external Plan and Carrier outcome are never execution credentials after the effective cutover. A current single-writer proof and positive effect eligibility do not waive any other gate.
-
-An already approved Change may retain its ordinary archive projection of either general requirement when both the exact projected change and this independently qualified cutover contract are preserved. Qualification SHALL verify the projected canonical output preserves this specific cutover requirement and the other exact cutover-owned amendments, plus all applicable protected evidence. No approval of the original Change is inferred for the independent cutover, and no cutover approval authorizes a semantic rewrite of the original Change or the relaxation of unrelated archive checks.
-
-#### Scenario: Legacy capability cannot survive cutover
-
-- **GIVEN** an older invocation or external Carrier was eligible to update the same governed ref
-- **WHEN** a replacement writer is to be activated
-- **THEN** actual authorized writer identity and current execution controls shall prove that obsolete paths cannot write and previously entered requests are settled or rejected at the enforceable boundary
-- **AND** until that proof exists the affected effect is not opened to the replacement writer, including on rollback.
-
-#### Scenario: Settled effect survives transient retention
-
-- **GIVEN** a transient source for unrelated historical grant discovery is unavailable, but original accepted effect, retained required lineage sources, and actual effect are independently authenticated
-- **WHEN** current Application evaluates the effect
-- **THEN** it shall recognize completion read-only without replay or authority transfer
-- **AND** any subsequent semantic/Quality advancement requires its own exact applicable evidence
-- **AND** matching final bytes, unchanged live HEAD or expired evidence alone never prove missing, and ambiguous effect or absent trusted proof is not treated as non-emission or missing.
-
-#### Scenario: One positively missing effect can be written
-
-- **GIVEN** current exclusion is established at the relevant effect boundary and the immutable accepted effect is authoritatively missing
-- **WHEN** current authority, actual main, target, exact Manifest preimages, native Git lineage and complete Tree are freshly consistent under the required release and write semantics
-- **THEN** existing Carrier may perform one non-forcing exact-old ref update
-- **AND** readback, not API return or correlation ID, settles the effect and binds the exact native Quality candidate
-- **AND** revoked authority, invalidating default or head drift, mixed writer access or unresolved effect blocks the applicable mutation.
-
-#### Scenario: Unknown write response does not replay
-
-- **GIVEN** the native call may have been accepted but the effect is not yet authoritatively observable
-- **WHEN** a later invocation inspects the original effect
-- **THEN** it uses read-only reconciliation and does not resubmit while the outcome remains unknown.
+- GIVEN a candidate advanced after observation or exact native Quality failed
+- WHEN the entitled owner refreshes the preimage, fixes or reintegrates the candidate as needed, and revalidates
+- THEN the corrected exact revision can continue through ordinary review, publication, and archive
+- AND neither the previous check result nor an old ACCEPT supplies fresh execution authority.

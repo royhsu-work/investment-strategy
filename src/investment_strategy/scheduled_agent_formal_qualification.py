@@ -60,29 +60,6 @@ _MARKER_RECOVERY_REQUIREMENT = (
 )
 _MARKER_RECOVERY_SHA256 = "4257f9de480c58839eca16d84455e735b0165445da224471545fdf77d7dfe2bf"
 
-_MARKER_CONTINUATION_REQUIREMENT = (
-    b"Accepted-application rejection recovery is exact and evidence-deduplicated"
-)
-_MARKER_CUTOVER_REQUIREMENT = b"Governed PR-head effects use one enforceable current write boundary"
-
-# Whole bodies including scenarios, using the reviewed requirement block format.
-# A non-marker amendment must match its exact predecessor as well as its target.
-_MARKER_CUTOVER_PREDECESSORS = {
-    _MARKER_CONTINUATION_REQUIREMENT: (
-        "41abcc1d08b25da67ebc350bb9338c44dfd39bafc3db52eaf69eb6086c2faa88"
-    ),
-}
-_MARKER_CUTOVER_AMENDMENTS = {
-    _MARKER_CONTINUATION_REQUIREMENT: (
-        "e815d5ced2e1ca1a862e38d3759fb91e5a15ff2c2a0b19614422a7207b2820d1"
-    ),
-    _MARKER_REQUIREMENT: "f2e664497dac90f1e102fdf55faf11a43863c069a1a82b9dcdc1a98f451b3a2d",
-    _MARKER_RECOVERY_REQUIREMENT: (
-        "34bac178580863b9033926a16373f8325d36021c274eabae4d8459f8d5a8f6de"
-    ),
-    _MARKER_CUTOVER_REQUIREMENT: "2f9f0ddc9094c636498e1f956ada6e66ebb3a9f65df94e940b37844faab33141",
-}
-
 _CANONICAL_SPEC = re.compile(r"openspec/specs/[a-z0-9][a-z0-9-]*/spec\.md")
 _REQ_HEADING = re.compile(rb"(?m)^### Requirement: ([^\r\n]+)\n")
 _SECTION_HEADING = re.compile(rb"(?m)^## ([^\r\n]+)\n")
@@ -112,19 +89,6 @@ class MarkerContextTree:
     tree_sha: str
     entries: Mapping[str, tuple[str, str, str]]
     bodies: Mapping[str, bytes]
-
-
-@dataclass(frozen=True, slots=True)
-class MarkerCutoverSemanticContext:
-    """Binding to an independently reviewed and read-back deployed default.
-
-    The future caller must establish that deployment evidence independently.
-    These coordinates only scope the comparison; they are not deployment proof,
-    current write authority, or evidence of exclusive actuation.
-    """
-
-    deployed_default_revision: str
-    deployed_default_tree: str
 
 
 def _git_object_oid(kind: bytes, body: bytes) -> str:
@@ -268,46 +232,6 @@ def _exact_marker_recovery_addition(
     return previous == {name: body for name, body in current.items() if name not in removed}
 
 
-def _matches_requirement_bodies(
-    requirements: Mapping[bytes, bytes], expected: Mapping[bytes, str]
-) -> bool:
-    return all(
-        (block := requirements.get(name)) is not None
-        and hashlib.sha256(b"### Requirement: " + name + b"\n" + block).hexdigest() == digest
-        for name, digest in expected.items()
-    )
-
-
-def _exact_marker_cutover_amendment(
-    prior: tuple[bytes, dict[bytes, bytes]],
-    observed: tuple[bytes, dict[bytes, bytes]],
-) -> bool:
-    """Recognize the exact cumulative normative delta, not a new write path."""
-    previous, current = prior[1], observed[1]
-    had_marker = _MARKER_REQUIREMENT in previous
-    had_recovery = _MARKER_RECOVERY_REQUIREMENT in previous
-    return (
-        prior[0] == observed[0]
-        and _MARKER_CUTOVER_REQUIREMENT not in previous
-        and (not had_marker or _has_exact_marker_rule(previous))
-        and (
-            not had_recovery
-            or (
-                had_marker
-                and _matches_requirement_bodies(
-                    previous, {_MARKER_RECOVERY_REQUIREMENT: _MARKER_RECOVERY_SHA256}
-                )
-            )
-        )
-        and _matches_requirement_bodies(previous, _MARKER_CUTOVER_PREDECESSORS)
-        and _matches_requirement_bodies(current, _MARKER_CUTOVER_AMENDMENTS)
-        and {
-            name: body for name, body in previous.items() if name not in _MARKER_CUTOVER_AMENDMENTS
-        }
-        == {name: body for name, body in current.items() if name not in _MARKER_CUTOVER_AMENDMENTS}
-    )
-
-
 def project_marker_archive(
     normalized: MarkerContextTree, *, change: str
 ) -> dict[str, bytes] | None:
@@ -329,18 +253,10 @@ def project_marker_archive(
 
 
 def _project_marker_archive(
-    normalized: MarkerContextTree,
-    change: str,
-    canonical: Mapping[str, bytes],
-    *,
-    cutover_amendment: bool = False,
+    normalized: MarkerContextTree, change: str, canonical: Mapping[str, bytes]
 ) -> dict[str, bytes] | None:
     marker_context = _canonical_sections(canonical[_MARKER_SPEC_PATH])
-    if marker_context is None or not (
-        _matches_requirement_bodies(marker_context[1], _MARKER_CUTOVER_AMENDMENTS)
-        if cutover_amendment
-        else _has_exact_marker_rule(marker_context[1])
-    ):
+    if marker_context is None or not _has_exact_marker_rule(marker_context[1]):
         return None
     prefix = f"openspec/changes/{change}/specs/"
     archive = dict(canonical)
@@ -369,12 +285,7 @@ def _project_marker_archive(
             if blocks is None:
                 return None
             for name, block in blocks.items():
-                protected = (
-                    target == _MARKER_SPEC_PATH and name in _MARKER_CUTOVER_AMENDMENTS
-                    if cutover_amendment
-                    else name == _MARKER_REQUIREMENT
-                )
-                if protected or name in applied:
+                if name == _MARKER_REQUIREMENT or name in applied:
                     return None
                 applied.add(name)
                 if section[1] == b"MODIFIED Requirements":
@@ -408,7 +319,6 @@ def marker_default_context_applies(
     normalized: MarkerContextTree,
     historical_default_is_ancestor: bool,
     allow_marker_recovery: bool = False,
-    cutover_context: MarkerCutoverSemanticContext | None = None,
 ) -> bool:
     """Prove only that old approved slice semantics apply to this marker write.
 
@@ -416,8 +326,6 @@ def marker_default_context_applies(
     Issue/Change, source scope and dependencies, observe D as the actual
     current default ref with native A→D ancestry, bind live H and prove N,
     and supply the approved active delta bodies for the complete archive projection.
-    The cutover comparison additionally needs independent review and deployment
-    readback bound to D. Neither comparison opts into the other.
     This function confers no effect authority and never qualifies READY.
     """
 
@@ -465,14 +373,7 @@ def marker_default_context_applies(
     parsed_new = _canonical_sections(new)
     if parsed_old is None or parsed_new is None:
         return False
-    if cutover_context is not None:
-        if (
-            cutover_context.deployed_default_revision != actual_default.revision
-            or cutover_context.deployed_default_tree != actual_default.tree_sha
-            or not _exact_marker_cutover_amendment(parsed_old, parsed_new)
-        ):
-            return False
-    elif allow_marker_recovery:
+    if allow_marker_recovery:
         if not _exact_marker_recovery_addition(parsed_old, parsed_new):
             return False
     elif (
@@ -548,10 +449,7 @@ def marker_default_context_applies(
     return (
         (approved_tasks == live_tasks or _task_marker_delta(approved_text, live_text) is not None)
         and _first_incomplete_slice_task_ids(live_text) == approved_scope
-        and _project_marker_archive(
-            normalized, change, default_canonical, cutover_amendment=cutover_context is not None
-        )
-        is not None
+        and _project_marker_archive(normalized, change, default_canonical) is not None
     )
 
 
@@ -2035,7 +1933,6 @@ __all__ = [
     "FormalLifecycleEvent",
     "IssueLifecycleEvent",
     "MarkerContextTree",
-    "MarkerCutoverSemanticContext",
     "QualificationDecision",
     "QualificationInput",
     "build_qualification_input",
