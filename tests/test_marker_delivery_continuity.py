@@ -76,6 +76,11 @@ class _MaterializationContext(TypedDict):
         "recovery-unknown",
         "recovery-same-default",
         "recovery-replacement-readback",
+        "recovery-replacement-old-plan-digest",
+        "recovery-denied-native-planner",
+        "recovery-prior-continuation",
+        "recovery-unknown-title",
+        "recovery-unrelated-non-emission",
     ],
 )
 def test_exact_native_quality_follows_the_one_physical_marker_effect(
@@ -1135,7 +1140,7 @@ def _assert_accepted_marker_base_recovery(
     assert git.git("rev-parse", ref) == h
     assert carrier_pr_identity(git.prs[0]) == plan.expected["pull_request"]
     same_default = case.endswith("same-default")
-    replacement_readback = case.endswith("replacement-readback")
+    replacement_readback = case.endswith(("replacement-readback", "replacement-old-plan-digest"))
     d_prime = (
         d
         if same_default
@@ -1281,7 +1286,40 @@ def _assert_accepted_marker_base_recovery(
     qualified = QualifiedCarrierPlan(
         worker_id, application_run, 1, old_carrier_id, digest(plan_bytes), plan
     )
-    recovery_digest = "sha256:" + "7" * 64
+    old_plan_bytes = plan_bytes
+    old_run = app_run
+    original_failure = {
+        "unfinished_boundary": "carrier-required",
+        "mutation_status": "not-complete",
+        "reason": "carrier_required",
+        "completed_effect_indexes": [],
+        "completed_effect_sha256": [],
+        "carrier_plan_id": plan.plan_id,
+    }
+    failure_sha256 = hashlib.sha256(json_bytes(original_failure)).hexdigest()
+    original_document = {
+        "schema": "scheduled-agent-application-recovery/v1",
+        "repository": git.repository,
+        "issue_number": source_issue,
+        "role": role,
+        "action": action,
+        "request_comment_id": worker_id,
+        "accepted_decision_sha256": accept_digest,
+        "trigger_comment_id": worker_id,
+        "run_id": application_run,
+        "run_attempt": 1,
+        "current_revision": d,
+        "authorization_revision": d,
+        "recovery_attempt": 1,
+        "recovery_episode_sha256": "9" * 64,
+        "prior_failure_evidence_sha256": [],
+        "predecessor": None,
+        "failure_evidence": original_failure,
+        "failure_evidence_sha256": failure_sha256,
+        "continuation_eligible": True,
+    }
+    old_recovery_bytes = json_bytes(original_document)
+    recovery_digest = digest(old_recovery_bytes)
     recovery = bridge.ApplicationRecoveryArtifact(
         application_run,
         1,
@@ -1290,23 +1328,11 @@ def _assert_accepted_marker_base_recovery(
         recovery_digest,
         worker_id,
         accept_digest,
-        "8" * 64,
+        failure_sha256,
         "9" * 64,
         1,
         True,
-        {
-            "trigger_comment_id": worker_id,
-            "current_revision": d,
-            "prior_failure_evidence_sha256": [],
-            "failure_evidence": {
-                "unfinished_boundary": "carrier-required",
-                "mutation_status": "not-complete",
-                "reason": "carrier_required",
-                "completed_effect_indexes": [],
-                "completed_effect_sha256": [],
-                "carrier_plan_id": plan.plan_id,
-            },
-        },
+        original_document,
     )
     prior_continuation = bridge.render_application_continuation_request(
         repository=git.repository,
@@ -1321,9 +1347,12 @@ def _assert_accepted_marker_base_recovery(
         failure_evidence_sha256=recovery.failure_evidence_sha256,
         recovery_episode_sha256=recovery.recovery_episode_sha256,
     )
+    if case.endswith("prior-continuation"):
+        prior_run["head_sha"] = d_prime
+    prior_revision = cast(str, prior_run["head_sha"])
     prior_result = bridge.render_dispatch_result_document(
         request_comment_id=history_dispatch,
-        default_branch_revision=d,
+        default_branch_revision=prior_revision,
         decision=bridge.DispatchDecision(
             "COMPLETE",
             ObservationProvenance.QUALIFIED,
@@ -1334,10 +1363,14 @@ def _assert_accepted_marker_base_recovery(
             "FAIL_CLOSED",
             "application-completion-carrier-required"
             if case.endswith("prior-grant")
+            else "application-completion-continuation-required"
+            if case.endswith("prior-continuation")
             else "development-review-continuity-unqualified",
         ),
         qualified_carrier=qualified if case.endswith("prior-grant") else None,
-        application_continuation=prior_continuation if case.endswith("prior-grant") else None,
+        application_continuation=(
+            prior_continuation if case.endswith(("prior-grant", "prior-continuation")) else None
+        ),
     ).encode()
     original_recovery = recovery
     carrier_artifact_id = old_carrier_id
@@ -1457,6 +1490,19 @@ def _assert_accepted_marker_base_recovery(
         git.source, git.routing = executor, executor.action
         assert git.git("rev-parse", ref) == t_prime and tuple(git.mutations) == writes
 
+    unrelated_id, unrelated_run_id = dispatch + 10, grant_run + 10
+    unrelated = runtime_comment(unrelated_id, "Read-only #496 evidence note", "17", shard=496)
+    unrelated_run = {
+        **prior_run,
+        "id": unrelated_run_id,
+        "display_title": bridge.render_dispatch_run_name(unrelated_id),
+        "created_at": "2026-12-06T09:17:00Z",
+        "run_started_at": "2026-12-06T09:17:01Z",
+        "updated_at": "2026-12-06T09:18:00Z",
+    }
+    if case.endswith("unrelated-non-emission"):
+        runtime_comments += (unrelated,)
+
     def inventory_read(repo: str, token: str, route: str) -> object:
         if route == "":
             return {"full_name": git.repository, "default_branch": "main"}
@@ -1467,16 +1513,118 @@ def _assert_accepted_marker_base_recovery(
         if path == "actions/workflows/scheduled-agent-application.yml/runs":
             return {"total_count": 1, "workflow_runs": [app_run]}
         if path == "actions/workflows/scheduled-agent-bridge.yml/runs":
-            return {"total_count": 1, "workflow_runs": [prior_run]}
-        if path == f"actions/runs/{app_run['id']}/attempts/1/jobs":
+            runs = [prior_run]
+            if case.endswith("unknown-title"):
+                runs.append({**prior_run, "id": grant_run + 1, "display_title": "Unbound Dispatch"})
+            if case.endswith("unrelated-non-emission"):
+                runs.append(unrelated_run)
+            return {"total_count": len(runs), "workflow_runs": runs}
+        if path == "issues/496":
+            return {"number": 496, "title": "Architecture evidence", "labels": []}
+        if path == f"actions/runs/{unrelated_run_id}/attempts/1":
+            return unrelated_run
+        workflow_path = ".github/workflows/scheduled-agent-bridge.yml"
+        if path == f"contents/{workflow_path}" and case.endswith("unrelated-non-emission"):
+            return {"path": workflow_path, "type": "file", "sha": bridge._NO_EMISSION_WORKFLOW_BLOB}
+        if path == f"actions/runs/{unrelated_run_id}/attempts/1/jobs":
+            job = {
+                "id": unrelated_run_id + 100,
+                "run_id": unrelated_run_id,
+                "run_attempt": 1,
+                "head_sha": d,
+                "name": "bridge",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-06T09:17:01Z",
+                "completed_at": "2026-12-06T09:17:59Z",
+            }
+            names = (
+                (2, "Check out authoritative default branch", "success"),
+                (5, "Record exact checked-out default-branch revision", "success"),
+                (6, "Plan exact correlated machine dispatch decision", "success"),
+                (7, "Upload qualified non-writing Runtime repair admission", "skipped"),
+                (8, "Upload exact run-scoped machine dispatch result", "skipped"),
+            )
+            return {
+                "total_count": 2,
+                "jobs": [
+                    {
+                        **job,
+                        "steps": [
+                            {
+                                "number": number,
+                                "name": name,
+                                "status": "completed",
+                                "conclusion": conclusion,
+                                "started_at": f"2026-12-06T09:17:{number:02d}Z",
+                                "completed_at": f"2026-12-06T09:17:{number:02d}Z",
+                            }
+                            for number, name, conclusion in names
+                        ],
+                    },
+                    {
+                        **job,
+                        "id": unrelated_run_id + 101,
+                        "name": "verify_quality",
+                        "conclusion": "skipped",
+                        "steps": [],
+                    },
+                ],
+            }
+        if path == f"actions/runs/{unrelated_run_id}/artifacts":
+            return {"total_count": 0, "artifacts": []}
+        if path == f"actions/runs/{grant_run}/attempts/1/jobs":
+            planner_steps = (
+                "Check out authoritative default branch",
+                "Record exact checked-out default-branch revision",
+                "Plan exact correlated machine dispatch decision",
+                "Upload exact run-scoped machine dispatch result",
+            )
             return {
                 "total_count": 1,
                 "jobs": [
                     {
-                        "id": recovery.job_id,
-                        "run_id": app_run["id"],
+                        "id": grant_run + 100,
+                        "name": "bridge",
+                        "run_id": grant_run,
                         "run_attempt": 1,
-                        "head_sha": app_run["head_sha"],
+                        "head_sha": prior_revision,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-12-06T09:13:01Z",
+                        "completed_at": "2026-12-06T09:13:59Z",
+                        "steps": [
+                            {
+                                "name": name,
+                                "status": "completed",
+                                "conclusion": (
+                                    "failure"
+                                    if name == planner_steps[-1]
+                                    and case.endswith("denied-native-planner")
+                                    else "success"
+                                ),
+                            }
+                            for name in planner_steps
+                        ],
+                    }
+                ],
+            }
+        if path == f"actions/runs/{application_run}":
+            return old_run
+        if path in {
+            f"actions/runs/{app_run['id']}/attempts/1/jobs",
+            f"actions/runs/{application_run}/attempts/1/jobs",
+        }:
+            historic = path == f"actions/runs/{application_run}/attempts/1/jobs"
+            observed_run = old_run if historic else app_run
+            return {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": application_job if historic else recovery.job_id,
+                        "run_id": observed_run["id"],
+                        "run_attempt": 1,
+                        "head_sha": observed_run["head_sha"],
                         "name": "apply",
                         "status": "completed",
                         "conclusion": "success",
@@ -1505,7 +1653,29 @@ def _assert_accepted_marker_base_recovery(
                     "digest": "sha256:" + "0" * 64
                     if case.endswith("unknown")
                     else digest(prior_result),
-                    "workflow_run": {"id": grant_run, "head_sha": d},
+                    "created_at": "2026-12-06T09:13:58Z",
+                    "workflow_run": {"id": grant_run, "head_sha": prior_revision},
+                }
+            elif replacement_readback and run_id == application_run:
+                return {
+                    "total_count": 2,
+                    "artifacts": [
+                        {
+                            "id": aid,
+                            "name": name,
+                            "expired": False,
+                            "digest": (
+                                "sha256:" + "0" * 64
+                                if aid == old_carrier_id and case.endswith("old-plan-digest")
+                                else digest(content)
+                            ),
+                            "workflow_run": {"id": application_run, "head_sha": d},
+                        }
+                        for aid, name, content in (
+                            (old_carrier_id, "carrier-plan.json", old_plan_bytes),
+                            (recovery_id, "application-recovery-evidence", old_recovery_bytes),
+                        )
+                    ],
                 }
             else:
                 assert run_id == app_run["id"]
@@ -1527,10 +1697,28 @@ def _assert_accepted_marker_base_recovery(
         artifact_calls.append(identity)
         if identity == history_artifact_id:
             return prior_result
+        if replacement_readback and identity == old_carrier_id:
+            return old_plan_bytes
+        if replacement_readback and identity == recovery_id:
+            return old_recovery_bytes
         assert identity == carrier_artifact_id
         return plan_bytes
 
     monkeypatch.setattr(bridge, "read_github_artifact_bytes", artifact_bytes)
+    if case.endswith("unrelated-non-emission"):
+        monkeypatch.setattr(
+            bridge,
+            "_github_job_log",
+            lambda *_: "\n".join(
+                (
+                    "[command]/usr/bin/git log -1 --format=%H",
+                    d,
+                    "##[group]Run uv run python -m investment_strategy.issue_comment_bridge ",
+                    f"DEFAULT_BRANCH_REVISION: {d}",
+                    "native_quality_plan=none",
+                )
+            ),
+        )
     monkeypatch.setattr(bridge, "read_application_recovery_artifact", lambda *_a, **_kw: recovery)
     # Local Git/fixture readback is authoritative for positive completion; no
     # fabricated RERUN/Carrier report is used to make a production gate green.
@@ -1550,6 +1738,10 @@ def _assert_accepted_marker_base_recovery(
     assert tuple(git.mutations) == writes
     assert git.git("rev-parse", ref) == (t_prime or h)
     assert git.prs[0]["base"] == reported_base
+    if case.endswith("old-plan-digest"):
+        assert result.state == "INVALID" and result.qualified_carrier is None
+        assert result.quality_obligation is None
+        return
     if replacement_readback:
         assert result.quality_obligation is not None, result
         assert result.quality_obligation.revision == t_prime
@@ -1558,8 +1750,20 @@ def _assert_accepted_marker_base_recovery(
         assert result.quality_obligation.marker_normalized
         assert result.qualified_carrier is None
         return
+    if case.endswith(("denied-native-planner", "unknown-title")):
+        assert artifact_calls == [old_carrier_id]
+        assert result.state == "INVALID" and result.qualified_carrier is None
+        assert result.reason == (
+            "application-completion-carrier-prior-dispatch-artifact-unavailable"
+            if case.endswith("denied-native-planner")
+            else "application-completion-carrier-prior-dispatch-incomplete"
+        )
+        return
     assert artifact_calls == [old_carrier_id, history_artifact_id]
-    if same_default:
+    if case.endswith("prior-continuation"):
+        assert result.state == "INVALID" and result.qualified_carrier is None
+        assert result.reason == "application-completion-marker-continuation-already-issued"
+    elif same_default:
         assert result.state == "RESUMABLE" and result.qualified_carrier == qualified
         assert result.reason == "application-completion-carrier-required"
     elif case.endswith(("prior-grant", "unknown")):
