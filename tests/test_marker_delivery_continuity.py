@@ -1458,6 +1458,8 @@ def _assert_accepted_marker_base_recovery(
         assert git.git("rev-parse", ref) == t_prime and tuple(git.mutations) == writes
 
     def inventory_read(repo: str, token: str, route: str) -> object:
+        if route == "":
+            return {"full_name": git.repository, "default_branch": "main"}
         path = urlsplit(route).path
         if path == "actions/workflows/scheduled-agent-application.yml/runs":
             return {"total_count": 1, "workflow_runs": [app_run]}
