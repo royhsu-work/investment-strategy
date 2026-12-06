@@ -51,6 +51,7 @@ STEPS = (
         "ingress-edited",
         "issue-rerouted",
         "phase-a-mounted",
+        "phase-a-clear-task",
         "phase-a-stale-after-accept",
         "phase-a-raw",
         "phase-a-unknown-same-basis-accept",
@@ -71,6 +72,8 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     git.path = f"openspec/changes/{_CHANGE}/tasks.md"
     unmarked = "## 1. Implementation\n\n- [ ] 1.1 Work\n- [ ] 1.2 Other scope\n"
     marked = unmarked.replace("[ ] 1.1", "[x] 1.1")
+    clear = case == "phase-a-clear-task"
+    old, desired = (marked, unmarked) if clear else (unmarked, marked)
     shared_lines = "".join(f"readme line {position}\n" for position in range(20))
     observed_pr_base = git.commit(
         {".github/workflows/quality.yml": "name: Quality\n", "README.md": shared_lines},
@@ -86,7 +89,7 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     prior_head = git.commit(
         {
             f"openspec/changes/{_CHANGE}/proposal.md": "Approved proposal\n",
-            git.path: unmarked,
+            git.path: old,
         },
         "Earlier PR head",
         (observed_pr_base,),
@@ -108,7 +111,7 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
     git.set_head(git.base)
     git.allow_writes = True
 
-    git.desired = git.blob(marked)
+    git.desired = git.blob(desired)
     correction = {**git.payload(), "message": "Independent exact correction"}
     phase_a = case.startswith("phase-a-")
 
@@ -524,8 +527,8 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
         assert file.path == git.path
         assert file.expected_sha == git.entries(git.base)[git.path]["sha"]
         assert file.blob_sha == git.desired
-        assert git.git("show", f"{git.base}:{git.path}") == unmarked.rstrip()
-        assert git.git("cat-file", "blob", file.blob_sha) == marked.rstrip()
+        assert git.git("show", f"{git.base}:{git.path}") == old.rstrip()
+        assert git.git("cat-file", "blob", file.blob_sha) == desired.rstrip()
         scope_calls.append(request)
         return case != "unreviewed"
 
@@ -602,7 +605,10 @@ def test_fresh_marker_admission_is_scoped_to_current_exact_work(
         assert persisted["_native_development_dispatch"]["run_id"] == 70
         assert "_native_development_predecessor" not in persisted
         assert scope_calls == [request]
-        assert len(quality_seen) == 1 and quality_seen[0][0] == "PASS"
+        if clear:
+            assert not quality_seen  # A progress-only clear must not require old-head GREEN.
+        else:
+            assert len(quality_seen) == 1 and quality_seen[0][0] == "PASS"
         outputs = dict(
             line.split("=", 1) for line in output.read_text().splitlines() if "=" in line
         )

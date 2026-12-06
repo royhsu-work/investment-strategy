@@ -324,3 +324,20 @@ def test_fresh_marker_only_reuses_review_under_exact_current_rule(
     assert reviewed_paths is (
         expected or change in {"approved-task-drift", "archive-modifies-fresh-rule"}
     )
+
+
+def test_repository_progress_contract_is_the_exact_reviewed_body() -> None:
+    """The actual candidate spec, not a fixture token, owns activation."""
+    spec = (Path(__file__).resolve().parents[1] / SPEC).read_bytes()
+    sections = formal._canonical_sections(spec)
+    assert sections is not None
+    purpose, bodies = sections
+    older = {
+        name: body for name, body in bodies.items() if name != formal._FRESH_MARKER_REQUIREMENT
+    }
+    assert formal._exact_fresh_marker_correction_context((purpose, older), sections)
+    shifted = spec.replace(b"The currently entitled Executor MAY clear", b"Any role MAY clear", 1)
+    assert shifted != spec
+    tampered = formal._canonical_sections(shifted)
+    assert tampered is not None
+    assert not formal._exact_fresh_marker_correction_context((purpose, older), tampered)

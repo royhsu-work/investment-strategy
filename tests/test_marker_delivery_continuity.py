@@ -62,6 +62,18 @@ class _MaterializationContext(TypedDict):
     accepted_intent: bool
 
 
+STRICT_STEPS = (
+    "Checkout validation target",
+    "Verify exact checkout revision",
+    "Run actions/setup-node@v4",
+    "Install qualified OpenSpec baseline",
+    "Show OpenSpec version",
+    "Qualify executable compatibility",
+    "Show active changes",
+    "Validate all OpenSpec artifacts",
+)
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -82,6 +94,7 @@ class _MaterializationContext(TypedDict):
         "recovery-replacement-r3-public",
         "recovery-replacement-r3-public-after-main-advance",
         "recovery-replacement-r3-missing",
+        "recovery-replacement-r3-ordinary-repair",
         "recovery-denied-native-planner",
         "recovery-prior-continuation",
         "recovery-unknown-title",
@@ -543,16 +556,6 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         QualificationDecision(ObservationProvenance.QUALIFIED, "local attributed review", event),
     )
     strict_path = ".github/workflows/openspec-validate.yml"
-    strict_steps = (
-        "Checkout validation target",
-        "Verify exact checkout revision",
-        "Run actions/setup-node@v4",
-        "Install qualified OpenSpec baseline",
-        "Show OpenSpec version",
-        "Qualify executable compatibility",
-        "Show active changes",
-        "Validate all OpenSpec artifacts",
-    )
     official_run = {
         "id": 703,
         "run_attempt": 1,
@@ -818,7 +821,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                                     "started_at": f"2026-10-04T{hour}:{first}Z",
                                     "completed_at": f"2026-10-04T{hour}:{last}Z",
                                 }
-                                for index, name in enumerate(strict_steps, 1)
+                                for index, name in enumerate(STRICT_STEPS, 1)
                             ],
                         }
                     ],
@@ -2698,117 +2701,495 @@ def _assert_accepted_marker_base_recovery(
                 {"name": "Upload exact application recovery evidence", "conclusion": "success"},
             ],
         }
-        final_dispatch = runtime_comment(
-            dispatch + 8, "DISPATCH_REQUEST\nRequested-At: 2026-12-06T09:19:00Z", "19", shard=544
+        repair_case = case.endswith("ordinary-repair")
+        repair_request, repair_result_id = dispatch + 12, dispatch + 13
+        repair_receipt = bridge.DevelopmentDispatchSource(
+            dispatch + 8,
+            grant_run + 8,
+            1,
+            grant_run + 108,
+            997,
+            "sha256:" + "c" * 64,
+            observed_default,
         )
-        final_run_id = grant_run + 8
+        repair_ingress: dict[str, object] | None = None
+        repair_acceptance: dict[str, object] | None = None
+        expose_repair = False
+        repair_head = t_prime
+        if repair_case:
+            repair_head = git.commit(
+                {overlap: git.git("show", f"{t_prime}:{overlap}") + "\n# ordinary repair\n"},
+                "Repair exact replacement Quality failure",
+                (t_prime,),
+            )
+            git.set_head(repair_head)
+            repair_payload = {
+                **marker,
+                "base_sha": t_prime,
+                "message": "Repair exact replacement Quality failure",
+                "files": [
+                    {
+                        "path": overlap,
+                        "expected_sha": git.entries(t_prime)[overlap]["sha"],
+                        "blob_sha": git.entries(repair_head)[overlap]["sha"],
+                    }
+                ],
+            }
+            repair_worker = {
+                **worker,
+                "evidence_ref": f"https://github.com/{git.repository}/commit/{repair_head}",
+                "requested_effects": [
+                    {"kind": "github-mutation", "payload_json": json.dumps(repair_payload)}
+                ],
+            }
+            body = b"WORKER_RESULT\n" + json_bytes(repair_worker)
+            workflow_blob = cast(str, git.entries(observed_default)[QUALITY]["sha"])
+            repair_intent = json_bytes(
+                {
+                    **repair_worker,
+                    "_native_development_dispatch": asdict(repair_receipt),
+                    "_native_development_predecessor": {
+                        "request_comment_id": worker_id,
+                        "accepted_decision_sha256": accept_digest,
+                        "revision": t_prime,
+                        "branch": git.branch,
+                        "workflow_blob": workflow_blob,
+                        "obligation_id": bridge._development_quality_gate_id(
+                            git.repository,
+                            accepted,
+                            accept_digest,
+                            t_prime,
+                            git.branch,
+                            workflow_blob,
+                        ),
+                        "authorization_revision": observed_default,
+                        "attempts": [
+                            asdict(
+                                bridge.NativeQualityAttempt(
+                                    990, 1, "PYTEST_STEP_FAILURE", 991, t_prime, t_prime
+                                )
+                            )
+                        ],
+                    },
+                }
+            )
+            repair_ingress = runtime_comment(repair_request, body.decode(), "20", shard=544)
+            accepted_body = (
+                accept_body.replace(
+                    f"Request-Comment: {worker_id}", f"Request-Comment: {repair_request}"
+                )
+                .replace(
+                    f"Authorization-Revision: {d}", f"Authorization-Revision: {observed_default}"
+                )
+                .replace(hashlib.sha256(worker_body).hexdigest(), hashlib.sha256(body).hexdigest())
+                .replace(
+                    hashlib.sha256(original).hexdigest(), hashlib.sha256(repair_intent).hexdigest()
+                )
+                .replace(
+                    base64.b64encode(original).decode(), base64.b64encode(repair_intent).decode()
+                )
+            )
+            repair_acceptance = {
+                **runtime_comment(repair_result_id, accepted_body, "21", shard=source_issue),
+                "user": old_decision["user"],
+                "performed_via_github_app": old_decision["performed_via_github_app"],
+            }
+            repair_record = bridge.parse_application_decision(accepted_body)
+            assert repair_record is not None
+            monkeypatch.setattr(
+                bridge,
+                "_development_acceptance_source",
+                lambda *_, **kw: (
+                    receipt
+                    if kw["record"] == accepted and kw["bound_to_source_time"]
+                    else repair_receipt
+                    if kw["record"] == repair_record and kw["bound_to_source_time"]
+                    else None
+                ),
+            )
+
+        final_id = dispatch + (16 if repair_case else 8)
+        final_minute = "23" if repair_case else "19"
+        final_stamp = f"2026-12-06T09:{final_minute}:00Z"
+        final_dispatch = runtime_comment(
+            final_id, f"DISPATCH_REQUEST\nRequested-At: {final_stamp}", final_minute, shard=544
+        )
+        final_run_id = grant_run + (16 if repair_case else 8)
         final_run = {
             **prior_run,
             "id": final_run_id,
             "head_sha": observed_default,
             "status": "in_progress",
             "conclusion": None,
-            "display_title": bridge.render_dispatch_run_name(dispatch + 8),
-            "created_at": "2026-12-06T09:19:00Z",
-            "updated_at": "2026-12-06T09:19:02Z",
+            "display_title": bridge.render_dispatch_run_name(final_id),
+            "created_at": final_stamp,
+            "updated_at": f"2026-12-06T09:{final_minute}:02Z",
         }
         result_quality = bridge.NativeQualityAttempt(990, 1, "PASS", 991, t_prime, t_prime)
 
-        def verified_quality(*_: object, **kwargs: object) -> bridge.NativeQualityObservation:
-            assert kwargs["revision"] == t_prime and kwargs["request_comment_id"] == dispatch + 8
-            assert kwargs["accepted_at"] == "2026-12-06T09:16:30Z"
+        def verified_quality(
+            repo: str, token: str, **kwargs: object
+        ) -> bridge.NativeQualityObservation:
+            assert kwargs["request_comment_id"] == final_id
             assert kwargs["bounded_current_marker"] is True
             observations["quality"] += 1
+            if repair_case:
+                assert kwargs["revision"] == repair_head
+                assert kwargs["accepted_at"] == "2026-12-06T09:21:00Z"
+                return original_quality(repo, token, log_read=exact_quality_log, **kwargs)  # type: ignore[arg-type]
+            assert kwargs["revision"] == t_prime
+            assert kwargs["accepted_at"] == "2026-12-06T09:16:30Z"
             return bridge.NativeQualityObservation("PASS", (result_quality,))
 
         def old_head_quality(
-            *_: object, **kwargs: object
-        ) -> tuple[bridge.NativeQualityAttempt, ...]:
-            assert kwargs.get("verdict_before") == datetime(2026, 12, 6, 9, 11, tzinfo=UTC)
-            return (bridge.NativeQualityAttempt(980, 1, "PASS", 981, h, h),)
+            repo: str, token: str, revision: str, **kwargs: object
+        ) -> tuple[bridge.NativeQualityAttempt, ...] | None:
+            if revision == h:
+                assert kwargs.get("verdict_before") == datetime(2026, 12, 6, 9, 11, tzinfo=UTC)
+                return (bridge.NativeQualityAttempt(980, 1, "PASS", 981, h, h),)
+            return original_quality_history(repo, token, revision, **kwargs)  # type: ignore[arg-type]
 
+        original_quality = bridge.plan_native_quality_verification
+        original_quality_history = bridge.read_native_quality_history
         monkeypatch.setattr(bridge, "plan_native_quality_verification", verified_quality)
         monkeypatch.setattr(bridge, "read_native_quality_history", old_head_quality)
         notes = (*runtime_comments, final_dispatch)
+        repair_run = {
+            **old_run,
+            "id": recovered_run + 1,
+            "head_sha": observed_default,
+            "display_title": bridge.render_application_run_name(repair_request),
+            "created_at": "2026-12-06T09:20:01Z",
+            "run_started_at": "2026-12-06T09:20:01Z",
+            "updated_at": "2026-12-06T09:21:01Z",
+        }
+
+        def quality_inventory(run_id: int) -> tuple[dict[str, object], dict[str, object]]:
+            revision = t_prime if run_id == 990 else repair_head
+            failing = run_id == 990 and repair_case
+            conclusion = "failure" if failing else "success"
+            minute = "18" if run_id == 990 else "22"
+            attempt = {
+                **prior_run,
+                "id": run_id,
+                "path": QUALITY,
+                "event": "push",
+                "head_branch": git.branch,
+                "head_sha": revision,
+                "conclusion": conclusion,
+                "created_at": f"2026-12-06T09:{minute}:00Z",
+                "updated_at": f"2026-12-06T09:{minute}:03Z",
+            }
+            job = {
+                "id": run_id + 1,
+                "name": "quality",
+                "status": "completed",
+                "conclusion": conclusion,
+                "run_id": run_id,
+                "run_attempt": 1,
+                "head_sha": revision,
+                "started_at": f"2026-12-06T09:{minute}:01Z",
+                "completed_at": f"2026-12-06T09:{minute}:02Z",
+                "steps": [
+                    {
+                        "name": name,
+                        "number": index,
+                        "status": "completed",
+                        "conclusion": "failure" if failing and name == "Run tests" else "success",
+                    }
+                    for index, name in enumerate(QUALITY_STEPS, 1)
+                ],
+            }
+            return attempt, job
+
+        def exact_quality_log(repo: str, _token: str, job_id: int) -> str:
+            attempt, _ = quality_inventory(job_id - 1)
+            return "\n".join(
+                (
+                    "##[group]Run actual_sha=$(git rev-parse HEAD)",
+                    "##[endgroup]",
+                    f"quality_repository={repo}",
+                    f"quality_target_sha={attempt['head_sha']}",
+                    f"quality_checkout_sha={attempt['head_sha']}",
+                    f"quality_definition_sha={attempt['head_sha']}",
+                    f"quality_run_id={attempt['id']}",
+                    "quality_run_attempt=1",
+                    "##[group]Run astral-sh/setup-uv@v6",
+                )
+            )
+
+        if repair_case:
+            monkeypatch.setattr(bridge, "_github_job_log", exact_quality_log)
 
         def public_read(repo: str, token: str, route: str) -> object:
             request = urlsplit(route)
             if request.path == f"issues/{source_issue}/comments":
-                return [older, old_decision]
+                return [older, old_decision] + ([repair_acceptance] if expose_repair else [])
             if request.path == f"issues/{source_issue}/timeline":
                 return []
-            if request.path == "issues/comments":
-                assert parse_qs(request.query).get("since") == ["2026-12-06T09:08:00Z"], (
-                    "old global history blocked"
-                )
-                observations["comments"] += 1
-                return list(notes)
-            if request.path == "issues/544/comments":
-                return list(notes)
-            if request.path == f"issues/comments/{dispatch + 8}":
+            if request.path in ("issues/comments", "issues/544/comments"):
+                if request.path == "issues/comments":
+                    since = parse_qs(request.query).get("since")
+                    if repair_case and since == ["2026-12-06T09:21:00Z"]:
+                        return [final_dispatch]
+                    assert since == ["2026-12-06T09:08:00Z"], "old global history blocked"
+                    observations["comments"] += 1
+                return list(notes) + ([repair_ingress] if expose_repair else [])
+            if request.path == f"issues/comments/{final_id}":
                 return final_dispatch
+            if request.path == "issues/544" and repair_case:
+                return {
+                    "number": 544,
+                    "title": checkin_title(date(2026, 12, 6)),
+                    "state": "open",
+                    "labels": [],
+                }
             if request.path == "actions/workflows/scheduled-agent-bridge.yml/runs":
-                assert parse_qs(request.query).get("created") == [">=2026-12-06T09:19:00Z"]
+                assert parse_qs(request.query).get("created") in (
+                    [f">={final_stamp}"],
+                    [">=2026-12-06T09:21:00Z"],
+                )
                 return {"total_count": 1, "workflow_runs": [final_run]}
-            if request.path == f"actions/runs/{final_run_id}/attempts/1/jobs":
+            if request.path == f"actions/runs/{final_run_id}/attempts/1":
+                return final_run
+            if request.path in (
+                f"actions/runs/{final_run_id}/attempts/1/jobs",
+                f"actions/runs/{repair_receipt.run_id}/attempts/1/jobs",
+            ):
+                plan_repair = repair_case and (
+                    request.path == f"actions/runs/{repair_receipt.run_id}/attempts/1/jobs"
+                )
+                run = repair_receipt.run_id if plan_repair else final_run_id
+                minute = "19" if plan_repair else final_minute
                 return {
                     "total_count": 1,
                     "jobs": [
                         {
-                            "id": final_run_id + 100,
-                            "run_id": final_run_id,
+                            "id": run + 100,
+                            "run_id": run,
                             "run_attempt": 1,
                             "head_sha": observed_default,
                             "name": "bridge",
-                            "status": "in_progress",
-                            "started_at": "2026-12-06T09:19:01Z",
+                            "status": "completed" if plan_repair else "in_progress",
+                            "conclusion": "success" if plan_repair else None,
+                            "started_at": f"2026-12-06T09:{minute}:01Z",
+                            "completed_at": f"2026-12-06T09:{minute}:03Z" if plan_repair else None,
                             "steps": [
                                 {
                                     "name": "Plan exact correlated machine dispatch decision",
-                                    "started_at": "2026-12-06T09:19:02Z",
+                                    "started_at": f"2026-12-06T09:{minute}:02Z",
                                 }
                             ],
                         }
                     ],
                 }
-            if request.path == "actions/runs/990/attempts/1/jobs":
+            if (
+                request.path == "actions/workflows/scheduled-agent-application.yml/runs"
+                and repair_case
+            ):
+                created = parse_qs(request.query).get("created")
+                if created == [">=2026-12-06T09:20:00Z"]:
+                    assert expose_repair
+                    return {"total_count": 1, "workflow_runs": [repair_run]}
+                if expose_repair and created == [">=2026-12-06T09:08:00Z"]:
+                    observations["app"] += 1
+                    return {"total_count": 3, "workflow_runs": [old_run, app_run, repair_run]}
+            if request.path == f"actions/runs/{repair_run['id']}/attempts/1/jobs":
                 return {
                     "total_count": 1,
                     "jobs": [
                         {
-                            "id": 991,
-                            "name": "quality",
+                            "id": recovered_job + 1,
+                            "run_id": repair_run["id"],
+                            "run_attempt": 1,
+                            "name": "apply",
                             "status": "completed",
                             "conclusion": "success",
-                            "run_id": 990,
-                            "run_attempt": 1,
-                            "head_sha": t_prime,
-                            "started_at": "2026-12-06T09:18:01Z",
-                            "completed_at": "2026-12-06T09:18:02Z",
+                            "steps": [],
                         }
                     ],
                 }
+            if request.path == f"issues/comments/{repair_request}":
+                return repair_ingress
+            if request.path == f"issues/comments/{repair_result_id}":
+                return repair_acceptance
+            for run_no in (990, 992):
+                if request.path == f"actions/runs/{run_no}/attempts/1/jobs":
+                    return {"total_count": 1, "jobs": [quality_inventory(run_no)[1]]}
+                if request.path == f"actions/runs/{run_no}/attempts/1":
+                    return quality_inventory(run_no)[0]
+            if request.path == "actions/workflows/quality.yml/runs":
+                query = parse_qs(request.query)
+                assert query.get("head_sha") == [repair_head], "old T′ is not current"
+                rows = [quality_inventory(992)[0]] if query.get("event") == ["push"] else []
+                return {"total_count": len(rows), "workflow_runs": rows}
             return inventory_read(repo, token, route)
 
+        if repair_case:
+            unknown = bridge.qualify_application_completion(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                current_revision=observed_default,
+                current_dispatch_request_comment_id=final_id,
+                current_dispatch_issue_number=544,
+                read=public_read,
+            )
+            assert unknown.state == "INVALID" and unknown.quality_obligation is None, unknown
+            assert unknown.settled_quality_obligation is None
+            assert unknown.qualified_carrier is None and unknown.recovery_artifact is None
+            assert observations == {"app": 1, "comments": 1, "quality": 0}
+            observations.update(app=0, comments=0)
+            expose_repair = True
         settled = bridge.qualify_application_completion(
             git.repository,
             TOKEN,
             source=git.source,
             current_revision=observed_default,
-            current_dispatch_request_comment_id=dispatch + 8,
+            current_dispatch_request_comment_id=final_id,
             current_dispatch_issue_number=544,
             read=public_read,
         )
         assert tuple(git.mutations) == writes
-        assert git.git("rev-parse", ref) == t_prime
+        assert git.git("rev-parse", ref) == repair_head
         assert settled.qualified_carrier is None and settled.recovery_artifact is None
         if case.endswith("missing"):
             assert settled.state == "INVALID" and settled.quality_obligation is None, settled
             assert observations == {"app": 1, "comments": 1, "quality": 0}
+        elif repair_case:
+            assert settled.state == "COMPLETE", settled
+            assert settled.settled_quality_obligation is not None
+            assert settled.settled_quality_obligation.revision == repair_head
+            assert settled.quality_observation is not None
+            assert [
+                row.checkout_revision for row in settled.quality_observation.attempts or ()
+            ] == [repair_head]
+            assert settled.quality_observation.outcome == "PASS"
+            assert settled.normalized_marker_repair_origin is not None
+            assert settled.normalized_marker_repair_origin[0] == accepted
+            assert settled.normalized_marker_repair_origin[1].revision == t_prime
+            assert settled.settled_development_records == (accepted, repair_record)
+            evidence = bridge.development_predecessor_evidence(settled, observed_default)
+            assert evidence is not None
+            assert evidence["request_comment_id"] == repair_request
+            assert evidence["revision"] == repair_head
+
+            strict_path = ".github/workflows/openspec-validate.yml"
+            strict_head = t_prime
+
+            def strict_read(repo: str, token: str, route: str) -> object:
+                request = urlsplit(route)
+                if request.path == f"contents/{strict_path}":
+                    row = git.api(repo, token, route)
+                    return {**row, "path": strict_path} if isinstance(row, Mapping) else row
+                strict_run, _ = quality_inventory(994)
+                strict_run.update(path=strict_path, head_sha=strict_head)
+                if request.path == "actions/workflows/openspec-validate.yml/runs":
+                    query = parse_qs(request.query)
+                    rows = (
+                        [strict_run]
+                        if query["head_sha"] == [strict_head] and query["event"] == ["push"]
+                        else []
+                    )
+                    return {"total_count": len(rows), "workflow_runs": rows}
+                if request.path == "actions/runs/994/attempts/1":
+                    return strict_run
+                if request.path == "actions/runs/994/attempts/1/jobs":
+                    return {
+                        "total_count": 1,
+                        "jobs": [
+                            {
+                                "id": 995,
+                                "run_id": 994,
+                                "run_attempt": 1,
+                                "head_sha": strict_head,
+                                "name": "validate",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "steps": [
+                                    {"name": name, "status": "completed", "conclusion": "success"}
+                                    for name in STRICT_STEPS
+                                ],
+                            }
+                        ],
+                    }
+                return public_read(repo, token, route)
+
+            def strict_checkout(repo: str, _token: str, job_id: int) -> str:
+                assert job_id == 995
+                return "\n".join(
+                    (
+                        f"validation_target_repository={repo}",
+                        f"validation_target_sha={strict_head}",
+                        f"validator_checkout_head={strict_head}",
+                        "Run openspec validate --all --strict --json --no-interactive",
+                        '{"totals": {"passed": 1, "failed": 0}}',
+                    )
+                )
+
+            # A real qualified review event is mounted at the fixture boundary.
+            # The existing publication binder still rederives scope, task preimage,
+            # exact current task blob and native Strict on R itself.
+            formal_review = {
+                **old_decision,
+                "id": old_review_comment,
+                "body": "\n".join(
+                    (
+                        "REVIEW_RESULT",
+                        f"Workflow: #{source_issue}",
+                        f"Change: {git.issue_change}",
+                        "Role: reviewer",
+                        "Action: review-openspec",
+                        "Result: PASS",
+                        f"Revision: {h}",
+                        f"Default-Branch-Revision: {d}",
+                        f"Application-Correlation: application:{old_review_comment - 1}:"
+                        f"{source_issue}:{git.issue_change}:reviewer:review-openspec:pass:{d}",
+                        "Repository-derived successor: Executor / implement-change",
+                    )
+                ),
+                "created_at": "2026-12-06T09:01:00Z",
+                "updated_at": "2026-12-06T09:01:00Z",
+            }
+            parsed_review = bridge.parse_formal_result(
+                formal_review, current_revision=observed_default
+            )
+            assert parsed_review is not None and parsed_review.valid
+            monkeypatch.setattr(bridge, "_github_json", strict_read)
+            monkeypatch.setattr(bridge, "_github_job_log", strict_checkout)
+
+            def ready_binding() -> dict[str, object] | None:
+                assert settled.settled_quality_obligation is not None
+                assert settled.normalized_marker_repair_origin is not None
+                return bridge._ordinary_marker_publication_binding(
+                    git.repository,
+                    TOKEN,
+                    source=git.source,
+                    frontier=replace(frontier, event=parsed_review),
+                    record=accepted,
+                    obligation=settled.settled_quality_obligation,
+                    result_kind="ready",
+                    comments=(formal_review, old_decision),
+                    lifecycle=(),
+                    current_revision=observed_default,
+                    scope_renewal=None,
+                    read=strict_read,
+                    marker_obligation=settled.normalized_marker_repair_origin[1],
+                    fresh_marker_correction=True,
+                )
+
+            assert ready_binding() is None  # Old T′ Strict cannot verify R.
+            strict_head = repair_head
+            delivery = ready_binding()
+            assert delivery is not None
+            assert delivery["revision"] == repair_head
+            assert delivery["marker_revision"] == t_prime
+            assert delivery["strict"] == [[994, 1, 995]]
+
         else:
             assert settled.state == "COMPLETE", settled
             assert settled.settled_quality_obligation is not None
-            assert settled.settled_quality_obligation.revision == t_prime
+            assert settled.settled_quality_obligation.revision == repair_head
             assert settled.quality_observation == bridge.NativeQualityObservation(
                 "PASS", (result_quality,)
             )
