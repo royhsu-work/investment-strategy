@@ -2623,15 +2623,15 @@ def _assert_accepted_marker_base_recovery(
         if case.endswith("after-main-advance"):
             # The continuation and its exact artifacts remain at D′; only the
             # observed default ref and the subsequent Dispatch checkout move.
-            unrelated = "docs/recovery-observation.md"
+            unrelated_doc = "docs/recovery-observation.md"
             observed_default = git.commit(
-                {unrelated: "Unrelated main advance after the finished replacement\n"},
+                {unrelated_doc: "Unrelated main advance after the finished replacement\n"},
                 "Advance main after settled replacement",
                 (d_prime,),
             )
             git.git("update-ref", "refs/heads/main", observed_default, d_prime)
             git.main = observed_default
-            assert git.git("diff", "--name-only", d_prime, observed_default) == unrelated
+            assert git.git("diff", "--name-only", d_prime, observed_default) == unrelated_doc
             assert git.prs[0]["base"] == reported_base
             assert git.git("rev-parse", ref) == t_prime
         observations = {"app": 0, "comments": 0, "quality": 0}
