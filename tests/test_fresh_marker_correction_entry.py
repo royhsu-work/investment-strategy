@@ -12,6 +12,7 @@ from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+
 from investment_strategy import issue_comment_bridge as dispatch
 from investment_strategy import scheduled_agent_application_bridge as app
 from investment_strategy import scheduled_agent_application_carrier as carrier
