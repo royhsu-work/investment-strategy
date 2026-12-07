@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import subprocess
 from collections.abc import Mapping
+from dataclasses import asdict
 from pathlib import Path
 from typing import cast
 from urllib.parse import unquote
@@ -2886,13 +2887,21 @@ def test_openspec_validation_admits_exact_live_head_after_clean_native_overlap(
 
     try:
         if case == "clean-overlap":
-            assert resolve() == resource.ValidationResourceTarget(
-                repository=proof_git.repository,
-                revision=head,
-                correlation="effect-request-322",
-                pr_number=324,
-                change=change,
-                branch=proof_git.branch,
+            target = resolve()
+            assert target.revision == head
+            assert target.correlation == "effect-request-322"
+            assert asdict(target).get("review_projection") == asdict(
+                resource.OpenSpecReviewProjection(
+                    repository=proof_git.repository,
+                    pr_number=324,
+                    change=change,
+                    branch=proof_git.branch,
+                    head_sha=head,
+                    default_branch="main",
+                    default_revision=default,
+                    common_revision=fork,
+                    integrated_tree=tree,
+                )
             )
         else:
             with pytest.raises(RuntimeError):
