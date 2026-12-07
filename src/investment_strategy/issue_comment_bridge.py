@@ -7760,7 +7760,7 @@ def _proven_aborted_predecessors(
         try:
             consequence = (
                 observe_accepted_review(record)
-                if observe_accepted_review is not None and record.action == "review-openspec"
+                if observe_accepted_review is not None and _review_reentry_intent(record)
                 else _application_job(
                     repository,
                     token,
@@ -15664,6 +15664,14 @@ def _fresh_marker_settlement(
         return None
 
 
+def _review_reentry_intent(record: ApplicationDecisionRecord) -> bool:
+    return (record.role, record.action) == ("reviewer", "review-openspec") or (
+        record.role,
+        record.action,
+        record.result_kind,
+    ) == ("executor", "implement-change", "spec-blocker")
+
+
 def _bound_review_no_call_frontier(
     *,
     record: ApplicationDecisionRecord,
@@ -15809,6 +15817,81 @@ def _review_occurrence_is_stale(
         return False
 
 
+def _review_application_occurrence(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    read: GitHubReader,
+) -> tuple[str, ApplicationCompletion] | None:
+    """Read only the causal native attempt of this exact accepted occurrence."""
+    try:
+        basis = _observed_accepted_ingress(
+            repository,
+            token,
+            record,
+            comments,
+            read=read,
+            refresh_acceptance=True,
+        )
+        if basis is None:
+            return None
+        digest, stamp, ingress_at, _accepted_at = basis
+        recent = _paged_list(
+            repository,
+            token,
+            "issues/comments?" + urlencode({"sort": "created", "direction": "asc", "since": stamp}),
+            read=read,
+        )
+        transport_runs: list[tuple[Mapping[str, object], ...] | None] = []
+
+        def discover(ids: tuple[int, ...]) -> tuple[Mapping[str, object], ...] | None:
+            runs = _causal_application_runs(
+                repository,
+                token,
+                ingress_at,
+                titles={render_application_run_name(number): number for number in ids},
+                read=read,
+                refuse=lambda _: None,
+            )
+            transport_runs.append(runs)
+            return runs
+
+        transports = _continuation_transport_comment_ids(
+            repository=repository,
+            owner=repository.split("/", 1)[0],
+            token=token,
+            read=read,
+            source=source,
+            record=record,
+            issue_comments=comments,
+            recent_comments=recent,
+            discover_runs=discover,
+        )
+        if transports is None or len(transports) > 1:
+            return None
+        outcome = _application_job(
+            repository,
+            token,
+            record.request_comment_id,
+            read=read,
+            record=record,
+            transport_comment_ids=transports,
+            accepted_decision_sha256=digest,
+            recent_comments=recent,
+            current_revision=current_revision,
+            issue_comments=comments,
+            own_ingress_at=ingress_at,
+            observed_marker_runs=transport_runs[0] if transport_runs else None,
+        )
+        return digest, outcome
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def _observe_stale_unrouted_review_effect(
     repository: str,
     token: str,
@@ -15867,10 +15950,7 @@ def _observe_stale_unrouted_review_effect(
         return None
     record = records[0]
     try:
-        basis = _observed_accepted_ingress(
-            repository, token, record, comments, read=read, refresh_acceptance=True
-        )
-        if basis is None or not _review_occurrence_is_stale(
+        if not _review_occurrence_is_stale(
             repository,
             token,
             record=record,
@@ -15879,54 +15959,18 @@ def _observe_stale_unrouted_review_effect(
             require_current_source=False,
         ):
             return None
-        digest, stamp, ingress_at, _accepted_at = basis
-        recent = _paged_list(
+        accepted = _review_application_occurrence(
             repository,
             token,
-            "issues/comments?" + urlencode({"sort": "created", "direction": "asc", "since": stamp}),
-            read=read,
-        )
-        transport_runs: list[tuple[Mapping[str, object], ...] | None] = []
-
-        def discover(ids: tuple[int, ...]) -> tuple[Mapping[str, object], ...] | None:
-            runs = _causal_application_runs(
-                repository,
-                token,
-                ingress_at,
-                titles={render_application_run_name(number): number for number in ids},
-                read=read,
-                refuse=lambda _: None,
-            )
-            transport_runs.append(runs)
-            return runs
-
-        transports = _continuation_transport_comment_ids(
-            repository=repository,
-            owner=repository.split("/", 1)[0],
-            token=token,
-            read=read,
             source=source,
             record=record,
-            issue_comments=comments,
-            recent_comments=recent,
-            discover_runs=discover,
-        )
-        if transports is None or len(transports) > 1:
-            return None
-        outcome = _application_job(
-            repository,
-            token,
-            record.request_comment_id,
-            read=read,
-            record=record,
-            transport_comment_ids=transports,
-            accepted_decision_sha256=digest,
-            recent_comments=recent,
+            comments=comments,
             current_revision=current_revision,
-            issue_comments=comments,
-            own_ingress_at=ingress_at,
-            observed_marker_runs=transport_runs[0] if transport_runs else None,
+            read=read,
         )
+        if accepted is None:
+            return None
+        digest, outcome = accepted
         if outcome.accepted_proof is None or not isinstance(
             outcome.recovery_artifact, ApplicationRecoveryArtifact
         ):
@@ -17502,11 +17546,7 @@ def qualify_application_completion(
         settled_prefix[1]
         if settled_prefix is not None
         else observe_accepted_review(record)
-        if (
-            (source.role, source.action) == ("reviewer", "review-openspec")
-            or (source.role, source.action, record.result_kind)
-            == ("executor", "implement-change", "spec-blocker")
-        )
+        if _review_reentry_intent(record)
         else accepted_state(record, source)
     )
     accepted_digest = _accepted_decision_sha256(record, issue_comments)
@@ -18033,6 +18073,8 @@ def _executor_formal_slot_clear(
     source: WorkerRequest,
     frontier: CurrentFrontier,
     comments: tuple[Mapping[str, object], ...],
+    *,
+    observe_retirement: Callable[[ApplicationDecisionRecord], bool] | None = None,
 ) -> bool:
     """Inspect current formal ownership, not physical outcome or historical Runs."""
     decisions = _application_decisions(comments)
@@ -18053,11 +18095,18 @@ def _executor_formal_slot_clear(
             or _accepted_decision_sha256(record, comments) is None
             or hashlib.sha256(record.raw_worker_result.encode()).hexdigest()
             != record.worker_result_sha256
-            or not _implementation_development_save(
-                parse_effect_batch(
-                    record.raw_worker_result, source, authorized_change=frontier.change
-                )
-            )
+        ):
+            return False
+        batch = parse_effect_batch(
+            record.raw_worker_result, source, authorized_change=frontier.change
+        )
+        if _implementation_development_save(batch):
+            continue
+        if not (
+            observe_retirement is not None
+            and _review_reentry_intent(record)
+            and not batch.effects
+            and observe_retirement(record)
         ):
             return False
     return True
@@ -18336,10 +18385,41 @@ def qualify_fresh_marker_preparation(
             ):
                 return False
         if review_gap:
+
+            def retired_unentered_formal(record: ApplicationDecisionRecord) -> bool:
+                accepted = _review_application_occurrence(
+                    repository,
+                    token,
+                    source=source,
+                    record=record,
+                    comments=comments,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                if accepted is None:
+                    return False
+                digest, outcome = accepted
+                return (
+                    outcome.accepted_proof is not None
+                    and isinstance(outcome.recovery_artifact, ApplicationRecoveryArtifact)
+                    and _stale_review_never_published(
+                        repository,
+                        token,
+                        record=record,
+                        proof=outcome.accepted_proof,
+                        artifact=outcome.recovery_artifact,
+                        digest=digest,
+                        current_revision=current_revision,
+                        read=read,
+                    )
+                )
+
             # Keep only ordinary Action preparation. No Effect/Plan is implied.
             return (
                 issue.get("comments") == len(comments)
-                and _executor_formal_slot_clear(source, frontier, comments)
+                and _executor_formal_slot_clear(
+                    source, frontier, comments, observe_retirement=retired_unentered_formal
+                )
                 and openspec_review_projection_is_current(
                     target, token=token, issue_number=source.issue_number
                 )

@@ -153,3 +153,116 @@ def test_review_handoff_head_move(
     assert ("gap" in checks) == (attempt == 1)
     assert ("accepted-ref" in checks) == (attempt == 2 and not durable_formal)
     assert entered == expected
+
+
+def test_later_ingress_reuses_scoped_no_call_retirement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = _worker_result(action=SOURCE.action, role=SOURCE.role, result_kind="spec-blocker")
+    worker.update(
+        issue_number=529,
+        change=CHANGE,
+        evidence_ref=f"https://github.com/{REPO}/commit/{HEAD}",
+        result_content=f"Need current review. Default-Branch-Revision: {DEFAULT}",
+        _semantic_intent_version=2,
+    )
+    raw = json.dumps(worker)
+    record = _accepted_record(
+        raw,
+        _effect_request(worker, revision=DEFAULT),
+        source=SOURCE,
+        change=CHANGE,
+        result_kind="spec-blocker",
+    )
+    request = record.request_comment_id
+    calls: list[str] = []
+
+    def exact(observed: app.ApplicationDecisionRecord) -> dispatch.ApplicationCompletion:
+        assert observed == record
+        calls.append("scoped-current-no-call")
+        return dispatch.ApplicationCompletion("ABORTED", "first-formal-not-entered", request)
+
+    def raw_job(*_args: Any, **_kwargs: Any) -> dispatch.ApplicationCompletion:
+        calls.append("raw-job")
+        return dispatch.ApplicationCompletion("RESUMABLE", "application-in-progress", request)
+
+    monkeypatch.setattr(dispatch, "_accepted_decision_sha256", lambda *_: "a" * 64)
+    monkeypatch.setattr(dispatch, "_application_job", raw_job)
+    retired = dispatch._proven_aborted_predecessors(
+        REPO,
+        "offline",
+        records=[record],
+        ingress_times={request + 10: "2026-12-07T07:49:00Z"},
+        decision_times={request: "2026-12-07T07:48:00Z"},
+        issue_comments=(),
+        read=lambda *_a, **_kw: pytest.fail("unexpected external observation"),
+        observe_accepted_review=exact,
+    )
+    assert retired == {request}
+    assert calls == ["scoped-current-no-call"]
+
+
+@pytest.mark.parametrize("retired", [True, False])
+def test_formal_slot_reuses_exact_retirement_for_an_immutable_older_accept(
+    retired: bool,
+) -> None:
+    from investment_strategy.scheduled_agent_formal_qualification import (
+        CurrentFrontier,
+        ObservationProvenance,
+        QualificationDecision,
+    )
+    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+    from tests.test_issue_comment_bridge import _application_decision_comment
+
+    worker = _worker_result(action=SOURCE.action, role=SOURCE.role, result_kind="spec-blocker")
+    worker.update(
+        issue_number=529,
+        change=CHANGE,
+        evidence_ref=f"https://github.com/{REPO}/commit/{HEAD}",
+        result_content=f"Need current review. Default-Branch-Revision: {DEFAULT}",
+        _semantic_intent_version=2,
+    )
+    route = ("executor", "implement-change")
+    prior = FormalLifecycleEvent(
+        90,
+        529,
+        CHANGE,
+        "reviewer",
+        "review-openspec",
+        "pass",
+        HEAD,
+        DEFAULT,
+        None,
+        route,
+        False,
+        True,
+    )
+    frontier = CurrentFrontier(
+        529,
+        CHANGE,
+        route,
+        prior,
+        QualificationDecision(ObservationProvenance.QUALIFIED, "fixture", prior),
+    )
+    decision = _application_decision_comment(
+        {"id": 102, "body": _effect_request(worker, revision=DEFAULT)}
+    )
+    (record,) = dispatch._application_decisions((decision,))
+    assert dispatch._accepted_decision_sha256(record, (decision,)) is not None
+    assert not dispatch._executor_formal_slot_clear(SOURCE, frontier, (decision,))
+    observed: list[int] = []
+
+    def proof(exact: app.ApplicationDecisionRecord) -> bool:
+        assert exact == record
+        observed.append(exact.request_comment_id)
+        # The supplied shared proof owner may resolve exact no-call or keep
+        # the still-unknown predecessor. The slot does not guess either.
+        return retired
+
+    assert (
+        dispatch._executor_formal_slot_clear(
+            SOURCE, frontier, (decision,), observe_retirement=proof
+        )
+        is retired
+    )
+    assert observed == [102]
