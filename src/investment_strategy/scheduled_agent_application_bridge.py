@@ -38,6 +38,7 @@ from investment_strategy.scheduled_agent_action_model import (
     role_for,
 )
 from investment_strategy.scheduled_agent_application_carrier import (
+    ImplementationCarrierQualification,
     _historical_carriers,
     canonical_implementation_branch,
     current_reviewed_implementation_head,
@@ -116,6 +117,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
 from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
     parse_formal_result,
+    reviewed_integration_tree,
 )
 from investment_strategy.scheduled_agent_forward_correction_human import (
     HistoricalCorrectionObservation,
@@ -134,6 +136,8 @@ from investment_strategy.scheduled_agent_runtime import (
 )
 from investment_strategy.scheduled_agent_validation_resource import (
     ValidationResourceTarget,
+    _prove_clean_diverged_openspec_target,
+    openspec_review_needs_integration,
     openspec_review_revision_applies,
 )
 from investment_strategy.scheduled_agent_wire import (
@@ -1761,6 +1765,13 @@ def _machine_result_revision(
                     source.action == "review-implementation"
                     and worker.typed_result.result.kind.value == "findings"
                 ),
+                review_evidence_target=(
+                    _carrier_review_revision(repository, worker.typed_result.result.evidence_ref)
+                    if source.action == "review-openspec"
+                    and worker.typed_result.result.kind.value == "pass"
+                    else None
+                ),
+                reviewed_tree=reviewed_integration_tree(_semantic_evidence(worker.result_content)),
             )
         # The typed evidence reference is an immutable observation, never
         # target authority. Semantic review has a different invalidation
@@ -1828,6 +1839,8 @@ def _machine_carrier_head(
     default_branch: str,
     current_revision: str,
     allow_reconciliation_findings: bool = False,
+    review_evidence_target: str | None = None,
+    reviewed_tree: str | None = None,
 ) -> str:
     """Resolve the current implementation carrier using its governed lineage.
 
@@ -1880,7 +1893,7 @@ def _machine_carrier_head(
         token,
         f"pulls?{urlencode({'state': 'open', 'base': default_branch})}",
     )
-    heads: list[str] = []
+    heads: list[ImplementationCarrierQualification] = []
     for summary in candidates:
         number = _positive_int(summary.get("number"))
         if number is None:
@@ -1900,11 +1913,23 @@ def _machine_carrier_head(
         ):
             continue
         if review_predecessor is None or qualification.head_sha == review_predecessor[1]:
-            heads.append(qualification.head_sha)
+            heads.append(qualification)
     if len(heads) > 1:
         raise RuntimeError("application carrier head is ambiguous")
     if heads:
-        return heads[0]
+        selected = heads[0]
+        if review_evidence_target is not None and openspec_review_needs_integration(selected):
+            projection = _prove_clean_diverged_openspec_target(
+                selected,
+                repository=repository,
+                token=token,
+                default_branch=default_branch,
+                expected_head=review_evidence_target,
+                expected_default=current_revision,
+            )
+            if projection is None or reviewed_tree != projection.integrated_tree:
+                raise RuntimeError("review evidence does not identify the exact integration tree")
+        return cast(str, selected.head_sha)
 
     # The same qualification owner already admits immutable merged carriers
     # for exact-head review.  An open-only discovery query must not make that
@@ -2113,6 +2138,10 @@ def _field(body: str, key: str) -> str | None:
     return values[0]
 
 
+def _semantic_evidence(content: str) -> str:
+    return " ".join((_field(content, "Evidence") or content).split())
+
+
 def _marker(body: str) -> str | None:
     first = body.splitlines()[:1]
     if not first:
@@ -2227,8 +2256,7 @@ def _application_owned_worker_result(
         )
     elif _SHA.fullmatch(result_revision) is None:
         raise ValueError("application result revision is invalid")
-    candidate_evidence = _field(semantic_content, "Evidence")
-    evidence = " ".join((candidate_evidence or semantic_content).split())
+    evidence = _semantic_evidence(semantic_content)
     if not evidence:
         evidence = worker_result.typed_result.result.evidence_ref or "bounded typed result"
     expected_result = worker_result.typed_result.result.kind.value.upper().replace("-", "_")

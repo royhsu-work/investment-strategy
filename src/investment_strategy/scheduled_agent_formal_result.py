@@ -64,6 +64,13 @@ def _field(body: str, key: str) -> str | None:
     return values[0]
 
 
+def reviewed_integration_tree(body: str, *, formal_receipt: bool = False) -> str | None:
+    """Read the exact tree from the existing independent review evidence."""
+    evidence = (_field(body, "Evidence") or "") if formal_receipt else body
+    claims = re.findall(r"(?<!\S)Integration-Tree:[ \t]+(\S+)", evidence)
+    return claims[0] if len(claims) == 1 and _SHA.fullmatch(claims[0]) else None
+
+
 def _marker(body: str) -> str | None:
     first = body.splitlines()[:1]
     if not first:

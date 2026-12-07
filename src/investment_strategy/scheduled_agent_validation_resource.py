@@ -404,6 +404,14 @@ def _change_carrier_decision(
     return decision
 
 
+def openspec_review_needs_integration(decision: ImplementationCarrierQualification) -> bool:
+    """Disjoint divergence is admissible for review but still has an integrated tree."""
+    return decision.disposition == "RECONCILIATION_REQUIRED" or (
+        decision.disposition == "QUALIFIED"
+        and decision.reason == "carrier-qualified-after-disjoint-mergeable-default-advance"
+    )
+
+
 def _prove_clean_diverged_openspec_target(
     decision: ImplementationCarrierQualification,
     *,
@@ -457,12 +465,13 @@ def _prove_clean_diverged_openspec_target(
             raise RuntimeError("OpenSpec review target PR changed during qualification")
         return carrier_pr_identity(pr)
 
-    if decision.disposition == "QUALIFIED" and expected_pr_identity is None:
+    needs_integration = openspec_review_needs_integration(decision)
+    if not needs_integration and expected_pr_identity is None:
         return None
     observed_pr = observe_pr()
     if expected_pr_identity is not None and observed_pr != expected_pr_identity:
         raise RuntimeError("OpenSpec review target PR does not match the caller's observation")
-    if decision.disposition == "QUALIFIED":
+    if not needs_integration:
         return None
     comparison = _as_mapping(_github_json(repository, token, f"compare/{head}...{default}"))
     base = None if comparison is None else _as_mapping(comparison.get("base_commit"))
@@ -1053,7 +1062,7 @@ def resolve_validation_resource_target(
             pr_number=plan.pr_number,
         )
         projection = None
-        if decision.disposition != "QUALIFIED":
+        if decision.disposition != "QUALIFIED" or openspec_review_needs_integration(decision):
             projection = _prove_clean_diverged_openspec_target(
                 decision,
                 repository=repository,

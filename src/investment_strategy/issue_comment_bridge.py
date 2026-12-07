@@ -150,6 +150,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
 from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
     parse_formal_result,
+    reviewed_integration_tree,
 )
 from investment_strategy.scheduled_agent_forward_correction_human import (
     HistoricalCorrectionObservation,
@@ -10795,7 +10796,9 @@ def _marker_governed_path_scope(
     if fresh_marker_correction:
         current_marker_body = body(_MARKER_SPEC_PATH, after)
         current_marker = _canonical_sections(current_marker_body)
-        if current_marker is None or not _exact_fresh_marker_correction_context(
+        if current_marker is None:
+            return None
+        if before != after and not _exact_fresh_marker_correction_context(
             current_marker, current_marker
         ):
             return None
@@ -11856,14 +11859,22 @@ def _normalized_marker_review_context(
 
     if historical == default:
         if fresh_marker_correction:
-            canonical = _canonical_sections(
-                _content_text_at(
-                    repository, token, path=_MARKER_SPEC_PATH, revision=default
-                ).encode()
-            )
-            if canonical is None or not _exact_fresh_marker_correction_context(
-                canonical, canonical
-            ):
+            receipts = [row for row in comments if row.get("id") == review.comment_id]
+            if len(receipts) == 1:
+                receipt = receipts[0]
+                body = receipt.get("body")
+                if (
+                    not review.valid
+                    or not is_github_actions_comment(receipt)
+                    or _quality_time(receipt.get("created_at")) is None
+                    or receipt.get("updated_at") != receipt.get("created_at")
+                    or not isinstance(body, str)
+                ):
+                    return False
+                if "Integration-Tree:" in body:
+                    tree = reviewed_integration_tree(body, formal_receipt=True)
+                    return revision == head and tree == normalization.tree
+            elif receipts:
                 return False
         _, head_commit_entries = _revision_tree_snapshot(repository, token, head)
         head_governed = {
@@ -12246,9 +12257,7 @@ def qualify_fresh_marker_admission(
                     repository, token, path=_MARKER_SPEC_PATH, revision=current_revision
                 ).encode()
             )
-            if canonical is None or not _exact_fresh_marker_correction_context(
-                canonical, canonical
-            ):
+            if canonical is None:
                 return None
         if (
             proof.disposition != "INCOMPLETE"
