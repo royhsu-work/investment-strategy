@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 import re
 
 import pytest
@@ -842,3 +843,131 @@ def test_guarded_application_binds_checkpoint_to_verified_materialization_revisi
     )
     assert result.reason == "captured"
     assert observed == ([revision] if accepted_intent else [None])
+
+
+def test_independent_fresh_semantic_merge_cannot_create_a_formal_result_from_old_pass(monkeypatch):
+    from investment_strategy import scheduled_agent_application_bridge as app
+    from investment_strategy import scheduled_agent_effects as effects
+
+    old, merge, current, tree = "b" * 40, "c" * 40, "d" * 40, "e" * 40
+    repo = "owner/repo"
+    change = "prevent-native-closing-bypass"
+    branch = "agent/" + change
+    source = WorkerRequest(159, "executor", "merge-implementation-pr")
+    pr = {
+        "number": 167,
+        "state": "closed",
+        "merged": True,
+        "draft": False,
+        "merge_commit_sha": merge,
+        "merged_at": "2026-08-27T06:00:00Z",
+        "body": "Refs #159",
+        "head": {"ref": branch, "sha": HEAD, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "sha": old, "repo": {"full_name": repo}},
+    }
+    issue = {
+        "number": 159,
+        "state": "open",
+        "title": "Prevent native closing bypass",
+        "created_at": "2026-08-27T00:00:00Z",
+        "closed_at": None,
+        "body": "Change: " + change,
+        "labels": [
+            {"name": "human:approved"},
+            {"name": "action:merge-implementation-pr"},
+        ],
+    }
+    old_pass = _bound_reviews(
+        (
+            {
+                "id": 811,
+                "created_at": "2026-08-27T05:00:00Z",
+                "user": {"login": "github-actions[bot]"},
+                "performed_via_github_app": {"slug": "github-actions"},
+                "body": "Action: Reviewer / review-implementation\nResult: PASS\n"
+                f"Revision: {HEAD}\nDefault-Branch-Revision: {old}\n"
+                f"Evidence: Integration-Tree: {tree}",
+            },
+        )
+    )
+    reads = []
+
+    def read(_repo, _token, path, **kwargs):
+        reads.append(path)
+        assert kwargs.get("method", "GET") == "GET"
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": current}}
+        if path == "git/ref/heads/" + branch:
+            return None
+        if path == "issues/159":
+            return issue
+        if path.startswith("issues/159/comments"):
+            return list(old_pass)
+        if path == "pulls/167":
+            return pr
+        if path.startswith("pulls?state=closed&"):
+            return [] if "continuation" in path else [pr]
+        if path.startswith("pulls?state=all&"):
+            return [pr]
+        if path.startswith("pulls/167/files"):
+            return [{"filename": "openspec/changes/" + change + "/tasks.md"}]
+        if path == f"compare/{old}...{current}":
+            return {"status": "ahead", "behind_by": 0, "base_commit": {"sha": old}}
+        if path == f"compare/{merge}...{current}":
+            return {"status": "ahead", "behind_by": 0, "base_commit": {"sha": merge}}
+        if path == f"git/commits/{merge}":
+            return {"sha": merge, "tree": {"sha": tree}, "parents": [{"sha": old}, {"sha": HEAD}]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(app, "_github_json", read)
+    raw = json.loads(_merge_worker_result())
+    raw["requested_effects"] = []
+    origin = app.canonicalize_raw_worker_result(
+        body="WORKER_RESULT\n" + json.dumps(raw),
+        source=source,
+        authorized_change=change,
+        repository=repo,
+        current_revision=current,
+    )
+    writes = []
+    projected = app._fresh_application_worker_result(
+        origin.raw_worker_result,
+        source=source,
+        change=change,
+        repository=repo,
+        token="",
+        current_revision=current,
+        default_branch="main",
+        request_comment_id=900,
+    )
+
+    def effect_layer(projected, **kwargs):
+        assert not kwargs["accepted_intent"]
+        applied = effects.parse_effect_batch(projected, source, authorized_change=change)
+        for effect in applied.effects:
+            payload = json.loads(effect.payload_json)
+            if effect.kind == "issue-comment" and "Result: MERGED" in payload["body"]:
+                writes.append((effect.kind, payload["body"]))
+        return applied, merge_acceptance.ApplyResult(True, "reached-effect-layer")
+
+    monkeypatch.setattr(merge_acceptance, "run_effect_application", effect_layer)
+    monkeypatch.setattr(merge_acceptance, "_github_json", read)
+    monkeypatch.setattr(merge_acceptance, "_paged_github_list", lambda *_a: old_pass)
+    monkeypatch.setattr(merge_acceptance, "_required_checks_pass", lambda *_a: (True, True))
+    monkeypatch.setattr(
+        merge_acceptance,
+        "acquire_native_closing_merge_result",
+        lambda **_: SimpleNamespace(allowed=True, disposition="PASS"),
+    )
+    merge_acceptance.run_guarded_effect_application(
+        projected,
+        source=source,
+        repository=repo,
+        token="",
+        current_revision=current,
+        accepted_intent=False,
+        authorized_change=change,
+    )
+    assert not writes, writes
