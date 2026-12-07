@@ -4454,6 +4454,7 @@ class GitHubEffectAdapter:
             accepted_authorization_revision=self.authorization_revision,
             allow_pending_continuation=self.allow_pending_continuation,
             accepted_intent=self.accepted_intent,
+            allow_inactive_readback=self.accepted_intent,
             physical_marker_save=self._physical_marker_save,
         )
 

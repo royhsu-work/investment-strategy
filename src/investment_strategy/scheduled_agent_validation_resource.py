@@ -283,6 +283,21 @@ def _read_source_issue(
     )
 
 
+def _pending_source_route(
+    repository: str,
+    token: str,
+    source: WorkerRequest,
+    expected_change: str,
+) -> tuple[str, str] | None:
+    issue = _read_source_issue(repository, token, source.issue_number, read=_github_json)
+    if issue["number"] != source.issue_number or issue["state"] != "open":
+        return None
+    observation = normalize_github_issue(issue)
+    if observation is None or not observation.authoritative:
+        raise IncompleteGitHubObservation("source Issue routing observation is incomplete")
+    return observation.routing if observation.change == expected_change else None
+
+
 def _pending_source_is_current(
     repository: str,
     token: str,
@@ -291,24 +306,11 @@ def _pending_source_is_current(
     *,
     accepted_successor_routing: tuple[str, str] | None = None,
 ) -> bool:
-    issue = _read_source_issue(repository, token, source.issue_number, read=_github_json)
-    if issue["number"] != source.issue_number or issue["state"] != "open":
-        return False
-    observation = normalize_github_issue(issue)
-    if observation is None or not observation.authoritative:
-        raise IncompleteGitHubObservation("source Issue routing observation is incomplete")
-    current_routing = observation.routing
-    source_routing = (source.role, source.action)
-    return bool(
-        observation.change == expected_change
-        and (
-            current_routing == source_routing
-            or (
-                accepted_successor_routing is not None
-                and current_routing == accepted_successor_routing
-            )
-        )
-    )
+    current_routing = _pending_source_route(repository, token, source, expected_change)
+    return current_routing is not None and current_routing in {
+        (source.role, source.action),
+        accepted_successor_routing,
+    }
 
 
 def _change_from_issue(payload: Mapping[str, object]) -> str | None:

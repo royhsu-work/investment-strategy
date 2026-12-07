@@ -64,6 +64,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _NativeIntegration,
     _open_pr_payload,
     _pending_source_is_current,
+    _pending_source_route,
     _read_exact_ingress_blob,
     _read_source_issue,
     _reconciliation_message,
@@ -3317,6 +3318,7 @@ def prove_materialization(
     committed_formal_result: bool = False,
     physical_marker_save: bool = False,
     original_development_witness: bool = False,
+    allow_inactive_readback: bool = False,
     marker_producer_plan: CarrierPlan | None = None,
     superseded_marker_plan: CarrierPlan | None = None,
 ) -> MaterializationProof:
@@ -3340,6 +3342,15 @@ def prove_materialization(
         ):
             raise RuntimeError("materialization committed result is not source-qualified")
         request = parse_materialization_payload(payload, source)
+        allow_inactive_readback = allow_inactive_readback and request.pr_number is not None
+        if allow_inactive_readback and (
+            not accepted_intent
+            or accepted_authorization_revision is None
+            or committed_formal_result
+            or accepted_successor_routing is not None
+            or superseded_marker_plan is not None
+        ):
+            raise RuntimeError("materialization readback needs original exact accepted scope")
         if original_development_witness and (
             (source.role, source.action) != ("executor", _IMPLEMENTATION_ACTION)
             or not accepted_intent
@@ -3413,7 +3424,18 @@ def prove_materialization(
             legal_changes.add(request.change)
         if actual_change not in legal_changes:
             raise RuntimeError("materialization immutable Change identity changed")
-        if allow_pending_continuation:
+        if allow_inactive_readback:
+            observed_route = _pending_source_route(
+                repository, token, source, cast(str, actual_change)
+            )
+            if observed_route is None:
+                raise RuntimeError("materialization source Issue identity changed")
+            source_current = (
+                observed_route in {(source.role, source.action), accepted_successor_routing}
+                if allow_pending_continuation
+                else _current_authorized_request(repository, token) == source
+            )
+        elif allow_pending_continuation:
             source_current = _pending_source_is_current(
                 repository,
                 token,
@@ -3423,7 +3445,7 @@ def prove_materialization(
             )
         else:
             source_current = _current_authorized_request(repository, token) == source
-        if not source_current:
+        if not source_current and not allow_inactive_readback:
             raise RuntimeError("materialization source dispatch is stale")
         if (
             source.role == "executor"
@@ -3780,6 +3802,10 @@ def prove_materialization(
         ):
             raise RuntimeError("replacement marker readback differs from the exact producer")
         if witness_revision is None:
+            if not source_current:
+                return MaterializationProof(
+                    "UNKNOWN", reason="no exact live witness; original action is no longer current"
+                )
             if original_development_witness:
                 raise RuntimeError("original development has no qualified write witness")
             if request.expected_change == "unset":
@@ -4190,6 +4216,15 @@ def prove_materialization(
             )
         if (authored_parent is not None or original_development_witness) and not merged:
             recheck_native_carrier()
+        if not source_current:
+            # The Git witness is independent of route selection. An inactive
+            # occurrence may record a fact, but cannot return a current
+            # validation target or a plan to write or persist a successor.
+            return MaterializationProof(
+                "UNKNOWN",
+                reason="original action is no longer current",
+                historical_witness=immutable_witness,
+            )
         return MaterializationProof(
             "COMPLETE",
             target=target,
