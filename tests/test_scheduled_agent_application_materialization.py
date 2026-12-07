@@ -8718,4 +8718,63 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     assert later_settled.witness == replace(
         settled.witness, revisions=replace(settled.witness.revisions, current_default=later)
     )
+    if case == "unchanged-marker-preimage":
+        # Advance from the normalization's actual D, not from T. Both sides
+        # touch a non-Manifest file; Git distinguishes conflict and clean merge.
+        conflicting = proof_git.commit(
+            {overlap: carrier_before.replace("None", "-1") + context + default_after},
+            "Default changes the same line as the carrier",
+            (later,),
+        )
+        with pytest.raises(RuntimeError, match="native integration has a real Git conflict"):
+            validation_resource.native_openspec_integration(
+                proof_git.repository, _TOKEN, head=t, default=conflicting
+            )
+        proof_git.main = conflicting
+        proof_git.git("update-ref", "refs/heads/main", conflicting)
+        assert observe(conflicting, accepted=True).disposition == "CONTRADICTORY"
+        assert proof_git.git("rev-parse", ref) == t
+        assert proof_git.mutations == mutations
+
+        drifted = proof_git.commit(
+            {proof_git.path: advanced_tasks},
+            "Default changes the marker preimage",
+            (later,),
+            modes={proof_git.path: expected_mode},
+        )
+        proof_git.main = drifted
+        proof_git.git("update-ref", "refs/heads/main", drifted)
+        assert observe(drifted, accepted=True).disposition == "CONTRADICTORY"
+
+        latest_default = "DEFAULT_LABEL = 'latest'\n"
+        advanced = proof_git.commit(
+            {overlap: carrier_before + context + latest_default},
+            "Default advances independently of the historical marker save",
+            (later,),
+        )
+        proof_git.main = advanced
+        proof_git.git("update-ref", "refs/heads/main", advanced)
+        assert proof_git.git("merge-base", "--all", t, advanced) == d
+        assert set(proof_git.git("diff", "--name-only", d, t).splitlines()) & set(
+            proof_git.git("diff", "--name-only", d, advanced).splitlines()
+        ) == {overlap}
+        common, projection = validation_resource.native_openspec_integration(
+            proof_git.repository, _TOKEN, head=t, default=advanced
+        )
+        assert common == d
+        projected = projection.tree
+        assert projected == proof_git.git("merge-tree", "--write-tree", t, advanced)
+        assert proof_git.entries(projected)[overlap]["sha"] == proof_git.blob(
+            carrier_after + context + latest_default
+        )
+        assert proof_git.entries(projected)[proof_git.path] == proof_git.entries(t)[proof_git.path]
+        assert projected != proof_git.git("rev-parse", f"{t}^{{tree}}")
+
+        current = observe(advanced, accepted=True)
+        assert current.disposition == "COMPLETE", current.reason
+        assert current.target is not None and current.target.revision == t
+        assert current.witness == replace(
+            settled.witness, revisions=replace(settled.witness.revisions, current_default=advanced)
+        )
+    assert proof_git.git("rev-parse", ref) == t
     assert proof_git.mutations == mutations
