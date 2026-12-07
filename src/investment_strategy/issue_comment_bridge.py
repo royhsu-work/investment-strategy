@@ -1880,7 +1880,9 @@ def parse_application_run_name(run_name: str) -> int | None:
     return parsed if parsed > 0 and str(parsed) == raw else None
 
 
-def _github_json(repository: str, token: str, api_path: str) -> object | None:
+def _github_json(
+    repository: str, token: str, api_path: str, *, allow_not_found: bool = False
+) -> object | None:
     request = Request(  # noqa: S310 - fixed trusted GitHub API host
         github_repository_api_url(repository, api_path),
         headers={
@@ -1889,11 +1891,16 @@ def _github_json(repository: str, token: str, api_path: str) -> object | None:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    raw = github_read_bytes_with_retry(
-        request,
-        open_request=urlopen,  # noqa: S310 - trusted GitHub API host
-        wait=time.sleep,
-    )
+    try:
+        raw = github_read_bytes_with_retry(
+            request,
+            open_request=urlopen,  # noqa: S310 - trusted GitHub API host
+            wait=time.sleep,
+        )
+    except HTTPError as exc:
+        if allow_not_found and exc.code == 404:
+            return None
+        raise
     return None if not raw else json.loads(raw.decode("utf-8"))
 
 
