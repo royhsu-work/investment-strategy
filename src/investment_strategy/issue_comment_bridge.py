@@ -5751,7 +5751,15 @@ def _resumed_test_save_revision(
     return rev
 
 
-def _resumed_marker_carrier_receipt(
+@dataclass(frozen=True)
+class _MarkerCarrierProducer:
+    carrier: QualifiedCarrierPlan
+    run: Mapping[str, object]
+    job: QualifiedApplicationJob
+    upload_window: tuple[datetime, datetime] | None
+
+
+def _continued_marker_carrier_producer(
     repository: str,
     token: str,
     *,
@@ -5762,33 +5770,21 @@ def _resumed_marker_carrier_receipt(
     carrier: QualifiedCarrierPlan | None,
     recovery: ApplicationRecoveryArtifact | None,
     read: GitHubReader,
-) -> CarrierPlan | None:
-    """Recover the exact replacement producer basis without replacing the original ACCEPT."""
+    original_origin: tuple[datetime, datetime] | None = None,
+) -> _MarkerCarrierProducer | None:
+    """Bind the one continuation to its actual Carrier producer and immutable ACCEPT."""
     request = _accepted_marker_request(record)
     if (
-        carrier is None
-        or recovery is None
+        recovery is None
         or request is None
-        or carrier.request_comment_id != record.request_comment_id
-        or carrier.run_id != run.get("id")
-        or carrier.run_attempt != run.get("run_attempt")
-        or recovery.run_id != carrier.run_id
-        or recovery.run_attempt != carrier.run_attempt
+        or recovery.run_id != run.get("id")
+        or recovery.run_attempt != run.get("run_attempt")
         or recovery.job_id != job.id
         or recovery.request_comment_id != record.request_comment_id
         or recovery.accepted_decision_sha256 != digest
         or recovery.recovery_attempt != 2
         or recovery.recovery_episode_sha256 == ""
-        or carrier.plan.authorization_revision == record.authorization_revision
-        or carrier.plan.authorization_revision != run.get("head_sha")
-        or carrier.plan.authorization_revision != recovery.document.get("current_revision")
-        or _marker_plan_objects(
-            repository,
-            request,
-            WorkerRequest(record.issue_number, record.role, record.action),
-            carrier.plan,
-        )
-        is None
+        or recovery.document.get("current_revision") != run.get("head_sha")
     ):
         return None
     title = run.get("display_title")
@@ -5806,8 +5802,6 @@ def _resumed_marker_carrier_receipt(
     started = _quality_time(run.get("created_at"))
     if (
         not isinstance(failure, Mapping)
-        or _accepted_recovery_boundary(failure) != "CARRIER"
-        or failure.get("carrier_plan_id") != carrier.plan.plan_id
         or not isinstance(predecessor, Mapping)
         or not isinstance(event, Mapping)
         or event.get("id") != trigger
@@ -5818,13 +5812,57 @@ def _resumed_marker_carrier_receipt(
         or stamp > started
     ):
         return None
+    if carrier is None:
+        # A skipped upload is not proof of settlement. Only the existing
+        # terminal post-effect artifact can lead to readback of the old Plan.
+        if (
+            run.get("conclusion") != "success"
+            or job.conclusion != "success"
+            or job.steps is None
+            or ("Freshly authorize and apply repository-owned effects", "success") not in job.steps
+            or [
+                outcome
+                for name, outcome in job.steps
+                if name == "Upload exact external carrier plan"
+            ]
+            != ["skipped"]
+            or any(
+                recovery.document.get(key) != value
+                for key, value in (
+                    ("issue_number", record.issue_number),
+                    ("role", record.role),
+                    ("action", record.action),
+                    ("authorization_revision", record.authorization_revision),
+                )
+            )
+            or recovery.continuation_eligible
+            or _accepted_recovery_boundary(failure) != "POST_EFFECT_RESULT"
+        ):
+            return None
+    elif (
+        carrier.request_comment_id != record.request_comment_id
+        or carrier.run_id != recovery.run_id
+        or carrier.run_attempt != recovery.run_attempt
+        or carrier.plan.authorization_revision == record.authorization_revision
+        or carrier.plan.authorization_revision != run.get("head_sha")
+        or _accepted_recovery_boundary(failure) != "CARRIER"
+        or failure.get("carrier_plan_id") != carrier.plan.plan_id
+        or _marker_plan_objects(
+            repository,
+            request,
+            WorkerRequest(record.issue_number, record.role, record.action),
+            carrier.plan,
+        )
+        is None
+    ):
+        return None
     body = event.get("body")
     wire = parse_application_continuation_request(body) if isinstance(body, str) else None
     if (
         wire is None
         or not _continuation_matches_accepted_decision(repository, wire, record, digest)
         or wire.recovery_episode_sha256 != recovery.recovery_episode_sha256
-        or wire.predecessor_run_id == carrier.run_id
+        or wire.predecessor_run_id == recovery.run_id
         or any(
             predecessor.get(field) != value
             for field, value in (
@@ -5899,6 +5937,32 @@ def _resumed_marker_carrier_receipt(
     original_job = None if jobs is None else jobs.single_apply
     if original_job is None or original_job.id != original.job_id:
         return None
+    upload_window = None
+    if carrier is None:
+        if original_origin is None:
+            return None
+        ingress_at, accepted_at = original_origin
+        original_created = _quality_time(recovered_run.get("created_at"))
+        original_finished = _quality_time(recovered_run.get("updated_at"))
+        if (
+            original_created is None
+            or original_finished is None
+            or not ingress_at <= original_created <= accepted_at <= original_finished <= stamp
+            or not original.continuation_eligible
+            or any(
+                original.document.get(key) != recovery.document.get(key)
+                for key in ("issue_number", "role", "action", "authorization_revision")
+            )
+        ):
+            return None
+        upload_window = _marker_carrier_upload_window(
+            read_original(repository, token, f"actions/jobs/{original_job.id}"),
+            run=recovered_run,
+            job=original_job,
+            source_at=accepted_at,
+        )
+        if upload_window is None:
+            return None
     old = _qualified_carrier_for_application_run(
         repository,
         token,
@@ -5909,6 +5973,7 @@ def _resumed_marker_carrier_receipt(
         job=original_job,
         record=record,
         read=read_original,
+        upload_window=upload_window,
     )
     old_failure = original.document.get("failure_evidence")
     if (
@@ -5926,7 +5991,9 @@ def _resumed_marker_carrier_receipt(
         is None
     ):
         return None
-    return carrier.plan
+    if carrier is not None:
+        return _MarkerCarrierProducer(carrier, run, job, None)
+    return _MarkerCarrierProducer(old, recovered_run, original_job, upload_window)
 
 
 def _saved_development_quality_obligation(
@@ -6159,6 +6226,44 @@ def _saved_development_quality_obligation(
     )
 
 
+def _original_marker_obligation_matches_plan(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    obligation: NativeQualityObligation,
+    carrier: QualifiedCarrierPlan,
+) -> bool:
+    """Join the original native plan to the exact canonical Materialization witness."""
+    marker = _accepted_marker_request(record)
+    if (
+        marker is None
+        or obligation.marker_effect_revision != obligation.revision
+        or carrier.plan.authorization_revision != record.authorization_revision
+        or (
+            objects := _marker_plan_objects(
+                repository,
+                marker,
+                WorkerRequest(record.issue_number, record.role, record.action),
+                carrier.plan,
+                allow_direct=not obligation.marker_normalized,
+            )
+        )
+        is None
+    ):
+        return False
+    parent, target, tree = objects
+    commit, parents = _proof_commit(repository, token, target)
+    actual_tree = commit.get("tree")
+    return (
+        target == obligation.revision
+        and (parent != marker.base_sha) == obligation.marker_normalized
+        and parents == (parent,)
+        and isinstance(actual_tree, Mapping)
+        and actual_tree.get("sha") == tree
+    )
+
+
 def _marker_carrier_upload_window(
     exact_job: object,
     *,
@@ -6235,6 +6340,8 @@ def _application_job(
     marker_continuation: tuple[int, ApplicationContinuationRequest, str] | None = None,
     marker_origin: tuple[datetime, datetime, str] | None = None,
     marker_readback_only: bool = False,
+    marker_independently_reviewed: bool = False,
+    marker_original_origin: tuple[datetime, datetime] | None = None,
     own_ingress_at: datetime | None = None,
     initial_dispatch_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
     observed_marker_runs: tuple[Mapping[str, object], ...] | None = None,
@@ -6339,7 +6446,7 @@ def _application_job(
                     token,
                     before=producer_revision,
                     after=current_revision,
-                    fresh_marker_correction=True,
+                    fresh_marker_correction=not marker_independently_reviewed,
                 )
             )
         ):
@@ -6387,16 +6494,18 @@ def _application_job(
             )
 
     if marker_readback_only and transport_comment_ids:
-        # This mode is strictly observed readback. The existing continuation
-        # receipt binds the same original ACCEPT and exact replacement producer
-        # before the ordinary Materialization witness may consume T′.
+        # An observer that emits no new Plan reads the original producer's
+        # effect. A continuation that emits a replacement binds its own Plan.
         saved = None
-        if (
-            record is not None
-            and accepted_decision_sha256 is not None
-            and current_revision
-            and upload_window is not None
-        ):
+        producer_window = upload_window
+        if record is not None and accepted_decision_sha256 is not None and current_revision:
+            actions_reads: dict[str, object] = {}
+
+            def read_actions_once(repo: str, credential: str, path: str) -> object:
+                if path not in actions_reads:
+                    actions_reads[path] = read(repo, credential, path)
+                return actions_reads[path]
+
             try:
                 carrier = _qualified_carrier_for_application_run(
                     repository,
@@ -6407,7 +6516,7 @@ def _application_job(
                     run_attempt=run_attempt,
                     job=job,
                     record=record,
-                    read=read,
+                    read=read_actions_once,
                     upload_window=upload_window,
                 )
                 recovery = read_application_recovery_artifact(
@@ -6418,11 +6527,11 @@ def _application_job(
                     job_id=job_id,
                     request_comment_id=request_comment_id,
                     accepted_decision_sha256=accepted_decision_sha256,
-                    read=read,
+                    read=read_actions_once,
                     artifact_reader=read_github_artifact_bytes,
                     strict_read=True,
                 )
-                replacement = _resumed_marker_carrier_receipt(
+                producer = _continued_marker_carrier_producer(
                     repository,
                     token,
                     record=record,
@@ -6431,9 +6540,10 @@ def _application_job(
                     job=job,
                     carrier=carrier,
                     recovery=recovery,
-                    read=read,
+                    read=read_actions_once,
+                    original_origin=marker_original_origin,
                 )
-                if replacement is not None:
+                if producer is not None:
                     saved = _saved_development_quality_obligation(
                         repository,
                         token,
@@ -6441,27 +6551,36 @@ def _application_job(
                         accepted_decision_sha256=accepted_decision_sha256,
                         issue_comments=issue_comments,
                         current_revision=current_revision,
-                        run=run,
-                        job=job,
+                        run=producer.run,
+                        job=producer.job,
                         read=read,
-                        marker_producer=replacement,
+                        marker_producer=None if carrier is None else producer.carrier.plan,
                         resumed_carrier=carrier,
                         resumed_recovery=recovery,
                     )
+                    if carrier is None:
+                        producer_window = producer.upload_window
+                        if saved is not None and not _original_marker_obligation_matches_plan(
+                            repository,
+                            token,
+                            record=record,
+                            obligation=saved,
+                            carrier=producer.carrier,
+                        ):
+                            saved = None
             except (OSError, RuntimeError, TypeError, ValueError):
-                pass
+                saved = None
         if (
             saved is None
-            or upload_window is None
+            or producer_window is None
             or not saved.marker_normalized
             or saved.marker_effect_revision != saved.revision
         ):
             return ApplicationCompletion(
                 "INVALID", "development-current-marker-readback-unqualified"
             )
-        # The exact replacement is immutable even when the observed carrier
-        # advanced. Only the ordinary settled prefix can recognize a later
-        # accepted save; this witness never supplies its verification.
+        # A later carrier head is not attributed to this immutable effect.
+        # The settled prefix independently qualifies any later accepted save.
         return ApplicationCompletion(
             "RESUMABLE",
             (
@@ -6472,7 +6591,7 @@ def _application_job(
             request_comment_id=request_comment_id,
             job_id=job_id,
             quality_obligation=replace(
-                saved, quality_not_before=upload_window[0].isoformat().replace("+00:00", "Z")
+                saved, quality_not_before=producer_window[0].isoformat().replace("+00:00", "Z")
             ),
         )
 
@@ -6519,35 +6638,10 @@ def _application_job(
                             upload_window=upload_window,
                         )
                     )
-                    if (
-                        plan is None
-                        or marker is None
-                        or obligation.marker_effect_revision != obligation.revision
-                        or plan.plan.authorization_revision != record.authorization_revision
-                        or (
-                            objects := _marker_plan_objects(
-                                repository,
-                                marker,
-                                source,
-                                plan.plan,
-                                allow_direct=not obligation.marker_normalized,
-                            )
-                        )
-                        is None
+                    if plan is None or not _original_marker_obligation_matches_plan(
+                        repository, token, record=record, obligation=obligation, carrier=plan
                     ):
                         obligation = None
-                    else:
-                        parent, target, tree = objects
-                        commit, parents = _proof_commit(repository, token, target)
-                        actual_tree = commit.get("tree")
-                        if (
-                            target != obligation.revision
-                            or (parent != marker.base_sha) != obligation.marker_normalized
-                            or parents != (parent,)
-                            or not isinstance(actual_tree, Mapping)
-                            or actual_tree.get("sha") != tree
-                        ):
-                            obligation = None
                 if obligation is not None:
                     return ApplicationCompletion(
                         "RESUMABLE",
@@ -6903,10 +6997,10 @@ def _application_job(
                 and qualified_carrier.plan.authorization_revision != record.authorization_revision
             ):
                 try:
-                    replacement = (
+                    producer = (
                         None
                         if accepted_decision_sha256 is None
-                        else _resumed_marker_carrier_receipt(
+                        else _continued_marker_carrier_producer(
                             repository,
                             token,
                             record=record,
@@ -6918,6 +7012,7 @@ def _application_job(
                             read=read,
                         )
                     )
+                    replacement = None if producer is None else producer.carrier.plan
                 except (OSError, RuntimeError, TypeError, ValueError):
                     replacement = None
                 if replacement is None:
@@ -15290,6 +15385,7 @@ def _observe_bound_marker_application(
     basis: tuple[str, str, datetime, datetime],
     read: GitHubReader,
     read_recent: Callable[[str], tuple[Mapping[str, object], ...]],
+    marker_independently_reviewed: bool = False,
 ) -> tuple[ApplicationCompletion, tuple[int, ...]] | None:
     digest, ingress_stamp, ingress_at, accepted_at = basis
     origin = _bound_marker_application_origin(
@@ -15317,6 +15413,8 @@ def _observe_bound_marker_application(
         current_revision=current_revision,
         marker_origin=(producer_at, producer_source_at, default_branch),
         marker_readback_only=True,
+        marker_independently_reviewed=marker_independently_reviewed,
+        marker_original_origin=(ingress_at, accepted_at),
         observed_marker_runs=observed_marker_runs,
         transport_comment_ids=transports,
     )
@@ -15530,6 +15628,7 @@ def _fresh_marker_settlement(
             basis=basis,
             read=read,
             read_recent=read_recent,
+            marker_independently_reviewed=independently_reviewed,
         )
         if application is None:
             return ApplicationCompletion(
