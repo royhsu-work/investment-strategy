@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,12 @@ from investment_strategy.native_closing_preflight import (
     evaluate_native_closing_preflight,
     has_native_closing_reference,
 )
+from investment_strategy.scheduled_agent_carrier import (
+    QualifiedCarrierPlan,
+    SettledMergeCarrier,
+    make_carrier_plan,
+)
+from investment_strategy.scheduled_agent_effects import ApplyResult, EffectBatch
 from investment_strategy.scheduled_agent_merge_acceptance import (
     MergeAcceptanceSnapshot,
     merge_acceptance_allows,
@@ -185,16 +192,14 @@ def test_merge_acceptance_allows_explicit_historical_merged_carrier() -> None:
     )
 
 
-def test_historical_merged_carrier_is_not_invalidated_by_later_check_runs() -> None:
-    # Recovery proves the exact merge already landed; a later unrelated
-    # workflow failure must not reopen or replay that accepted consequence.
-    assert merge_acceptance_allows(
-        _accepted(
-            pr_open=False,
-            historical_merged_carrier_allowed=True,
-            required_checks_pass=False,
-        )
+def test_only_exact_accepted_merge_is_not_invalidated_by_later_check_runs() -> None:
+    # Current checks protect a fresh action even if its PR already merged.
+    # Observing the exact original accepted merge is not a new merge action.
+    fresh = _accepted(
+        pr_open=False, historical_merged_carrier_allowed=True, required_checks_pass=False
     )
+    assert not merge_acceptance_allows(fresh)
+    assert merge_acceptance_allows(replace(fresh, exact_accepted_merge_observed=True))
     assert not merge_acceptance_allows(_accepted(required_checks_pass=False))
 
 
@@ -617,6 +622,10 @@ def test_merge_effect_rechecks_acceptance_on_real_application_path(
 
     assert not result.applied
     assert result.reason == "effect precondition became stale"
+    assert result.recovery_evidence is not None
+    assert result.recovery_evidence.rejection == result.rejection
+    assert result.recovery_evidence.write_call_entered is False
+    assert result.recovery_evidence.operation_stage == "BEFORE-WRITE"
     assert applied == []
 
 
@@ -845,6 +854,364 @@ def test_guarded_application_binds_checkpoint_to_verified_materialization_revisi
     assert observed == ([revision] if accepted_intent else [None])
 
 
+def _accepted_merge_plan(
+    repo: str, branch: str, default: str, tree: str, *, request_id: int = 900
+) -> SettledMergeCarrier:
+    plan = make_carrier_plan(
+        repository=repo,
+        issue_number=159,
+        change="prevent-native-closing-bypass",
+        action="merge-implementation-pr",
+        authorization_revision=default,
+        operation="pull-request-merge",
+        target={"pull_request_number": 167},
+        expected={"pull_request": {"head": {"ref": branch}}},
+        requested={"expected_head_sha": HEAD, "merge_method": "merge"},
+        expected_postcondition={"merged_tree_sha": tree, "merged_parents": [default, HEAD]},
+    )
+    return SettledMergeCarrier(
+        QualifiedCarrierPlan(request_id, 901, 1, 902, "0" * 64, plan), "c" * 40, tree
+    )
+
+
+@pytest.mark.parametrize("case", ["exact", "wrong-tree", "wrong-parent", "missing-object"])
+def test_reviewed_merge_readback_demands_the_exact_git_observation(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A known merge effect advances only with the existing reviewed tree."""
+    reviewed_default, merged, descendant, tree = "b" * 40, "c" * 40, "d" * 40, "e" * 40
+    repo = "owner/repo"
+    branch = "agent/prevent-native-closing-bypass"
+    pr = {
+        "number": 167,
+        "state": "closed",
+        "merged": True,
+        "merge_commit_sha": merged,
+        "merged_at": "2026-08-27T06:00:00Z",
+        "head": {"ref": branch, "sha": HEAD, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "sha": reviewed_default, "repo": {"full_name": repo}},
+    }
+
+    comments = _bound_reviews(
+        (
+            {
+                "id": 811,
+                "created_at": "2026-08-27T05:00:00Z",
+                "user": {"login": "github-actions[bot]"},
+                "performed_via_github_app": {"slug": "github-actions"},
+                "body": (
+                    "Action: Reviewer / review-implementation\nResult: PASS\n"
+                    f"Revision: {HEAD}\nDefault-Branch-Revision: {reviewed_default}\n"
+                    f"Evidence: Integration-Tree: {tree}"
+                ),
+            },
+        )
+    )
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        if path == "pulls/167":
+            return pr
+        if path == "issues/159":
+            return {"number": 159, "body": "Change: prevent-native-closing-bypass"}
+        # The legacy duplicate filename check has no exact proof. In
+        # particular, an older main-vs-PR comparison can have same-path edits.
+        if path == f"commits/{merged}":
+            return {"parents": [{"sha": reviewed_default}]}
+        if path == f"compare/{reviewed_default}...{reviewed_default}":
+            return {"status": "identical", "behind_by": 0, "files": []}
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": descendant}}
+        if path == f"compare/{merged}...main":
+            return {"status": "ahead", "behind_by": 0}
+        if path == f"git/commits/{merged}":
+            return (
+                {}
+                if case == "missing-object"
+                else {
+                    "sha": merged,
+                    "parents": [
+                        {"sha": reviewed_default if case != "wrong-parent" else "f" * 40},
+                        {"sha": HEAD},
+                    ],
+                    "tree": {"sha": tree if case != "wrong-tree" else "f" * 40},
+                }
+            )
+        raise AssertionError(f"unnecessary or unexpected evidence: {path}")
+
+    monkeypatch.setattr(merge_acceptance, "_github_json", read)
+    monkeypatch.setattr(
+        merge_acceptance,
+        "_paged_github_list",
+        lambda *_: comments,
+    )
+    monkeypatch.setattr(merge_acceptance, "_required_checks_pass", lambda *_: (True, True))
+    monkeypatch.setattr(
+        merge_acceptance,
+        "acquire_native_closing_merge_result",
+        lambda **_: SimpleNamespace(allowed=True, disposition="PASS"),
+    )
+    snapshot = merge_acceptance.acquire_merge_acceptance_snapshot(
+        repository=repo,
+        token="",
+        issue_number=159,
+        pr_number=167,
+        expected_head_sha=HEAD,
+        merge_strategy=MergeStrategy.MERGE,
+        required_review_action="review-implementation",
+        current_revision=descendant,
+        expected_branch=branch,
+        settled_accepted_merge=_accepted_merge_plan(repo, branch, reviewed_default, tree),
+    )
+    assert snapshot.exact_accepted_merge_observed is (case == "exact")
+
+
+@pytest.mark.parametrize(
+    ("accepted_intent", "proof", "fresh_pass", "checks_pass", "expected"),
+    [
+        (True, "exact", False, False, True),
+        (True, "none", False, True, False),
+        (True, "wrong-request", False, True, False),
+        (True, "wrong-plan", False, True, False),
+        (True, "legacy-no-tree", False, True, False),
+        (False, "exact", False, True, False),
+        (False, "none", False, True, False),
+        (False, "none", True, True, True),
+        (False, "none", True, False, False),
+    ],
+)
+def test_closed_merge_requires_current_pass_or_exact_accepted_occurrence(
+    monkeypatch: pytest.MonkeyPatch,
+    accepted_intent: bool,
+    proof: str,
+    fresh_pass: bool,
+    checks_pass: bool,
+    expected: bool,
+) -> None:
+    """A known merge effect advances only with the existing reviewed tree."""
+    case = "exact"
+    reviewed_default, merged, descendant, tree = "b" * 40, "c" * 40, "d" * 40, "e" * 40
+    repo = "owner/repo"
+    branch = "agent/prevent-native-closing-bypass"
+    pr = {
+        "number": 167,
+        "body": "Refs #159",
+        "state": "closed",
+        "merged": True,
+        "merge_commit_sha": merged,
+        "merged_at": "2026-08-27T06:00:00Z",
+        "head": {"ref": branch, "sha": HEAD, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "sha": reviewed_default, "repo": {"full_name": repo}},
+    }
+
+    comments = _bound_reviews(
+        (
+            {
+                "id": 811,
+                "created_at": "2026-08-27T05:00:00Z",
+                "user": {"login": "github-actions[bot]"},
+                "performed_via_github_app": {"slug": "github-actions"},
+                "body": (
+                    "Action: Reviewer / review-implementation\nResult: PASS\n"
+                    f"Revision: {HEAD}\n"
+                    f"Default-Branch-Revision: {descendant if fresh_pass else reviewed_default}"
+                    + ("" if fresh_pass else f"\nEvidence: Integration-Tree: {tree}")
+                ),
+            },
+        )
+    )
+
+    def read(_repository: str, _token: str, path: str) -> object:
+        if path == "pulls/167":
+            return pr
+        if path == "issues/159":
+            return {"number": 159, "body": "Change: prevent-native-closing-bypass"}
+        # The legacy duplicate filename check has no exact proof. In
+        # particular, an older main-vs-PR comparison can have same-path edits.
+        if path == f"commits/{merged}":
+            return {"parents": [{"sha": reviewed_default}]}
+        if path == f"compare/{reviewed_default}...{reviewed_default}":
+            return {"status": "identical", "behind_by": 0, "files": []}
+        if path == "":
+            return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": descendant}}
+        if path == f"compare/{merged}...main":
+            return {"status": "ahead", "behind_by": 0}
+        if path == f"git/commits/{merged}":
+            return (
+                {}
+                if case == "missing-object"
+                else {
+                    "sha": merged,
+                    "parents": [
+                        {"sha": reviewed_default if case != "wrong-parent" else "f" * 40},
+                        {"sha": HEAD},
+                    ],
+                    "tree": {"sha": tree if case != "wrong-tree" else "f" * 40},
+                }
+            )
+        raise AssertionError(f"unnecessary or unexpected evidence: {path}")
+
+    monkeypatch.setattr(merge_acceptance, "_github_json", read)
+    monkeypatch.setattr(
+        merge_acceptance,
+        "_paged_github_list",
+        lambda *_: comments,
+    )
+    monkeypatch.setattr(merge_acceptance, "_required_checks_pass", lambda *_: (checks_pass, True))
+    monkeypatch.setattr(
+        merge_acceptance,
+        "acquire_native_closing_merge_result",
+        lambda **_: SimpleNamespace(allowed=True, disposition="PASS"),
+    )
+    calls = []
+
+    def run_effect(_raw: str, **kwargs: object) -> tuple[None, ApplyResult]:
+        calls.append(kwargs["accepted_intent"])
+        return None, merge_acceptance.ApplyResult(True, "reached-effect-layer")
+
+    monkeypatch.setattr(merge_acceptance, "run_effect_application", run_effect)
+    binding = (
+        None
+        if proof == "none"
+        else _accepted_merge_plan(
+            repo,
+            branch,
+            reviewed_default,
+            "f" * 40 if proof == "wrong-plan" else tree,
+            request_id=899 if proof == "wrong-request" else 900,
+        )
+    )
+    if proof == "legacy-no-tree" and binding is not None:
+        binding = replace(
+            binding,
+            qualified=replace(
+                binding.qualified, plan=replace(binding.qualified.plan, expected_postcondition={})
+            ),
+        )
+    _batch, result = merge_acceptance.run_guarded_effect_application(
+        _merge_worker_result(),
+        source=WorkerRequest(159, "executor", "merge-implementation-pr"),
+        repository=repo,
+        token="",
+        current_revision=descendant,
+        accepted_intent=accepted_intent,
+        request_comment_id=900,
+        settled_accepted_merge=binding,
+    )
+    assert calls == ([accepted_intent] if expected else []), result
+    assert result.applied is expected
+
+
+@pytest.mark.parametrize("archive", [False, True])
+@pytest.mark.parametrize(
+    "binding",
+    ["none", "settled-receipt", "wrong-parent", "changed-merge-object", "current-review"],
+)
+def test_ordinary_closed_merge_compatibility_requires_bound_occurrence(
+    monkeypatch: pytest.MonkeyPatch, archive: bool, binding: str
+) -> None:
+    repo, change = "owner/repo", "prevent-native-closing-bypass"
+    phase = "archive" if archive else "implementation"
+    action = f"merge-{phase}-pr"
+    review = f"review-{phase}"
+    branch = f"agent/archive-{change}" if archive else f"agent/{change}"
+    before, merged, tree = "b" * 40, "c" * 40, "d" * 40
+    reviewed = merged if binding == "current-review" else before
+    pr = {
+        "number": 167,
+        "state": "closed",
+        "merged": True,
+        "draft": False,
+        "merge_commit_sha": merged,
+        "merged_at": "2026-08-27T06:00:00Z",
+        "body": "Refs #159",
+        "head": {"ref": branch, "sha": HEAD, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "sha": before, "repo": {"full_name": repo}},
+    }
+    comments = _bound_reviews(
+        (
+            {
+                "id": 811,
+                "created_at": "2026-08-27T05:00:00Z",
+                "user": {"login": "github-actions[bot]"},
+                "performed_via_github_app": {"slug": "github-actions"},
+                "body": f"Action: Reviewer / {review}\nResult: PASS\n"
+                f"Revision: {HEAD}\nDefault-Branch-Revision: {reviewed}",
+            },
+        )
+    )
+    values = {
+        "pulls/167": pr,
+        "issues/159": {"number": 159, "body": f"Change: {change}"},
+        "": {"default_branch": "main"},
+        "git/ref/heads/main": {"object": {"sha": merged}},
+        f"compare/{merged}...main": {"status": "identical", "behind_by": 0},
+        f"git/commits/{merged}": {
+            "sha": merged,
+            "parents": [{"sha": "f" * 40 if binding == "wrong-parent" else before}, {"sha": HEAD}],
+            "tree": {"sha": tree},
+        },
+    }
+    monkeypatch.setattr(merge_acceptance, "_github_json", lambda _r, _t, path: values[path])
+    monkeypatch.setattr(merge_acceptance, "_paged_github_list", lambda *_: comments)
+    monkeypatch.setattr(
+        merge_acceptance, "_required_checks_pass", lambda *_: (binding == "current-review", True)
+    )
+    monkeypatch.setattr(
+        merge_acceptance,
+        "acquire_native_closing_merge_result",
+        lambda **_: SimpleNamespace(allowed=True, disposition="PASS"),
+    )
+    legitimate_receipt = binding in {"settled-receipt", "wrong-parent", "changed-merge-object"}
+    qualified = None
+    if legitimate_receipt:
+        plan = make_carrier_plan(
+            repository=repo,
+            issue_number=159,
+            change=change,
+            action=action,
+            authorization_revision=before,
+            operation="pull-request-merge",
+            target={"pull_request_number": 167},
+            expected={"pull_request": {"head": {"ref": branch}}},
+            requested={"expected_head_sha": HEAD, "merge_method": "merge"},
+            expected_postcondition={"pr": 167, "state": "closed", "merged": True, "head_sha": HEAD},
+        )
+        qualified = SettledMergeCarrier(
+            QualifiedCarrierPlan(900, 901, 1, 902, "0" * 64, plan),
+            "f" * 40 if binding == "changed-merge-object" else merged,
+            tree,
+        )
+    raw = json.loads(_merge_worker_result())
+    raw["action"] = action
+    payload = json.loads(raw["requested_effects"][0]["payload_json"])
+    payload["readback_only"] = True
+    raw["requested_effects"][0]["payload_json"] = json.dumps(payload)
+    reached = []
+
+    def run_effect(_raw: str, **kwargs: object) -> tuple[None, ApplyResult]:
+        reached.append(kwargs["accepted_intent"])
+        return None, merge_acceptance.ApplyResult(True, "reached-effect-layer")
+
+    monkeypatch.setattr(merge_acceptance, "run_effect_application", run_effect)
+    _batch, result = merge_acceptance.run_guarded_effect_application(
+        json.dumps(raw),
+        source=WorkerRequest(159, "executor", action),
+        repository=repo,
+        token="",
+        current_revision=merged,
+        request_comment_id=900,
+        accepted_intent=qualified is not None,
+        settled_accepted_merge=qualified,
+    )
+    expected = binding in {"settled-receipt", "current-review"}
+    assert result.applied is expected
+    assert reached == ([qualified is not None] if expected else [])
+
+
 def test_independent_fresh_semantic_merge_cannot_create_a_formal_result_from_old_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -945,9 +1312,7 @@ def test_independent_fresh_semantic_merge_cannot_create_a_formal_result_from_old
         request_comment_id=900,
     )
 
-    def effect_layer(
-        projected: str, **kwargs: object
-    ) -> tuple[effects.EffectBatch, merge_acceptance.ApplyResult]:
+    def effect_layer(projected: str, **kwargs: object) -> tuple[EffectBatch, ApplyResult]:
         assert not kwargs["accepted_intent"]
         applied = effects.parse_effect_batch(projected, source, authorized_change=change)
         for effect in applied.effects:

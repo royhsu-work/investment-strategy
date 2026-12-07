@@ -48,6 +48,7 @@ class FormalLifecycleEvent:
     successor: tuple[str, str] | None
     terminal: bool
     valid: bool
+    integration_tree: str | None = None
 
 
 def _field_values(body: str, key: str) -> tuple[str, ...]:
@@ -260,4 +261,5 @@ def parse_formal_result(
         successor=successor,
         terminal=terminal,
         valid=valid,
+        integration_tree=reviewed_integration_tree(body, formal_receipt=True),
     )

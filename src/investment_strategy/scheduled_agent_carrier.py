@@ -767,6 +767,15 @@ class QualifiedCarrierPlan:
     plan: CarrierPlan
 
 
+@dataclass(frozen=True)
+class SettledMergeCarrier:
+    """Invocation-local qualified original Plan and the exact observed merge object."""
+
+    qualified: QualifiedCarrierPlan
+    merge_commit_sha: str
+    merge_tree_sha: str
+
+
 CarrierOutcomeKind = Literal["COMPLETE", "REFUSED", "ERROR", "UNKNOWN"]
 CarrierMutationStatus = Literal["NO_WRITE", "COMPLETED", "UNKNOWN"]
 CarrierPrecondition = Literal["MATCH", "MISMATCH", "UNKNOWN", "NOT_REQUIRED"]
@@ -1442,6 +1451,28 @@ def _exact_carrier_ref_connector(
             raise RuntimeError("exact CAS response is unqualified; observe only")
 
     return connector
+
+
+def exact_merge_commit_matches(
+    commit: object, *, revision: object, default: object, head: object, tree: object
+) -> bool:
+    """One native merge-commit readback for the existing exact H/D/tree claim."""
+    if not all(
+        isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+        for sha in (revision, default, head, tree)
+    ):
+        return False
+    if not isinstance(commit, Mapping) or commit.get("sha") != revision:
+        return False
+    observed_tree, parents = commit.get("tree"), commit.get("parents")
+    return (
+        isinstance(observed_tree, Mapping)
+        and observed_tree.get("sha") == tree
+        and isinstance(parents, list)
+        and len(parents) == 2
+        and [parent.get("sha") for parent in parents if isinstance(parent, Mapping)]
+        == [default, head]
+    )
 
 
 def carrier_pr_identity(payload: Mapping[str, object]) -> dict[str, object]:

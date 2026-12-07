@@ -2785,6 +2785,7 @@ def _apply_public_work_product(fixture: _ProofGitRepository) -> resource.Validat
     )
 
 
+@pytest.mark.parametrize("action", ("review-openspec", "review-implementation"))
 @pytest.mark.parametrize(
     "case",
     (
@@ -2794,14 +2795,14 @@ def _apply_public_work_product(fixture: _ProofGitRepository) -> resource.Validat
         "wrong-ref",
         "default-drifts-during-proof",
         "head-drifts-during-proof",
-        "implementation-review",
     ),
 )
-def test_openspec_validation_admits_exact_live_head_after_clean_native_overlap(
+def test_gated_review_validation_uses_exact_live_native_integration(
     proof_git: _ProofGitRepository,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     case: str,
+    action: str,
 ) -> None:
     """Review H without moving it; neither a stale base nor a mergeable flag proves safety."""
     change = proof_git.issue_change
@@ -2827,7 +2828,6 @@ def test_openspec_validation_admits_exact_live_head_after_clean_native_overlap(
     cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = fork
     if case == "wrong-ref":
         proof_git.failure = "wrong-ref"
-    action = "review-implementation" if case == "implementation-review" else "review-openspec"
     proof_git.source = WorkerRequest(322, "reviewer", action)
     proof_git.routing = action
 
