@@ -99,7 +99,7 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
     assert checks == [(HEAD, DEFAULT)]
 
 
-@pytest.mark.parametrize("mode", ["same", "mismatch", "edited"])
+@pytest.mark.parametrize("mode", ["same", "mismatch", "edited", "edited-stripped", "malformed"])
 def test_current_projection_is_consumed_by_the_normalized_marker(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -138,6 +138,10 @@ def test_current_projection_is_consumed_by_the_normalized_marker(
     )
     tree = "f" * 40 if mode == "mismatch" else TREE
     stamp = "2026-12-07T05:00:00Z"
+    claim = {
+        "malformed": "Integration-Tree: invalid",
+        "edited-stripped": "Edited receipt without a tree",
+    }.get(mode, f"Integration-Tree: {tree}")
 
     def read(*_args: object, **_kwargs: object) -> object:
         pytest.fail("an exact current projection must not read the old review or old canon")
@@ -155,14 +159,65 @@ def test_current_projection_is_consumed_by_the_normalized_marker(
         comments=(
             {
                 "id": 17,
-                "body": f"REVIEW_RESULT\nEvidence: Integration-Tree: {tree}",
+                "body": f"REVIEW_RESULT\nEvidence: {claim}",
                 "user": {"login": "github-actions[bot]"},
                 "performed_via_github_app": {"slug": "github-actions"},
                 "created_at": stamp,
-                "updated_at": "2026-12-07T05:01:00Z" if mode == "edited" else stamp,
+                "updated_at": "2026-12-07T05:01:00Z" if mode.startswith("edited") else stamp,
             },
         ),
         read=read,
         fresh_marker_correction=True,
     )
     assert result is (mode == "same")
+
+
+@pytest.mark.parametrize("prior_delivery", [False, True])
+def test_new_review_only_reconstructs_history_when_deliveries_can_be_carried(
+    monkeypatch: pytest.MonkeyPatch,
+    prior_delivery: bool,
+) -> None:
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+
+    def event(
+        event_id: int, role: str, action: str, result: str, revision: str
+    ) -> FormalLifecycleEvent:
+        return FormalLifecycleEvent(
+            comment_id=event_id,
+            issue_number=529,
+            change=CHANGE,
+            role=role,
+            action=action,
+            result_kind=result,
+            revision=revision,
+            default_branch_revision=DEFAULT,
+            application_correlation=None,
+            successor=None,
+            terminal=False,
+            valid=True,
+        )
+
+    old_review = event(1, "reviewer", "review-openspec", "pass", "d" * 40)
+    new_review = event(4, "reviewer", "review-openspec", "pass", HEAD)
+    events = (
+        old_review,
+        event(2, "executor", "implement-change", "spec-blocker", HEAD),
+        event(3, "lead", "resolve-question", "ready-for-openspec-review", HEAD),
+        new_review,
+    )
+
+    if prior_delivery:
+        previous = event(5, "executor", "implement-change", "more-implementation-required", HEAD)
+        events = (events[0], previous, *events[1:])
+    observations = []
+
+    def review_renewal(*_args: object, **kwargs: object) -> str:
+        observations.append((kwargs["original"], kwargs["renewed"]))
+        return "PRESERVED"
+
+    monkeypatch.setattr(dispatch, "_review_renewal_scope", review_renewal)
+    assert dispatch._scope_review_origin(
+        REPO, REPO, change=CHANGE, events=events, latest_review_index=len(events) - 1
+    ) == (old_review if prior_delivery else new_review)
+    assert observations == ([(old_review, new_review)] if prior_delivery else [])
