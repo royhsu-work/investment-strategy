@@ -10258,6 +10258,12 @@ def _scope_review_origin(
 ) -> FormalLifecycleEvent:
     """Retain already delivered groups across prior no-scope-change review cycles."""
     index = latest_review_index
+    if not any(
+        (item.role, item.action, item.result_kind)
+        == ("executor", "implement-change", "more-implementation-required")
+        for item in events[:index]
+    ):
+        return events[index]
     while (
         index >= 3
         and tuple(
@@ -10793,26 +10799,13 @@ def _marker_governed_path_scope(
             .encode()
         )
 
-    if fresh_marker_correction:
-        current_marker_body = body(_MARKER_SPEC_PATH, after)
-        current_marker = _canonical_sections(current_marker_body)
-        if current_marker is None:
-            return None
-        if before != after and not _exact_fresh_marker_correction_context(
-            current_marker, current_marker
-        ):
-            return None
     if before == after:
         return "PRESERVED"
 
     for path in _ancestor_comparison_paths(repository, token, base_sha=before, revision=after):
         if path.startswith("openspec/specs/") and path.endswith("/spec.md"):
             previous = body(path, before)
-            current = (
-                current_marker_body
-                if fresh_marker_correction and path == _MARKER_SPEC_PATH
-                else body(path, after)
-            )
+            current = body(path, after)
             if previous.rstrip(b"\n") == current.rstrip(b"\n"):
                 continue
             prior, observed = _canonical_sections(previous), _canonical_sections(current)
@@ -11836,6 +11829,29 @@ def _reviewed_correction_marker(
     )
 
 
+def _current_review_tree_receipt(
+    review: FormalLifecycleEvent, comments: tuple[Mapping[str, object], ...]
+) -> tuple[bool, str | None]:
+    """Return whether an existing receipt may supply optional exact-tree evidence."""
+    receipts = [row for row in comments if row.get("id") == review.comment_id]
+    if not receipts:
+        return True, None
+    if len(receipts) != 1:
+        return False, None
+    receipt = receipts[0]
+    body = receipt.get("body")
+    if (
+        not review.valid
+        or not is_github_actions_comment(receipt)
+        or _quality_time(receipt.get("created_at")) is None
+        or receipt.get("updated_at") != receipt.get("created_at")
+        or not isinstance(body, str)
+    ):
+        return False, None
+    tree = reviewed_integration_tree(body, formal_receipt=True)
+    return tree is not None or "Integration-Tree:" not in body, tree
+
+
 def _normalized_marker_review_context(
     repository: str,
     token: str,
@@ -11859,23 +11875,11 @@ def _normalized_marker_review_context(
 
     if historical == default:
         if fresh_marker_correction:
-            receipts = [row for row in comments if row.get("id") == review.comment_id]
-            if len(receipts) == 1:
-                receipt = receipts[0]
-                body = receipt.get("body")
-                if (
-                    not review.valid
-                    or not is_github_actions_comment(receipt)
-                    or _quality_time(receipt.get("created_at")) is None
-                    or receipt.get("updated_at") != receipt.get("created_at")
-                    or not isinstance(body, str)
-                ):
-                    return False
-                if "Integration-Tree:" in body:
-                    tree = reviewed_integration_tree(body, formal_receipt=True)
-                    return revision == head and tree == normalization.tree
-            elif receipts:
+            eligible, tree = _current_review_tree_receipt(review, comments)
+            if not eligible:
                 return False
+            if tree is not None:
+                return revision == head and tree == normalization.tree
         _, head_commit_entries = _revision_tree_snapshot(repository, token, head)
         head_governed = {
             path: _tree_entry_identity(entry)
@@ -12812,6 +12816,29 @@ def _ordinary_marker_publication_binding(
     def applicable(review: FormalLifecycleEvent, _: tuple[str, ...]) -> bool:
         if review.revision is None or review.default_branch_revision is None:
             return False
+        if (
+            fresh_marker_correction
+            and marker_normalized
+            and marker_effect_revision == revision
+            and review.default_branch_revision == current_revision
+            and review.revision == marker.base_sha
+        ):
+            eligible, tree = _current_review_tree_receipt(review, comments)
+            if not eligible:
+                return False
+            if tree is not None:
+                # The existing exact Quality obligation was derived from the
+                # materialization witness. Reuse that effect, not its old review.
+                _effect, parents = _proof_commit(repository, token, revision)
+                if len(parents) != 1:
+                    return False
+                normalized, inputs = _proof_commit(repository, token, parents[0])
+                observed_tree = normalized.get("tree")
+                return (
+                    tuple(inputs) == (marker.base_sha, current_revision)
+                    and isinstance(observed_tree, Mapping)
+                    and observed_tree.get("sha") == tree
+                )
         # If this witness required native normalization through the new
         # marker rule, a review predating it cannot cover that use. A genuinely
         # disjoint marker did not rely on the new rule at all.
@@ -13002,9 +13029,7 @@ def qualify_initial_implementation_delivery(
             current_revision=current_revision,
             default_branch=default_branch,
             read=read,
-            bound_to_source_time=_deployed_fresh_marker_context(
-                repository, token, current_revision
-            ),
+            bound_to_source_time=True,
         )
         ingress = read(repository, token, f"issues/comments/{request_comment_id}")
         prefix = github_repository_api_url(repository, "issues/")
@@ -14967,18 +14992,6 @@ def _causal_dispatch_runs(
     )
 
 
-def _deployed_fresh_marker_context(repository: str, token: str, revision: str) -> bool:
-    try:
-        canonical = _canonical_sections(
-            _content_text_at(repository, token, path=_MARKER_SPEC_PATH, revision=revision).encode()
-        )
-        return canonical is not None and _exact_fresh_marker_correction_context(
-            canonical, canonical
-        )
-    except (OSError, RuntimeError, TypeError, ValueError):
-        return False
-
-
 def _marker_called_predecessor(document: Mapping[object, object]) -> Mapping[str, object] | None:
     """Select the existing predecessor receipt for a called-native marker gate."""
     evidence = document.get("_native_development_predecessor")
@@ -15323,8 +15336,6 @@ def _fresh_marker_settlement(
             record.change != publication_probe.change
             or record.request_comment_id >= publication_probe.request_comment_id
         ):
-            return None
-        if not _deployed_fresh_marker_context(repository, token, current_revision):
             return None
         if (
             record.authorization_revision != current_revision
