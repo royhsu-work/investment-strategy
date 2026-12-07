@@ -100,7 +100,7 @@ closed. N terminal or rejected candidates SHALL never become ambiguous merely
 from raw count. Before any consequential effect, fresh application
 authorization SHALL durably persist one exact `APPLICATION_DECISION: ACCEPTED`
 bound to the request comment, source Issue, Role/Action, Change, authorization
-revision, result, and immutable worker intent.
+revision, result, and immutable worker intent. Scope this reduction to effects that can compete for the current Action. Separately authorized inspection or validation is not a competing physical save and need not settle one. Applying a formal review or routing result still requires current authority and must not displace a relevant unresolved or competing effect. Unrelated physical evidence remains available to its original reconciliation owner.
 
 Whenever an application step emits recovery-evidence output, the scheduled-application workflow SHALL upload the JSON as one direct, unarchived file with canonical artifact name `application-recovery-evidence`; the uploaded file basename and configured artifact name MUST match exactly. The bridge consumer SHALL keep validating the exact run, attempt, job, artifact id, digest, and parsed content from those direct JSON bytes. Every step that uploads this artifact, including the initial and post-validation boundaries, SHALL set `overwrite: true` so a new workflow attempt can replace its predecessor's artifact and post-validation evidence can replace initial evidence without creating ambiguous duplicates. A basename/name mismatch, missing upload, or unsuccessful upload SHALL remain fail-closed; changing to an archive format requires a coordinated consumer change.
 
