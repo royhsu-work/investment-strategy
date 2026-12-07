@@ -20,6 +20,13 @@ tasks -> design -> specs -> proposal and proposal -> specs -> design -> tasks. C
 safety invariants, skill-maintenance declarations, and exact-R validation. Both directions must be
 complete before PASS.
 
+When the carrier and main have diverged, review their existing exact native integration projection
+and affected Archive output before using it as current evidence. In the same `result_content`,
+include `Default-Branch-Revision: <sha>` and `Integration-Tree: <sha>` on the `Evidence:` line.
+Use the revisions you observed, not a later main lookup. Keep `evidence_ref` on the actual carrier
+commit. If earlier review cannot be reused, perform the ordinary current review. Review does not
+settle or replay any write.
+
 For review-implementation, inspect the exact implementation head, task coverage, focused and full
 quality evidence, mutation boundaries, stale/replay/no-rewind behavior, and absence of unrelated
 changes. Own proactive refactoring assessment and independently assess test protection and Test First

@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, TypedDict, cast
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -70,10 +70,6 @@ def _valid_sha(value: object) -> bool:
 
 
 PreApplyGuard = Callable[[StagedEffect], bool]
-
-
-class _EffectPreconditionStale(RuntimeError):
-    """Signal that a mutation-adjacent effect precondition changed."""
 
 
 @dataclass(frozen=True)
@@ -751,6 +747,14 @@ def _merge_effect_allows(
     return not failed
 
 
+if TYPE_CHECKING:
+    from investment_strategy.issue_comment_bridge import FreshMarkerAdmission
+
+
+class _FreshMarkerEffectOptions(TypedDict, total=False):
+    fresh_marker_admission: FreshMarkerAdmission
+
+
 def run_effect_application(
     raw_worker_result: str,
     *,
@@ -775,6 +779,7 @@ def run_effect_application(
     proven_empty_original_effects: bool = False,
     original_322_recovery: bool = False,
     settled_reconciliation_base: str | None = None,
+    fresh_marker_admission: FreshMarkerAdmission | None = None,
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
@@ -814,10 +819,11 @@ def run_effect_application(
         accepted_correction_observer=accepted_correction_observer,
     )
 
-    def apply_with_fresh_guard(effect: StagedEffect) -> None:
-        if pre_apply_guard is not None and not pre_apply_guard(effect):
-            raise _EffectPreconditionStale
-        adapter.apply(effect)
+    if fresh_marker_admission is not None:
+        adapter.bind_fresh_marker_admission(
+            fresh_marker_admission,
+            application_request_body=application_request_body,
+        )
 
     carrier_plan_provider = getattr(adapter, "carrier_plan_if_required", None)
     if not callable(carrier_plan_provider):
@@ -846,37 +852,31 @@ def run_effect_application(
                 raw_worker_result=raw_worker_result,
             )
 
-    try:
-        result = apply_effect_batch(
-            batch,
-            fresh_preflight=lambda: acquire_current_github_preflight(repository, token),
-            effect_guard=adapter.guard,
-            apply_effect=apply_with_fresh_guard,
-            observe_postcondition=adapter.observe_postcondition,
-            current_revision=current_revision,
-            validate_implementation_delivery=getattr(
-                adapter, "validate_implementation_delivery", None
-            ),
-            validate_implementation_finding=getattr(
-                adapter, "validate_implementation_finding", None
-            ),
-            apply_derived=apply_derived,
-            defer_issue_comments=defer_issue_comments,
-            allow_pending_continuation=allow_pending_continuation,
-            carrier_plan_for_effect=carrier_plan_provider,
-            effect_rejection=effect_rejection_provider,
-            accepted_intent=accepted_intent,
-            reconcile_only=reconcile_only,
-            uncertain_effect_index=uncertain_effect_index,
-            proven_empty_original_effects=proven_empty_original_effects,
-            durable_checkpoint_revision=(
-                validated_materialization_revision if accepted_intent else None
-            ),
-            persist_application_decision=application_decision_persister,
-            original_322_recovery=original_322_recovery,
-        )
-    except _EffectPreconditionStale:
-        result = ApplyResult(False, "effect precondition became stale")
+    result = apply_effect_batch(
+        batch,
+        fresh_preflight=lambda: acquire_current_github_preflight(repository, token),
+        effect_guard=adapter.guard,
+        apply_effect=adapter.apply,
+        pre_apply_guard=pre_apply_guard,
+        observe_postcondition=adapter.observe_postcondition,
+        current_revision=current_revision,
+        validate_implementation_delivery=getattr(adapter, "validate_implementation_delivery", None),
+        validate_implementation_finding=getattr(adapter, "validate_implementation_finding", None),
+        apply_derived=apply_derived,
+        defer_issue_comments=defer_issue_comments,
+        allow_pending_continuation=allow_pending_continuation,
+        carrier_plan_for_effect=carrier_plan_provider,
+        effect_rejection=effect_rejection_provider,
+        accepted_intent=accepted_intent,
+        reconcile_only=reconcile_only,
+        uncertain_effect_index=uncertain_effect_index,
+        proven_empty_original_effects=proven_empty_original_effects,
+        durable_checkpoint_revision=(
+            validated_materialization_revision if accepted_intent else None
+        ),
+        persist_application_decision=application_decision_persister,
+        original_322_recovery=original_322_recovery,
+    )
     return batch, result
 
 
@@ -887,6 +887,7 @@ def run_guarded_effect_application(
     repository: str,
     token: str,
     current_revision: str | None = None,
+    pre_apply_guard: PreApplyGuard | None = None,
     apply_derived: bool = True,
     materialization_promote_change: bool = False,
     validated_materialization_revision: str | None = None,
@@ -903,6 +904,7 @@ def run_guarded_effect_application(
     proven_empty_original_effects: bool = False,
     original_322_recovery: bool = False,
     settled_reconciliation_base: str | None = None,
+    fresh_marker_admission: FreshMarkerAdmission | None = None,
     accepted_correction_observer: (
         Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
     ) = None,
@@ -934,6 +936,20 @@ def run_guarded_effect_application(
                 rejection=rejections[-1] if rejections else None,
             )
 
+    def fresh_guard(effect: StagedEffect) -> bool:
+        return _merge_effect_allows(
+            effect,
+            source=source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            expected_change=expected_change,
+            on_rejection=rejections.append,
+        ) and (pre_apply_guard is None or pre_apply_guard(effect))
+
+    marker_options: _FreshMarkerEffectOptions = {}
+    if fresh_marker_admission is not None:
+        marker_options["fresh_marker_admission"] = fresh_marker_admission
     applied_batch, result = run_effect_application(
         raw_worker_result,
         source=source,
@@ -957,15 +973,8 @@ def run_guarded_effect_application(
         original_322_recovery=original_322_recovery,
         settled_reconciliation_base=settled_reconciliation_base,
         accepted_correction_observer=accepted_correction_observer,
-        pre_apply_guard=lambda effect: _merge_effect_allows(
-            effect,
-            source=source,
-            repository=repository,
-            token=token,
-            current_revision=current_revision,
-            expected_change=expected_change,
-            on_rejection=rejections.append,
-        ),
+        pre_apply_guard=fresh_guard,
+        **marker_options,
     )
     if not result.applied and rejections:
         result = replace(result, rejection=rejections[-1])

@@ -11,8 +11,8 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
-from typing import Literal, cast
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, cast
 
 from investment_strategy.scheduled_agent_action_model import (
     Action,
@@ -21,9 +21,13 @@ from investment_strategy.scheduled_agent_action_model import (
     next_action,
     role_for,
 )
-from investment_strategy.scheduled_agent_carrier import github_original_request_matches
+from investment_strategy.scheduled_agent_carrier import (
+    github_original_request_matches,
+    github_repository_api_url,
+)
 from investment_strategy.scheduled_agent_formal_result import (
     _CORRELATION,
+    _GITHUB_ACTIONS_BOT,
     _WORKFLOW,
     FormalLifecycleEvent,
     _field,
@@ -34,9 +38,20 @@ from investment_strategy.scheduled_agent_formal_result import (
     _normalize_role,
     _valid_sha,
     parse_formal_result,
+    reviewed_default_revision,
+    reviewed_integration_tree,
 )
-from investment_strategy.scheduled_agent_wire import parse_application_decision
+from investment_strategy.scheduled_agent_wire import (
+    ApplicationDecisionRecord,
+    parse_application_decision,
+)
 from investment_strategy.workflow_dispatch import ObservationProvenance
+
+if TYPE_CHECKING:
+    from investment_strategy.scheduled_agent_application_bridge import RecoveryProofResult
+
+_REVIEW_OPENSPEC = ("reviewer", "review-openspec")
+_NATIVE_ISSUE_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 _LIFECYCLE_EVENTS = frozenset({"commented", "closed", "labeled", "reopened", "unlabeled"})
 _ACTION_LABEL_PREFIX = "action:"
@@ -51,6 +66,487 @@ _EXCEPTION_322_REQUEST_PREFIX = (
 )
 
 
+_MARKER_SPEC_PATH = "openspec/specs/scheduled-agent-workflow/spec.md"
+_MARKER_REQUIREMENT = b"Entitled saves share exact Git proof without sharing effect authority"
+# The full reviewed Requirement and every Scenario, not a title/version check.
+_MARKER_REQUIREMENT_SHA256 = "92b04fa1902a1419a950d1429df20f01d8b9d598816870d3e002da4e023c5b80"
+_MARKER_RECOVERY_REQUIREMENT = (
+    b"Ungranted normalized marker plan recovery preserves the accepted effect"
+)
+_MARKER_RECOVERY_SHA256 = "4257f9de480c58839eca16d84455e735b0165445da224471545fdf77d7dfe2bf"
+
+# These exact normative bodies affect which old review remains applicable;
+# they never establish current execution authority.
+_FRESH_MARKER_REQUIREMENT = b"Authorized completion marking recovers through current PR delivery"
+_FRESH_MARKER_REQUIREMENT_SHA256 = (
+    "964ca563499014147a279e988864bda45189456d6feda3221cc440a1f73cfd24"
+)
+
+_CANONICAL_SPEC = re.compile(r"openspec/specs/[a-z0-9][a-z0-9-]*/spec\.md")
+_REQ_HEADING = re.compile(rb"(?m)^### Requirement: ([^\r\n]+)\n")
+_SECTION_HEADING = re.compile(rb"(?m)^## ([^\r\n]+)\n")
+_ARCHIVE_DELTA = {b"ADDED Requirements", b"MODIFIED Requirements"}
+# Existing protected documents, native execution definition, and authority
+# primitives. The implementations consuming them may change in the release.
+_PROTECTED_AUTHORITY_PATHS = frozenset(
+    {
+        "AGENTS.md",
+        "src/investment_strategy/human_authority.py",
+        "src/investment_strategy/scheduled_agent_action_model.py",
+        "src/investment_strategy/scheduled_agent_effect_contract.py",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MarkerContextTree:
+    """Complete exact Git tree plus required bodies from already bound native evidence.
+
+    Entry identity uses the native integration proof's order (mode, type, oid)
+    and contains only flattened leaves. Projected N has a tree but need not
+    have a commit yet; in that case the tree SHA is also its revision field.
+    """
+
+    revision: str
+    tree_sha: str
+    entries: Mapping[str, tuple[str, str, str]]
+    bodies: Mapping[str, bytes]
+
+
+def _git_object_oid(kind: bytes, body: bytes) -> str:
+    return hashlib.sha1(  # noqa: S324 - exact repository Git object identity, not a security hash
+        kind + f" {len(body)}\0".encode("ascii") + body
+    ).hexdigest()
+
+
+def _marker_tree_is_complete(snapshot: MarkerContextTree) -> bool:
+    if not _valid_sha(snapshot.revision) or not _valid_sha(snapshot.tree_sha):
+        return False
+    leaves: dict[str, list[tuple[bytes, bytes]]] = {"": []}
+    for path, (mode, kind, oid) in snapshot.entries.items():
+        parts = path.split("/")
+        if (
+            any(part in {"", ".", ".."} or "\0" in part for part in parts)
+            or not _valid_sha(oid)
+            or (mode, kind)
+            not in {
+                ("100644", "blob"),
+                ("100755", "blob"),
+                ("120000", "blob"),
+                ("160000", "commit"),
+            }
+        ):
+            return False
+        directory = "/".join(parts[:-1])
+        try:
+            name = parts[-1].encode("utf-8")
+        except UnicodeError:
+            return False
+        leaves.setdefault(directory, []).append(
+            (name, f"{mode} ".encode("ascii") + name + b"\0" + bytes.fromhex(oid))
+        )
+        while directory:
+            directory = directory.rpartition("/")[0]
+            leaves.setdefault(directory, [])
+    for directory in sorted(leaves, key=lambda path: path.count("/") + bool(path), reverse=True):
+        records = leaves[directory]
+        oid = _git_object_oid(b"tree", b"".join(record for _, record in sorted(records)))
+        if not directory:
+            return oid == snapshot.tree_sha
+        parent, _, basename = directory.rpartition("/")
+        if directory in snapshot.entries:
+            return False  # A leaf and directory cannot share a name.
+        try:
+            name = basename.encode("utf-8")
+        except UnicodeError:
+            return False
+        leaves[parent].append((name + b"/", b"40000 " + name + b"\0" + bytes.fromhex(oid)))
+    return False
+
+
+def _marker_blob(snapshot: MarkerContextTree, path: str) -> bytes | None:
+    body = snapshot.bodies.get(path)
+    if body is None or snapshot.entries.get(path) != (
+        "100644",
+        "blob",
+        _git_object_oid(b"blob", body),
+    ):
+        return None
+    return body
+
+
+def _canonical_marker_bodies(snapshot: MarkerContextTree) -> dict[str, bytes] | None:
+    result: dict[str, bytes] = {}
+    for path in snapshot.entries:
+        if path.startswith("openspec/specs/"):
+            body = _marker_blob(snapshot, path)
+            if _CANONICAL_SPEC.fullmatch(path) is None or body is None:
+                return None
+            result[path] = body
+    return result if _MARKER_SPEC_PATH in result else None
+
+
+def _requirement_blocks(body: bytes) -> dict[bytes, bytes] | None:
+    headings = list(_REQ_HEADING.finditer(body))
+    if not headings or body[: headings[0].start()].strip():
+        return None
+    blocks = {}
+    for index, heading in enumerate(headings):
+        name = heading[1]
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
+        block = body[heading.end() : end].rstrip(b"\n")
+        if (
+            name != b" ".join(name.split())
+            or name in blocks
+            or not block.strip()
+            or re.search(rb"(?m)^#{1,3}(?: |$)", block) is not None
+        ):
+            return None
+        blocks[name] = block
+    return blocks
+
+
+def _canonical_sections(body: bytes) -> tuple[bytes, dict[bytes, bytes]] | None:
+    headings = list(_SECTION_HEADING.finditer(body))
+    if (
+        b"\r" in body
+        or len(headings) != 2
+        or [heading[1] for heading in headings] != [b"Purpose", b"Requirements"]
+        or re.fullmatch(rb"# [^\n]+\n\n", body[: headings[0].start()]) is None
+    ):
+        return None
+    purpose = body[: headings[1].start()].rstrip(b"\n")
+    if not body[headings[0].end() : headings[1].start()].strip():
+        return None
+    requirements = _requirement_blocks(body[headings[1].end() :])
+    return None if requirements is None else (purpose, requirements)
+
+
+def _has_exact_marker_rule(requirements: Mapping[bytes, bytes]) -> bool:
+    block = requirements.get(_MARKER_REQUIREMENT)
+    if block is None:
+        return False
+    exact = b"### Requirement: " + _MARKER_REQUIREMENT + b"\n" + block + b"\n"
+    return hashlib.sha256(exact).hexdigest() == _MARKER_REQUIREMENT_SHA256
+
+
+def _exact_marker_recovery_addition(
+    prior: tuple[bytes, dict[bytes, bytes]],
+    observed: tuple[bytes, dict[bytes, bytes]],
+) -> bool:
+    """The exact released recovery amendment, not permission for new marker ingress."""
+    previous, current = prior[1], observed[1]
+    addition = current.get(_MARKER_RECOVERY_REQUIREMENT)
+    if (
+        prior[0] != observed[0]
+        or addition is None
+        or _MARKER_RECOVERY_REQUIREMENT in previous
+        or not _has_exact_marker_rule(current)
+        or hashlib.sha256(
+            b"### Requirement: " + _MARKER_RECOVERY_REQUIREMENT + b"\n" + addition
+        ).hexdigest()
+        != _MARKER_RECOVERY_SHA256
+    ):
+        return False
+    removed = {_MARKER_RECOVERY_REQUIREMENT}
+    if _MARKER_REQUIREMENT not in previous:
+        removed.add(_MARKER_REQUIREMENT)
+    return previous == {name: body for name, body in current.items() if name not in removed}
+
+
+def _exact_fresh_marker_correction_context(
+    prior: tuple[bytes, dict[bytes, bytes]],
+    observed: tuple[bytes, dict[bytes, bytes]],
+) -> bool:
+    """Permit only approved #544/#547 changes to an already reviewed task scope."""
+    previous, current = prior[1], observed[1]
+    fresh = current.get(_FRESH_MARKER_REQUIREMENT)
+    if (
+        prior[0] != observed[0]
+        or fresh is None
+        or _MARKER_RECOVERY_REQUIREMENT in current
+        or not _has_exact_marker_rule(current)
+        or hashlib.sha256(
+            b"### Requirement: " + _FRESH_MARKER_REQUIREMENT + b"\n" + fresh
+        ).hexdigest()
+        != _FRESH_MARKER_REQUIREMENT_SHA256
+    ):
+        return False
+    previous_legacy = previous.get(_MARKER_RECOVERY_REQUIREMENT)
+    if previous_legacy is not None and (
+        _MARKER_REQUIREMENT not in previous
+        or _FRESH_MARKER_REQUIREMENT in previous
+        or hashlib.sha256(
+            b"### Requirement: " + _MARKER_RECOVERY_REQUIREMENT + b"\n" + previous_legacy
+        ).hexdigest()
+        != _MARKER_RECOVERY_SHA256
+    ):
+        return False
+    permitted_additions = {_MARKER_REQUIREMENT, _FRESH_MARKER_REQUIREMENT} - previous.keys()
+    # No unrelated Requirement can disappear, move capability, or drift.
+    return {
+        name: body for name, body in previous.items() if name != _MARKER_RECOVERY_REQUIREMENT
+    } == {name: body for name, body in current.items() if name not in permitted_additions}
+
+
+def project_marker_archive(
+    normalized: MarkerContextTree, *, change: str
+) -> dict[str, bytes] | None:
+    """Compute only the archive's canonical body projection; write nothing.
+
+    This narrow existing-capability ADDED/MODIFIED proof is calibrated against
+    pinned OpenSpec archive mechanics. No other delta shapes receive the
+    marker exception or affect the later archive owner's validation.
+    """
+
+    if (
+        re.fullmatch(r"[a-z0-9][a-z0-9-]*", change) is None
+        or change in {"archive", "unset"}
+        or not _marker_tree_is_complete(normalized)
+    ):
+        return None
+    canonical = _canonical_marker_bodies(normalized)
+    return None if canonical is None else _project_marker_archive(normalized, change, canonical)
+
+
+def _project_marker_archive(
+    normalized: MarkerContextTree,
+    change: str,
+    canonical: Mapping[str, bytes],
+    *,
+    fresh_marker_correction: bool = False,
+) -> dict[str, bytes] | None:
+    marker_context = _canonical_sections(canonical[_MARKER_SPEC_PATH])
+    if marker_context is None or not _has_exact_marker_rule(marker_context[1]):
+        return None
+    prefix = f"openspec/changes/{change}/specs/"
+    archive = dict(canonical)
+    for path in normalized.entries:
+        if not path.startswith(prefix):
+            continue
+        target = "openspec/specs/" + path.removeprefix(prefix)
+        raw = _marker_blob(normalized, path)
+        if target not in canonical or raw is None or b"\r" in raw:
+            return None
+        prior = _canonical_sections(canonical[target])
+        sections = list(_SECTION_HEADING.finditer(raw))
+        if (
+            prior is None
+            or not sections
+            or raw[: sections[0].start()].strip()
+            or len(sections) != len({heading[1] for heading in sections})
+            or not {heading[1] for heading in sections} <= _ARCHIVE_DELTA
+        ):
+            return None
+        expected = dict(prior[1])
+        applied: set[bytes] = set()
+        for index, section in enumerate(sections):
+            end = sections[index + 1].start() if index + 1 < len(sections) else len(raw)
+            blocks = _requirement_blocks(raw[section.end() : end])
+            if blocks is None:
+                return None
+            for name, block in blocks.items():
+                if (
+                    name == _MARKER_REQUIREMENT
+                    or name in applied
+                    or (
+                        fresh_marker_correction
+                        and target == _MARKER_SPEC_PATH
+                        and name in {_FRESH_MARKER_REQUIREMENT, _MARKER_RECOVERY_REQUIREMENT}
+                    )
+                ):
+                    return None
+                applied.add(name)
+                if section[1] == b"MODIFIED Requirements":
+                    if name not in prior[1]:
+                        return None
+                elif name in prior[1] and prior[1][name] != block:
+                    return (
+                        None  # The pinned CLI only tolerates an exact idempotent ADDED collision.
+                    )
+                expected[name] = block
+        if expected != prior[1]:
+            archive[target] = (
+                prior[0]
+                + b"\n\n## Requirements\n\n"
+                + b"\n\n".join(
+                    b"### Requirement: " + name + b"\n" + block for name, block in expected.items()
+                )
+                + b"\n"
+            )
+    return archive
+
+
+def marker_default_context_applies(
+    *,
+    change: str,
+    approved_scope: tuple[str, ...],
+    historical_default: MarkerContextTree,
+    actual_default: MarkerContextTree,
+    reviewed: MarkerContextTree,
+    head: MarkerContextTree,
+    normalized: MarkerContextTree,
+    historical_default_is_ancestor: bool,
+    allow_marker_recovery: bool = False,
+    fresh_marker_correction: bool = False,
+) -> bool:
+    """Prove only that old approved slice semantics apply to this marker write.
+
+    Caller must first bind the original attributed independent PASS, A/S,
+    Issue/Change, source scope and dependencies, observe D as the actual
+    current default ref with native A→D ancestry, bind live H and prove N,
+    and supply the approved active delta bodies for the complete archive projection.
+    This function confers no effect authority and never qualifies READY.
+    """
+
+    if (
+        re.fullmatch(r"[a-z0-9][a-z0-9-]*", change) is None
+        or change in {"archive", "unset"}
+        or historical_default_is_ancestor is not True
+        or historical_default.revision == actual_default.revision
+        or (allow_marker_recovery and fresh_marker_correction)
+        or not approved_scope
+        or not all(
+            _marker_tree_is_complete(snapshot)
+            for snapshot in (
+                historical_default,
+                actual_default,
+                reviewed,
+                head,
+                normalized,
+            )
+        )
+    ):
+        return False
+    change_prefix = f"openspec/changes/{change}/"
+    task_path = change_prefix + "tasks.md"
+
+    old_canonical = _canonical_marker_bodies(historical_default)
+    default_canonical = _canonical_marker_bodies(actual_default)
+    if (
+        old_canonical is None
+        or default_canonical is None
+        or old_canonical.keys() != default_canonical.keys()
+        or _canonical_marker_bodies(reviewed) != old_canonical
+        or _canonical_marker_bodies(head) != old_canonical
+        or _canonical_marker_bodies(normalized) != default_canonical
+        or any(
+            body != default_canonical[path]
+            for path, body in old_canonical.items()
+            if path != _MARKER_SPEC_PATH
+        )
+    ):
+        return False
+
+    old = old_canonical[_MARKER_SPEC_PATH]
+    new = default_canonical[_MARKER_SPEC_PATH]
+    parsed_old = _canonical_sections(old)
+    parsed_new = _canonical_sections(new)
+    if parsed_old is None or parsed_new is None:
+        return False
+    if fresh_marker_correction:
+        if not _exact_fresh_marker_correction_context(parsed_old, parsed_new):
+            return False
+    elif allow_marker_recovery:
+        if not _exact_marker_recovery_addition(parsed_old, parsed_new):
+            return False
+    elif (
+        _MARKER_REQUIREMENT in parsed_old[1]
+        or not _has_exact_marker_rule(parsed_new[1])
+        or not new.startswith(
+            old.rstrip(b"\n") + b"\n\n### Requirement: " + _MARKER_REQUIREMENT + b"\n"
+        )
+        or parsed_old[0] != parsed_new[0]
+        or parsed_old[1]
+        != {name: block for name, block in parsed_new[1].items() if name != _MARKER_REQUIREMENT}
+    ):
+        return False
+
+    def protected(snapshot: MarkerContextTree) -> dict[str, tuple[str, str, str]]:
+        return {
+            path: identity
+            for path, identity in snapshot.entries.items()
+            if path in _PROTECTED_AUTHORITY_PATHS
+            or path.startswith((".github/", "agents/"))
+            or (
+                path.startswith("openspec/")
+                and not path.startswith(
+                    ("openspec/specs/", change_prefix, "openspec/changes/archive/")
+                )
+            )
+        }
+
+    protected_at_review = protected(historical_default)
+    if not protected_at_review or any(
+        protected(snapshot) != protected_at_review
+        for snapshot in (actual_default, reviewed, head, normalized)
+    ):
+        return False
+
+    def change_entries(snapshot: MarkerContextTree) -> dict[str, tuple[str, str, str]]:
+        return {
+            path: identity
+            for path, identity in snapshot.entries.items()
+            if path.startswith(change_prefix) and path != task_path
+        }
+
+    approved_change = change_entries(reviewed)
+    if (
+        not {change_prefix + "proposal.md", change_prefix + "design.md"} <= approved_change.keys()
+        or any(identity[:2] != ("100644", "blob") for identity in approved_change.values())
+        or change_entries(head) != approved_change
+        or change_entries(normalized) != approved_change
+    ):
+        return False
+
+    approved_tasks = _marker_blob(reviewed, task_path)
+    live_tasks = _marker_blob(head, task_path)
+    if (
+        approved_tasks is None
+        or live_tasks is None
+        or live_tasks != _marker_blob(normalized, task_path)
+    ):
+        return False
+    # Reuse the existing task contract rather than adding a second task parser.
+    # Import locally because validation resources already import the formal
+    # qualifier through the Runtime.
+    from investment_strategy.scheduled_agent_validation_resource import (  # noqa: PLC0415
+        _first_incomplete_slice_task_ids,
+        _task_marker_delta,
+        _task_slices,
+    )
+
+    try:
+        approved_text = approved_tasks.decode("utf-8")
+        live_text = live_tasks.decode("utf-8")
+    except UnicodeError:
+        return False
+    delta = _task_marker_delta(approved_text, live_text)
+    scope_is_approved = (
+        any(
+            tuple(task_id for task_id, _ in group) == approved_scope
+            for group in _task_slices(live_text) or ()
+        )
+        if fresh_marker_correction
+        else _first_incomplete_slice_task_ids(live_text) == approved_scope
+    )
+    return (
+        (
+            approved_tasks == live_tasks
+            or delta is not None
+            and (fresh_marker_correction or not delta.cleared)
+        )
+        and scope_is_approved
+        and _project_marker_archive(
+            normalized,
+            change,
+            default_canonical,
+            fresh_marker_correction=fresh_marker_correction,
+        )
+        is not None
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class IssueLifecycleEvent:
     """One relevant event from the GitHub Issue timeline."""
@@ -60,6 +556,7 @@ class IssueLifecycleEvent:
     label: str | None
     created_at: str | None
     valid: bool
+    actor: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +577,26 @@ class AdministrativeRecoveryEvent:
     failure_evidence_sha256: str | None = None
     pr_number: int | None = None
     pr_head_sha: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UnroutedOpenSpecReviewObservation:
+    """Application-owned native observations; never a formal event or a write grant.
+
+    The producer has already read the positive Formal source object, qualified
+    the exact accepted successor no-call chain, and reobserved live H/D. This
+    input is ephemeral, not a persisted lifecycle event or caller assertion
+    that some comment can simply be ignored.
+    """
+
+    repository: str
+    formal_comment_id: int
+    formal_body_sha256: str
+    accepted_decision_sha256: str
+    application_correlation: str
+    current_head: str
+    current_revision: str
+    successor_proof: RecoveryProofResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +621,16 @@ class QualificationInput:
     allow_successor_frontier: bool = False
     one_time_human_handoff: bool = False
     initial_source_admission: IssueLifecycleEvent | None = None
+    # A scoped, read-only view of already observed routing. Never a write
+    # grant, inferred API attribution, or replacement for native no-call proof.
+    _settled_openspec_review_nontransitions: tuple[
+        tuple[FormalLifecycleEvent, FormalLifecycleEvent], ...
+    ] = ()
+    # Only the authenticated builder may bind this view. The historical
+    # events tuple stays complete for other evidence consumers.
+    _unrouted_openspec_reviews: tuple[
+        tuple[FormalLifecycleEvent, UnroutedOpenSpecReviewObservation], ...
+    ] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +640,12 @@ class QualificationDecision:
     provenance: ObservationProvenance
     reason: str
     event: FormalLifecycleEvent | AdministrativeRecoveryEvent | None = None
+    # Only bound receipts omitted from a successfully qualified routing fold.
+    historical_unrouted_openspec_reviews: tuple[UnroutedOpenSpecReviewObservation, ...] = ()
+
+    @property
+    def historical_unrouted_openspec_review(self) -> UnroutedOpenSpecReviewObservation | None:
+        return next(iter(reversed(self.historical_unrouted_openspec_reviews)), None)
 
     @property
     def qualified(self) -> bool:
@@ -424,12 +957,15 @@ def _issue_lifecycle_event_from_payload(
                     Action(label[len(_ACTION_LABEL_PREFIX) :])
                 except ValueError:
                     valid = False
+    actor = payload.get("actor")
+    actor_login = actor.get("login") if isinstance(actor, Mapping) else None
     return IssueLifecycleEvent(
         event_id=cast(int | None, raw_id) if valid_id else None,
         event=cast(str | None, raw_event),
         label=label,
         created_at=cast(str | None, raw_created_at) if valid_created_at else None,
         valid=valid,
+        actor=actor_login if isinstance(actor_login, str) else None,
     )
 
 
@@ -472,6 +1008,202 @@ def _recovery_order_key(
     return "", 10**30
 
 
+def _review_target_evidence_is_bound(body: str, default_revision: str | None) -> bool:
+    evidence = _field(body, "Evidence")
+    if evidence is None:
+        return False
+    carries_default = "Default-Branch-Revision:" in evidence
+    carries_tree = "Integration-Tree:" in evidence
+    if carries_default and reviewed_default_revision(body, formal_receipt=True) != default_revision:
+        return False
+    return not carries_tree or (
+        carries_default and reviewed_integration_tree(body, formal_receipt=True) is not None
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeReviewReceipt:
+    repository: str
+    result_body: str
+    result_at: str
+    accept_id: int
+    accept_body: str
+    accept_at: str
+    accept: ApplicationDecisionRecord
+
+
+def _bind_native_review_receipt(
+    event: FormalLifecycleEvent,
+    comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[IssueLifecycleEvent, ...],
+    repository: str | None,
+) -> _NativeReviewReceipt | None:
+    """Bind immutable comment bytes and their existing native ACCEPT."""
+    corr = _CORRELATION.fullmatch(event.application_correlation or "")
+    receipts = tuple(row for row in comments if row.get("id") == event.comment_id)
+    if (
+        not event.valid
+        or corr is None
+        or corr[7] != event.default_branch_revision
+        or len(receipts) != 1
+    ):
+        return None
+    receipt = receipts[0]
+    issue_url = receipt.get("issue_url")
+    body = receipt.get("body")
+    receipt_order = _comment_order_key(event, lifecycle)
+    if not isinstance(issue_url, str) or not isinstance(body, str) or receipt_order is None:
+        return None
+    if repository is None:
+        # Both native API snapshots are already scoped by their caller to one
+        # Issue. Recover the root for older callers that did not pass it.
+        match = re.fullmatch(
+            r"https://api\.github\.com/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/[1-9][0-9]*",
+            issue_url,
+        )
+        if match is None:
+            return None
+        repository = match[1]
+    if (
+        not _is_github_actions_comment(receipt)
+        or issue_url != github_repository_api_url(repository, f"issues/{event.issue_number}")
+        or receipt.get("created_at") != receipt_order[0]
+        or receipt.get("updated_at") != receipt_order[0]
+        or not _review_target_evidence_is_bound(body, event.default_branch_revision)
+    ):
+        return None
+
+    request_id = int(corr[1])
+    decisions = tuple(
+        (row, accept)
+        for row in comments
+        if _is_github_actions_comment(row)
+        and (accept := parse_application_decision(row.get("body"))) is not None
+        and accept.request_comment_id == request_id
+    )
+    if len(decisions) != 1:
+        return None
+    row, accepted = decisions[0]
+    accept_id = row.get("id")
+    accept_body = row.get("body")
+    accept_at = row.get("created_at")
+    if (
+        accepted.disposition != "ACCEPTED"
+        or (
+            accepted.issue_number,
+            accepted.change,
+            accepted.role,
+            accepted.action,
+            accepted.result_kind,
+        )
+        != (event.issue_number, event.change, event.role, event.action, event.result_kind)
+        or accepted.authorization_revision != event.default_branch_revision
+        or row.get("issue_url") != issue_url
+        or not isinstance(accept_body, str)
+        or not isinstance(accept_id, int)
+        or isinstance(accept_id, bool)
+        or accept_id <= 0
+        or not isinstance(accept_at, str)
+        or row.get("updated_at") != accept_at
+        or accept_at >= receipt_order[0]
+    ):
+        return None
+    return _NativeReviewReceipt(
+        repository, body, receipt_order[0], accept_id, accept_body, accept_at, accepted
+    )
+
+
+def _bind_unrouted_openspec_review(
+    observation: UnroutedOpenSpecReviewObservation,
+    comments: tuple[Mapping[str, object], ...],
+    events: tuple[FormalLifecycleEvent, ...],
+    lifecycle: tuple[IssueLifecycleEvent, ...],
+    *,
+    issue_number: int,
+    change: str,
+    current_revision: str | None,
+) -> tuple[FormalLifecycleEvent, UnroutedOpenSpecReviewObservation] | None:
+    # Application imports this module. Import its proof types only at this
+    # explicit consumer boundary, never call the recovery producer here.
+    from investment_strategy.scheduled_agent_application_bridge import (
+        CompleteNeverCalledWitness,
+        RecoveryProofResult,
+    )
+
+    proof = observation.successor_proof
+    correlation = _CORRELATION.fullmatch(observation.application_correlation)
+    if (
+        not isinstance(proof, RecoveryProofResult)
+        or (proof.disposition, proof.obligation, proof.remaining_obligation, proof.frontier_index)
+        != ("NOT_APPLIED", "SUCCESSOR", "SUCCESSOR", 1)
+        or not isinstance(proof.witness, CompleteNeverCalledWitness)
+        or proof.witness.target_index != 1
+        or not proof.witness.artifact_chain
+        or proof.witness.accepted_decision_sha256 != observation.accepted_decision_sha256
+        or correlation is None
+        or correlation[1] != str(proof.witness.request_comment_id)
+        or not _valid_sha(observation.current_head)
+        or not _valid_sha(observation.current_revision)
+        or observation.current_revision != current_revision
+    ):
+        return None
+    matching = tuple(
+        event
+        for event in events
+        if event.application_correlation == observation.application_correlation
+    )
+    if len(matching) != 1:
+        return None
+    event = matching[0]
+    if (
+        not event.valid
+        or event.comment_id != observation.formal_comment_id
+        or (event.issue_number, event.change, event.role, event.action)
+        != (issue_number, change, *_REVIEW_OPENSPEC)
+        or event.result_kind not in {"pass", "findings"}
+        or event.terminal
+        or event.successor in (None, _REVIEW_OPENSPEC)
+        or correlation[7] != event.default_branch_revision
+        or (event.revision, event.default_branch_revision)
+        == (observation.current_head, current_revision)
+    ):
+        return None
+    receipt = _bind_native_review_receipt(event, comments, lifecycle, observation.repository)
+    if (
+        receipt is None
+        or hashlib.sha256(receipt.result_body.encode()).hexdigest()
+        != observation.formal_body_sha256
+        or hashlib.sha256(receipt.accept_body.encode()).hexdigest()
+        != observation.accepted_decision_sha256
+    ):
+        return None
+    return event, observation
+
+
+def bind_unrouted_openspec_review(
+    qualification: QualificationInput,
+    observation: UnroutedOpenSpecReviewObservation,
+    comments: tuple[Mapping[str, object], ...],
+) -> QualificationInput:
+    """Bind the exact observed disposition without dropping the historical events."""
+    bound = _bind_unrouted_openspec_review(
+        observation,
+        comments,
+        qualification.events,
+        qualification.lifecycle_events,
+        issue_number=qualification.issue_number,
+        change=qualification.change,
+        current_revision=qualification.current_revision,
+    )
+    if bound is None or any(
+        item[0] == bound[0] for item in qualification._unrouted_openspec_reviews
+    ):
+        return qualification
+    return replace(
+        qualification, _unrouted_openspec_reviews=(*qualification._unrouted_openspec_reviews, bound)
+    )
+
+
 def build_qualification_input(
     *,
     issue_number: int,
@@ -491,6 +1223,7 @@ def build_qualification_input(
     allow_successor_frontier: bool = False,
     original_request: Mapping[str, object] | None = None,
     repository: str | None = None,
+    unrouted_openspec_review: UnroutedOpenSpecReviewObservation | None = None,
 ) -> QualificationInput:
     """Reconstruct one complete current/pending qualification input."""
 
@@ -555,7 +1288,7 @@ def build_qualification_input(
         for event in recovery_events
     ]
     recovery_events.sort(key=lambda item: _recovery_order_key(item, lifecycle_tuple))
-    return QualificationInput(
+    qualification = QualificationInput(
         issue_number=issue_number,
         change=change,
         state=state,
@@ -573,6 +1306,18 @@ def build_qualification_input(
         authorization_ancestry=authorization_ancestry,
         allow_successor_frontier=allow_successor_frontier,
         one_time_human_handoff=human_handoffs == 1,
+        _settled_openspec_review_nontransitions=(
+            _settled_openspec_review_nontransitions(
+                tuple(events),
+                lifecycle_tuple,
+                comment_snapshot,
+                repository=repository,
+                issue_number=issue_number,
+                change=change,
+            )
+            if not recovery_events
+            else ()
+        ),
         initial_source_admission=(
             _initial_source_admission(
                 tuple(events),
@@ -587,6 +1332,12 @@ def build_qualification_input(
             else None
         ),
     )
+
+    if isinstance(unrouted_openspec_review, UnroutedOpenSpecReviewObservation):
+        return bind_unrouted_openspec_review(
+            qualification, unrouted_openspec_review, comment_snapshot
+        )
+    return qualification
 
 
 def _indeterminate(
@@ -1048,7 +1799,10 @@ def _formal_interval_is_bound(
             _same_application_intent(previous, current)
             and previous.successor == current.successor
             and _formal_interval_is_bound(
-                events, index - 1, lifecycle_events, initial_source_bound=initial_source_bound
+                events,
+                index - 1,
+                lifecycle_events,
+                initial_source_bound=initial_source_bound,
             )
         )
     return interval is not None and _interval_binds_successor(
@@ -1094,7 +1848,10 @@ def _qualify_administrative_recovery(
             for event in qualification.events
             if _comment_order_key(event, qualification.lifecycle_events) is not None
             and recovery_order is not None
-            and cast(tuple[str, int], _comment_order_key(event, qualification.lifecycle_events))
+            and cast(
+                tuple[str, int],
+                _comment_order_key(event, qualification.lifecycle_events),
+            )
             < recovery_order
         )
         last = preceding[-1] if preceding else None
@@ -1268,6 +2025,259 @@ def _one_time_322_handoff_interval(
     )
 
 
+def _accepted_review_matches_receipt(
+    receipt: _NativeReviewReceipt, event: FormalLifecycleEvent
+) -> bool:
+    # Use the existing typed worker boundary. ACCEPT stores semantic input;
+    # the invocation-local REVIEW_RESULT isn't retained in that envelope.
+    from investment_strategy.scheduled_agent_runtime import WorkerRequest
+    from investment_strategy.scheduled_agent_worker import parse_worker_result
+
+    record = receipt.accept
+    try:
+        worker = parse_worker_result(
+            record.raw_worker_result,
+            WorkerRequest(record.issue_number, record.role, record.action),
+            authorized_change=record.change,
+        )
+    except ValueError:
+        return False
+    typed = worker.typed_result.result
+    evidence = " ".join(
+        (_field(worker.result_content, "Evidence") or worker.result_content).split()
+    )
+    return (
+        not worker.requested_effects
+        and typed.kind.value == event.result_kind
+        and typed.evidence_ref == f"https://github.com/{receipt.repository}/commit/{event.revision}"
+        and _field(receipt.result_body, "Evidence") == (evidence or typed.evidence_ref)
+    )
+
+
+def _settled_openspec_review_nontransitions(
+    events: tuple[FormalLifecycleEvent, ...],
+    lifecycle: tuple[IssueLifecycleEvent, ...],
+    comments: tuple[Mapping[str, object], ...],
+    *,
+    repository: str | None,
+    issue_number: int,
+    change: str,
+) -> tuple[tuple[FormalLifecycleEvent, FormalLifecycleEvent], ...]:
+    """A and B published distinct exact reviews but only one routing edge.
+
+    The sole observed edge must match B's independently qualified result,
+    whether or not A had the same successor. This assigns no physical call
+    ownership and preserves both raw results.
+    """
+    if len(events) < 3 or not _lifecycle_integrity(lifecycle):
+        return ()
+    timestamps = {item.event_id: item.created_at for item in lifecycle if item.event == "commented"}
+    routing = tuple(item for item in lifecycle if item.event != "commented")
+    result: list[tuple[FormalLifecycleEvent, FormalLifecycleEvent]] = []
+
+    def is_review(item: FormalLifecycleEvent) -> bool:
+        return (
+            item.valid
+            and (item.issue_number, item.change, item.role, item.action)
+            == (issue_number, change, *_REVIEW_OPENSPEC)
+            and item.result_kind in {"pass", "findings"}
+            and item.successor is not None
+        )
+
+    for index in range(1, len(events) - 1):
+        prior = events[index - 1]
+        if (
+            not prior.valid
+            or (prior.issue_number, prior.change) != (issue_number, change)
+            or prior.successor != _REVIEW_OPENSPEC
+            or not _formal_interval_is_bound(events, index - 1, lifecycle)
+        ):
+            continue
+        stop = index
+        while stop < len(events) and is_review(events[stop]):
+            stop += 1
+        reviews = events[index:stop]
+        if len(reviews) < 2:
+            continue
+        fresh = reviews[-1]
+        receipts: list[_NativeReviewReceipt] = []
+        for event in reviews:
+            receipt = _bind_native_review_receipt(event, comments, lifecycle, repository)
+            if (
+                receipt is None
+                or not receipt.accept.request_comment_id
+                < receipt.accept_id
+                < (event.comment_id or 0)
+                or timestamps.get(receipt.accept_id) != receipt.accept_at
+                or sum(row.get("id") == receipt.accept_id for row in comments) != 1
+                or sum(
+                    (item.application_correlation or "").startswith(
+                        f"application:{receipt.accept.request_comment_id}:"
+                    )
+                    for item in events
+                )
+                != 1
+                or not _accepted_review_matches_receipt(receipt, event)
+            ):
+                break
+            receipts.append(receipt)
+        if len(receipts) != len(reviews):
+            continue
+        pairs = tuple(zip(reviews, receipts, strict=True))
+        if any(
+            left.repository != right.repository
+            or not (left_event.comment_id or 0) < right.accept.request_comment_id
+            or left.result_at >= right.accept_at
+            or (left_event.revision, left_event.default_branch_revision)
+            == (right_event.revision, right_event.default_branch_revision)
+            for (left_event, left), (right_event, right) in zip(pairs, pairs[1:], strict=False)
+        ) or len({receipt.accept.request_body_sha256 for receipt in receipts}) != len(receipts):
+            continue
+        a, b = receipts[0], receipts[-1]
+        limit = "9999-12-31T23:59:59Z"
+        prior_at = timestamps.get(prior.comment_id) or ""
+        next_at = timestamps.get(events[stop].comment_id) or "" if stop < len(events) else limit
+        if not prior_at < a.accept_at < a.result_at < b.accept_at < b.result_at < next_at or any(
+            _NATIVE_ISSUE_TIME.fullmatch(time or "") is None
+            for time in (
+                prior_at,
+                a.accept_at,
+                *(
+                    value
+                    for receipt in receipts
+                    for value in (receipt.accept_at, receipt.result_at)
+                ),
+                next_at,
+                *(item.created_at for item in routing),
+            )
+        ):
+            continue
+        # Between unlike event kinds only native times order records. The
+        # removal/addition may be co-timed and ordered by native event IDs.
+        admitted = [
+            (item.event, item.label)
+            for item in routing
+            if prior_at < (item.created_at or "") < a.accept_at
+        ]
+        movement = [item for item in routing if a.accept_at <= (item.created_at or "") <= next_at]
+        if (
+            fresh.successor is None
+            or admitted[-1:] != [("labeled", "action:review-openspec")]
+            or [(item.event, item.label, item.actor) for item in movement]
+            != [
+                ("unlabeled", "action:review-openspec", _GITHUB_ACTIONS_BOT),
+                ("labeled", f"action:{fresh.successor[1]}", _GITHUB_ACTIONS_BOT),
+            ]
+            or not b.result_at < (movement[0].created_at or "")
+            or not (movement[-1].created_at or "") < next_at
+        ):
+            continue
+        # Native Reviewer ACCEPTs outside this sequence may not compete.
+        accepted_reviews = tuple(receipt.accept for receipt in receipts)
+        if any(
+            _is_github_actions_comment(row)
+            and (other := parse_application_decision(row.get("body"))) is not None
+            and other.disposition == "ACCEPTED"
+            and (other.issue_number, other.change, other.role, other.action)
+            == (issue_number, change, *_REVIEW_OPENSPEC)
+            and other not in accepted_reviews
+            and (
+                not isinstance(other_at := row.get("created_at"), str)
+                or _NATIVE_ISSUE_TIME.fullmatch(other_at) is None
+                or prior_at <= other_at <= (movement[-1].created_at or "")
+            )
+            for row in comments
+        ):
+            continue
+        result.extend((omitted, fresh) for omitted in reviews[:-1])
+    return tuple(result)
+
+
+def _effective_formal_routing_events(
+    qualification: QualificationInput,
+) -> tuple[FormalLifecycleEvent, ...]:
+    """One view for current and pending label qualification; keep full history."""
+
+    events = qualification.events
+    witnesses = dict(qualification._unrouted_openspec_reviews)
+    for event in qualification.events:
+        if (bound := witnesses.get(event)) is not None:
+            events = _without_unentered_openspec_review(qualification, events, event, bound)
+    return events
+
+
+def _without_unentered_openspec_review(
+    qualification: QualificationInput,
+    events: tuple[FormalLifecycleEvent, ...],
+    retired: FormalLifecycleEvent,
+    observation: UnroutedOpenSpecReviewObservation,
+) -> tuple[FormalLifecycleEvent, ...]:
+    if (
+        observation.current_revision != qualification.current_revision
+        or qualification.recovery_events
+        or qualification.state != "open"
+        or events.count(retired) != 1
+    ):
+        return events
+    if (retired.issue_number, retired.change) != (qualification.issue_number, qualification.change):
+        return events
+    index = events.index(retired)
+    if index == 0:
+        return events  # Never manufacture the missing Reviewer admission.
+    prior = events[index - 1]
+    if (
+        not prior.valid
+        or prior.issue_number != qualification.issue_number
+        or prior.change != qualification.change
+        or prior.successor != _REVIEW_OPENSPEC
+        or not _formal_interval_is_bound(events, index - 1, qualification.lifecycle_events)
+    ):
+        return events
+    if index + 1 == len(events):
+        if qualification.current_routing != _REVIEW_OPENSPEC:
+            return events  # Ordinary readback owns any actual successor movement.
+        next_order = None
+    else:
+        following = events[index + 1]
+        # Only a separately attributed Reviewer result can follow this
+        # unchanged occurrence. Keep any unrelated or unqualified result in
+        # the ordinary fold, which will expose its contradiction.
+        if (
+            not following.valid
+            or (following.issue_number, following.change, following.role, following.action)
+            != (qualification.issue_number, qualification.change, *_REVIEW_OPENSPEC)
+            or following.application_correlation is None
+            or _same_application_intent(retired, following)
+            or (following.revision, following.default_branch_revision)
+            == (retired.revision, retired.default_branch_revision)
+        ):
+            return events
+        next_order = _comment_order_key(following, qualification.lifecycle_events)
+        if next_order is None:
+            return events
+    retired_order = _comment_order_key(retired, qualification.lifecycle_events)
+    if retired_order is None or (next_order is not None and next_order[0] <= retired_order[0]):
+        return events
+    for item in qualification.lifecycle_events:
+        if (
+            item.created_at is not None
+            and item.created_at >= retired_order[0]
+            and (next_order is None or item.created_at <= next_order[0])
+            and (
+                item.event in {"closed", "reopened"}
+                or (
+                    item.event in {"labeled", "unlabeled"}
+                    and item.label is not None
+                    and item.label.startswith(_ACTION_LABEL_PREFIX)
+                )
+            )
+        ):
+            # A real movement (even an ABA or a timestamp tie) cannot be
+            # erased by knowing this Application never entered its mutator.
+            return events
+    return events[:index] + events[index + 1 :]
+
+
 def qualify_current_formal_consequence(
     qualification: QualificationInput,
 ) -> QualificationDecision:
@@ -1300,7 +2310,8 @@ def qualify_current_formal_consequence(
                 or (
                     _comment_order_key(event, qualification.lifecycle_events) is not None
                     and cast(
-                        tuple[str, int], _comment_order_key(event, qualification.lifecycle_events)
+                        tuple[str, int],
+                        _comment_order_key(event, qualification.lifecycle_events),
                     )
                     > recovery_order
                 )
@@ -1317,10 +2328,28 @@ def qualify_current_formal_consequence(
             recovery = _qualify_administrative_recovery(qualification)
             if recovery is not None:
                 return recovery
-    if not qualification.events:
+    routing_events = _effective_formal_routing_events(qualification)
+    if routing_events == qualification.events:
+        no_call_evidence: tuple[UnroutedOpenSpecReviewObservation, ...] = ()
+    else:
+        no_call_evidence = tuple(
+            observation
+            for original, observation in qualification._unrouted_openspec_reviews
+            if original not in routing_events
+        )
+    if routing_events and qualification._settled_openspec_review_nontransitions:
+        historical_only = {
+            stale
+            for stale, settled in qualification._settled_openspec_review_nontransitions
+            # This cannot qualify pending B, even at B's accepted successor.
+            # A later pending result may consume B as an already proven edge.
+            if qualification.mode == "current" or settled != routing_events[-1]
+        }
+        routing_events = tuple(event for event in routing_events if event not in historical_only)
+    if not routing_events:
         return _indeterminate("formal-lifecycle-evidence-missing")
 
-    latest = qualification.events[-1]
+    latest = routing_events[-1]
     if (
         not latest.valid
         or latest.issue_number != qualification.issue_number
@@ -1342,11 +2371,14 @@ def qualify_current_formal_consequence(
         if not qualification.recovery_events
         else _comment_order_key(qualification.recovery_events[-1], qualification.lifecycle_events)
     )
-    for event in reversed(qualification.events):
+    for event in reversed(routing_events):
         if (
             last_recovery_order is not None
             and _comment_order_key(event, qualification.lifecycle_events) is not None
-            and cast(tuple[str, int], _comment_order_key(event, qualification.lifecycle_events))
+            and cast(
+                tuple[str, int],
+                _comment_order_key(event, qualification.lifecycle_events),
+            )
             < last_recovery_order
         ):
             break
@@ -1359,7 +2391,10 @@ def qualify_current_formal_consequence(
         relevant_suffix.append(event)
     relevant_suffix.reverse()
     suffix = tuple(relevant_suffix)
-    return _qualify_lifecycle_projection(qualification, suffix)
+    decision = _qualify_lifecycle_projection(qualification, suffix)
+    if decision.qualified and no_call_evidence:
+        decision = replace(decision, historical_unrouted_openspec_reviews=no_call_evidence)
+    return decision
 
 
 def _qualify_lifecycle_projection(
@@ -1461,7 +2496,10 @@ def _qualify_lifecycle_projection(
             return _indeterminate("accepted-successor-lifecycle-binding-incomplete", latest)
     for index in range(len(suffix) - 1):
         if not _formal_interval_is_bound(
-            suffix, index, qualification.lifecycle_events, initial_source_bound=initial_source_bound
+            suffix,
+            index,
+            qualification.lifecycle_events,
+            initial_source_bound=initial_source_bound,
         ) and not _one_time_322_handoff_interval(qualification, suffix[index], suffix[index + 1]):
             return _indeterminate("issue-lifecycle-binding-incomplete", suffix[index])
 
@@ -1480,7 +2518,9 @@ def _qualify_lifecycle_projection(
     return _qualified("pending-successor-qualified", latest)
 
 
-def derive_current_frontier(qualification: QualificationInput) -> CurrentFrontier | None:
+def derive_current_frontier(
+    qualification: QualificationInput,
+) -> CurrentFrontier | None:
     """Derive the current frontier from the existing formal qualifier.
 
     Consumers must use the returned predecessor event to scope an application
@@ -1515,9 +2555,12 @@ __all__ = [
     "CurrentFrontier",
     "FormalLifecycleEvent",
     "IssueLifecycleEvent",
+    "MarkerContextTree",
     "QualificationDecision",
     "QualificationInput",
     "build_qualification_input",
     "derive_current_frontier",
+    "marker_default_context_applies",
+    "project_marker_archive",
     "qualify_current_formal_consequence",
 ]

@@ -26,6 +26,7 @@ from investment_strategy.scheduled_agent_action_model import (
 )
 from investment_strategy.scheduled_agent_application_carrier import (
     ImplementationCarrierQualification,
+    _pr_identity_is_coherent,
     canonical_implementation_branch,
     qualify_change_carrier,
     qualify_implementation_carrier,
@@ -90,6 +91,28 @@ class ValidationResourceTarget:
     change: str
     validation_required: bool = True
     branch: str | None = None
+    review_projection: OpenSpecReviewProjection | None = None
+
+
+@dataclass(frozen=True)
+class OpenSpecReviewTarget:
+    """Invocation-local PR and Git heads; never a carrier write plan."""
+
+    repository: str
+    pr_number: int
+    change: str
+    branch: str
+    head_sha: str
+    default_branch: str
+    default_revision: str
+
+
+@dataclass(frozen=True)
+class OpenSpecReviewProjection(OpenSpecReviewTarget):
+    """Native integration tree for a reviewer evaluating a diverged carrier."""
+
+    common_revision: str
+    integrated_tree: str
 
 
 @dataclass(frozen=True)
@@ -266,6 +289,21 @@ def _read_source_issue(
     )
 
 
+def _pending_source_route(
+    repository: str,
+    token: str,
+    source: WorkerRequest,
+    expected_change: str,
+) -> tuple[str, str] | None:
+    issue = _read_source_issue(repository, token, source.issue_number, read=_github_json)
+    if issue["number"] != source.issue_number or issue["state"] != "open":
+        return None
+    observation = normalize_github_issue(issue)
+    if observation is None or not observation.authoritative:
+        raise IncompleteGitHubObservation("source Issue routing observation is incomplete")
+    return observation.routing if observation.change == expected_change else None
+
+
 def _pending_source_is_current(
     repository: str,
     token: str,
@@ -274,24 +312,11 @@ def _pending_source_is_current(
     *,
     accepted_successor_routing: tuple[str, str] | None = None,
 ) -> bool:
-    issue = _read_source_issue(repository, token, source.issue_number, read=_github_json)
-    if issue["number"] != source.issue_number or issue["state"] != "open":
-        return False
-    observation = normalize_github_issue(issue)
-    if observation is None or not observation.authoritative:
-        raise IncompleteGitHubObservation("source Issue routing observation is incomplete")
-    current_routing = observation.routing
-    source_routing = (source.role, source.action)
-    return bool(
-        observation.change == expected_change
-        and (
-            current_routing == source_routing
-            or (
-                accepted_successor_routing is not None
-                and current_routing == accepted_successor_routing
-            )
-        )
-    )
+    current_routing = _pending_source_route(repository, token, source, expected_change)
+    return current_routing is not None and current_routing in {
+        (source.role, source.action),
+        accepted_successor_routing,
+    }
 
 
 def _change_from_issue(payload: Mapping[str, object]) -> str | None:
@@ -383,6 +408,223 @@ def _change_carrier_decision(
     if not decision.recognized:
         raise RuntimeError(f"validation resource carrier is not eligible: {decision.reason}")
     return decision
+
+
+def openspec_review_needs_integration(decision: ImplementationCarrierQualification) -> bool:
+    """Disjoint divergence is admissible for review but still has an integrated tree."""
+    return decision.disposition == "RECONCILIATION_REQUIRED" or (
+        decision.disposition == "QUALIFIED"
+        and decision.reason == "carrier-qualified-after-disjoint-mergeable-default-advance"
+    )
+
+
+def native_openspec_integration(
+    repository: str, token: str, *, head: str, default: str
+) -> tuple[str, _NativeIntegration]:
+    """Reconstruct the exact native review projection without a GitHub write."""
+    comparison = _as_mapping(_github_json(repository, token, f"compare/{head}...{default}"))
+    base = None if comparison is None else _as_mapping(comparison.get("base_commit"))
+    merge_base = None if comparison is None else _as_mapping(comparison.get("merge_base_commit"))
+    common = None if merge_base is None else merge_base.get("sha")
+    if comparison is None or base is None or not _valid_sha(common):
+        raise IncompleteGitHubObservation("OpenSpec review merge base is unavailable")
+    if (
+        base.get("sha") != head
+        or comparison.get("status") != "diverged"
+        or common
+        in {
+            head,
+            default,
+        }
+    ):
+        raise RuntimeError("OpenSpec review target is not an exact diverged carrier")
+
+    # Compare nominates M only. A native, no-tag exact object fetch must verify
+    # the unique best M and build the complete conflict-free tree. Empty files
+    # make this strictly a projection, not a reconciliation or write grant.
+    common_revision = cast(str, common)
+    return common_revision, _native_clean_integration_tree(
+        repository,
+        token,
+        carrier=head,
+        default=default,
+        common=common_revision,
+        files=(),
+    )
+
+
+def _observe_review_carrier_pr(
+    repository: str,
+    token: str,
+    pr_number: int,
+    issue_number: int,
+    default_branch: str,
+    branch: str,
+    head: str,
+) -> Mapping[str, object] | None:
+    pr = _as_mapping(_github_json(repository, token, f"pulls/{pr_number}", allow_not_found=True))
+    if pr is None:
+        raise IncompleteGitHubObservation("OpenSpec review target PR is unavailable")
+    base = _as_mapping(pr.get("base"))
+    if base is None or not _valid_sha(base.get("sha")):
+        raise IncompleteGitHubObservation("OpenSpec review target PR base is incomplete")
+    if (
+        pr.get("number") != pr_number
+        or pr.get("state") != "open"
+        or pr.get("merged") is not False
+        or _pr_identity_is_coherent(
+            pr, repository=repository, issue_number=issue_number, default_branch=default_branch
+        )
+        != (branch, head)
+    ):
+        return None
+    return pr
+
+
+def openspec_review_projection_is_current(
+    projection: OpenSpecReviewTarget,
+    *,
+    token: str,
+    issue_number: int,
+) -> bool:
+    """Reobserve the exact inputs, without recomputing or transferring review evidence."""
+    repository = projection.repository
+    try:
+        return (
+            _observe_review_carrier_pr(
+                repository,
+                token,
+                projection.pr_number,
+                issue_number,
+                projection.default_branch,
+                projection.branch,
+                projection.head_sha,
+            )
+            is not None
+            and _current_default_branch(repository, token) == projection.default_branch
+            and _ref_head_sha(repository, token, projection.default_branch, allow_not_found=True)
+            == projection.default_revision
+            and _ref_head_sha(repository, token, projection.branch, allow_not_found=True)
+            == projection.head_sha
+        )
+    except (IncompleteGitHubObservation, ValueError):
+        return False
+
+
+def _prove_clean_diverged_openspec_target(
+    decision: ImplementationCarrierQualification,
+    *,
+    repository: str,
+    token: str,
+    default_branch: str,
+    expected_head: str | None = None,
+    expected_default: str | None = None,
+    expected_pr_identity: Mapping[str, object] | None = None,
+) -> OpenSpecReviewProjection | None:
+    head, branch, default = decision.head_sha, decision.branch, decision.default_revision
+    if (
+        decision.default_branch != default_branch
+        or head is None
+        or branch is None
+        or default is None
+        or (expected_head is not None and head != expected_head)
+        or (expected_default is not None and default != expected_default)
+    ):
+        raise RuntimeError("OpenSpec review target does not match the exact current inputs")
+    if decision.disposition != "QUALIFIED" and (
+        decision.disposition != "RECONCILIATION_REQUIRED"
+        or decision.reason
+        not in {
+            "initial-carrier-requires-default-reconciliation",
+            "continuation-carrier-requires-default-reconciliation",
+            "carrier-pr-base-is-stale",
+        }
+    ):
+        raise RuntimeError("validation resource OpenSpec carrier is not qualified for consumption")
+
+    def observe_pr() -> dict[str, object]:
+        pr = _observe_review_carrier_pr(
+            repository,
+            token,
+            decision.pr_number,
+            decision.issue_number,
+            default_branch,
+            branch,
+            head,
+        )
+        if pr is None:
+            raise RuntimeError("OpenSpec review target PR changed during qualification")
+        return carrier_pr_identity(pr)
+
+    needs_integration = openspec_review_needs_integration(decision)
+    if not needs_integration and expected_pr_identity is None:
+        return None
+    observed_pr = observe_pr()
+    if expected_pr_identity is not None and observed_pr != expected_pr_identity:
+        raise RuntimeError("OpenSpec review target PR does not match the caller's observation")
+    if not needs_integration:
+        return None
+    common, projection = native_openspec_integration(repository, token, head=head, default=default)
+    if (
+        observe_pr() != observed_pr
+        or _current_default_branch(repository, token) != default_branch
+        or _ref_head_sha(repository, token, branch) != head
+        or _ref_head_sha(repository, token, default_branch) != default
+    ):
+        raise RuntimeError("OpenSpec review carrier or default moved during native proof")
+
+    return OpenSpecReviewProjection(
+        repository=repository,
+        pr_number=decision.pr_number,
+        change=decision.change,
+        branch=branch,
+        head_sha=head,
+        default_branch=default_branch,
+        default_revision=default,
+        common_revision=common,
+        integrated_tree=projection.tree,
+    )
+
+
+def prove_clean_diverged_openspec_target(
+    source: WorkerRequest,
+    *,
+    repository: str,
+    token: str,
+    default_branch: str,
+    expected_change: str,
+    pr_number: int,
+    expected_head: str | None = None,
+    expected_default: str | None = None,
+    expected_pr_identity: Mapping[str, object] | None = None,
+) -> OpenSpecReviewProjection | None:
+    """Prove a fresh review-only projection, or return None for ordinary qualification.
+
+    Callers own action authority and no-file effect scope. Failure is never
+    represented by None, and the result is not semantic review or write evidence.
+    """
+    if (source.role, source.action) not in {
+        ("lead", "resolve-question"),
+        ("reviewer", "review-openspec"),
+    }:
+        raise RuntimeError("OpenSpec review projection is not permitted for this action")
+    decision = _change_carrier_decision(
+        source,
+        repository=repository,
+        token=token,
+        default_branch=default_branch,
+        expected_change=expected_change,
+        pr_number=pr_number,
+    )
+    return _prove_clean_diverged_openspec_target(
+        decision,
+        repository=repository,
+        token=token,
+        default_branch=default_branch,
+        expected_head=expected_head,
+        expected_default=expected_default,
+        expected_pr_identity=expected_pr_identity,
+    )
 
 
 def _is_historical_merged_carrier(payload: Mapping[str, object]) -> bool:
@@ -647,33 +889,43 @@ def _is_executor_config_authoring(
     )
 
 
-def _task_marker_delta(current: str, candidate: str) -> tuple[str, ...] | None:
-    """Return the ordered unchecked-to-checked task IDs in one candidate file."""
+@dataclass(frozen=True)
+class _TaskMarkerDelta:
+    checked: tuple[str, ...]
+    cleared: tuple[str, ...]
 
+
+def _task_marker_delta(current: str, candidate: str) -> _TaskMarkerDelta | None:
+    """Compare the complete task file; only individual task status bytes may change."""
     current_lines = current.splitlines(keepends=True)
     candidate_lines = candidate.splitlines(keepends=True)
     if len(current_lines) != len(candidate_lines):
         return None
 
-    changed_ids: list[str] = []
+    seen_ids: set[str] = set()
+    checked: list[str] = []
+    cleared: list[str] = []
     for current_line, candidate_line in zip(current_lines, candidate_lines, strict=True):
+        current_match = _TASK_LINE.match(current_line)
+        if current_match is not None:
+            task_id = current_match.group("id")
+            if task_id in seen_ids:
+                return None
+            seen_ids.add(task_id)
         if current_line == candidate_line:
             continue
-        current_match = _TASK_LINE.match(current_line)
         candidate_match = _TASK_LINE.match(candidate_line)
         if (
             current_match is None
             or candidate_match is None
-            or current_match.group("state") != " "
-            or candidate_match.group("state") != "x"
-            or current_match.group("id") != candidate_match.group("id")
-            or candidate_line != "- [x]" + current_line[5:]
+            or candidate_match.group("state") == current_match.group("state")
+            or candidate_line != f"- [{candidate_match.group('state')}]" + current_line[5:]
         ):
             return None
-        changed_ids.append(current_match.group("id"))
-    if not changed_ids or len(changed_ids) != len(set(changed_ids)):
-        return None
-    return tuple(changed_ids)
+        (cleared if candidate_match.group("state") == " " else checked).append(
+            current_match.group("id")
+        )
+    return _TaskMarkerDelta(tuple(checked), tuple(cleared)) if checked or cleared else None
 
 
 def _task_slices(content: str) -> tuple[tuple[tuple[str, bool], ...], ...] | None:
@@ -730,8 +982,8 @@ def _previous_completed_slice_task_ids(content: str) -> tuple[str, ...] | None:
     return tuple(task_id for task_id, _checked in slices[-1])
 
 
-def _task_marker_update_is_monotonic(current: str, candidate: str) -> bool:
-    """Accept only a non-empty, checkbox-only monotonic task update."""
+def _task_marker_update_is_checkbox_only(current: str, candidate: str) -> bool:
+    """Accept only a non-empty update confined to task checkbox bytes."""
 
     return _task_marker_delta(current, candidate) is not None
 
@@ -764,18 +1016,24 @@ def task_checkpoint_is_exact(
         candidate = _blob_text(repository, token, file.blob_sha)
     except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError):
         return False
-    changed_ids = _task_marker_delta(current, candidate)
-    if changed_ids is None:
+    delta = _task_marker_delta(current, candidate)
+    if delta is None:
         return (
             current == candidate
             and _previous_completed_slice_task_ids(current) == completed_task_ids
         )
-    first_incomplete_ids = _first_incomplete_slice_task_ids(current)
-    return (
-        first_incomplete_ids is not None
-        and changed_ids == completed_task_ids
-        and completed_task_ids == first_incomplete_ids
-    )
+    if delta.cleared:
+        return False
+    slices = _task_slices(current)
+    if slices is None:
+        return False
+    for group in slices:
+        pending = tuple(task_id for task_id, checked in group if not checked)
+        if pending:
+            return delta.checked == pending and completed_task_ids == tuple(
+                task_id for task_id, _ in group
+            )
+    return False
 
 
 def completed_task_bookkeeping_is_current(
@@ -867,7 +1125,15 @@ def resolve_validation_resource_target(
             expected_change=plan.expected_change,
             pr_number=plan.pr_number,
         )
-        if decision.disposition != "QUALIFIED" or decision.head_sha is None:
+        projection = None
+        if decision.disposition != "QUALIFIED" or openspec_review_needs_integration(decision):
+            projection = _prove_clean_diverged_openspec_target(
+                decision,
+                repository=repository,
+                token=token,
+                default_branch=default_branch,
+            )
+        if decision.head_sha is None:
             raise RuntimeError(
                 "validation resource OpenSpec carrier is not qualified for consumption"
             )
@@ -878,6 +1144,7 @@ def resolve_validation_resource_target(
             pr_number=plan.pr_number,
             change=plan.expected_change,
             branch=decision.branch,
+            review_projection=projection,
         )
 
     if not _review_openspec_required(plan.source):
@@ -1581,6 +1848,7 @@ def _native_clean_integration_tree(
     default: str,
     common: str,
     files: tuple[WorkProductFile, ...],
+    marker_only: bool = False,
 ) -> _NativeIntegration:
     """Fetch exact object identities and let Git determine the complete integration."""
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None or not all(
@@ -1693,6 +1961,8 @@ def _native_clean_integration_tree(
         )
         git("read-tree", tree)
         qualified_desired: set[str] = set()
+        if marker_only and len(files) != 1:
+            raise RuntimeError("native integration requires an exact marker-only manifest")
         for file in files:
             entry = normalized.get(file.path)
             if (
@@ -1700,9 +1970,9 @@ def _native_clean_integration_tree(
                 or entry[:2] not in {("100644", "blob"), ("100755", "blob")}
                 or entry[2] != file.expected_sha
             ):
-                raise RuntimeError(
-                    "ordinary native integration manifest preimage is stale or unsafe"
-                )
+                raise RuntimeError("native integration manifest preimage is stale or unsafe")
+            if marker_only and before.get(file.path) != entry:
+                raise RuntimeError("native marker integration changed the exact carrier preimage")
             if file.blob_sha not in qualified_desired:
                 observed_kind = invoke("cat-file", "-t", file.blob_sha)
                 if observed_kind.returncode == 0:
@@ -1714,6 +1984,12 @@ def _native_clean_integration_tree(
                     # existing GitHub ingress. Try only the exact authorized OID.
                     data = _read_exact_ingress_blob(repository, token, file.blob_sha)
                 _verify_git_blob_identity(file.blob_sha, data)
+                if marker_only:
+                    original = native_blob(entry[2])
+                    if not _task_marker_update_is_checkbox_only(
+                        original.decode("utf-8"), data.decode("utf-8")
+                    ):
+                        raise RuntimeError("native integration task update is not checkbox-only")
                 qualified_desired.add(file.blob_sha)
             git("update-index", "--cacheinfo", entry[0], file.blob_sha, file.path)
         # The already proven blob may exist only on GitHub. Native Git still
@@ -2124,7 +2400,7 @@ def openspec_review_revision_applies(
     reviewed_revision: str,
     head_revision: str,
 ) -> bool:
-    """Reuse ancestry and monotonic task-marker proof for semantic review applicability."""
+    """Reuse ancestry and exact checkbox-only proof for semantic review applicability."""
 
     if not _valid_sha(reviewed_revision) or not _valid_sha(head_revision):
         return False
@@ -2142,7 +2418,7 @@ def openspec_review_revision_applies(
             return False
         reviewed = _content_text_at(repository, token, path=task_path, revision=reviewed_revision)
         current = _content_text_at(repository, token, path=task_path, revision=head_revision)
-        return _task_marker_update_is_monotonic(reviewed, current)
+        return _task_marker_update_is_checkbox_only(reviewed, current)
     except (HTTPError, OSError, RuntimeError, ValueError):
         return False
 
@@ -2901,10 +3177,10 @@ def _construct_work_product(
                 revision=expected_content_revision,
             )
             candidate = _blob_text(repository, token, file.blob_sha)
-            if current != candidate and not _task_marker_update_is_monotonic(current, candidate):
-                raise RuntimeError(
-                    "work-product task marker update must be a monotonic checkbox-only update"
-                )
+            if current != candidate and not _task_marker_update_is_checkbox_only(
+                current, candidate
+            ):
+                raise RuntimeError("work-product task marker update must be checkbox-only")
 
     tree_base_revision = (
         authorization_revision if reconcile_replacement_from_default else current_head

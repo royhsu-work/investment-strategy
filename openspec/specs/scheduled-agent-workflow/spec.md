@@ -563,7 +563,7 @@ closed. N terminal or rejected candidates SHALL never become ambiguous merely
 from raw count. Before any consequential effect, fresh application
 authorization SHALL durably persist one exact `APPLICATION_DECISION: ACCEPTED`
 bound to the request comment, source Issue, Role/Action, Change, authorization
-revision, result, and immutable worker intent.
+revision, result, and immutable worker intent. Scope this reduction to effects that can compete for the current Action. Separately authorized inspection or validation is not a competing physical save and need not settle one. Applying a formal review or routing result still requires current authority and must not displace a relevant unresolved or competing effect. Unrelated physical evidence remains available to its original reconciliation owner.
 
 Whenever an application step emits recovery-evidence output, the scheduled-application workflow SHALL upload the JSON as one direct, unarchived file with canonical artifact name `application-recovery-evidence`; the uploaded file basename and configured artifact name MUST match exactly. The bridge consumer SHALL keep validating the exact run, attempt, job, artifact id, digest, and parsed content from those direct JSON bytes. Every step that uploads this artifact, including the initial and post-validation boundaries, SHALL set `overwrite: true` so a new workflow attempt can replace its predecessor's artifact and post-validation evidence can replace initial evidence without creating ambiguous duplicates. A basename/name mismatch, missing upload, or unsuccessful upload SHALL remain fail-closed; changing to an archive format requires a coordinated consumer change.
 
@@ -1671,13 +1671,13 @@ This distinction MUST be reconstructed from actual governed artifacts and durabl
 
 ### Requirement: Revision-bound Reviewer gates preserve cumulative unreviewed coverage
 
-Reviewer SHALL reconstruct the last valid applicable independent review baseline B and the current target appropriate to each Reviewer action before issuing a new gate result, but the target/invalidation boundary is gate-specific rather than raw-SHA-global.
+Reviewer SHALL establish the current target appropriate to each Reviewer action before issuing a gate result. The target and invalidation boundary are gate-specific. Use the last valid independent review baseline B when its applicability is established.
 
-For `review-openspec`, B SHALL be the last applicable independent semantic OpenSpec PASS. The current target R SHALL be the exact revision that represents the material semantic OpenSpec meaning requiring review. Reviewer MUST cover every material semantic OpenSpec change that remains unreviewed after B and MUST evaluate the complete semantic OpenSpec state at R. Intermediate readiness, handoff, mechanical validation, task-marker/checkpoint-only revisions, or other non-semantic bookkeeping MUST NOT advance B or create an artificial semantic target. A later material semantic target MAY replace an earlier pending material target, but all still-unreviewed semantic changes from B through the latest target remain in cumulative coverage.
+For `review-openspec`, the current target R SHALL be the exact revision that represents the material semantic OpenSpec meaning requiring review. Reviewer MUST evaluate the complete semantic OpenSpec state at R and all currently applicable obligations, including unresolved findings. When the last applicable independent semantic OpenSpec PASS B is demonstrable, review also covers each material semantic change that remains unreviewed since B. If no such B can be established, a separately authorized current review proceeds on the complete current target without inferring any past approval. Intermediate readiness, handoff, mechanical validation, task-marker/checkpoint-only revisions, or other non-semantic bookkeeping MUST NOT advance B or create an artificial semantic target. A later material semantic target MAY replace an earlier pending material target, but all still-unreviewed semantic changes from B through the latest target remain in cumulative coverage.
 
 For `review-implementation` and `review-archive`, the exact current implementation/archive PR head R remains the review target under their existing exact-head contracts. Reviewer MUST cover every material unreviewed implementation/archive change in `(B, R]` and evaluate the complete current state at R. Intermediate readiness/checkpoint/handoff/mechanical validation that has not received the applicable independent gate MUST NOT advance B.
 
-If no trustworthy applicable baseline, semantic applicability, revision ancestry, source state, or review evidence can be reconstructed unambiguously, Reviewer MUST fail closed rather than assuming intermediate work was already accepted. Cumulative coverage supplements rather than replaces the action's current-state gate.
+The Reviewer MUST NOT issue PASS when the available evidence cannot establish the action’s exact current target, authority, applicable obligations, or findings that must be resolved. Unavailable historical semantic review alone does not block a separately authorized current OpenSpec review. Cumulative coverage supplements rather than replaces the action’s current-state gate; the existing implementation and archive baseline contracts remain unchanged.
 
 #### Scenario: OpenSpec material target changes before pending review occurs
 
@@ -1689,6 +1689,13 @@ If no trustworthy applicable baseline, semantic applicability, revision ancestry
 - THEN Reviewer keeps B as the last accepted semantic baseline
 - AND covers the material semantic OpenSpec changes from B through A and R
 - AND performs the required reverse-first then forward semantic gate on the complete current artifacts at R
+
+#### Scenario: Current OpenSpec review does not inherit an unavailable baseline
+
+- GIVEN an independently authorized current OpenSpec target and its applicable obligations are established
+- AND a historical semantic review cannot be applied
+- WHEN Reviewer examines the complete current target and any unresolved findings
+- THEN Reviewer may issue a result for the current revision without assuming any past approval.
 
 #### Scenario: Non-semantic OpenSpec bookkeeping does not create a cumulative semantic target
 
@@ -3498,7 +3505,7 @@ next_action SHALL derive at most one legal successor or terminal state from the 
 
 For the bounded lifecycle-correction path, `finalize-change` MAY return `SPEC_BLOCKER` only when fresh evidence proves a material specification, canonicalization, or lifecycle-contract defect outside finalize-change's action-local authority; that result SHALL derive `Lead / resolve-question`. Progressing external work, a known semantic-neutral mechanical recovery, a genuine Human-reserved decision, or ambiguous evidence SHALL continue through their existing action-local or fail-closed handling and MUST NOT be relabeled as this correction edge. `RECOVERY_DECISION_REQUIRED`, when used as a diagnostic classification, SHALL NOT become a durable workflow state or replace ownership routing.
 
-`resolve-question` MAY return exactly one additional bounded result, `LIFECYCLE_READY`, only when no material semantic OpenSpec revision remains, the already-merged implementation remains valid, and the post-merge lifecycle is again the legal consumer; that result SHALL derive `Lead / finalize-change`. A material OpenSpec correction SHALL continue to return `READY_FOR_OPENSPEC_REVIEW` and derive `Reviewer / review-openspec`, while an implementation-ready resolution SHALL continue to return `READY` and derive `Executor / implement-change`.
+`resolve-question` MAY return exactly one additional bounded result, `LIFECYCLE_READY`, only when no material semantic OpenSpec revision remains, the already-merged implementation remains valid, and the post-merge lifecycle is again the legal consumer; that result SHALL derive `Lead / finalize-change`. A material OpenSpec correction or a currently authorized validation-only resolution whose exact current target needs semantic review SHALL return `READY_FOR_OPENSPEC_REVIEW` and derive `Reviewer / review-openspec`. The validation-only result uses `files:[]` and does not update the PR ref. An implementation-ready resolution with all applicable semantic review satisfied SHALL continue to return `READY` and derive `Executor / implement-change`.
 
 #### Scenario: Result derives a unique successor
 
@@ -4087,7 +4094,7 @@ Dispatch SHALL use the existing transport and complete anchored history to admit
 
 Historical accepted intent `I`, decision digest, `A/B`, original physical plan, original `ACTION_RESULT` meaning, and incomplete/unknown run and effect history SHALL remain immutable. A completed historical run which never had the recovery-upload step SHALL NOT be required to manufacture that artifact as the sole means of **preparing, reviewing or verifying separately Human-approved corrective maintenance**. Its missing artifact alone is neither a proof of original mutation, a missing write, an actual conflicting write nor authority for `PLAN_SUPERSEDED`, old-plan replay, semantic result, routing or fresh write. Incomplete current GitHub source evidence is `UNKNOWN(reason)`, a proven inconsistent source target is `CONTRADICTORY(reason)`, and both prohibit unsafe effects.
 
-After a durable `APPLICATION_DECISION: ACCEPTED`, the same normal Action/worker SHALL NOT run again merely to obtain `SPEC_BLOCKER`, to re-enter Lead work, or to bypass an impossible historical recovery artifact. **No exception** to the established zero-semantic-replay/unique-accepted-intent rule is granted by Forward Correction. Instead, the existing Human-authorized interaction-layer maintenance path MAY prepare the *existing* Change/PR correction without issuing normal `EFFECT_REQUEST`, `APPLICATION_DECISION`, `ACTION_RESULT`, `SPEC_BLOCKER`, or Issue routing mutation. Material Lead-owned OpenSpec correction MUST be reviewed independently at the exact revision; an unmerged draft cannot authorize implementation merely because strict validation passed. No new scheduled workflow Action, ResultKind, queue, registry, or state dimension is created.
+Do not replay the worker result or effects of an accepted operation to obtain another result or to bypass an unavailable recovery artifact. An independently authorized current validation or review is not a replay. Use the existing Lead and Reviewer cycle without asking it to settle an unrelated physical effect. Keep any original effect attributed for exact readback; if it changes the live review target, refresh the affected review evidence. Separately, the existing Human-authorized interaction-layer maintenance path MAY prepare the *existing* Change/PR correction without issuing normal `EFFECT_REQUEST`, `APPLICATION_DECISION`, `ACTION_RESULT`, `SPEC_BLOCKER`, or Issue routing mutation. Material Lead-owned OpenSpec correction MUST be reviewed independently at the exact revision; an unmerged draft cannot authorize implementation merely because strict validation passed. No new scheduled workflow Action, ResultKind, queue, registry, or state dimension is created.
 
 The prospective correction SHALL be uniquely and sufficiently bound to the existing accepted decision, qualified Human source, Change, reviewed PR/ref/current target, and intended operation. It SHALL reuse those source identities rather than requiring an additional derived hash or state when they already prove uniqueness. A changed revision alone SHALL NOT authorize duplicate writes or reset recovery attempts. Before any *new* write, require complete current authority, unique target/carrier, absence of relevant in-flight or competing effects, fresh `P/D`, non-force CAS, path overlap/content/lineage checks, and a fresh postcondition. The canonical materialization owner SHALL prove any new Git consequence as `COMPLETE(T_new,W_new)` independently of old-plan proof; this SHALL NOT claim original `COMPLETE(T_old,W_old)`. Old `expected_sha` SHALL NOT guard a distinct new operation. Original physical effects remain UNKNOWN unless independently observed; unsupported or unsafe mutations remain NO_WRITE.
 
@@ -4484,15 +4491,15 @@ After successful Check-in, a separate later fresh Scheduled Agent wake SHALL ind
 
 ### Requirement: Executor persists satisfied task markers before formal slice delivery
 
-Executor SHALL treat OpenSpec task checkboxes as durable evidence of satisfied task criteria, not fine-grained live progress or independent proof of current formal completion. A qualified later correction may revisit previously verified work without erasing historical markers or evidence.
+OpenSpec task checkboxes record current development progress, not formal completion. Executor MAY reopen verification by clearing selected checkboxes within the approved scope, as specified in “Authorized completion marking recovers through current PR delivery.” Historical verification evidence remains attributable to the revision it verified.
 
 For each approved vertical feature slice, after that slice's required `VERIFY` succeeds, Executor SHALL persist completion markers for every task in that slice whose completion criteria are satisfied before starting the next slice or handing off from `implement-change`.
 
 Executor MUST NOT defer completed slice markers until the end of the entire OpenSpec change.
 
-The workflow MUST NOT require a dedicated commit for each individual checkbox. Necessary monotonic marker changes MAY be saved separately after the implementation criteria and applicable gates pass; actual marker-bearing revision gates SHALL be qualified before formal delivery. Saving partial work does not require marking tasks complete.
+The workflow MUST NOT require a dedicated commit for each individual checkbox. Positive marks MAY be saved separately after the implementation criteria and applicable gates pass; the actual marker-bearing revision still needs its applicable gates before formal delivery. Saving partial work does not require marking tasks complete.
 
-If execution is interrupted during the current incomplete or unverified slice, that slice's markers MAY remain unpersisted; recovery SHALL reconstruct actual code, test, and task state, while markers from previously verified slices remain durable.
+If execution is interrupted during the current incomplete or unverified slice, that slice's markers MAY remain unpersisted; recovery SHALL reconstruct actual code, test, and task state, while historical verification remains attributable to its original revision.
 
 #### Scenario: Verified slice reaches its implementation checkpoint
 
@@ -4893,3 +4900,79 @@ For acceptance of the delegated path, record fixed before/after publisher decisi
 - GIVEN an exact publication qualified before merge but the actual merge provenance, default revision or tree does not match on readback
 - WHEN the publisher evaluates deployed acceptance
 - THEN it MUST preserve the observed evidence and MUST NOT accept the deployment or make a corrective write under the same release qualification
+
+### Requirement: Entitled saves share exact Git proof without sharing effect authority
+
+Existing Application, Materialization and Carrier owners SHALL share exact Git object, full-tree, lineage, expected-head non-force ref, effect readback and read-only unknown-effect reconciliation mechanics wherever an ordinary implementation, Test First, marker-only or authorized artifact save is already entitled to use them. Each effect SHALL retain its own action, owner, authority, Manifest, preimage, protection, effect-isolation, and review/validation policy. Ordinary disjoint saves retain their existing path. Test First SHALL preserve its test-only effect and existing outside-conflict no-import behavior; common proof does not confer permission to import default changes. Artifact saves SHALL NOT acquire authority to normalize, write, or import by analogy with ordinary saves.
+
+For a fresh physical-only Executor save that marks already satisfied tasks on the unique existing implementation PR, Application SHALL require an authorized exact marker-only Manifest, prior implementation gates at live carrier head H, satisfied criteria of the same approved slice, and unambiguous ownership. Qualification of any historical physical-only acceptance SHALL use its original source-bound acceptance, owner and immutable witness W (including the applicable exact-W native verdict and causal order); neither the current gate at H nor a verdict at the resulting T replaces W. Application SHALL separately qualify current authority, latest eligible task scope, current H/default D, protected paths, exact preimages and absence of live, unknown or competing effects applicable to the proposed write in existing Phase A.
+
+When overlap outside that Manifest prevents the existing disjoint path, existing Materialization SHALL use the ordinary exact native Git integration proof, including exact no-tag fetches of the underlying objects, verified unique best merge base and complete conflict-free native tree. It SHALL construct N with ordered parents [H, D] and that complete tree, and T with sole parent N. Every requested entry (path, type, mode and blob) MUST have the same exact preimage at H and N. The complete N→T effect MUST consist only of the authorized checkbox changes in the active Change's tasks file, preserving mode and normative text. All imported `.github/workflows/` changes and non-entitled protected imports or overlap MUST be denied before any write, under the existing protected-path policies; only entitled default integration may otherwise change H→N. Apply these controls to fresh qualification and the proof of any reconciled effect. No force, preimage rebinding, separate N ref, pre-ACCEPT candidate execution, mixed effects or new gate is permitted. Existing Carrier alone MAY move the ref once, expected H→T, after fresh qualification and ACCEPT; Application SHALL verify the actual ref, PR head, lineage and complete tree and reconcile a possible unknown write read-only without replay.
+
+Exact native Quality and strict OpenSpec validation apply to the actual resulting revision T. Apply the ordinary semantic review applicability rule to the current Issue, Change, PR, approved scope, governed meaning and Archive projection. Reuse prior review only when its applicability can be demonstrated. An unavailable or inapplicable prior review is not required input for new review: the currently entitled roles SHALL use the existing validation-only Lead and independent OpenSpec review on the same PR without moving its ref. A checkbox-only, nonsemantic revision change does not by itself invalidate an applicable review.
+
+For current validation and review the existing exact native Git proof may establish the full conflict-free integration of the live carrier H and actual default D. A fresh independent review of a diverged carrier SHALL identify the exact H/D integration tree and applicable Archive projection it reviewed, separately from the exact revision mechanical validation checked out. Compare the reviewed projection with the actual candidate, not the unintegrated H. Reuse remains governed by applicable semantic inputs and Archive projection; unrelated default-branch movement alone does not invalidate it. This proof is not permission to write or publish. An unreadable current target or actual conflict is handled by the ordinary PR/CI workflow.
+
+Recognize observed effects separately from review and current write permission. Preserve settled effects and do not repeat them. If the outcome of a relevant write is unknown, read back the live state before another affected write; this does not prevent otherwise authorized read-only validation or review. Keep existing authority, protected-path and release ownership. READY, Implementation Review, Merge and Archive consume their own current applicable results; new authorization and current verification do not require a historical review inventory. Existing receipts remain historical evidence, not permission for a new action.
+
+#### Scenario: Current review restores the delivery route
+
+- GIVEN a current PR has an entitled scope and its earlier review cannot be applied
+- WHEN the existing Lead and independent Reviewer validate and review the current target without moving the ref
+- THEN the PR can return to normal delivery through the existing independently qualified result and routing effects, without reconstructing historic Review Continuity.
+
+#### Scenario: Read back a lost response and keep working
+
+- GIVEN the outcome of a previous save is unknown and the current PR remains reviewable
+- WHEN the existing workflow validates the current target and reads the live write effect
+- THEN review is not blocked by the unknown response, an observed settled effect is not replayed, and only an affected mutation continues to require resolution of a relevant unknown effect.
+
+### Requirement: Authorized completion marking recovers through current PR delivery
+
+For completion marking on an existing governed implementation PR, Application SHALL keep accepted intent, physical effects already observed, historical uncertainty, and current execution authority distinct. It SHALL read the actual PR, ref, Git objects, and applicable evidence for the affected operation. A definitively present effect consistent with its authorized scope SHALL be recognized without another write. Recognition of the current state SHALL NOT attribute it to an old ACCEPT unless original lineage is independently proved. Qualification of existing Quality and review remains bound to the exact revision and their currently applicable scope.
+
+OpenSpec task checkboxes record current development progress. They are revisable and do not establish a formal result. The currently entitled Executor MAY clear selected checked boxes in the approved current task scope to reopen verification, without proving that the original marks were erroneous and without a separate evidence source, reviewer action or Human decision. Clearing a checkbox does not require a passing check at the preimage. Setting a checkbox still requires satisfied task criteria and the applicable exact verification. A save containing both directions MUST meet the requirements for every positive mark. For authorized progress clearing only, this requirement takes precedence over the older characterization of markers as non-progress and any monotonicity, marker-preservation, prior-PASS or prior-satisfied-criteria constraint in “Application consequence completion is reconstructable across interruption” and “Development materialization and verified slice completion are distinct consequences.” It does not override the ordinary ownership, approved scope, exact Git, protection or effect-isolation rules, or the qualification of positive marks (including the positive part of any mixed progress save) and formal delivery. The existing marker-save instructions in agents/AGENTS.md and the implementation skill apply their prior-VERIFY and satisfied-criteria steps to positive marking only; they do not impose those steps on a clear-only progress save. Editing progress does not change normative task meaning or erase historically qualified delivery, and a reopened criterion SHALL be verified again before it is re-marked or the current work is formally delivered.
+
+The existing entitled role SHALL use the ordinary Git, Materialization, PR and CI path and independent current execution authority for the same Issue, Change and PR. It SHALL use the exact live preimage and complete resulting tree, preserve intervening authorized content and all out-of-scope checkbox bytes, and observe the existing non-force expected-head effect readback. No progress save substitutes for exact current native Quality, strict validation, applicable independent review or formal delivery.
+
+An original save, a native replacement after a qualified Continuation, and subsequent authorized repairs SHALL use the same ordinary Git relationship, Materialization, CI and formal delivery rules. Historical exact effects remain attributable only to their own source and revision, not to a newer state. The owner SHALL qualify the actual current candidate with its own applicable verification and reviewed meaning. An independently proved continuation or later correction SHALL NOT be rejected merely because its producer or Git revision differs from the original or from current default where current applicability is otherwise established. Do not add a separate descendant classifier or require negative proof about unrelated history. A material semantic change or a genuine content conflict follows the existing affected-work process.
+
+For this fresh correction, incomplete unrelated history, the lack of proof that a historical Grant never existed, and the absence of repository-wide writer exclusion SHALL NOT block delivery. This correction is not supersession, reissuance or replay of a historical plan or ACCEPT; those records and their known or unknown effects remain unchanged. For this operation, the existing ordinary authoring owner SHALL qualify a distinct current correction with a fresh source-bound effect on the same Issue, Change and PR. Its own current decision and receipt, not the historical ACCEPT or an asserted prior disposition, bind the correction to Materialization, readback and the existing Quality and READY binder. The prior accepted effect remains auditable and cannot own the current correction. This scoped relation takes precedence over same-ACCEPT continuation ownership, ambiguous historical ACCEPT counting, or unknown historical effect tests only when those would deny the separately attributed current correction merely because unrelated or superseded authorization evidence is incomplete. A current applicable conflict or unobservable live effect still requires ordinary reconciliation before the affected write. Do not identify a correction by a new Plan ID alone. Historical transport evidence requirements continue to apply to recognizing or exercising that transport, not to authorizing this independently qualified correction. The correction does not create an alternate writer or bypass current ownership, review, release or exact Git qualification.
+
+After a lost or interrupted response, the owner SHALL reconcile the affected current effect read-only before deciding whether a correction is needed. A missing acknowledgment or expired artifact SHALL NOT prove that a write did not occur. If live state still cannot be observed well enough to qualify a write, the affected write SHALL wait; unrelated work may continue. A later ref change invalidates the stale write input and triggers current-state reevaluation, not an automatic overwrite. If an erroneous result was already published, existing owners SHALL use the ordinary reviewed fix or revert PR and exact native validation to restore intended behavior without rolling back intervening valid work.
+
+#### Scenario: Reopen verification without retracting historical truth
+
+- GIVEN a governed implementation PR has a checked task within the currently entitled Executor's approved scope
+- WHEN the Executor uses the existing marker save to clear it so its criteria can be reverified
+- THEN only the selected progress checkbox changes and the original verification and any settled formal effects remain historical
+- AND no proof that the original mark was wrong, prior PASS for the clearing operation, or additional approval is required
+- AND the reopened task cannot establish current READY until its criteria are reverified and its marker and the actual candidate meet the applicable delivery gates.
+
+#### Scenario: A repaired continuation follows ordinary delivery
+
+- GIVEN a previously accepted save was replaced by a qualified Continuation and the resulting revision was later lawfully corrected
+- WHEN ordinary Materialization and native CI qualify the actual corrected PR revision
+- THEN the original ACCEPT and its known or unknown outcome remain intact, any observed replacement effect stays attributed to its own source, and the corrected revision can use its own exact verification and applicable review through ordinary READY
+- AND no prior revision's Quality, historical grant inventory or special descendant predicate establishes or substitutes for current delivery.
+
+#### Scenario: Repair an incorrect candidate after an intervening valid update
+
+- GIVEN an incorrect completion effect and a later valid change on the same governed PR
+- WHEN the entitled owner qualifies a scoped correction against the current Git preimage
+- THEN the existing non-force write preserves the valid change and exact readback verifies the correction
+- AND fresh native Quality and applicable review allow the same PR to continue through merge and archive without proving the absence of old Grants.
+
+#### Scenario: Reconcile a lost response without replay
+
+- GIVEN the response to an attempted completion write was lost
+- WHEN current exact readback proves the effect present
+- THEN no duplicate write is requested and missing applicable verification is obtained for the observed revision
+- AND the historical response remains unknown if it cannot independently be established.
+
+#### Scenario: Stale head or failed checks can be corrected
+
+- GIVEN a candidate advanced after observation or exact native Quality failed
+- WHEN the entitled owner refreshes the preimage, fixes or reintegrates the candidate as needed, and revalidates
+- THEN the corrected exact revision can continue through ordinary review, publication, and archive
+- AND neither the previous check result nor an old ACCEPT supplies fresh execution authority.

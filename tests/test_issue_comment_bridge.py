@@ -331,6 +331,9 @@ def test_native_quality_history_preserves_every_exact_attempt(
     workflow_path = ".github/workflows/quality.yml"
     workflow_blob = "a" * 40
     merge_definition = "b" * 40
+    current_default = "c" * 40
+    pr_updates = 0
+    advance_after_verdict = False
     retries = {"retry-conflict", "cancel-retry", "pending-retry", "missing-attempt", "prior-active"}
     latest = 2 if case in retries else 1
     names = (
@@ -371,7 +374,32 @@ def test_native_quality_history_preserves_every_exact_attempt(
         }
 
     def read(repo: str, token: str, path: str) -> object:
+        nonlocal pr_updates
         assert repo == repository and token
+        if path == "":
+            return {"full_name": repository, "default_branch": "main"}
+        if path == "pulls/77":
+            pr_updates += 1
+            moved = advance_after_verdict and pr_updates == 2
+            return {
+                "number": 77,
+                "state": "open",
+                "merged": False,
+                "head": {
+                    "ref": branch,
+                    "sha": "e" * 40 if moved else REVISION,
+                    "repo": {"full_name": repository},
+                },
+                "base": {
+                    "ref": "main",
+                    "sha": "d" * 40,  # PR base observation may lag the actual main ref
+                    "repo": {"full_name": repository},
+                },
+            }
+        if path == f"git/ref/heads/{branch}":
+            return {"object": {"sha": REVISION}}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": current_default}}
         url = urlsplit(path)
         if url.path == "actions/workflows/quality.yml/runs":
             query = parse_qs(url.query)
@@ -403,7 +431,7 @@ def test_native_quality_history_preserves_every_exact_attempt(
                 "parents": [{"sha": "c" * 40}, {"sha": REVISION}],
             }
         if url.path == f"contents/{workflow_path}":
-            assert parse_qs(url.query)["ref"][0] in {REVISION, merge_definition}
+            assert parse_qs(url.query)["ref"][0] in {REVISION, merge_definition, current_default}
             return {"path": workflow_path, "type": "file", "sha": workflow_blob}
         if url.path.startswith("actions/runs/"):
             parts = url.path.split("/")
@@ -480,6 +508,40 @@ def test_native_quality_history_preserves_every_exact_attempt(
                 assert getattr(item, "checkout_revision", None) == REVISION
                 expected_definition = REVISION if item.run_id == 75 else merge_definition
                 assert getattr(item, "definition_revision", None) == expected_definition
+
+    request = bridge.MaterializationRequest(
+        322, "example", "example", branch, REVISION, "mark", (), 77
+    )
+    reads.update({"push": 0, "pull_request": 0})
+    observed = bridge.observe_fresh_marker_ordinary_quality(
+        repository,
+        "token",
+        request=request,
+        current_revision=current_default,
+        default_branch="main",
+        read=read,
+        log_read=log_read,
+    )
+    assert observed.attempts == history
+    assert observed.call is None
+    assert observed.outcome == (
+        "INDETERMINATE" if history is None else bridge.reduce_native_quality_attempts(history)
+    )
+    if case == "two-producers":
+        pr_updates = 0
+        advance_after_verdict = True
+        reads.update({"push": 0, "pull_request": 0})
+        advanced = bridge.observe_fresh_marker_ordinary_quality(
+            repository,
+            "token",
+            request=request,
+            current_revision=current_default,
+            default_branch="main",
+            read=read,
+            log_read=log_read,
+        )
+        assert advanced.outcome == "INDETERMINATE"
+        assert advanced.diagnostic == "fresh-marker-quality-head-changed"
 
 
 @pytest.mark.parametrize(
