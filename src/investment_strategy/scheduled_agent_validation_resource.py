@@ -91,6 +91,7 @@ class ValidationResourceTarget:
     change: str
     validation_required: bool = True
     branch: str | None = None
+    review_projection: OpenSpecReviewProjection | None = None
 
 
 @dataclass(frozen=True)
@@ -1049,8 +1050,9 @@ def resolve_validation_resource_target(
             expected_change=plan.expected_change,
             pr_number=plan.pr_number,
         )
+        projection = None
         if decision.disposition != "QUALIFIED":
-            _prove_clean_diverged_openspec_target(
+            projection = _prove_clean_diverged_openspec_target(
                 decision,
                 repository=repository,
                 token=token,
@@ -1067,6 +1069,7 @@ def resolve_validation_resource_target(
             pr_number=plan.pr_number,
             change=plan.expected_change,
             branch=decision.branch,
+            review_projection=projection,
         )
 
     if not _review_openspec_required(plan.source):
