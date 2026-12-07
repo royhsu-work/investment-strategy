@@ -95,8 +95,8 @@ class ValidationResourceTarget:
 
 
 @dataclass(frozen=True)
-class OpenSpecReviewProjection:
-    """Ephemeral exact H/D native tree evidence; never a carrier write plan."""
+class OpenSpecReviewTarget:
+    """Invocation-local PR and Git heads; never a carrier write plan."""
 
     repository: str
     pr_number: int
@@ -105,6 +105,12 @@ class OpenSpecReviewProjection:
     head_sha: str
     default_branch: str
     default_revision: str
+
+
+@dataclass(frozen=True)
+class OpenSpecReviewProjection(OpenSpecReviewTarget):
+    """Native integration tree for a reviewer evaluating a diverged carrier."""
+
     common_revision: str
     integrated_tree: str
 
@@ -476,7 +482,7 @@ def _observe_review_carrier_pr(
 
 
 def openspec_review_projection_is_current(
-    projection: OpenSpecReviewProjection,
+    projection: OpenSpecReviewTarget,
     *,
     token: str,
     issue_number: int,

@@ -11,8 +11,8 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
-from typing import Literal, cast
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, cast
 
 from investment_strategy.scheduled_agent_action_model import (
     Action,
@@ -21,9 +21,13 @@ from investment_strategy.scheduled_agent_action_model import (
     next_action,
     role_for,
 )
-from investment_strategy.scheduled_agent_carrier import github_original_request_matches
+from investment_strategy.scheduled_agent_carrier import (
+    github_original_request_matches,
+    github_repository_api_url,
+)
 from investment_strategy.scheduled_agent_formal_result import (
     _CORRELATION,
+    _GITHUB_ACTIONS_BOT,
     _WORKFLOW,
     FormalLifecycleEvent,
     _field,
@@ -34,9 +38,20 @@ from investment_strategy.scheduled_agent_formal_result import (
     _normalize_role,
     _valid_sha,
     parse_formal_result,
+    reviewed_default_revision,
+    reviewed_integration_tree,
 )
-from investment_strategy.scheduled_agent_wire import parse_application_decision
+from investment_strategy.scheduled_agent_wire import (
+    ApplicationDecisionRecord,
+    parse_application_decision,
+)
 from investment_strategy.workflow_dispatch import ObservationProvenance
+
+if TYPE_CHECKING:
+    from investment_strategy.scheduled_agent_application_bridge import RecoveryProofResult
+
+_REVIEW_OPENSPEC = ("reviewer", "review-openspec")
+_NATIVE_ISSUE_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 _LIFECYCLE_EVENTS = frozenset({"commented", "closed", "labeled", "reopened", "unlabeled"})
 _ACTION_LABEL_PREFIX = "action:"
@@ -541,6 +556,7 @@ class IssueLifecycleEvent:
     label: str | None
     created_at: str | None
     valid: bool
+    actor: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,6 +577,26 @@ class AdministrativeRecoveryEvent:
     failure_evidence_sha256: str | None = None
     pr_number: int | None = None
     pr_head_sha: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UnroutedOpenSpecReviewObservation:
+    """Application-owned native observations; never a formal event or a write grant.
+
+    The producer has already read the positive Formal source object, qualified
+    the exact accepted successor no-call chain, and reobserved live H/D. This
+    input is ephemeral, not a persisted lifecycle event or caller assertion
+    that some comment can simply be ignored.
+    """
+
+    repository: str
+    formal_comment_id: int
+    formal_body_sha256: str
+    accepted_decision_sha256: str
+    application_correlation: str
+    current_head: str
+    current_revision: str
+    successor_proof: RecoveryProofResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +621,16 @@ class QualificationInput:
     allow_successor_frontier: bool = False
     one_time_human_handoff: bool = False
     initial_source_admission: IssueLifecycleEvent | None = None
+    # A scoped, read-only view of already observed routing. Never a write
+    # grant, inferred API attribution, or replacement for native no-call proof.
+    _settled_openspec_review_nontransitions: tuple[
+        tuple[FormalLifecycleEvent, FormalLifecycleEvent], ...
+    ] = ()
+    # Only the authenticated builder may bind this view. The historical
+    # events tuple stays complete for other evidence consumers.
+    _unrouted_openspec_review: (
+        tuple[FormalLifecycleEvent, UnroutedOpenSpecReviewObservation] | None
+    ) = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,6 +640,9 @@ class QualificationDecision:
     provenance: ObservationProvenance
     reason: str
     event: FormalLifecycleEvent | AdministrativeRecoveryEvent | None = None
+    # Present only when the complete routing fold qualified with this exact
+    # historical receipt excluded as a transition. History is still readable.
+    historical_unrouted_openspec_review: UnroutedOpenSpecReviewObservation | None = None
 
     @property
     def qualified(self) -> bool:
@@ -905,12 +954,15 @@ def _issue_lifecycle_event_from_payload(
                     Action(label[len(_ACTION_LABEL_PREFIX) :])
                 except ValueError:
                     valid = False
+    actor = payload.get("actor")
+    actor_login = actor.get("login") if isinstance(actor, Mapping) else None
     return IssueLifecycleEvent(
         event_id=cast(int | None, raw_id) if valid_id else None,
         event=cast(str | None, raw_event),
         label=label,
         created_at=cast(str | None, raw_created_at) if valid_created_at else None,
         valid=valid,
+        actor=actor_login if isinstance(actor_login, str) else None,
     )
 
 
@@ -953,6 +1005,198 @@ def _recovery_order_key(
     return "", 10**30
 
 
+def _review_target_evidence_is_bound(body: str, default_revision: str | None) -> bool:
+    evidence = _field(body, "Evidence")
+    if evidence is None:
+        return False
+    carries_default = "Default-Branch-Revision:" in evidence
+    carries_tree = "Integration-Tree:" in evidence
+    if carries_default and reviewed_default_revision(body, formal_receipt=True) != default_revision:
+        return False
+    return not carries_tree or (
+        carries_default and reviewed_integration_tree(body, formal_receipt=True) is not None
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeReviewReceipt:
+    repository: str
+    result_body: str
+    result_at: str
+    accept_id: int
+    accept_body: str
+    accept_at: str
+    accept: ApplicationDecisionRecord
+
+
+def _bind_native_review_receipt(
+    event: FormalLifecycleEvent,
+    comments: tuple[Mapping[str, object], ...],
+    lifecycle: tuple[IssueLifecycleEvent, ...],
+    repository: str | None,
+) -> _NativeReviewReceipt | None:
+    """Bind immutable comment bytes and their existing native ACCEPT."""
+    corr = _CORRELATION.fullmatch(event.application_correlation or "")
+    receipts = tuple(row for row in comments if row.get("id") == event.comment_id)
+    if (
+        not event.valid
+        or corr is None
+        or corr[7] != event.default_branch_revision
+        or len(receipts) != 1
+    ):
+        return None
+    receipt = receipts[0]
+    issue_url = receipt.get("issue_url")
+    body = receipt.get("body")
+    receipt_order = _comment_order_key(event, lifecycle)
+    if not isinstance(issue_url, str) or not isinstance(body, str) or receipt_order is None:
+        return None
+    if repository is None:
+        # Both native API snapshots are already scoped by their caller to one
+        # Issue. Recover the root for older callers that did not pass it.
+        match = re.fullmatch(
+            r"https://api\.github\.com/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/[1-9][0-9]*",
+            issue_url,
+        )
+        if match is None:
+            return None
+        repository = match[1]
+    if (
+        not _is_github_actions_comment(receipt)
+        or issue_url != github_repository_api_url(repository, f"issues/{event.issue_number}")
+        or receipt.get("created_at") != receipt_order[0]
+        or receipt.get("updated_at") != receipt_order[0]
+        or not _review_target_evidence_is_bound(body, event.default_branch_revision)
+    ):
+        return None
+
+    request_id = int(corr[1])
+    decisions = tuple(
+        (row, accept)
+        for row in comments
+        if _is_github_actions_comment(row)
+        and (accept := parse_application_decision(row.get("body"))) is not None
+        and accept.request_comment_id == request_id
+    )
+    if len(decisions) != 1:
+        return None
+    row, accepted = decisions[0]
+    accept_id = row.get("id")
+    accept_body = row.get("body")
+    accept_at = row.get("created_at")
+    if (
+        accepted.disposition != "ACCEPTED"
+        or (
+            accepted.issue_number,
+            accepted.change,
+            accepted.role,
+            accepted.action,
+            accepted.result_kind,
+        )
+        != (event.issue_number, event.change, event.role, event.action, event.result_kind)
+        or accepted.authorization_revision != event.default_branch_revision
+        or row.get("issue_url") != issue_url
+        or not isinstance(accept_body, str)
+        or not isinstance(accept_id, int)
+        or isinstance(accept_id, bool)
+        or accept_id <= 0
+        or not isinstance(accept_at, str)
+        or row.get("updated_at") != accept_at
+        or accept_at >= receipt_order[0]
+    ):
+        return None
+    return _NativeReviewReceipt(
+        repository, body, receipt_order[0], accept_id, accept_body, accept_at, accepted
+    )
+
+
+def _bind_unrouted_openspec_review(
+    observation: UnroutedOpenSpecReviewObservation,
+    comments: tuple[Mapping[str, object], ...],
+    events: tuple[FormalLifecycleEvent, ...],
+    lifecycle: tuple[IssueLifecycleEvent, ...],
+    *,
+    issue_number: int,
+    change: str,
+    current_revision: str | None,
+) -> tuple[FormalLifecycleEvent, UnroutedOpenSpecReviewObservation] | None:
+    # Application imports this module. Import its proof types only at this
+    # explicit consumer boundary, never call the recovery producer here.
+    from investment_strategy.scheduled_agent_application_bridge import (
+        CompleteNeverCalledWitness,
+        RecoveryProofResult,
+    )
+
+    proof = observation.successor_proof
+    correlation = _CORRELATION.fullmatch(observation.application_correlation)
+    if (
+        not isinstance(proof, RecoveryProofResult)
+        or (proof.disposition, proof.obligation, proof.remaining_obligation, proof.frontier_index)
+        != ("NOT_APPLIED", "SUCCESSOR", "SUCCESSOR", 1)
+        or not isinstance(proof.witness, CompleteNeverCalledWitness)
+        or proof.witness.target_index != 1
+        or not proof.witness.artifact_chain
+        or proof.witness.accepted_decision_sha256 != observation.accepted_decision_sha256
+        or correlation is None
+        or correlation[1] != str(proof.witness.request_comment_id)
+        or not _valid_sha(observation.current_head)
+        or not _valid_sha(observation.current_revision)
+        or observation.current_revision != current_revision
+    ):
+        return None
+    matching = tuple(
+        event
+        for event in events
+        if event.application_correlation == observation.application_correlation
+    )
+    if len(matching) != 1:
+        return None
+    event = matching[0]
+    if (
+        not event.valid
+        or event.comment_id != observation.formal_comment_id
+        or (event.issue_number, event.change, event.role, event.action)
+        != (issue_number, change, *_REVIEW_OPENSPEC)
+        or event.result_kind not in {"pass", "findings"}
+        or event.terminal
+        or event.successor in (None, _REVIEW_OPENSPEC)
+        or correlation[7] != event.default_branch_revision
+        or (event.revision, event.default_branch_revision)
+        == (observation.current_head, current_revision)
+    ):
+        return None
+    receipt = _bind_native_review_receipt(event, comments, lifecycle, observation.repository)
+    if (
+        receipt is None
+        or hashlib.sha256(receipt.result_body.encode()).hexdigest()
+        != observation.formal_body_sha256
+        or hashlib.sha256(receipt.accept_body.encode()).hexdigest()
+        != observation.accepted_decision_sha256
+    ):
+        return None
+    return event, observation
+
+
+def bind_unrouted_openspec_review(
+    qualification: QualificationInput,
+    observation: UnroutedOpenSpecReviewObservation,
+    comments: tuple[Mapping[str, object], ...],
+) -> QualificationInput:
+    """Bind the exact observed disposition without dropping the historical events."""
+    return replace(
+        qualification,
+        _unrouted_openspec_review=_bind_unrouted_openspec_review(
+            observation,
+            comments,
+            qualification.events,
+            qualification.lifecycle_events,
+            issue_number=qualification.issue_number,
+            change=qualification.change,
+            current_revision=qualification.current_revision,
+        ),
+    )
+
+
 def build_qualification_input(
     *,
     issue_number: int,
@@ -972,6 +1216,7 @@ def build_qualification_input(
     allow_successor_frontier: bool = False,
     original_request: Mapping[str, object] | None = None,
     repository: str | None = None,
+    unrouted_openspec_review: UnroutedOpenSpecReviewObservation | None = None,
 ) -> QualificationInput:
     """Reconstruct one complete current/pending qualification input."""
 
@@ -1054,6 +1299,31 @@ def build_qualification_input(
         authorization_ancestry=authorization_ancestry,
         allow_successor_frontier=allow_successor_frontier,
         one_time_human_handoff=human_handoffs == 1,
+        _unrouted_openspec_review=(
+            None
+            if not isinstance(unrouted_openspec_review, UnroutedOpenSpecReviewObservation)
+            else _bind_unrouted_openspec_review(
+                unrouted_openspec_review,
+                comment_snapshot,
+                tuple(events),
+                lifecycle_tuple,
+                issue_number=issue_number,
+                change=change,
+                current_revision=current_revision,
+            )
+        ),
+        _settled_openspec_review_nontransitions=(
+            _settled_openspec_review_nontransitions(
+                tuple(events),
+                lifecycle_tuple,
+                comment_snapshot,
+                repository=repository,
+                issue_number=issue_number,
+                change=change,
+            )
+            if not recovery_events
+            else ()
+        ),
         initial_source_admission=(
             _initial_source_admission(
                 tuple(events),
@@ -1755,6 +2025,239 @@ def _one_time_322_handoff_interval(
     )
 
 
+def _accepted_review_matches_receipt(
+    receipt: _NativeReviewReceipt, event: FormalLifecycleEvent
+) -> bool:
+    # Use the existing typed worker boundary. ACCEPT stores semantic input;
+    # the invocation-local REVIEW_RESULT isn't retained in that envelope.
+    from investment_strategy.scheduled_agent_runtime import WorkerRequest
+    from investment_strategy.scheduled_agent_worker import parse_worker_result
+
+    record = receipt.accept
+    try:
+        worker = parse_worker_result(
+            record.raw_worker_result,
+            WorkerRequest(record.issue_number, record.role, record.action),
+            authorized_change=record.change,
+        )
+    except ValueError:
+        return False
+    typed = worker.typed_result.result
+    evidence = " ".join(
+        (_field(worker.result_content, "Evidence") or worker.result_content).split()
+    )
+    return (
+        not worker.requested_effects
+        and typed.kind.value == event.result_kind
+        and typed.evidence_ref == f"https://github.com/{receipt.repository}/commit/{event.revision}"
+        and _field(receipt.result_body, "Evidence") == (evidence or typed.evidence_ref)
+    )
+
+
+def _settled_openspec_review_nontransitions(
+    events: tuple[FormalLifecycleEvent, ...],
+    lifecycle: tuple[IssueLifecycleEvent, ...],
+    comments: tuple[Mapping[str, object], ...],
+    *,
+    repository: str | None,
+    issue_number: int,
+    change: str,
+) -> tuple[tuple[FormalLifecycleEvent, FormalLifecycleEvent], ...]:
+    """A and B published distinct exact reviews but only one routing edge.
+
+    B independently qualifies that later observed route. Equal successors
+    make it immaterial which call physically produced it; neither physical
+    attribution nor absence of a call follows. Both raw results remain.
+    """
+    if len(events) < 3 or not _lifecycle_integrity(lifecycle):
+        return ()
+    timestamps = {item.event_id: item.created_at for item in lifecycle if item.event == "commented"}
+    routing = tuple(item for item in lifecycle if item.event != "commented")
+    result: list[tuple[FormalLifecycleEvent, FormalLifecycleEvent]] = []
+    for index in range(1, len(events) - 1):
+        prior, stale, fresh = events[index - 1 : index + 2]
+        if (
+            (stale.role, stale.action) != _REVIEW_OPENSPEC
+            or (fresh.role, fresh.action) != _REVIEW_OPENSPEC
+            or stale.result_kind not in {"pass", "findings"}
+            or stale.result_kind != fresh.result_kind
+            or stale.successor is None
+            or stale.successor != fresh.successor
+            or (stale.revision, stale.default_branch_revision)
+            == (fresh.revision, fresh.default_branch_revision)
+            or prior.successor != _REVIEW_OPENSPEC
+            or any(
+                not item.valid or (item.issue_number, item.change) != (issue_number, change)
+                for item in (prior, stale, fresh)
+            )
+            or not _formal_interval_is_bound(events, index - 1, lifecycle)
+        ):
+            continue
+        a = _bind_native_review_receipt(stale, comments, lifecycle, repository)
+        b = _bind_native_review_receipt(fresh, comments, lifecycle, repository)
+        if (
+            a is None
+            or b is None
+            or a.repository != b.repository
+            or a.accept.request_body_sha256 == b.accept.request_body_sha256
+            or stale.comment_id is None
+            or fresh.comment_id is None
+            or not (
+                a.accept.request_comment_id
+                < a.accept_id
+                < stale.comment_id
+                < b.accept.request_comment_id
+                < b.accept_id
+                < fresh.comment_id
+            )
+            or any(
+                timestamps.get(receipt.accept_id) != receipt.accept_at
+                or sum(row.get("id") == receipt.accept_id for row in comments) != 1
+                or sum(
+                    (item.application_correlation or "").startswith(
+                        f"application:{receipt.accept.request_comment_id}:"
+                    )
+                    for item in events
+                )
+                != 1
+                or not _accepted_review_matches_receipt(receipt, event)
+                for receipt, event in ((a, stale), (b, fresh))
+            )
+        ):
+            continue
+        limit = "9999-12-31T23:59:59Z"
+        prior_at = timestamps.get(prior.comment_id) or ""
+        next_at = (
+            timestamps.get(events[index + 2].comment_id) or "" if index + 2 < len(events) else limit
+        )
+        if not prior_at < a.accept_at < a.result_at < b.accept_at < b.result_at < next_at or any(
+            _NATIVE_ISSUE_TIME.fullmatch(time or "") is None
+            for time in (
+                prior_at,
+                a.accept_at,
+                a.result_at,
+                b.accept_at,
+                b.result_at,
+                next_at,
+                *(item.created_at for item in routing),
+            )
+        ):
+            continue
+        # Between unlike event kinds only native times order records. The
+        # removal/addition may be co-timed and ordered by native event IDs.
+        admitted = [
+            (item.event, item.label)
+            for item in routing
+            if prior_at < (item.created_at or "") < a.accept_at
+        ]
+        movement = [item for item in routing if a.accept_at <= (item.created_at or "") <= next_at]
+        if (
+            admitted[-1:] != [("labeled", "action:review-openspec")]
+            or [(item.event, item.label, item.actor) for item in movement]
+            != [
+                ("unlabeled", "action:review-openspec", _GITHUB_ACTIONS_BOT),
+                ("labeled", f"action:{fresh.successor[1]}", _GITHUB_ACTIONS_BOT),
+            ]
+            or not b.result_at < (movement[0].created_at or "")
+            or not (movement[-1].created_at or "") < next_at
+        ):
+            continue
+        # No third native Reviewer ACCEPT may compete in the actual route
+        # interval. Other actions/older occurrences stay in ordinary history.
+        if any(
+            _is_github_actions_comment(row)
+            and (other := parse_application_decision(row.get("body"))) is not None
+            and other.disposition == "ACCEPTED"
+            and (other.issue_number, other.change, other.role, other.action)
+            == (issue_number, change, *_REVIEW_OPENSPEC)
+            and other not in (a.accept, b.accept)
+            and (
+                not isinstance(other_at := row.get("created_at"), str)
+                or _NATIVE_ISSUE_TIME.fullmatch(other_at) is None
+                or prior_at <= other_at <= (movement[-1].created_at or "")
+            )
+            for row in comments
+        ):
+            continue
+        result.append((stale, fresh))
+    return tuple(result)
+
+
+def _effective_formal_routing_events(
+    qualification: QualificationInput,
+) -> tuple[FormalLifecycleEvent, ...]:
+    """One view for current and pending label qualification; keep full history."""
+
+    events = qualification.events
+    bound = qualification._unrouted_openspec_review
+    if (
+        bound is None
+        or bound[1].current_revision != qualification.current_revision
+        or qualification.recovery_events
+        or qualification.state != "open"
+        or events.count(bound[0]) != 1
+    ):
+        return events
+    retired, _ = bound
+    if (retired.issue_number, retired.change) != (qualification.issue_number, qualification.change):
+        return events
+    index = events.index(retired)
+    if index == 0:
+        return events  # Never manufacture the missing Reviewer admission.
+    prior = events[index - 1]
+    if (
+        not prior.valid
+        or prior.issue_number != qualification.issue_number
+        or prior.change != qualification.change
+        or prior.successor != _REVIEW_OPENSPEC
+        or not _formal_interval_is_bound(events, index - 1, qualification.lifecycle_events)
+    ):
+        return events
+    if index + 1 == len(events):
+        if qualification.current_routing != _REVIEW_OPENSPEC:
+            return events  # Ordinary readback owns any actual successor movement.
+        next_order = None
+    else:
+        following = events[index + 1]
+        # Only a separately attributed Reviewer result can follow this
+        # unchanged occurrence. Keep any unrelated or unqualified result in
+        # the ordinary fold, which will expose its contradiction.
+        if (
+            not following.valid
+            or (following.issue_number, following.change, following.role, following.action)
+            != (qualification.issue_number, qualification.change, *_REVIEW_OPENSPEC)
+            or following.application_correlation is None
+            or _same_application_intent(retired, following)
+            or (following.revision, following.default_branch_revision)
+            == (retired.revision, retired.default_branch_revision)
+        ):
+            return events
+        next_order = _comment_order_key(following, qualification.lifecycle_events)
+        if next_order is None:
+            return events
+    retired_order = _comment_order_key(retired, qualification.lifecycle_events)
+    if retired_order is None or (next_order is not None and next_order[0] <= retired_order[0]):
+        return events
+    for item in qualification.lifecycle_events:
+        if (
+            item.created_at is not None
+            and item.created_at >= retired_order[0]
+            and (next_order is None or item.created_at <= next_order[0])
+            and (
+                item.event in {"closed", "reopened"}
+                or (
+                    item.event in {"labeled", "unlabeled"}
+                    and item.label is not None
+                    and item.label.startswith(_ACTION_LABEL_PREFIX)
+                )
+            )
+        ):
+            # A real movement (even an ABA or a timestamp tie) cannot be
+            # erased by knowing this Application never entered its mutator.
+            return events
+    return events[:index] + events[index + 1 :]
+
+
 def qualify_current_formal_consequence(
     qualification: QualificationInput,
 ) -> QualificationDecision:
@@ -1805,10 +2308,21 @@ def qualify_current_formal_consequence(
             recovery = _qualify_administrative_recovery(qualification)
             if recovery is not None:
                 return recovery
-    if not qualification.events:
+    routing_events = _effective_formal_routing_events(qualification)
+    removed_with_no_call_proof = routing_events != qualification.events
+    if routing_events and qualification._settled_openspec_review_nontransitions:
+        historical_only = {
+            stale
+            for stale, settled in qualification._settled_openspec_review_nontransitions
+            # This cannot qualify pending B, even at B's accepted successor.
+            # A later pending result may consume B as an already proven edge.
+            if qualification.mode == "current" or settled != routing_events[-1]
+        }
+        routing_events = tuple(event for event in routing_events if event not in historical_only)
+    if not routing_events:
         return _indeterminate("formal-lifecycle-evidence-missing")
 
-    latest = qualification.events[-1]
+    latest = routing_events[-1]
     if (
         not latest.valid
         or latest.issue_number != qualification.issue_number
@@ -1830,7 +2344,7 @@ def qualify_current_formal_consequence(
         if not qualification.recovery_events
         else _comment_order_key(qualification.recovery_events[-1], qualification.lifecycle_events)
     )
-    for event in reversed(qualification.events):
+    for event in reversed(routing_events):
         if (
             last_recovery_order is not None
             and _comment_order_key(event, qualification.lifecycle_events) is not None
@@ -1850,7 +2364,14 @@ def qualify_current_formal_consequence(
         relevant_suffix.append(event)
     relevant_suffix.reverse()
     suffix = tuple(relevant_suffix)
-    return _qualify_lifecycle_projection(qualification, suffix)
+    decision = _qualify_lifecycle_projection(qualification, suffix)
+    if (
+        decision.qualified
+        and removed_with_no_call_proof
+        and (bound := qualification._unrouted_openspec_review) is not None
+    ):
+        decision = replace(decision, historical_unrouted_openspec_review=bound[1])
+    return decision
 
 
 def _qualify_lifecycle_projection(

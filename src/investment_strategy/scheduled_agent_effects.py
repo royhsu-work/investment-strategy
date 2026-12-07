@@ -3733,13 +3733,12 @@ class GitHubEffectAdapter:
                 return False
         elif not at_source_frontier and not at_accepted_successor_frontier:
             return False
-        formal_comments = self._formal_comments(require_complete=terminal_postcondition)
+        formal_comments = self._formal_comments(require_complete=True)
         lifecycle_events = (
-            self._formal_lifecycle_events(require_complete=terminal_postcondition)
-            if formal_comments
-            else ()
+            self._formal_lifecycle_events(require_complete=True) if formal_comments else ()
         )
         qualification_input = build_qualification_input(
+            repository=self.repository,
             issue_number=self.source.issue_number,
             change=self.authorized_change,
             state=observation.state,
@@ -3809,6 +3808,19 @@ class GitHubEffectAdapter:
                     authorization_ancestry=tuple(ancestry),
                 )
         qualified = qualify_current_formal_consequence(qualification_input)
+        if not qualified.qualified and not terminal_postcondition:
+            from investment_strategy.issue_comment_bridge import (
+                observe_unrouted_openspec_review_for_qualification,
+            )
+
+            qualification_input = observe_unrouted_openspec_review_for_qualification(
+                self.repository,
+                self.token,
+                qualification_input,
+                comments=formal_comments,
+                read=_github_json,
+            )
+            qualified = qualify_current_formal_consequence(qualification_input)
         if not terminal_postcondition:
             return qualified.qualified
         # A closed Issue is attributable to this accepted request only when
