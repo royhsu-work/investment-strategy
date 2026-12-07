@@ -28,7 +28,7 @@ STAMP = "2026-12-05T18:44:00Z"
 PREFIX = "https://api.github.com/repos/"
 
 
-@pytest.mark.parametrize("case", ("applicable-scope", "opaque"))
+@pytest.mark.parametrize("case", ("applicable-scope", "opaque", "current-review"))
 def test_dispatch_reuses_current_marker_scope_without_historical_inventory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -54,7 +54,20 @@ def test_dispatch_reuses_current_marker_scope_without_historical_inventory(
         "Previously reviewed carrier",
         (fork,),
     )
-    default = git.commit({"notes.txt": "nonsemantic advance"}, "Advance default", (fork,))
+    default_spec = current_marker_canonical
+    if case == "current-review":
+        default_spec = default_spec.replace(
+            "Actual T MUST earn its own exact native Quality and strict OpenSpec gates.",
+            "Actual T MUST earn exact native Quality and strict OpenSpec validation.",
+            1,
+        )
+        assert default_spec != current_marker_canonical
+    default = git.commit(
+        {"notes.txt": "Advance default.", SPEC: default_spec},
+        "Advance default",
+        (fork,),
+    )
+    reviewed_default = default if case == "current-review" else fork
     git.main = default
     git.git("update-ref", "refs/heads/main", default)
     git.set_head(head)
@@ -71,9 +84,9 @@ def test_dispatch_reuses_current_marker_scope_without_historical_inventory(
         "body": (
             "REVIEW_RESULT\nWorkflow: #322\n"
             f"Change: {git.issue_change}\nRole: reviewer\nAction: review-openspec\n"
-            f"Result: PASS\nRevision: {head}\nDefault-Branch-Revision: {fork}\n"
+            f"Result: PASS\nRevision: {head}\nDefault-Branch-Revision: {reviewed_default}\n"
             f"Application-Correlation: application:11:322:{git.issue_change}:reviewer:"
-            f"review-openspec:pass:{fork}\n"
+            f"review-openspec:pass:{reviewed_default}\n"
             "Repository-derived successor: Executor / implement-change\n"
             "Evidence: exact previously approved artifacts.\n"
         ),
@@ -152,7 +165,7 @@ def test_dispatch_reuses_current_marker_scope_without_historical_inventory(
                 raw = base64.b64encode(
                     {
                         (fork, SPEC): current_marker_canonical,
-                        (default, SPEC): current_marker_canonical,
+                        (default, SPEC): default_spec,
                     }.get((revision, git_path), git.git("show", f"{revision}:{git_path}")).encode()
                 ).decode()
                 return {"sha": entry["sha"], "encoding": "base64", "content": raw}
