@@ -535,7 +535,9 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     decision = bridge.parse_application_decision(accept["body"])
     assert decision is not None
     projected_ready = case in {"projected-ready", "wrong-projection"}
-    review_tree = prepared.marker_normalization.tree if case == "projected-ready" else "0" * 40
+    projected = prepared.marker_normalization
+    assert projected is not None
+    review_tree = projected.tree if case == "projected-ready" else "0" * 40
     review = comment(
         706 if projected_ready else 713,
         "\n".join(

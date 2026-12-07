@@ -200,7 +200,7 @@ def test_new_review_only_reconstructs_history_when_deliveries_can_be_carried(
 
     old_review = event(1, "reviewer", "review-openspec", "pass", "d" * 40)
     new_review = event(4, "reviewer", "review-openspec", "pass", HEAD)
-    events = (
+    events: tuple[FormalLifecycleEvent, ...] = (
         old_review,
         event(2, "executor", "implement-change", "spec-blocker", HEAD),
         event(3, "lead", "resolve-question", "ready-for-openspec-review", HEAD),
