@@ -628,9 +628,9 @@ class QualificationInput:
     ] = ()
     # Only the authenticated builder may bind this view. The historical
     # events tuple stays complete for other evidence consumers.
-    _unrouted_openspec_review: (
-        tuple[FormalLifecycleEvent, UnroutedOpenSpecReviewObservation] | None
-    ) = None
+    _unrouted_openspec_reviews: tuple[
+        tuple[FormalLifecycleEvent, UnroutedOpenSpecReviewObservation], ...
+    ] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -640,9 +640,12 @@ class QualificationDecision:
     provenance: ObservationProvenance
     reason: str
     event: FormalLifecycleEvent | AdministrativeRecoveryEvent | None = None
-    # Present only when the complete routing fold qualified with this exact
-    # historical receipt excluded as a transition. History is still readable.
-    historical_unrouted_openspec_review: UnroutedOpenSpecReviewObservation | None = None
+    # Only bound receipts omitted from a successfully qualified routing fold.
+    historical_unrouted_openspec_reviews: tuple[UnroutedOpenSpecReviewObservation, ...] = ()
+
+    @property
+    def historical_unrouted_openspec_review(self) -> UnroutedOpenSpecReviewObservation | None:
+        return next(iter(reversed(self.historical_unrouted_openspec_reviews)), None)
 
     @property
     def qualified(self) -> bool:
@@ -1183,17 +1186,21 @@ def bind_unrouted_openspec_review(
     comments: tuple[Mapping[str, object], ...],
 ) -> QualificationInput:
     """Bind the exact observed disposition without dropping the historical events."""
+    bound = _bind_unrouted_openspec_review(
+        observation,
+        comments,
+        qualification.events,
+        qualification.lifecycle_events,
+        issue_number=qualification.issue_number,
+        change=qualification.change,
+        current_revision=qualification.current_revision,
+    )
+    if bound is None or any(
+        item[0] == bound[0] for item in qualification._unrouted_openspec_reviews
+    ):
+        return qualification
     return replace(
-        qualification,
-        _unrouted_openspec_review=_bind_unrouted_openspec_review(
-            observation,
-            comments,
-            qualification.events,
-            qualification.lifecycle_events,
-            issue_number=qualification.issue_number,
-            change=qualification.change,
-            current_revision=qualification.current_revision,
-        ),
+        qualification, _unrouted_openspec_reviews=(*qualification._unrouted_openspec_reviews, bound)
     )
 
 
@@ -1281,7 +1288,7 @@ def build_qualification_input(
         for event in recovery_events
     ]
     recovery_events.sort(key=lambda item: _recovery_order_key(item, lifecycle_tuple))
-    return QualificationInput(
+    qualification = QualificationInput(
         issue_number=issue_number,
         change=change,
         state=state,
@@ -1299,19 +1306,6 @@ def build_qualification_input(
         authorization_ancestry=authorization_ancestry,
         allow_successor_frontier=allow_successor_frontier,
         one_time_human_handoff=human_handoffs == 1,
-        _unrouted_openspec_review=(
-            None
-            if not isinstance(unrouted_openspec_review, UnroutedOpenSpecReviewObservation)
-            else _bind_unrouted_openspec_review(
-                unrouted_openspec_review,
-                comment_snapshot,
-                tuple(events),
-                lifecycle_tuple,
-                issue_number=issue_number,
-                change=change,
-                current_revision=current_revision,
-            )
-        ),
         _settled_openspec_review_nontransitions=(
             _settled_openspec_review_nontransitions(
                 tuple(events),
@@ -1338,6 +1332,12 @@ def build_qualification_input(
             else None
         ),
     )
+
+    if isinstance(unrouted_openspec_review, UnroutedOpenSpecReviewObservation):
+        return bind_unrouted_openspec_review(
+            qualification, unrouted_openspec_review, comment_snapshot
+        )
+    return qualification
 
 
 def _indeterminate(
@@ -2065,53 +2065,50 @@ def _settled_openspec_review_nontransitions(
 ) -> tuple[tuple[FormalLifecycleEvent, FormalLifecycleEvent], ...]:
     """A and B published distinct exact reviews but only one routing edge.
 
-    B independently qualifies that later observed route. Equal successors
-    make it immaterial which call physically produced it; neither physical
-    attribution nor absence of a call follows. Both raw results remain.
+    The sole observed edge must match B's independently qualified result,
+    whether or not A had the same successor. This assigns no physical call
+    ownership and preserves both raw results.
     """
     if len(events) < 3 or not _lifecycle_integrity(lifecycle):
         return ()
     timestamps = {item.event_id: item.created_at for item in lifecycle if item.event == "commented"}
     routing = tuple(item for item in lifecycle if item.event != "commented")
     result: list[tuple[FormalLifecycleEvent, FormalLifecycleEvent]] = []
+
+    def is_review(item: FormalLifecycleEvent) -> bool:
+        return (
+            item.valid
+            and (item.issue_number, item.change, item.role, item.action)
+            == (issue_number, change, *_REVIEW_OPENSPEC)
+            and item.result_kind in {"pass", "findings"}
+            and item.successor is not None
+        )
+
     for index in range(1, len(events) - 1):
-        prior, stale, fresh = events[index - 1 : index + 2]
+        prior = events[index - 1]
         if (
-            (stale.role, stale.action) != _REVIEW_OPENSPEC
-            or (fresh.role, fresh.action) != _REVIEW_OPENSPEC
-            or stale.result_kind not in {"pass", "findings"}
-            or stale.result_kind != fresh.result_kind
-            or stale.successor is None
-            or stale.successor != fresh.successor
-            or (stale.revision, stale.default_branch_revision)
-            == (fresh.revision, fresh.default_branch_revision)
+            not prior.valid
+            or (prior.issue_number, prior.change) != (issue_number, change)
             or prior.successor != _REVIEW_OPENSPEC
-            or any(
-                not item.valid or (item.issue_number, item.change) != (issue_number, change)
-                for item in (prior, stale, fresh)
-            )
             or not _formal_interval_is_bound(events, index - 1, lifecycle)
         ):
             continue
-        a = _bind_native_review_receipt(stale, comments, lifecycle, repository)
-        b = _bind_native_review_receipt(fresh, comments, lifecycle, repository)
-        if (
-            a is None
-            or b is None
-            or a.repository != b.repository
-            or a.accept.request_body_sha256 == b.accept.request_body_sha256
-            or stale.comment_id is None
-            or fresh.comment_id is None
-            or not (
-                a.accept.request_comment_id
-                < a.accept_id
-                < stale.comment_id
-                < b.accept.request_comment_id
-                < b.accept_id
-                < fresh.comment_id
-            )
-            or any(
-                timestamps.get(receipt.accept_id) != receipt.accept_at
+        stop = index
+        while stop < len(events) and is_review(events[stop]):
+            stop += 1
+        reviews = events[index:stop]
+        if len(reviews) < 2:
+            continue
+        fresh = reviews[-1]
+        receipts: list[_NativeReviewReceipt] = []
+        for event in reviews:
+            receipt = _bind_native_review_receipt(event, comments, lifecycle, repository)
+            if (
+                receipt is None
+                or not receipt.accept.request_comment_id
+                < receipt.accept_id
+                < (event.comment_id or 0)
+                or timestamps.get(receipt.accept_id) != receipt.accept_at
                 or sum(row.get("id") == receipt.accept_id for row in comments) != 1
                 or sum(
                     (item.application_correlation or "").startswith(
@@ -2121,23 +2118,35 @@ def _settled_openspec_review_nontransitions(
                 )
                 != 1
                 or not _accepted_review_matches_receipt(receipt, event)
-                for receipt, event in ((a, stale), (b, fresh))
-            )
-        ):
+            ):
+                break
+            receipts.append(receipt)
+        if len(receipts) != len(reviews):
             continue
+        pairs = tuple(zip(reviews, receipts, strict=True))
+        if any(
+            left.repository != right.repository
+            or not (left_event.comment_id or 0) < right.accept.request_comment_id
+            or left.result_at >= right.accept_at
+            or (left_event.revision, left_event.default_branch_revision)
+            == (right_event.revision, right_event.default_branch_revision)
+            for (left_event, left), (right_event, right) in zip(pairs, pairs[1:], strict=False)
+        ) or len({receipt.accept.request_body_sha256 for receipt in receipts}) != len(receipts):
+            continue
+        a, b = receipts[0], receipts[-1]
         limit = "9999-12-31T23:59:59Z"
         prior_at = timestamps.get(prior.comment_id) or ""
-        next_at = (
-            timestamps.get(events[index + 2].comment_id) or "" if index + 2 < len(events) else limit
-        )
+        next_at = timestamps.get(events[stop].comment_id) or "" if stop < len(events) else limit
         if not prior_at < a.accept_at < a.result_at < b.accept_at < b.result_at < next_at or any(
             _NATIVE_ISSUE_TIME.fullmatch(time or "") is None
             for time in (
                 prior_at,
                 a.accept_at,
-                a.result_at,
-                b.accept_at,
-                b.result_at,
+                *(
+                    value
+                    for receipt in receipts
+                    for value in (receipt.accept_at, receipt.result_at)
+                ),
                 next_at,
                 *(item.created_at for item in routing),
             )
@@ -2152,7 +2161,8 @@ def _settled_openspec_review_nontransitions(
         ]
         movement = [item for item in routing if a.accept_at <= (item.created_at or "") <= next_at]
         if (
-            admitted[-1:] != [("labeled", "action:review-openspec")]
+            fresh.successor is None
+            or admitted[-1:] != [("labeled", "action:review-openspec")]
             or [(item.event, item.label, item.actor) for item in movement]
             != [
                 ("unlabeled", "action:review-openspec", _GITHUB_ACTIONS_BOT),
@@ -2162,15 +2172,15 @@ def _settled_openspec_review_nontransitions(
             or not (movement[-1].created_at or "") < next_at
         ):
             continue
-        # No third native Reviewer ACCEPT may compete in the actual route
-        # interval. Other actions/older occurrences stay in ordinary history.
+        # Native Reviewer ACCEPTs outside this sequence may not compete.
+        accepted_reviews = tuple(receipt.accept for receipt in receipts)
         if any(
             _is_github_actions_comment(row)
             and (other := parse_application_decision(row.get("body"))) is not None
             and other.disposition == "ACCEPTED"
             and (other.issue_number, other.change, other.role, other.action)
             == (issue_number, change, *_REVIEW_OPENSPEC)
-            and other not in (a.accept, b.accept)
+            and other not in accepted_reviews
             and (
                 not isinstance(other_at := row.get("created_at"), str)
                 or _NATIVE_ISSUE_TIME.fullmatch(other_at) is None
@@ -2179,7 +2189,7 @@ def _settled_openspec_review_nontransitions(
             for row in comments
         ):
             continue
-        result.append((stale, fresh))
+        result.extend((omitted, fresh) for omitted in reviews[:-1])
     return tuple(result)
 
 
@@ -2189,16 +2199,26 @@ def _effective_formal_routing_events(
     """One view for current and pending label qualification; keep full history."""
 
     events = qualification.events
-    bound = qualification._unrouted_openspec_review
+    witnesses = dict(qualification._unrouted_openspec_reviews)
+    for event in qualification.events:
+        if (bound := witnesses.get(event)) is not None:
+            events = _without_unentered_openspec_review(qualification, events, event, bound)
+    return events
+
+
+def _without_unentered_openspec_review(
+    qualification: QualificationInput,
+    events: tuple[FormalLifecycleEvent, ...],
+    retired: FormalLifecycleEvent,
+    observation: UnroutedOpenSpecReviewObservation,
+) -> tuple[FormalLifecycleEvent, ...]:
     if (
-        bound is None
-        or bound[1].current_revision != qualification.current_revision
+        observation.current_revision != qualification.current_revision
         or qualification.recovery_events
         or qualification.state != "open"
-        or events.count(bound[0]) != 1
+        or events.count(retired) != 1
     ):
         return events
-    retired, _ = bound
     if (retired.issue_number, retired.change) != (qualification.issue_number, qualification.change):
         return events
     index = events.index(retired)
@@ -2309,7 +2329,14 @@ def qualify_current_formal_consequence(
             if recovery is not None:
                 return recovery
     routing_events = _effective_formal_routing_events(qualification)
-    removed_with_no_call_proof = routing_events != qualification.events
+    if routing_events == qualification.events:
+        no_call_evidence: tuple[UnroutedOpenSpecReviewObservation, ...] = ()
+    else:
+        no_call_evidence = tuple(
+            observation
+            for original, observation in qualification._unrouted_openspec_reviews
+            if original not in routing_events
+        )
     if routing_events and qualification._settled_openspec_review_nontransitions:
         historical_only = {
             stale
@@ -2365,12 +2392,8 @@ def qualify_current_formal_consequence(
     relevant_suffix.reverse()
     suffix = tuple(relevant_suffix)
     decision = _qualify_lifecycle_projection(qualification, suffix)
-    if (
-        decision.qualified
-        and removed_with_no_call_proof
-        and (bound := qualification._unrouted_openspec_review) is not None
-    ):
-        decision = replace(decision, historical_unrouted_openspec_review=bound[1])
+    if decision.qualified and no_call_evidence:
+        decision = replace(decision, historical_unrouted_openspec_reviews=no_call_evidence)
     return decision
 
 

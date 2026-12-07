@@ -12,8 +12,14 @@ from investment_strategy.scheduled_agent_action_model import (
     next_action,
     role_for,
 )
+from investment_strategy.scheduled_agent_application_bridge import (
+    CompleteNeverCalledWitness,
+    RecoveryProofResult,
+)
 from investment_strategy.scheduled_agent_formal_qualification import (
     QualificationDecision,
+    UnroutedOpenSpecReviewObservation,
+    bind_unrouted_openspec_review,
     build_qualification_input,
     qualify_current_formal_consequence,
 )
@@ -186,6 +192,7 @@ def observe(
     **overrides: Any,
 ) -> tuple[QualificationDecision, tuple[int | None, ...]]:
     missing_comment_event = overrides.pop("missing_comment_event", None)
+    unentered = overrides.pop("unentered", ())
     comment_events = [
         {"id": comment["id"], "event": "commented", "created_at": comment["created_at"]}
         for comment in {entry["id"]: entry for entry in comments}.values()
@@ -205,6 +212,8 @@ def observe(
         lifecycle_events=(*timeline, *comment_events),
         **options,
     )
+    for witness in unentered:
+        qualifier = bind_unrouted_openspec_review(qualifier, witness, tuple(comments))
     return qualify_current_formal_consequence(qualifier), tuple(
         event.comment_id for event in qualifier.events
     )
@@ -225,8 +234,32 @@ def test_findings_can_use_the_same_observed_successor_without_projected_tree() -
     assert decision.qualified, decision
 
 
-def test_full_completed_and_closed_chain_still_needs_canonical_terminal_readback() -> None:
-    comments, timeline = snapshots()
+@pytest.mark.parametrize(
+    ("older_kind", "fresh_kind", "actual_routing"),
+    [
+        ("findings", "pass", EXECUTOR),
+        ("pass", "findings", ("lead", "resolve-question")),
+    ],
+)
+def test_changed_verdict_uses_only_the_actual_fresh_successor(
+    older_kind: str, fresh_kind: str, actual_routing: tuple[str, str]
+) -> None:
+    comments, timeline = snapshots(kind_a=older_kind, kind_b=fresh_kind)
+    outcome, raw = observe(comments, timeline, current_routing=actual_routing)
+    assert outcome.qualified and outcome.event is not None and outcome.event.comment_id == 108
+    assert raw == (100, 104, 108)
+    old_action = "implement-change" if older_kind == "pass" else "resolve-question"
+    timeline[-1]["label"] = {"name": f"action:{old_action}"}
+    old_routing = EXECUTOR if older_kind == "pass" else ("lead", "resolve-question")
+    wrong, _ = observe(comments, timeline, current_routing=old_routing)
+    assert not wrong.qualified
+
+
+@pytest.mark.parametrize("older_kind", ["pass", "findings"])
+def test_full_completed_and_closed_chain_still_needs_canonical_terminal_readback(
+    older_kind: str,
+) -> None:
+    comments, timeline = snapshots(kind_a=older_kind)
     chain = (
         ("implement-change", "ready", "review-implementation"),
         ("review-implementation", "pass", "merge-implementation-pr"),
@@ -274,8 +307,9 @@ def test_pending_b_cannot_gain_authority_from_passive_view(applied: bool) -> Non
     assert not decision.qualified
 
 
-def test_later_pending_result_can_consume_the_observed_historical_edge() -> None:
-    comments, timeline = snapshots()
+@pytest.mark.parametrize("older_kind", ["pass", "findings"])
+def test_later_pending_result_can_consume_the_observed_historical_edge(older_kind: str) -> None:
+    comments, timeline = snapshots(kind_a=older_kind)
     comments.append(formal(110, 111, 12, "implement-change", "ready", B_HEAD, B_DEFAULT))
     decision, _ = observe(
         comments,
@@ -297,10 +331,12 @@ def test_later_pending_result_can_consume_the_observed_historical_edge() -> None
         "tie B",
         "wrong removal",
         "missing removal",
+        "wrong actor",
         "duplicate route",
         "aba",
         "receipt edited",
         "receipt wrong repo",
+        "explicit repository mismatch",
         "accept wrong repo",
         "accept edited",
         "accept wrong author",
@@ -308,8 +344,8 @@ def test_later_pending_result_can_consume_the_observed_historical_edge() -> None
         "accept not on timeline",
         "duplicate accept",
         "duplicate formal",
-        "different successor",
         "wrong intent H",
+        "same exact target",
         "wrong intent evidence",
         "third competing ACCEPT",
         "stale current default without ancestry",
@@ -326,6 +362,8 @@ def test_incomplete_or_competing_evidence_is_not_projected(defect: str) -> None:
         timeline[-2]["label"] = {"name": "action:resolve-question"}
     elif defect == "missing removal":
         timeline.pop(-2)
+    elif defect == "wrong actor":
+        timeline[-1]["actor"] = {"login": "collaborator"}
     elif defect == "duplicate route":
         timeline.append(route(1013, 11, "labeled", "implement-change"))
     elif defect == "aba":
@@ -339,6 +377,8 @@ def test_incomplete_or_competing_evidence_is_not_projected(defect: str) -> None:
         comments[2]["updated_at"] = stamp(6)
     elif defect == "receipt wrong repo":
         comments[2]["issue_url"] = ISSUE_URL.replace("owner", "other")
+    elif defect == "explicit repository mismatch":
+        options["repository"] = "owner/another-repo"
     elif defect == "accept wrong repo":
         comments[1]["issue_url"] = ISSUE_URL.replace("owner", "other")
     elif defect == "accept edited":
@@ -353,8 +393,6 @@ def test_incomplete_or_competing_evidence_is_not_projected(defect: str) -> None:
         comments.append({**comments[3], "id": 105})
     elif defect == "duplicate formal":
         comments.append({**comments[4], "id": 109, "created_at": stamp(9), "updated_at": stamp(9)})
-    elif defect == "different successor":
-        comments, timeline = snapshots(kind_a="findings")
     elif defect == "wrong intent H":
         comments[3] = acceptance(
             106,
@@ -365,6 +403,11 @@ def test_incomplete_or_competing_evidence_is_not_projected(defect: str) -> None:
             "pass",
             f"Default-Branch-Revision: {B_DEFAULT} Integration-Tree: {TREE}",
         )
+    elif defect == "same exact target":
+        evidence = f"Default-Branch-Revision: {A_DEFAULT} Integration-Tree: {TREE}"
+        comments[3] = acceptance(106, 107, 7, A_HEAD, A_DEFAULT, "pass", evidence)
+        comments[4] = formal(106, 108, 8, "review-openspec", "pass", A_HEAD, A_DEFAULT, evidence)
+        options["authorization_ancestry"] = ((A_DEFAULT, LIVE_DEFAULT),)
     elif defect == "wrong intent evidence":
         comments[3] = acceptance(106, 107, 7, B_HEAD, B_DEFAULT, "pass", "wrong evidence")
     elif defect == "third competing ACCEPT":
@@ -382,3 +425,60 @@ def test_ordinary_route_needs_neither_live_no_call_proof_nor_paired_accepts() ->
     decision, raw = observe([comments[0], comments[4]], timeline)
     assert decision.qualified, decision
     assert raw == (100, 108)
+
+
+def test_repeated_unentered_reviews_can_use_the_same_original_source() -> None:
+    comments, timeline = snapshots()
+    witnesses = []
+    for accepted, receipt, request, default in (
+        (comments[1], comments[2], 102, A_DEFAULT),
+        (comments[3], comments[4], 106, B_DEFAULT),
+    ):
+        digest = sha(str(accepted["body"]))
+        witnesses.append(
+            UnroutedOpenSpecReviewObservation(
+                REPO,
+                int(str(receipt["id"])),
+                sha(str(receipt["body"])),
+                digest,
+                f"application:{request}:529:{CHANGE}:reviewer:review-openspec:pass:{default}",
+                TREE,
+                LIVE_DEFAULT,
+                RecoveryProofResult(
+                    "NOT_APPLIED",
+                    "SUCCESSOR",
+                    CompleteNeverCalledWitness(request, 1, digest, ((request, 1, request),)),
+                    "SUCCESSOR",
+                    1,
+                ),
+            )
+        )
+    options = {
+        "current_routing": REVIEW,
+        "authorization_ancestry": ((A_DEFAULT, LIVE_DEFAULT), (B_DEFAULT, LIVE_DEFAULT)),
+    }
+    settled, raw = observe(comments, timeline[:-2], unentered=tuple(witnesses), **options)
+    assert settled.qualified and settled.event is not None and settled.event.comment_id == 100
+    assert raw == (100, 104, 108)
+    incomplete, _ = observe(comments, timeline[:-2], unentered=tuple(witnesses[-1:]), **options)
+    assert not incomplete.qualified
+
+
+def test_actual_third_review_edge_remains_valid_without_prior_artifacts() -> None:
+    comments, timeline = snapshots(kind_b="findings")
+    comments.extend(
+        (
+            acceptance(110, 111, 12, TREE, LIVE_DEFAULT, "pass", "Current exact review."),
+            formal(
+                110, 112, 13, "review-openspec", "pass", TREE, LIVE_DEFAULT, "Current exact review."
+            ),
+        )
+    )
+    timeline = [
+        *timeline[:-2],
+        route(1013, 15, "unlabeled", "review-openspec"),
+        route(1014, 15, "labeled", "implement-change"),
+    ]
+    outcome, raw = observe(comments, timeline)
+    assert outcome.qualified and outcome.event is not None and outcome.event.comment_id == 112
+    assert raw == (100, 104, 108, 112)

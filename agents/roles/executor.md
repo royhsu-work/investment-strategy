@@ -20,6 +20,9 @@ Content-addressed ingress may contain only unreferenced Git blobs and an exact p
 manifest. Executor does not create the tree/commit/ref through worker prose; repository application
 does so after fresh reauthorization and observes all postconditions. A material semantic change is a
 Lead correction and requires a new independent review-openspec gate.
+When fresh evidence proves the live PR needs validation-only Lead and independent OpenSpec review,
+return the existing no-file `SPEC_BLOCKER`: set `evidence_ref` to the exact PR-head commit URL and
+include `Default-Branch-Revision: <sha>` for the observed default in Evidence. Request no effects.
 
 When a previous implementation PR was closed without merge following either an application-accepted
 Reviewer FINDINGS transition back to `implement-change` or an application-accepted Lead

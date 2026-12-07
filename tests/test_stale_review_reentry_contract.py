@@ -46,6 +46,7 @@ TREE = "e" * 40
         ("formal-durable-successor-never-called", "NONE"),
         ("formal-durable-readback-control", "RESUMABLE"),
         ("formal-durable-earlier-lead-revision", "NONE"),
+        ("formal-durable-direct-review", "NONE"),
         ("head-moved-default-same", "ABORTED"),
         ("not-stale", "RESUMABLE"),
         ("route-moved", "INVALID"),
@@ -57,6 +58,11 @@ TREE = "e" * 40
 def test_native_readonly_owner_ends_only_the_exact_stale_review_intent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, expected: str
 ) -> None:
+    evidence = (
+        "Direct exact review with no integration projection."
+        if case == "formal-durable-direct-review"
+        else f"Default-Branch-Revision: {OLD} Integration-Tree: {TREE}"
+    )
     raw = json.dumps(
         {
             "issue_number": SOURCE.issue_number,
@@ -65,7 +71,7 @@ def test_native_readonly_owner_ends_only_the_exact_stale_review_intent(
             "change": CHANGE,
             "result_kind": "pass",
             "evidence_ref": f"https://github.com/{REPO}/commit/{HEAD}",
-            "result_content": f"Default-Branch-Revision: {OLD} Integration-Tree: {TREE}",
+            "result_content": evidence,
             "requested_effects": [],
             "_semantic_intent_version": 2,
         }
@@ -81,7 +87,7 @@ def test_native_readonly_owner_ends_only_the_exact_stale_review_intent(
             "Result: PASS",
             f"Revision: {HEAD}",
             f"Default-Branch-Revision: {OLD}",
-            f"Evidence: Default-Branch-Revision: {OLD} Integration-Tree: {TREE}",
+            f"Evidence: {evidence}",
             "Application-Correlation: "
             + app.formal_application_correlation(
                 SOURCE,
@@ -411,6 +417,7 @@ def test_native_readonly_owner_ends_only_the_exact_stale_review_intent(
         "first-formal-never-called",
         "formal-durable-successor-never-called",
         "formal-durable-earlier-lead-revision",
+        "formal-durable-direct-review",
     }:
         return
     monkeypatch.setattr(dispatch, "_github_json", runtime_read)

@@ -171,6 +171,7 @@ from investment_strategy.scheduled_agent_runtime import (
 from investment_strategy.scheduled_agent_validation_resource import (
     NativeQualityAttempt,
     NativeQualityJobTiming,
+    OpenSpecReviewTarget,
     _ancestor_comparison_paths,
     _content_sha_at,
     _content_text_at,
@@ -184,6 +185,8 @@ from investment_strategy.scheduled_agent_validation_resource import (
     native_quality_job_timing,
     native_quality_setup_failure_index,
     native_quality_witness_matches,
+    openspec_review_needs_integration,
+    openspec_review_projection_is_current,
     openspec_review_revision_applies,
     qualify_native_quality_job,
     read_native_quality_attempt,
@@ -15976,48 +15979,62 @@ def observe_unrouted_openspec_review_for_qualification(
         or qualify_current_formal_consequence(qualification).qualified
     ):
         return qualification
-    reviews = [
-        event
-        for event in qualification.events
-        if event.valid
-        and event.issue_number == qualification.issue_number
-        and event.change == qualification.change
-        and event.application_correlation != qualification.expected_application_correlation
-        and (event.role, event.action) == ("reviewer", "review-openspec")
-        and event.result_kind in {"pass", "findings"}
-    ]
-    if not reviews:
-        return qualification
-    # Only the previous review may be unrouted when a fresh one is already
-    # being applied. Otherwise the most recent Reviewer result is the cause
-    # under consideration. Neither case searches unrelated old transports.
-    candidates = [reviews[-2], reviews[-1]] if len(reviews) > 1 else [reviews[-1]]
-    for event in candidates:
+    # Only the immediately adjacent Reviewers in the current formal suffix
+    # can be a displaced occurrence. Don't search other transport history.
+    reviews: list[FormalLifecycleEvent] = []
+    for event in reversed(qualification.events):
+        if not (
+            event.valid
+            and event.issue_number == qualification.issue_number
+            and event.change == qualification.change
+            and (event.role, event.action) == ("reviewer", "review-openspec")
+            and event.result_kind in {"pass", "findings"}
+        ):
+            if reviews:
+                break
+            continue
+        reviews.append(event)
+    qualified = qualification
+    observed_ids: set[int | None] = set()
+    for event in reversed(reviews):
+        if event.application_correlation == qualification.expected_application_correlation:
+            continue
         observed = _observe_stale_unrouted_review_effect(
             repository, token, event=event, comments=comments, current_revision=current, read=read
         )
         if observed is None:
             continue
-        qualified = bind_unrouted_openspec_review(qualification, observed, comments)
-        if event == qualification.events[-1] and len(qualification.events) > 1:
-            predecessor = qualification.events[-2].default_branch_revision
-            if (
-                predecessor is not None
-                and predecessor != current
-                and (predecessor, current) not in qualification.authorization_ancestry
-            ):
-                ancestry = _authorization_ancestry(
-                    repository,
-                    token,
-                    authorization_revision=predecessor,
-                    current_revision=current,
-                    read=read,
-                )
-                if ancestry is None:
-                    continue
+        with_review = bind_unrouted_openspec_review(qualified, observed, comments)
+        if with_review is qualified:
+            continue
+        qualified = with_review
+        observed_ids.add(event.comment_id)
+        # The route may have exposed an older original Lead result; prove
+        # only that newly relevant ancestry and retain it across observations.
+        remaining = next(
+            (
+                item
+                for item in reversed(qualification.events)
+                if item.comment_id not in observed_ids
+            ),
+            None,
+        )
+        predecessor = None if remaining is None else remaining.default_branch_revision
+        if (
+            predecessor is not None
+            and predecessor != current
+            and (predecessor, current) not in qualified.authorization_ancestry
+        ):
+            ancestry = _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=predecessor,
+                current_revision=current,
+                read=read,
+            )
+            if ancestry is not None:
                 qualified = replace(
-                    qualified,
-                    authorization_ancestry=(*qualification.authorization_ancestry, *ancestry),
+                    qualified, authorization_ancestry=(*qualified.authorization_ancestry, *ancestry)
                 )
         if qualify_current_formal_consequence(qualified).qualified:
             return qualified
@@ -17238,25 +17255,30 @@ def qualify_application_completion(
     # The shared view kept the old actual REVIEW_RESULT as history and
     # authenticated only its unentered successor. It is no longer a current
     # routing contender, not an aborted/never-executed original intent.
-    historical_review = (
-        None if frontier is None else frontier.decision.historical_unrouted_openspec_review
+    historical_reviews = (
+        frontier.decision.historical_unrouted_openspec_reviews
+        if frontier is not None and (source.role, source.action) == ("reviewer", "review-openspec")
+        else ()
     )
-    if historical_review is not None:
-        witness = historical_review.successor_proof.witness
-        if isinstance(witness, CompleteNeverCalledWitness):
-            historical_requests = {
-                item.request_comment_id
-                for item in relevant_decisions
-                if item.request_comment_id == witness.request_comment_id
-                and _accepted_decision_sha256(item, issue_comments)
-                == historical_review.accepted_decision_sha256
-            }
-            relevant_decisions = [
-                item
-                for item in relevant_decisions
-                if item.request_comment_id not in historical_requests
-            ]
-            current_request_ids.difference_update(historical_requests)
+    historical_digests = {
+        witness.request_comment_id: review.accepted_decision_sha256
+        for review in historical_reviews
+        if isinstance(witness := review.successor_proof.witness, CompleteNeverCalledWitness)
+    }
+    if historical_digests:
+        historical_requests = {
+            item.request_comment_id
+            for item in relevant_decisions
+            if item.request_comment_id in historical_digests
+            and _accepted_decision_sha256(item, issue_comments)
+            == historical_digests[item.request_comment_id]
+        }
+        relevant_decisions = [
+            item
+            for item in relevant_decisions
+            if item.request_comment_id not in historical_requests
+        ]
+        current_request_ids.difference_update(historical_requests)
     # Proven pre-write failures can be terminal without a formal ACTION_RESULT:
     # no repository effect occurred to warrant a semantic successor. When a
     # genuinely newer ingress is observed, retire that one no-effect ACCEPT
@@ -17992,6 +18014,87 @@ def _current_prewrite_marker_completion(
         return blocked
 
 
+def _executor_formal_slot_clear(
+    source: WorkerRequest,
+    frontier: CurrentFrontier,
+    comments: tuple[Mapping[str, object], ...],
+) -> bool:
+    """Inspect current formal ownership, not physical outcome or historical Runs."""
+    decisions = _application_decisions(comments)
+    for record in decisions:
+        if (
+            record.disposition != "ACCEPTED"
+            or record.issue_number != source.issue_number
+            or record.change != frontier.change
+            or (record.role, record.action) != (source.role, source.action)
+            or not (
+                _belongs_to_current_frontier(record.request_comment_id, frontier)
+                or _accepted_intent_owns_frontier(record, frontier, source=source)
+            )
+        ):
+            continue
+        if (
+            sum(row.request_comment_id == record.request_comment_id for row in decisions) != 1
+            or _accepted_decision_sha256(record, comments) is None
+            or hashlib.sha256(record.raw_worker_result.encode()).hexdigest()
+            != record.worker_result_sha256
+            or not _implementation_development_save(
+                parse_effect_batch(
+                    record.raw_worker_result, source, authorized_change=frontier.change
+                )
+            )
+        ):
+            return False
+    return True
+
+
+def _legacy_executor_review_gap(
+    repository: str,
+    token: str,
+    *,
+    head: str,
+    reviewed_default: str,
+    current_default: str,
+    current_canonical: tuple[bytes, dict[bytes, bytes]],
+    read: GitHubReader,
+    on_unavailable_target: Callable[[], None],
+) -> bool:
+    """Compare the legacy reviewed checkout to the viable live H/D projection."""
+    if reviewed_default == current_default:
+        return False
+    old_blob = _content_sha_at(repository, token, path=_MARKER_SPEC_PATH, revision=reviewed_default)
+    new_blob = _content_sha_at(repository, token, path=_MARKER_SPEC_PATH, revision=current_default)
+    if old_blob is None or new_blob is None or old_blob == new_blob:
+        return False
+    old = _canonical_sections(
+        _content_text_at(
+            repository, token, path=_MARKER_SPEC_PATH, revision=reviewed_default
+        ).encode()
+    )
+    if old is None or old == current_canonical:
+        return False
+    if (
+        _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=reviewed_default,
+            current_revision=head,
+            read=read,
+        )
+        is None
+        or _content_sha_at(repository, token, path=_MARKER_SPEC_PATH, revision=head) != old_blob
+    ):
+        return False
+    try:
+        _, current = native_openspec_integration(
+            repository, token, head=head, default=current_default
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        on_unavailable_target()
+        raise
+    return current.normalized.get(_MARKER_SPEC_PATH) == ("100644", "blob", new_blob)
+
+
 def qualify_fresh_marker_preparation(
     repository: str,
     token: str,
@@ -18001,6 +18104,8 @@ def qualify_fresh_marker_preparation(
     current_revision: str,
     read: GitHubReader,
     current_dispatch_identity: tuple[int, int] | None = None,
+    observe_review_gap: Callable[[OpenSpecReviewTarget], None] | None = None,
+    review_gap_only: bool = False,
 ) -> bool | ApplicationCompletion:
     """Read current task-marker preparation; not a plan, receipt, or mutation."""
     if (
@@ -18046,6 +18151,13 @@ def qualify_fresh_marker_preparation(
         )
         if not qualified or frontier is None or frontier.change != change:
             return False
+        if review_gap_only and (
+            not isinstance(frontier.event, FormalLifecycleEvent)
+            or (frontier.event.role, frontier.event.action, frontier.event.result_kind)
+            != ("reviewer", "review-openspec", "pass")
+            or frontier.event.default_branch_revision == current_revision
+        ):
+            return False
         prs = _claimed_open_carriers(
             repository,
             token,
@@ -18082,7 +18194,17 @@ def qualify_fresh_marker_preparation(
         if slices is None:
             return False
 
+        review_gap = False
+        target = OpenSpecReviewTarget(
+            repository, pr, change, branch, head, default_branch, current_revision
+        )
+
+        def report_review_gap() -> None:
+            if observe_review_gap is not None:
+                observe_review_gap(target)
+
         def context(event: FormalLifecycleEvent, _task_ids: tuple[str, ...]) -> bool:
+            nonlocal review_gap
             reviewed, historical = event.revision, event.default_branch_revision
             eligible, reviewed_tree = _current_review_tree_receipt(event, comments)
             if not eligible:
@@ -18106,25 +18228,46 @@ def qualify_fresh_marker_preparation(
                         head, current_revision, now.tree, now.normalized, now.generated
                     ),
                 )
-            return (
-                reviewed is not None
-                and historical is not None
-                and openspec_review_revision_applies(
+            if (
+                reviewed is None
+                or historical is None
+                or not openspec_review_revision_applies(
                     repository, token, change=change, reviewed_revision=reviewed, head_revision=head
                 )
-                and (
-                    historical == current_revision
-                    or _marker_governed_path_scope(
-                        repository,
-                        token,
-                        before=historical,
-                        after=current_revision,
-                        task_path=None,
-                        allow_additive_marker=False,
-                        fresh_marker_correction=True,
-                    )
-                    is not None
+            ):
+                return False
+            if (
+                event == frontier.event
+                and sum(row.get("id") == event.comment_id for row in comments) == 1
+                and reviewed == head
+                and openspec_review_needs_integration(carrier)
+                and _legacy_executor_review_gap(
+                    repository,
+                    token,
+                    head=head,
+                    reviewed_default=historical,
+                    current_default=current_revision,
+                    current_canonical=canonical,
+                    read=read,
+                    on_unavailable_target=report_review_gap,
                 )
+            ):
+                report_review_gap()
+                # Scope derivation may finish, but this is never review applicability.
+                review_gap = True
+                return True
+            return not review_gap_only and (
+                historical == current_revision
+                or _marker_governed_path_scope(
+                    repository,
+                    token,
+                    before=historical,
+                    after=current_revision,
+                    task_path=None,
+                    allow_additive_marker=False,
+                    fresh_marker_correction=True,
+                )
+                is not None
             )
 
         scoped = _ordinary_implementation_scope(
@@ -18143,6 +18286,8 @@ def qualify_fresh_marker_preparation(
             semantic_context=context,
         )
         if scoped is None:
+            if review_gap_only or review_gap:
+                return False
             correction = _reviewed_correction_marker(
                 repository,
                 token,
@@ -18175,6 +18320,18 @@ def qualify_fresh_marker_preparation(
                 checked for later in slices[index + 1 :] for _, checked in later
             ):
                 return False
+        if review_gap:
+            # Keep only ordinary Action preparation. No Effect/Plan is implied.
+            return (
+                issue.get("comments") == len(comments)
+                and _executor_formal_slot_clear(source, frontier, comments)
+                and openspec_review_projection_is_current(
+                    target, token=token, issue_number=source.issue_number
+                )
+                and read(repository, token, f"issues/{source.issue_number}") == issue
+            )
+        if review_gap_only:
+            return False
         # An exact already-ACCEPTED marker is the current owner, not fresh
         # preparation. Use its declared materialization only to locate it;
         # all transport authority still comes from the native source proof.

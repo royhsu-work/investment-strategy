@@ -10200,7 +10200,11 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 _write_carrier_outputs(ApplyResult(True, "already-formally-committed"))
                 _write_validation_outputs(None)
                 return 0
-        elif physical_only and checkpoint_proof.historical_witness is not None:
+        elif (
+            physical_only
+            and isinstance(checkpoint_proof, MaterializationProof)
+            and checkpoint_proof.historical_witness is not None
+        ):
             # Recognize only an immutable Original already observed by
             # Materialization. No current target, successor, or write follows.
             reason = "accepted-physical-original-readback-only"
@@ -10603,26 +10607,79 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         and _fresh_event_observation(event, body, repository, token)
     ):
         raise ValueError("WORKER_RESULT comment changed before Phase-A ACCEPT")
-    if (
-        accepted_intent is None
-        and (plan.source.role, plan.source.action) == ("executor", "implement-change")
-        and worker_result.typed_result.result.kind.value == "spec-blocker"
-        and not materializations
+    if accepted_intent is None and (plan.source.role, plan.source.action) == (
+        "executor",
+        "implement-change",
     ):
         from investment_strategy import issue_comment_bridge as development_dispatch
 
-        receipt = development_dispatch.qualify_development_dispatch_source(
-            repository,
-            token,
-            source=plan.source,
-            request_comment_id=plan.request_comment_id,
-            current_revision=args.revision,
-            default_branch=args.default_branch,
-            read=_github_json,
-            bound_to_source_time=True,
+        spec_blocker = worker_result.typed_result.result.kind.value == "spec-blocker"
+        review_handoff = spec_blocker and not materializations
+        raw_worker = (
+            parse_worker_result(
+                semantic_worker_result, plan.source, authorized_change=effective_change
+            )
+            if spec_blocker
+            else None
         )
-        if receipt is None:
-            raise ValueError("review handoff lacks current native dispatch authority")
+        handoff_evidence = (
+            "" if raw_worker is None else _semantic_evidence(raw_worker.result_content)
+        )
+        claims_review_gap = (
+            re.search(r"(?<!\S)Default-Branch-Revision:", handoff_evidence) is not None
+        )
+        review_gaps: list[OpenSpecReviewTarget] = []
+        review_gap_current = False
+        # The normal physical path already retains predecessor and own
+        # applicability gates. A distinct formal result must not use this
+        # Action preparation as READY/publication or as a different handoff.
+        if (
+            not physical_only
+            and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+            and os.environ.get("GITHUB_WORKFLOW_SHA") == args.revision
+        ):
+            review_gap_current = (
+                development_dispatch.qualify_fresh_marker_preparation(
+                    repository,
+                    token,
+                    source=plan.source,
+                    change=effective_change,
+                    current_revision=args.revision,
+                    read=_github_json,
+                    review_gap_only=True,
+                    observe_review_gap=review_gaps.append,
+                )
+                is True
+            )
+        if review_gaps or claims_review_gap:
+            if not review_gap_current or len(review_gaps) != 1:
+                raise ValueError("current review gap permits only the exact no-file handoff")
+            (gap,) = review_gaps
+            if (
+                not review_handoff
+                or raw_worker is None
+                or raw_worker.requested_effects
+                or reviewed_default_revision(handoff_evidence) != gap.default_revision
+                or _carrier_review_revision(repository, raw_worker.typed_result.result.evidence_ref)
+                != gap.head_sha
+            ):
+                raise ValueError("current review gap permits only the exact no-file handoff")
+            # Reuse the current-target write-entry guard for the formal
+            # comment and the derived route, separately from original save.
+            review_projections.append(gap)
+        if review_handoff:
+            receipt = development_dispatch.qualify_development_dispatch_source(
+                repository,
+                token,
+                source=plan.source,
+                request_comment_id=plan.request_comment_id,
+                current_revision=args.revision,
+                default_branch=args.default_branch,
+                read=_github_json,
+                bound_to_source_time=True,
+            )
+            if receipt is None:
+                raise ValueError("review handoff lacks current native dispatch authority")
     settled_reconciliation_base = None
     fresh_marker_admission: FreshMarkerAdmission | None = None
     if physical_only and accepted_intent is None:
