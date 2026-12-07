@@ -3804,7 +3804,8 @@ def prove_materialization(
         if witness_revision is None:
             if not source_current:
                 return MaterializationProof(
-                    "UNKNOWN", reason="no exact live witness; original action is no longer current"
+                    "CONTRADICTORY",
+                    reason="materialization source dispatch is stale; no exact live witness",
                 )
             if original_development_witness:
                 raise RuntimeError("original development has no qualified write witness")
