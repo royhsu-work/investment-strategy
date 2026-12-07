@@ -81,6 +81,7 @@ STRICT_STEPS = (
         "projected-ready",
         "wrong-projection",
         "fresh-independent-successor",
+        "fresh-current-spec-revised",
         "fresh-direct-successor",
         "fresh-clear-red-prior-marker",
         "fresh-clear-red-prior-ordinary",
@@ -1052,7 +1053,10 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         # semantic boundary). Application, native receipts, Git and Quality
         # are read through production code below.
         monkeypatch.setattr(bridge, "_derive_frontier", lambda **_kw: (scoped_frontier, True))
-        monkeypatch.setattr(bridge, "_exact_fresh_marker_correction_context", lambda *_args: True)
+        if case != "fresh-current-spec-revised":
+            monkeypatch.setattr(
+                bridge, "_exact_fresh_marker_correction_context", lambda *_args: True
+            )
         older = comment(
             708,
             cast(str, accept["body"]).replace("Request-Comment: 709", "Request-Comment: 707"),
