@@ -33,7 +33,7 @@ from investment_strategy.scheduled_agent_carrier import (
     create_exact_git_tree,
     make_carrier_plan,
 )
-from investment_strategy.scheduled_agent_runtime import WorkerRequest
+from investment_strategy.scheduled_agent_runtime import WorkerRequest, normalize_github_issue
 from investment_strategy.scheduled_agent_validation_resource import (
     IncompleteGitHubObservation as _IncompleteGitHubObservation,
 )
@@ -77,6 +77,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _valid_sha,
     _verify_git_blob_identity,
     completed_task_bookkeeping_is_current,
+    prove_clean_diverged_openspec_target,
     resolve_validation_resource_target,
     work_product_path_allowed,
 )
@@ -3688,6 +3689,33 @@ def prove_materialization(
         if merged and claimed:
             raise RuntimeError("materialization merged target has a competing active carrier")
         revision = cast(str, revision)
+        lead_live_validation = False
+        if (source.role, source.action) == ("lead", "resolve-question") and not request.files:
+            if (
+                merged
+                or request.pr_number != number
+                or request.branch != branch
+                or request.base_sha != revision
+            ):
+                raise RuntimeError(
+                    "Lead validation-only request no longer identifies the live head"
+                )
+            lead_live_validation = accepted_revision == current_revision
+            if not lead_live_validation:
+                # Read back the legacy consequence at the same H only after
+                # its actual successor took over. Do not validate at a new D.
+                observed_issue = normalize_github_issue(issue)
+                if not (
+                    allow_pending_continuation
+                    and accepted_intent
+                    and accepted_successor_routing == ("reviewer", "review-openspec")
+                    and observed_issue is not None
+                    and observed_issue.authoritative
+                    and observed_issue.routing == accepted_successor_routing
+                ):
+                    raise RuntimeError(
+                        "Lead validation-only request no longer identifies exact default"
+                    )
         native_scope = (
             (physical_marker_save or _ordinary_native_scope(request, source))
             and actual_change == request.change
@@ -4117,9 +4145,36 @@ def prove_materialization(
                     if _content_sha_at(repository, token, path=path, revision=effect_default) != (
                         _content_sha_at(repository, token, path=path, revision=revision)
                     ):
-                        raise RuntimeError(
-                            "materialization carrier overlaps default-branch changes"
+                        if not lead_live_validation:
+                            raise RuntimeError(
+                                "materialization carrier overlaps default-branch changes"
+                            )
+                        # Replace the path-overlap veto only for the exact
+                        # attributed open, live H/D no-file validation. The
+                        # full Git projection re-observes H, PR and D; its
+                        # integrated tree never becomes a target or write grant.
+                        projection = prove_clean_diverged_openspec_target(
+                            source,
+                            repository=repository,
+                            token=token,
+                            default_branch=default_branch,
+                            expected_change=request.change,
+                            pr_number=number,
+                            expected_head=revision,
+                            expected_default=current_revision,
+                            expected_pr_identity=carrier_pr_identity(pr),
                         )
+                        if projection is None or not _pending_source_is_current(
+                            repository,
+                            token,
+                            source,
+                            request.change,
+                            accepted_successor_routing=(
+                                accepted_successor_routing if allow_pending_continuation else None
+                            ),
+                        ):
+                            raise RuntimeError("Lead validation-only source or overlap changed")
+                        break  # The projection covers the entire tree, not just this path.
         except (
             OSError,
             json.JSONDecodeError,
