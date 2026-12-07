@@ -466,6 +466,8 @@ def _qualify_current_observation(
     authorization_ancestry: tuple[tuple[str, str], ...] = (),
     *,
     require_completed: bool = False,
+    repository: str | None = None,
+    token: str | None = None,
 ) -> GitHubIssueObservation:
     if observation.change == "unset":
         return (
@@ -474,6 +476,7 @@ def _qualify_current_observation(
             else observation
         )
     qualification_input = build_qualification_input(
+        repository=repository,
         issue_number=observation.issue_number,
         change=observation.change,
         state=observation.state,
@@ -484,6 +487,23 @@ def _qualify_current_observation(
         authorization_ancestry=authorization_ancestry,
     )
     decision = qualify_current_formal_consequence(qualification_input)
+    if (
+        not decision.qualified
+        and repository is not None
+        and token is not None
+        and not require_completed
+    ):
+        from investment_strategy.issue_comment_bridge import (
+            _github_json as _formal_github_json,
+        )
+        from investment_strategy.issue_comment_bridge import (
+            observe_unrouted_openspec_review_for_qualification,
+        )
+
+        qualification_input = observe_unrouted_openspec_review_for_qualification(
+            repository, token, qualification_input, comments=comments, read=_formal_github_json
+        )
+        decision = qualify_current_formal_consequence(qualification_input)
     if require_completed and not (
         decision.qualified
         and isinstance(decision.event, FormalLifecycleEvent)
@@ -549,6 +569,7 @@ def _qualify_current_observations(
             # that revision makes a valid recovery stale as soon as main
             # advances through the repair it enabled.
             qualification_input = build_qualification_input(
+                repository=repository,
                 issue_number=observation.issue_number,
                 change=observation.change,
                 state=observation.state,
@@ -593,6 +614,8 @@ def _qualify_current_observations(
                 current_revision,
                 tuple(authorization_ancestry),
                 require_completed=require_completed,
+                repository=repository,
+                token=token,
             )
             if current_revision is not None
             else replace(

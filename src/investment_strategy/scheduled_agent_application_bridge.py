@@ -38,6 +38,7 @@ from investment_strategy.scheduled_agent_action_model import (
     role_for,
 )
 from investment_strategy.scheduled_agent_application_carrier import (
+    ImplementationCarrierQualification,
     _historical_carriers,
     canonical_implementation_branch,
     current_reviewed_implementation_head,
@@ -116,6 +117,8 @@ from investment_strategy.scheduled_agent_formal_qualification import (
 from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
     parse_formal_result,
+    reviewed_default_revision,
+    reviewed_integration_tree,
 )
 from investment_strategy.scheduled_agent_forward_correction_human import (
     HistoricalCorrectionObservation,
@@ -125,7 +128,10 @@ from investment_strategy.scheduled_agent_forward_correction_source import (
     AcceptedAudit,
     CurrentCorrectionTarget,
 )
-from investment_strategy.scheduled_agent_merge_acceptance import run_guarded_effect_application
+from investment_strategy.scheduled_agent_merge_acceptance import (
+    PreApplyGuard,
+    run_guarded_effect_application,
+)
 from investment_strategy.scheduled_agent_runtime import (
     WorkerRequest,
     acquire_current_github_preflight,
@@ -133,7 +139,11 @@ from investment_strategy.scheduled_agent_runtime import (
     normalize_github_issue,
 )
 from investment_strategy.scheduled_agent_validation_resource import (
+    OpenSpecReviewTarget,
     ValidationResourceTarget,
+    _prove_clean_diverged_openspec_target,
+    openspec_review_needs_integration,
+    openspec_review_projection_is_current,
     openspec_review_revision_applies,
 )
 from investment_strategy.scheduled_agent_wire import (
@@ -836,6 +846,7 @@ def _pending_application_correlation(
         return None
     _comment, candidate = candidates[0]
     qualification = build_qualification_input(
+        repository=repository,
         issue_number=source.issue_number,
         change=worker_result.change,
         state=observation.state,
@@ -875,7 +886,15 @@ def _pending_application_correlation(
                 authorization_ancestry=tuple(ancestry),
             )
     if not qualify_current_formal_consequence(qualification).qualified:
-        return None
+        from investment_strategy.issue_comment_bridge import (
+            observe_unrouted_openspec_review_for_qualification,
+        )
+
+        qualification = observe_unrouted_openspec_review_for_qualification(
+            repository, token, qualification, comments=comments, read=_github_json
+        )
+        if not qualify_current_formal_consequence(qualification).qualified:
+            return None
     return candidate.application_correlation
 
 
@@ -1675,6 +1694,7 @@ def _machine_result_revision(
     token: str,
     current_revision: str,
     default_branch: str,
+    on_review_projection: Callable[[OpenSpecReviewTarget], None] | None = None,
 ) -> str:
     """Derive a work-product revision from fresh carrier evidence.
 
@@ -1761,6 +1781,21 @@ def _machine_result_revision(
                     source.action == "review-implementation"
                     and worker.typed_result.result.kind.value == "findings"
                 ),
+                review_evidence_target=(
+                    _carrier_review_revision(repository, worker.typed_result.result.evidence_ref)
+                    if source.action == "review-openspec"
+                    and worker.typed_result.result.kind.value in {"pass", "findings"}
+                    else None
+                ),
+                allow_openspec_conflict_findings=(
+                    source.action == "review-openspec"
+                    and worker.typed_result.result.kind.value == "findings"
+                ),
+                reviewed_tree=reviewed_integration_tree(_semantic_evidence(worker.result_content)),
+                reviewed_default=reviewed_default_revision(
+                    _semantic_evidence(worker.result_content)
+                ),
+                on_review_projection=on_review_projection,
             )
         # The typed evidence reference is an immutable observation, never
         # target authority. Semantic review has a different invalidation
@@ -1819,6 +1854,59 @@ def _machine_result_revision(
     return qualification.head_sha
 
 
+def _observe_accepted_executor_review_target(
+    *,
+    repository: str,
+    token: str,
+    source: WorkerRequest,
+    change: str,
+    head: str,
+    default_branch: str,
+    default_revision: str,
+) -> bool:
+    """Resolve the immutable no-file claim only before an unobserved formal write."""
+    from investment_strategy.scheduled_agent_application_carrier import _claimed_open_carriers
+
+    try:
+        rows = _claimed_open_carriers(
+            repository,
+            token,
+            issue_number=source.issue_number,
+            change=change,
+            default_branch=default_branch,
+            read=_github_json,
+        )
+        number = _positive_int(rows[0].get("number")) if len(rows) == 1 else None
+        if number is None:
+            return False
+        carrier = qualify_change_carrier(
+            repository=repository,
+            token=token,
+            source=source,
+            change=change,
+            pr_number=number,
+            current_revision=default_revision,
+            read=_github_json,
+        )
+        if (
+            not carrier.recognized
+            or carrier.branch is None
+            or carrier.head_sha != head
+            or carrier.default_branch != default_branch
+            or carrier.default_revision != default_revision
+        ):
+            return False
+        return openspec_review_projection_is_current(
+            OpenSpecReviewTarget(
+                repository, number, change, carrier.branch, head, default_branch, default_revision
+            ),
+            token=token,
+            issue_number=source.issue_number,
+        )
+    except (OSError, TypeError, ValueError, RuntimeError, LookupError):
+        return False
+
+
 def _machine_carrier_head(
     *,
     repository: str,
@@ -1828,6 +1916,11 @@ def _machine_carrier_head(
     default_branch: str,
     current_revision: str,
     allow_reconciliation_findings: bool = False,
+    review_evidence_target: str | None = None,
+    allow_openspec_conflict_findings: bool = False,
+    reviewed_tree: str | None = None,
+    reviewed_default: str | None = None,
+    on_review_projection: Callable[[OpenSpecReviewTarget], None] | None = None,
 ) -> str:
     """Resolve the current implementation carrier using its governed lineage.
 
@@ -1880,7 +1973,7 @@ def _machine_carrier_head(
         token,
         f"pulls?{urlencode({'state': 'open', 'base': default_branch})}",
     )
-    heads: list[str] = []
+    heads: list[ImplementationCarrierQualification] = []
     for summary in candidates:
         number = _positive_int(summary.get("number"))
         if number is None:
@@ -1900,11 +1993,70 @@ def _machine_carrier_head(
         ):
             continue
         if review_predecessor is None or qualification.head_sha == review_predecessor[1]:
-            heads.append(qualification.head_sha)
+            heads.append(qualification)
     if len(heads) > 1:
         raise RuntimeError("application carrier head is ambiguous")
     if heads:
-        return heads[0]
+        selected = heads[0]
+        if review_evidence_target is None:
+            return cast(str, selected.head_sha)
+
+        def remember_current_target() -> None:
+            if on_review_projection is None or review_evidence_target is None:
+                return
+            if (
+                not isinstance(selected.branch, str)
+                or not isinstance(selected.head_sha, str)
+                or selected.default_revision != current_revision
+            ):
+                raise RuntimeError("review carrier identity is incomplete")
+            on_review_projection(
+                OpenSpecReviewTarget(
+                    repository,
+                    selected.pr_number,
+                    change,
+                    selected.branch,
+                    selected.head_sha,
+                    default_branch,
+                    current_revision,
+                )
+            )
+
+        # A proven live conflict has no integration tree to review. Keep
+        # conflict findings on the existing exact carrier revision.
+        if (
+            allow_openspec_conflict_findings
+            and selected.reason == "carrier-confirmed-git-merge-conflict"
+        ):
+            if review_evidence_target != selected.head_sha or reviewed_tree is not None:
+                raise RuntimeError("conflict findings do not match the current carrier")
+            remember_current_target()
+            return cast(str, selected.head_sha)
+        needs_integration = openspec_review_needs_integration(selected)
+        if (
+            review_evidence_target is not None
+            and reviewed_tree is not None
+            and not needs_integration
+        ):
+            raise RuntimeError("review projection no longer matches the carrier")
+        if review_evidence_target is not None and needs_integration:
+            if reviewed_default != current_revision:
+                raise RuntimeError("review evidence does not identify the current default")
+            projection = _prove_clean_diverged_openspec_target(
+                selected,
+                repository=repository,
+                token=token,
+                default_branch=default_branch,
+                expected_head=review_evidence_target,
+                expected_default=current_revision,
+            )
+            if projection is None or reviewed_tree != projection.integrated_tree:
+                raise RuntimeError("review evidence does not identify the exact integration tree")
+            if on_review_projection is not None:
+                on_review_projection(projection)
+        else:
+            remember_current_target()
+        return cast(str, selected.head_sha)
 
     # The same qualification owner already admits immutable merged carriers
     # for exact-head review.  An open-only discovery query must not make that
@@ -2113,6 +2265,10 @@ def _field(body: str, key: str) -> str | None:
     return values[0]
 
 
+def _semantic_evidence(content: str) -> str:
+    return " ".join((_field(content, "Evidence") or content).split())
+
+
 def _marker(body: str) -> str | None:
     first = body.splitlines()[:1]
     if not first:
@@ -2227,8 +2383,7 @@ def _application_owned_worker_result(
         )
     elif _SHA.fullmatch(result_revision) is None:
         raise ValueError("application result revision is invalid")
-    candidate_evidence = _field(semantic_content, "Evidence")
-    evidence = " ".join((candidate_evidence or semantic_content).split())
+    evidence = _semantic_evidence(semantic_content)
     if not evidence:
         evidence = worker_result.typed_result.result.evidence_ref or "bounded typed result"
     expected_result = worker_result.typed_result.result.kind.value.upper().replace("-", "_")
@@ -3065,6 +3220,7 @@ def _fresh_application_worker_result(
     current_revision: str,
     default_branch: str,
     request_comment_id: int,
+    on_review_projection: Callable[[OpenSpecReviewTarget], None] | None = None,
 ) -> str:
     """Reconcile fresh repository consequences from immutable semantic input."""
 
@@ -3077,6 +3233,7 @@ def _fresh_application_worker_result(
             token=token,
             current_revision=current_revision,
             default_branch=default_branch,
+            on_review_projection=on_review_projection,
         )
     except RuntimeError:
         # Materialization is an interruptible repository consequence.  Before
@@ -3443,6 +3600,7 @@ def _qualified_committed_implementation_result(
     )
     lifecycle = _paged_github_list(repository, token, f"issues/{source.issue_number}/timeline")
     qualification = build_qualification_input(
+        repository=repository,
         issue_number=source.issue_number,
         change=change,
         state=observation.state,
@@ -3706,6 +3864,7 @@ def _formal_qualification(
         f"issues/{source.issue_number}/timeline",
     )
     qualification = build_qualification_input(
+        repository=repository,
         issue_number=source.issue_number,
         change=change,
         state=observation.state,
@@ -4410,6 +4569,7 @@ def _recover_partial_first_activation(
         f"issues/{source.issue_number}/timeline",
     )
     qualification = build_qualification_input(
+        repository=repository,
         issue_number=source.issue_number,
         change=parsed.change,
         state=observation.state,
@@ -4568,6 +4728,7 @@ def _resume_pending_accepted_merge_recovery(
             raise RuntimeError("accepted merge recovery ancestry is unqualified")
         ancestry.append((revision, current_revision))
     qualified = build_qualification_input(
+        repository=repository,
         issue_number=accepted.issue_number,
         change=accepted.change,
         state=observation.state,
@@ -8136,11 +8297,21 @@ def classify_accepted_read_only_effects(
             if attempted_proof.disposition == "SATISFIED"
             else "accepted unattempted suffix qualified",
             original_effect_proof=original_effect_proof,
-            # Only the zero-Original, first-Formal never-called witness can
-            # prove this entire publication intent has no executed Effects.
-            # Preserve the existing completed-prefix projection elsewhere.
+            # Zero-Original first Formal is the no-effect witness. For
+            # OpenSpec Review, also expose its second slot's no-call proof to
+            # consumers: the verified Formal prefix is durable and the label
+            # mutation wasn't entered. That is not a no-effect or routing grant.
             pending_frontier_proof=(
-                historical_proof if not original.effects and historical_frontier == 0 else None
+                historical_proof
+                if not original.effects
+                and (
+                    historical_frontier == 0
+                    or (
+                        historical_frontier == 1
+                        and (source.role, source.action) == ("reviewer", "review-openspec")
+                    )
+                )
+                else None
             ),
         )
     except OSError:
@@ -9901,6 +10072,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         and semantic_decoded.get("_semantic_intent_version") != 2
         and semantic_decoded.get("requested_effects") == []
     )
+    review_projections: list[OpenSpecReviewTarget] = []
     application_worker_result = (
         semantic_worker_result
         if legacy_empty_intent
@@ -9913,6 +10085,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             current_revision=args.revision,
             default_branch=args.default_branch,
             request_comment_id=plan.request_comment_id,
+            on_review_projection=review_projections.append,
         )
     )
     application_request_body = (
@@ -10044,6 +10217,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             accepted_successor_routing=(None if committed_result is None else committed_result[2]),
             committed_formal_result=committed_result is not None,
             physical_marker_save=marker_only,
+            allow_inactive_readback=physical_only,
         )
         if checkpoint_proof.disposition == "COMPLETE":
             target = checkpoint_proof.target
@@ -10079,6 +10253,28 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 _write_carrier_outputs(ApplyResult(True, "already-formally-committed"))
                 _write_validation_outputs(None)
                 return 0
+        elif (
+            physical_only
+            and isinstance(checkpoint_proof, MaterializationProof)
+            and checkpoint_proof.historical_witness is not None
+        ):
+            # Recognize only an immutable Original already observed by
+            # Materialization. No current target, successor, or write follows.
+            reason = "accepted-physical-original-readback-only"
+            _write_carrier_outputs(ApplyResult(False, reason))
+            _write_validation_outputs(None)
+            print(
+                json.dumps(
+                    {
+                        "applied": False,
+                        "reason": reason,
+                        "effects": 0,
+                        "observed_original_revision": checkpoint_proof.historical_witness.revision,
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 0
         elif (
             not physical_only
             and continuation is not None
@@ -10464,6 +10660,96 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         and _fresh_event_observation(event, body, repository, token)
     ):
         raise ValueError("WORKER_RESULT comment changed before Phase-A ACCEPT")
+    if accepted_intent is None and (plan.source.role, plan.source.action) == (
+        "executor",
+        "implement-change",
+    ):
+        from investment_strategy import issue_comment_bridge as development_dispatch
+
+        spec_blocker = worker_result.typed_result.result.kind.value == "spec-blocker"
+        review_handoff = spec_blocker and not materializations
+        raw_worker = (
+            parse_worker_result(
+                semantic_worker_result, plan.source, authorized_change=effective_change
+            )
+            if spec_blocker
+            else None
+        )
+        handoff_evidence = (
+            "" if raw_worker is None else _semantic_evidence(raw_worker.result_content)
+        )
+        claims_review_gap = (
+            re.search(r"(?<!\S)Default-Branch-Revision:", handoff_evidence) is not None
+        )
+        review_gaps: list[OpenSpecReviewTarget] = []
+        review_gap_current = False
+        # The normal physical path already retains predecessor and own
+        # applicability gates. A distinct formal result must not use this
+        # Action preparation as READY/publication or as a different handoff.
+        if (
+            not physical_only
+            and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+            and os.environ.get("GITHUB_WORKFLOW_SHA") == args.revision
+        ):
+            review_gap_current = (
+                development_dispatch.qualify_fresh_marker_preparation(
+                    repository,
+                    token,
+                    source=plan.source,
+                    change=effective_change,
+                    current_revision=args.revision,
+                    read=_github_json,
+                    review_gap_only=True,
+                    observe_review_gap=review_gaps.append,
+                )
+                is True
+            )
+        if review_gaps or claims_review_gap:
+            if not review_gap_current or len(review_gaps) != 1:
+                raise ValueError("current review gap permits only the exact no-file handoff")
+            (gap,) = review_gaps
+            if (
+                not review_handoff
+                or raw_worker is None
+                or raw_worker.requested_effects
+                or reviewed_default_revision(handoff_evidence) != gap.default_revision
+                or _carrier_review_revision(repository, raw_worker.typed_result.result.evidence_ref)
+                != gap.head_sha
+            ):
+                raise ValueError("current review gap permits only the exact no-file handoff")
+            # Reuse the current-target write-entry guard for the formal
+            # comment and the derived route, separately from original save.
+            review_projections.append(gap)
+        if review_handoff:
+            receipt = development_dispatch.qualify_development_dispatch_source(
+                repository,
+                token,
+                source=plan.source,
+                request_comment_id=plan.request_comment_id,
+                current_revision=args.revision,
+                default_branch=args.default_branch,
+                read=_github_json,
+                bound_to_source_time=True,
+            )
+            if receipt is None:
+                raise ValueError("review handoff lacks current native dispatch authority")
+    accepted_review_claim: tuple[str, str | None] | None = None
+    if (
+        accepted_intent is not None
+        and (plan.source.role, plan.source.action) == ("executor", "implement-change")
+        and worker_result.typed_result.result.kind.value == "spec-blocker"
+    ):
+        origin = parse_worker_result(
+            accepted_intent.raw_worker_result, plan.source, authorized_change=effective_change
+        )
+        claim_default = reviewed_default_revision(_semantic_evidence(origin.result_content))
+        if claim_default is not None:
+            accepted_review_claim = (
+                claim_default,
+                _carrier_review_revision(repository, origin.typed_result.result.evidence_ref)
+                if not origin.requested_effects
+                else None,
+            )
     settled_reconciliation_base = None
     fresh_marker_admission: FreshMarkerAdmission | None = None
     if physical_only and accepted_intent is None:
@@ -10587,8 +10873,43 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             proven_empty_original_effects: bool
             settled_reconciliation_base: str
             fresh_marker_admission: FreshMarkerAdmission
+            pre_apply_guard: PreApplyGuard
 
         options: _ApplyOptions = {}
+        if review_projections or accepted_review_claim is not None:
+            projection = review_projections[0] if review_projections else None
+            review_source = plan.source
+            issue_number = review_source.issue_number
+            executor_handoff = (review_source.role, review_source.action) == (
+                "executor",
+                "implement-change",
+            )
+
+            def review_effect_is_current(effect: StagedEffect) -> bool:
+                # Once a no-file blocker is durably observed, its route only
+                # sends the current work to Lead for fresh validation. It
+                # does not attest H or grant any file write. Normal routing
+                # and default authority guards still apply.
+                if effect.kind != "issue-comment" and (not effect.derived or executor_handoff):
+                    return True
+                if accepted_review_claim is not None:
+                    claim_default, claim_head = accepted_review_claim
+                    if claim_head is None or claim_default != args.revision:
+                        return False
+                    return _observe_accepted_executor_review_target(
+                        repository=repository,
+                        token=token,
+                        source=review_source,
+                        change=effective_change,
+                        head=claim_head,
+                        default_branch=args.default_branch,
+                        default_revision=claim_default,
+                    )
+                return projection is not None and openspec_review_projection_is_current(
+                    projection, token=token, issue_number=issue_number
+                )
+
+            options["pre_apply_guard"] = review_effect_is_current
         if fresh_marker_admission is not None:
             options["fresh_marker_admission"] = fresh_marker_admission
         if accepted_intent is not None:

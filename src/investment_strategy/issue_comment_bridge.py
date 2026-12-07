@@ -49,14 +49,17 @@ from investment_strategy.scheduled_agent_application_bridge import (
     _accepted_correction_observer_for_batch,
     _accepted_recovery_boundary,
     _application_owned_worker_result,
+    _carrier_review_revision,
     _claimed_source,
     _continuation_matches_accepted_decision,
     _initial_test_save_attempt,
+    _machine_carrier_head,
     _materialization_effects,
     _qualified_accepted_original_effects,
     _qualified_forward_correction_witness,
     _qualified_physical_original_accepted_effects,
     _read_bound_continuation_predecessor,
+    _semantic_evidence,
     application_artifact_stage,
     application_continuation_correlation,
     classify_accepted_read_only_effects,
@@ -137,11 +140,13 @@ from investment_strategy.scheduled_agent_formal_qualification import (
     MarkerContextTree,
     QualificationDecision,
     QualificationInput,
+    UnroutedOpenSpecReviewObservation,
     _canonical_sections,
     _exact_fresh_marker_correction_context,
     _exact_marker_recovery_addition,
     _has_exact_marker_rule,
     bind_initial_source_admission,
+    bind_unrouted_openspec_review,
     build_qualification_input,
     derive_current_frontier,
     marker_default_context_applies,
@@ -150,6 +155,8 @@ from investment_strategy.scheduled_agent_formal_qualification import (
 from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
     parse_formal_result,
+    reviewed_default_revision,
+    reviewed_integration_tree,
 )
 from investment_strategy.scheduled_agent_forward_correction_human import (
     HistoricalCorrectionObservation,
@@ -164,6 +171,7 @@ from investment_strategy.scheduled_agent_runtime import (
 from investment_strategy.scheduled_agent_validation_resource import (
     NativeQualityAttempt,
     NativeQualityJobTiming,
+    OpenSpecReviewTarget,
     _ancestor_comparison_paths,
     _content_sha_at,
     _content_text_at,
@@ -173,9 +181,12 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _task_slices,
     _TaskMarkerDelta,
     _verify_git_blob_identity,
+    native_openspec_integration,
     native_quality_job_timing,
     native_quality_setup_failure_index,
     native_quality_witness_matches,
+    openspec_review_needs_integration,
+    openspec_review_projection_is_current,
     openspec_review_revision_applies,
     qualify_native_quality_job,
     read_native_quality_attempt,
@@ -1880,7 +1891,9 @@ def parse_application_run_name(run_name: str) -> int | None:
     return parsed if parsed > 0 and str(parsed) == raw else None
 
 
-def _github_json(repository: str, token: str, api_path: str) -> object | None:
+def _github_json(
+    repository: str, token: str, api_path: str, *, allow_not_found: bool = False
+) -> object | None:
     request = Request(  # noqa: S310 - fixed trusted GitHub API host
         github_repository_api_url(repository, api_path),
         headers={
@@ -1889,11 +1902,16 @@ def _github_json(repository: str, token: str, api_path: str) -> object | None:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    raw = github_read_bytes_with_retry(
-        request,
-        open_request=urlopen,  # noqa: S310 - trusted GitHub API host
-        wait=time.sleep,
-    )
+    try:
+        raw = github_read_bytes_with_retry(
+            request,
+            open_request=urlopen,  # noqa: S310 - trusted GitHub API host
+            wait=time.sleep,
+        )
+    except HTTPError as exc:
+        if allow_not_found and exc.code == 404:
+            return None
+        raise
     return None if not raw else json.loads(raw.decode("utf-8"))
 
 
@@ -7695,8 +7713,10 @@ def _proven_aborted_predecessors(
     decision_times: Mapping[int, str | None],
     issue_comments: tuple[Mapping[str, object], ...],
     read: GitHubReader,
+    observe_accepted_review: Callable[[ApplicationDecisionRecord], ApplicationCompletion]
+    | None = None,
 ) -> set[int]:
-    """Retire only an earlier, provably no-write ACCEPTED merge occurrence.
+    """Retire only an earlier, provably no-write ACCEPTED occurrence.
 
     A new EFFECT_REQUEST cannot compete indefinitely with the earlier failed
     ACCEPT. An independently qualified ingress after the old ACCEPTED decision
@@ -7738,13 +7758,17 @@ def _proven_aborted_predecessors(
         if digest is None:
             continue
         try:
-            consequence = _application_job(
-                repository,
-                token,
-                record.request_comment_id,
-                read=read,
-                record=record,
-                accepted_decision_sha256=digest,
+            consequence = (
+                observe_accepted_review(record)
+                if observe_accepted_review is not None and _review_reentry_intent(record)
+                else _application_job(
+                    repository,
+                    token,
+                    record.request_comment_id,
+                    read=read,
+                    record=record,
+                    accepted_decision_sha256=digest,
+                )
             )
         except (HTTPError, OSError, RuntimeError, ValueError, json.JSONDecodeError):
             continue
@@ -8065,6 +8089,7 @@ def _formal_consequence(
         )
 
     qualification = build_qualification_input(
+        repository=repository,
         issue_number=source.issue_number,
         change=effective_change,
         state=observation.state,
@@ -8089,6 +8114,11 @@ def _formal_consequence(
         qualification, issue_comments, repository=repository, token=token, read=read
     )
     decision = qualify_current_formal_consequence(qualification)
+    if not decision.qualified:
+        qualification = observe_unrouted_openspec_review_for_qualification(
+            repository, token, qualification, comments=issue_comments, read=read
+        )
+        decision = qualify_current_formal_consequence(qualification)
     if not decision.qualified or decision.event is None:
         return False
     candidate = canonical_event
@@ -9082,6 +9112,7 @@ def _derive_frontier(
     ):
         return None, False
     qualification = build_qualification_input(
+        repository=repository,
         issue_number=source.issue_number,
         change=observation.change,
         state=observation.state,
@@ -9108,6 +9139,11 @@ def _derive_frontier(
         qualification, issue_comments, repository=repository, token=token, read=read
     )
     frontier = derive_current_frontier(qualification)
+    if frontier is None:
+        qualification = observe_unrouted_openspec_review_for_qualification(
+            repository, token, qualification, comments=issue_comments, read=read
+        )
+        frontier = derive_current_frontier(qualification)
     return frontier, frontier is not None
 
 
@@ -10250,6 +10286,12 @@ def _scope_review_origin(
 ) -> FormalLifecycleEvent:
     """Retain already delivered groups across prior no-scope-change review cycles."""
     index = latest_review_index
+    if not any(
+        (item.role, item.action, item.result_kind)
+        == ("executor", "implement-change", "more-implementation-required")
+        for item in events[:index]
+    ):
+        return events[index]
     while (
         index >= 3
         and tuple(
@@ -11826,6 +11868,67 @@ def _reviewed_correction_marker(
     )
 
 
+def _current_review_tree_receipt(
+    review: FormalLifecycleEvent, comments: tuple[Mapping[str, object], ...]
+) -> tuple[bool, str | None]:
+    """Return whether an existing receipt may supply optional exact-tree evidence."""
+    receipts = [row for row in comments if row.get("id") == review.comment_id]
+    if not receipts:
+        return True, None
+    if len(receipts) != 1:
+        return False, None
+    receipt = receipts[0]
+    body = receipt.get("body")
+    if (
+        not review.valid
+        or not is_github_actions_comment(receipt)
+        or _quality_time(receipt.get("created_at")) is None
+        or receipt.get("updated_at") != receipt.get("created_at")
+        or not isinstance(body, str)
+    ):
+        return False, None
+    tree = reviewed_integration_tree(body, formal_receipt=True)
+    return tree is not None or "Integration-Tree:" not in body, tree
+
+
+def _same_projected_review_scope(
+    repository: str,
+    token: str,
+    *,
+    change: str,
+    head: str,
+    reviewed_default: str,
+    reviewed_tree: str,
+    current: NativeMarkerNormalization,
+) -> bool:
+    if current.carrier_revision != head:
+        return False
+    if reviewed_tree == current.tree:
+        return True
+    if reviewed_default == current.default_revision:
+        return False
+    _, reviewed = native_openspec_integration(
+        repository, token, head=head, default=reviewed_default
+    )
+    if reviewed.tree != reviewed_tree:
+        return False
+
+    def governed(
+        entries: Mapping[str, tuple[str, str, str]],
+    ) -> dict[str, tuple[str, str, str]]:
+        return {
+            path: value
+            for path, value in entries.items()
+            if path in _PROTECTED_AUTHORITY_PATHS
+            or path == "openspec/config.yaml"
+            or path.startswith(
+                ("agents/", ".github/workflows/", "openspec/specs/", f"openspec/changes/{change}/")
+            )
+        }
+
+    return governed(reviewed.normalized) == governed(current.entries)
+
+
 def _normalized_marker_review_context(
     repository: str,
     token: str,
@@ -11847,17 +11950,21 @@ def _normalized_marker_review_context(
     if revision is None or historical is None:
         return False
 
-    if historical == default:
-        if fresh_marker_correction:
-            canonical = _canonical_sections(
-                _content_text_at(
-                    repository, token, path=_MARKER_SPEC_PATH, revision=default
-                ).encode()
+    if fresh_marker_correction:
+        eligible, tree = _current_review_tree_receipt(review, comments)
+        if not eligible:
+            return False
+        if tree is not None:
+            return _same_projected_review_scope(
+                repository,
+                token,
+                change=frontier.change,
+                head=revision,
+                reviewed_default=historical,
+                reviewed_tree=tree,
+                current=normalization,
             )
-            if canonical is None or not _exact_fresh_marker_correction_context(
-                canonical, canonical
-            ):
-                return False
+    if historical == default:
         _, head_commit_entries = _revision_tree_snapshot(repository, token, head)
         head_governed = {
             path: _tree_entry_identity(entry)
@@ -12239,9 +12346,7 @@ def qualify_fresh_marker_admission(
                     repository, token, path=_MARKER_SPEC_PATH, revision=current_revision
                 ).encode()
             )
-            if canonical is None or not _exact_fresh_marker_correction_context(
-                canonical, canonical
-            ):
+            if canonical is None:
                 return None
         if (
             proof.disposition != "INCOMPLETE"
@@ -12745,6 +12850,17 @@ def _observe_same_head_correction_quality(
     )
 
 
+def _settled_marker_integrates_with_current_default(
+    repository: str, token: str, *, revision: str, current_revision: str
+) -> bool:
+    """Check the live T projection without changing its immutable save inputs."""
+    try:
+        native_openspec_integration(repository, token, head=revision, default=current_revision)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _ordinary_marker_publication_binding(
     repository: str,
     token: str,
@@ -12796,6 +12912,66 @@ def _ordinary_marker_publication_binding(
     def applicable(review: FormalLifecycleEvent, _: tuple[str, ...]) -> bool:
         if review.revision is None or review.default_branch_revision is None:
             return False
+        if (
+            fresh_marker_correction
+            and marker_normalized
+            and marker_effect_revision == revision
+            and review.revision == marker.base_sha
+        ):
+            eligible, tree = _current_review_tree_receipt(review, comments)
+            if not eligible:
+                return False
+            if tree is not None:
+                # The existing exact Quality obligation was derived from the
+                # materialization witness. Reuse that effect, not its old review.
+                _effect, parents = _proof_commit(repository, token, revision)
+                if len(parents) != 1:
+                    return False
+                normalized, inputs = _proof_commit(repository, token, parents[0])
+                observed_tree = normalized.get("tree")
+                if (
+                    len(inputs) != 2
+                    or inputs[0] != marker.base_sha
+                    or not isinstance(observed_tree, Mapping)
+                    or not isinstance(saved_tree := observed_tree.get("sha"), str)
+                ):
+                    return False
+                saved_default = inputs[1]
+                if saved_default != current_revision and not (
+                    _marker_governed_paths_preserved(
+                        repository, token, before=saved_default, after=current_revision
+                    )
+                    and _settled_marker_integrates_with_current_default(
+                        repository, token, revision=revision, current_revision=current_revision
+                    )
+                ):
+                    return False
+                if review.default_branch_revision == saved_default or saved_tree == tree:
+                    return saved_tree == tree
+                confirmed_tree, entries = _revision_tree_snapshot(repository, token, parents[0])
+                if confirmed_tree != saved_tree:
+                    return False
+                normalized_entries: dict[str, tuple[str, str, str]] = {}
+                for entry_path, entry in entries.items():
+                    mode, kind, sha = entry.get("mode"), entry.get("type"), entry.get("sha")
+                    if kind == "tree":
+                        continue
+                    if not (
+                        isinstance(mode, str) and isinstance(kind, str) and isinstance(sha, str)
+                    ):
+                        return False
+                    normalized_entries[entry_path] = mode, kind, sha
+                return _same_projected_review_scope(
+                    repository,
+                    token,
+                    change=frontier.change,
+                    head=review.revision,
+                    reviewed_default=review.default_branch_revision,
+                    reviewed_tree=tree,
+                    current=NativeMarkerNormalization(
+                        marker.base_sha, saved_default, saved_tree, normalized_entries, {}
+                    ),
+                )
         # If this witness required native normalization through the new
         # marker rule, a review predating it cannot cover that use. A genuinely
         # disjoint marker did not rely on the new rule at all.
@@ -15308,7 +15484,21 @@ def _fresh_marker_settlement(
             or record.request_comment_id >= publication_probe.request_comment_id
         ):
             return None
-        if not _deployed_fresh_marker_context(repository, token, current_revision):
+        independently_reviewed = False
+        if isinstance(frontier, CurrentFrontier) and isinstance(
+            frontier.event, FormalLifecycleEvent
+        ):
+            review = frontier.event
+            eligible, tree = _current_review_tree_receipt(review, issue_comments)
+            independently_reviewed = (
+                eligible
+                and tree is not None
+                and review.revision == marker.base_sha
+                and review.default_branch_revision == record.authorization_revision
+            )
+        if not independently_reviewed and not _deployed_fresh_marker_context(
+            repository, token, current_revision
+        ):
             return None
         if (
             record.authorization_revision != current_revision
@@ -15317,7 +15507,7 @@ def _fresh_marker_settlement(
                 token,
                 before=record.authorization_revision,
                 after=current_revision,
-                fresh_marker_correction=True,
+                fresh_marker_correction=not independently_reviewed,
             )
         ):
             return None
@@ -15349,6 +15539,16 @@ def _fresh_marker_settlement(
         obligation = result.quality_obligation
         if obligation is None:
             return result if transports else None
+        if (
+            independently_reviewed
+            and record.authorization_revision != current_revision
+            and obligation.marker_normalized
+            and obligation.carrier_revision == obligation.revision
+            and not _settled_marker_integrates_with_current_default(
+                repository, token, revision=obligation.revision, current_revision=current_revision
+            )
+        ):
+            return None
         receipt = _development_acceptance_source(
             repository,
             token,
@@ -15462,6 +15662,480 @@ def _fresh_marker_settlement(
         return _FreshMarkerSettlement(record, receipt, result, ingress_stamp)
     except (OSError, RuntimeError, ValueError, TypeError, LookupError):
         return None
+
+
+def _review_reentry_intent(record: ApplicationDecisionRecord) -> bool:
+    return (record.role, record.action) == ("reviewer", "review-openspec") or (
+        record.role,
+        record.action,
+        record.result_kind,
+    ) == ("executor", "implement-change", "spec-blocker")
+
+
+def _bound_review_no_call_frontier(
+    *,
+    record: ApplicationDecisionRecord,
+    proof: AcceptedPostEffectProof,
+    artifact: ApplicationRecoveryArtifact,
+    digest: str,
+    obligation: Literal["FORMAL_RESULT", "SUCCESSOR"],
+    ordinal: int,
+) -> RecoveryProofResult | None:
+    """Consume Application's positive typed no-call evidence for one effect."""
+    if (record.role, record.action) != ("reviewer", "review-openspec") and not (
+        (record.role, record.action, record.result_kind)
+        == ("executor", "implement-change", "spec-blocker")
+        and (obligation, ordinal) == ("FORMAL_RESULT", 0)
+    ):
+        return None
+    frontier = proof.pending_frontier_proof
+    witness = None if frontier is None else frontier.witness
+    if (
+        proof.disposition != "COMPLETE"
+        or frontier is None
+        or frontier.disposition != "NOT_APPLIED"
+        or frontier.obligation != obligation
+        or frontier.frontier_index != ordinal
+        or not isinstance(witness, CompleteNeverCalledWitness)
+        or witness.request_comment_id != record.request_comment_id
+        or witness.target_index != ordinal
+        or witness.accepted_decision_sha256 != digest
+        or not witness.artifact_chain
+        or witness.artifact_chain[0]
+        != (artifact.run_id, artifact.run_attempt, artifact.artifact_id)
+    ):
+        return None
+    return frontier
+
+
+def _stale_review_never_published(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    proof: AcceptedPostEffectProof,
+    artifact: ApplicationRecoveryArtifact,
+    digest: str,
+    current_revision: str,
+    read: GitHubReader,
+) -> bool:
+    """Retire only an exact review whose first possible effect was never called.
+
+    The accepted-effect DAG supplied the positive no-call witness. Reobserve
+    that the exact current Reviewer still owns the Issue and that an exact
+    input changed; unknown or a different route can't retire the occurrence.
+    """
+    if (
+        _bound_review_no_call_frontier(
+            record=record,
+            proof=proof,
+            artifact=artifact,
+            digest=digest,
+            obligation="FORMAL_RESULT",
+            ordinal=0,
+        )
+        is None
+    ):
+        return False
+    return _review_occurrence_is_stale(
+        repository, token, record=record, current_revision=current_revision, read=read
+    )
+
+
+def _review_occurrence_is_stale(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    current_revision: str,
+    read: GitHubReader,
+    require_current_source: bool = True,
+) -> bool:
+    """Observe the exact old review inputs and actual current source route."""
+    executor_handoff = (record.role, record.action, record.result_kind) == (
+        "executor",
+        "implement-change",
+        "spec-blocker",
+    )
+    if (record.role, record.action) != ("reviewer", "review-openspec") and not executor_handoff:
+        return False
+    source = WorkerRequest(record.issue_number, record.role, record.action)
+    worker = _application_worker_for_record(record, source)
+    if worker is None:
+        return False
+    content = _semantic_evidence(worker.result_content)
+    reviewed_default = reviewed_default_revision(content)
+    reviewed_head = _carrier_review_revision(repository, worker.typed_result.result.evidence_ref)
+    if (
+        reviewed_head is None
+        or reviewed_default not in (None, record.authorization_revision)
+        or (executor_handoff and (reviewed_default is None or worker.requested_effects))
+        or (reviewed_integration_tree(content) is not None and reviewed_default is None)
+    ):
+        return False
+    # Direct reviews already bind D through the accepted exact revision;
+    # a projected review must agree with the same D, not substitute a new one.
+    reviewed_default = record.authorization_revision
+    try:
+        repo = read(repository, token, "")
+        default_branch = repo.get("default_branch") if isinstance(repo, Mapping) else None
+        if not isinstance(default_branch, str) or not default_branch:
+            return False
+        ref = read(repository, token, f"git/ref/heads/{quote(default_branch, safe='/')}")
+        target = ref.get("object") if isinstance(ref, Mapping) else None
+        if (
+            not isinstance(target, Mapping)
+            or target.get("type") != "commit"
+            or target.get("sha") != current_revision
+        ):
+            return False
+        if reviewed_default == current_revision:
+            # Same D alone doesn't pin H. Reuse the current Change carrier's
+            # canonical, unique PR/ref qualification; a missing/ambiguous PR
+            # is not affirmative head drift.
+            current_head = _machine_carrier_head(
+                repository=repository,
+                token=token,
+                source=source,
+                change=record.change,
+                default_branch=default_branch,
+                current_revision=current_revision,
+            )
+            if current_head == reviewed_head:
+                return False
+        issue = read(repository, token, f"issues/{source.issue_number}")
+        current = normalize_github_issue(issue) if isinstance(issue, Mapping) else None
+        return (
+            current is not None
+            and current.authoritative
+            and current.issue_number == source.issue_number
+            and current.state == "open"
+            and current.change == record.change
+            and (not require_current_source or current.routing == (source.role, source.action))
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _review_application_occurrence(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    read: GitHubReader,
+) -> tuple[str, ApplicationCompletion] | None:
+    """Read only the causal native attempt of this exact accepted occurrence."""
+    try:
+        basis = _observed_accepted_ingress(
+            repository,
+            token,
+            record,
+            comments,
+            read=read,
+            refresh_acceptance=True,
+        )
+        if basis is None:
+            return None
+        digest, stamp, ingress_at, _accepted_at = basis
+        recent = _paged_list(
+            repository,
+            token,
+            "issues/comments?" + urlencode({"sort": "created", "direction": "asc", "since": stamp}),
+            read=read,
+        )
+        transport_runs: list[tuple[Mapping[str, object], ...] | None] = []
+
+        def discover(ids: tuple[int, ...]) -> tuple[Mapping[str, object], ...] | None:
+            runs = _causal_application_runs(
+                repository,
+                token,
+                ingress_at,
+                titles={render_application_run_name(number): number for number in ids},
+                read=read,
+                refuse=lambda _: None,
+            )
+            transport_runs.append(runs)
+            return runs
+
+        transports = _continuation_transport_comment_ids(
+            repository=repository,
+            owner=repository.split("/", 1)[0],
+            token=token,
+            read=read,
+            source=source,
+            record=record,
+            issue_comments=comments,
+            recent_comments=recent,
+            discover_runs=discover,
+        )
+        if transports is None or len(transports) > 1:
+            return None
+        outcome = _application_job(
+            repository,
+            token,
+            record.request_comment_id,
+            read=read,
+            record=record,
+            transport_comment_ids=transports,
+            accepted_decision_sha256=digest,
+            recent_comments=recent,
+            current_revision=current_revision,
+            issue_comments=comments,
+            own_ingress_at=ingress_at,
+            observed_marker_runs=transport_runs[0] if transport_runs else None,
+        )
+        return digest, outcome
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _observe_stale_unrouted_review_effect(
+    repository: str,
+    token: str,
+    *,
+    event: FormalLifecycleEvent,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    read: GitHubReader,
+) -> UnroutedOpenSpecReviewObservation | None:
+    """Observe one actual stale comment and its exact unentered successor."""
+    if (
+        not event.valid
+        or event.comment_id is None
+        or event.issue_number is None
+        or event.change is None
+        or (event.role, event.action) != ("reviewer", "review-openspec")
+        or event.result_kind not in {"pass", "findings"}
+    ):
+        return None
+    receipts = [row for row in comments if row.get("id") == event.comment_id]
+    if len(receipts) != 1 or receipts[0].get("created_at") != receipts[0].get("updated_at"):
+        return None
+    receipt = receipts[0]
+    body = receipt.get("body")
+    if (
+        not isinstance(body, str)
+        or reviewed_default_revision(body, formal_receipt=True)
+        not in (None, event.default_branch_revision)
+        or (
+            reviewed_integration_tree(body, formal_receipt=True) is not None
+            and reviewed_default_revision(body, formal_receipt=True) is None
+        )
+        or receipt.get("issue_url")
+        != github_repository_api_url(repository, f"issues/{event.issue_number}")
+    ):
+        return None
+    source = WorkerRequest(event.issue_number, "reviewer", "review-openspec")
+    records = [
+        item
+        for item in _application_decisions(comments)
+        if (
+            item.issue_number == event.issue_number
+            and item.change == event.change
+            and (item.role, item.action) == ("reviewer", "review-openspec")
+            and item.result_kind == event.result_kind
+            and item.disposition == "ACCEPTED"
+            and item.authorization_revision == event.default_branch_revision
+            and event.application_correlation
+            == (
+                f"application:{item.request_comment_id}:{item.issue_number}:"
+                f"{item.change}:reviewer:review-openspec:{item.result_kind}:{item.authorization_revision}"
+            )
+        )
+    ]
+    if len(records) != 1:
+        return None
+    record = records[0]
+    try:
+        if not _review_occurrence_is_stale(
+            repository,
+            token,
+            record=record,
+            current_revision=current_revision,
+            read=read,
+            require_current_source=False,
+        ):
+            return None
+        accepted = _review_application_occurrence(
+            repository,
+            token,
+            source=source,
+            record=record,
+            comments=comments,
+            current_revision=current_revision,
+            read=read,
+        )
+        if accepted is None:
+            return None
+        digest, outcome = accepted
+        if outcome.accepted_proof is None or not isinstance(
+            outcome.recovery_artifact, ApplicationRecoveryArtifact
+        ):
+            return None
+        frontier = _bound_review_no_call_frontier(
+            record=record,
+            proof=outcome.accepted_proof,
+            artifact=outcome.recovery_artifact,
+            digest=digest,
+            obligation="SUCCESSOR",
+            ordinal=1,
+        )
+        if frontier is None:
+            return None
+        current_receipt = read(repository, token, f"issues/comments/{event.comment_id}")
+        if not isinstance(current_receipt, Mapping) or any(
+            current_receipt.get(key) != receipt.get(key)
+            for key in ("id", "body", "created_at", "updated_at", "issue_url")
+        ):
+            return None
+        repo = read(repository, token, "")
+        branch = repo.get("default_branch") if isinstance(repo, Mapping) else None
+        if not isinstance(branch, str) or event.application_correlation is None:
+            return None
+        head = _machine_carrier_head(
+            repository=repository,
+            token=token,
+            source=source,
+            change=record.change,
+            default_branch=branch,
+            current_revision=current_revision,
+        )
+        return UnroutedOpenSpecReviewObservation(
+            repository=repository,
+            formal_comment_id=event.comment_id,
+            formal_body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+            accepted_decision_sha256=digest,
+            application_correlation=event.application_correlation,
+            current_head=head,
+            current_revision=current_revision,
+            successor_proof=frontier,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def observe_unrouted_openspec_review_for_qualification(
+    repository: str,
+    token: str,
+    qualification: QualificationInput,
+    *,
+    comments: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+) -> QualificationInput:
+    """Retry a nonqualified formal view using one exact Application-owned occurrence."""
+    current = qualification.current_revision
+    if (
+        current is None
+        or qualification.state != "open"
+        or qualify_current_formal_consequence(qualification).qualified
+    ):
+        return qualification
+    # Only the immediately adjacent Reviewers in the current formal suffix
+    # can be a displaced occurrence. Don't search other transport history.
+    reviews: list[FormalLifecycleEvent] = []
+    for event in reversed(qualification.events):
+        if not (
+            event.valid
+            and event.issue_number == qualification.issue_number
+            and event.change == qualification.change
+            and (event.role, event.action) == ("reviewer", "review-openspec")
+            and event.result_kind in {"pass", "findings"}
+        ):
+            if reviews:
+                break
+            continue
+        reviews.append(event)
+    qualified = qualification
+    observed_ids: set[int | None] = set()
+    for event in reversed(reviews):
+        if event.application_correlation == qualification.expected_application_correlation:
+            continue
+        observed = _observe_stale_unrouted_review_effect(
+            repository, token, event=event, comments=comments, current_revision=current, read=read
+        )
+        if observed is None:
+            continue
+        with_review = bind_unrouted_openspec_review(qualified, observed, comments)
+        if with_review is qualified:
+            continue
+        qualified = with_review
+        observed_ids.add(event.comment_id)
+        # The route may have exposed an older original Lead result; prove
+        # only that newly relevant ancestry and retain it across observations.
+        remaining = next(
+            (
+                item
+                for item in reversed(qualification.events)
+                if item.comment_id not in observed_ids
+            ),
+            None,
+        )
+        predecessor = None if remaining is None else remaining.default_branch_revision
+        if (
+            predecessor is not None
+            and predecessor != current
+            and (predecessor, current) not in qualified.authorization_ancestry
+        ):
+            ancestry = _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=predecessor,
+                current_revision=current,
+                read=read,
+            )
+            if ancestry is not None:
+                qualified = replace(
+                    qualified, authorization_ancestry=(*qualified.authorization_ancestry, *ancestry)
+                )
+        if qualify_current_formal_consequence(qualified).qualified:
+            return qualified
+    return qualification
+
+
+def _has_current_read_only_openspec_review(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    current_revision: str,
+    read: GitHubReader,
+) -> bool:
+    """Admit reading the current review target, not persisting or settling an effect."""
+
+    try:
+        issue = read(repository, token, f"issues/{source.issue_number}")
+        if not isinstance(issue, Mapping) or issue.get("state") != "open":
+            return False
+        comments = _paged_list(
+            repository, token, f"issues/{source.issue_number}/comments", read=read
+        )
+        frontier, _ = _derive_frontier(
+            repository=repository,
+            token=token,
+            source=source,
+            current_issue=issue,
+            issue_comments=comments,
+            lifecycle_events=_paged_list(
+                repository, token, f"issues/{source.issue_number}/timeline", read=read
+            ),
+            current_revision=current_revision,
+            read=read,
+        )
+        return frontier is not None and not any(
+            record.issue_number == source.issue_number
+            and (record.role, record.action) == (source.role, source.action)
+            and record.disposition == "ACCEPTED"
+            and (
+                _belongs_to_current_frontier(record.request_comment_id, frontier)
+                or _accepted_intent_owns_frontier(record, frontier, source=source)
+            )
+            for record in _application_decisions(comments)
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def qualify_application_completion(
@@ -16148,6 +16822,39 @@ def qualify_application_completion(
             )
         return ApplicationCompletion("INVALID", "application-completion-current-frontier-invalid")
 
+    def observe_accepted_review(review: ApplicationDecisionRecord) -> ApplicationCompletion:
+        # accepted_state has selected the latest trusted continuation leaf
+        # (if any) and qualified its exact application occurrence. A bare
+        # initial run does not prove there is no competing/successor attempt.
+        completion = accepted_state(review, source)
+        proof = completion.accepted_proof
+        artifact = completion.recovery_artifact
+        digest = completion.accepted_decision_sha256
+        if (
+            (review.issue_number, review.role, review.action)
+            == (source.issue_number, source.role, source.action)
+            and completion.accepted_record == review
+            and proof is not None
+            and isinstance(artifact, ApplicationRecoveryArtifact)
+            and digest is not None
+            and _stale_review_never_published(
+                repository,
+                token,
+                record=review,
+                proof=proof,
+                artifact=artifact,
+                digest=digest,
+                current_revision=current_revision,
+                read=read,
+            )
+        ):
+            return ApplicationCompletion(
+                "ABORTED",
+                "application-completion-stale-review-never-published",
+                request_comment_id=review.request_comment_id,
+            )
+        return completion
+
     qualified_decision_events: dict[int, list[tuple[ApplicationDecisionRecord, str | None]]] = {}
     for comment in issue_comments:
         if not is_github_actions_comment(comment):
@@ -16600,6 +17307,33 @@ def qualify_application_completion(
         if current_request_ids or current_invalid_request_ids or current_frontier_decisions
         else predecessor_decisions
     )
+    # The shared view kept the old actual REVIEW_RESULT as history and
+    # authenticated only its unentered successor. It is no longer a current
+    # routing contender, not an aborted/never-executed original intent.
+    historical_reviews = (
+        frontier.decision.historical_unrouted_openspec_reviews
+        if frontier is not None and (source.role, source.action) == ("reviewer", "review-openspec")
+        else ()
+    )
+    historical_digests = {
+        witness.request_comment_id: review.accepted_decision_sha256
+        for review in historical_reviews
+        if isinstance(witness := review.successor_proof.witness, CompleteNeverCalledWitness)
+    }
+    if historical_digests:
+        historical_requests = {
+            item.request_comment_id
+            for item in relevant_decisions
+            if item.request_comment_id in historical_digests
+            and _accepted_decision_sha256(item, issue_comments)
+            == historical_digests[item.request_comment_id]
+        }
+        relevant_decisions = [
+            item
+            for item in relevant_decisions
+            if item.request_comment_id not in historical_requests
+        ]
+        current_request_ids.difference_update(historical_requests)
     # Proven pre-write failures can be terminal without a formal ACTION_RESULT:
     # no repository effect occurred to warrant a semantic successor. When a
     # genuinely newer ingress is observed, retire that one no-effect ACCEPT
@@ -16622,6 +17356,7 @@ def qualify_application_completion(
             },
             issue_comments=issue_comments,
             read=read,
+            observe_accepted_review=observe_accepted_review,
         )
         relevant_decisions = [
             record for record in relevant_decisions if record.request_comment_id not in aborted_ids
@@ -16807,7 +17542,13 @@ def qualify_application_completion(
     # edited or deleted after ACCEPT, do not parse its new text and do not
     # replay worker semantics; the exact accepted record remains the only
     # resumable payload.
-    completion = accepted_state(record, source) if settled_prefix is None else settled_prefix[1]
+    completion = (
+        settled_prefix[1]
+        if settled_prefix is not None
+        else observe_accepted_review(record)
+        if _review_reentry_intent(record)
+        else accepted_state(record, source)
+    )
     accepted_digest = _accepted_decision_sha256(record, issue_comments)
     result = _current_development_completion(
         repository,
@@ -17328,6 +18069,96 @@ def _current_prewrite_marker_completion(
         return blocked
 
 
+def _executor_formal_slot_clear(
+    source: WorkerRequest,
+    frontier: CurrentFrontier,
+    comments: tuple[Mapping[str, object], ...],
+    *,
+    observe_retirement: Callable[[ApplicationDecisionRecord], bool] | None = None,
+) -> bool:
+    """Inspect current formal ownership, not physical outcome or historical Runs."""
+    decisions = _application_decisions(comments)
+    for record in decisions:
+        if (
+            record.disposition != "ACCEPTED"
+            or record.issue_number != source.issue_number
+            or record.change != frontier.change
+            or (record.role, record.action) != (source.role, source.action)
+            or not (
+                _belongs_to_current_frontier(record.request_comment_id, frontier)
+                or _accepted_intent_owns_frontier(record, frontier, source=source)
+            )
+        ):
+            continue
+        if (
+            sum(row.request_comment_id == record.request_comment_id for row in decisions) != 1
+            or _accepted_decision_sha256(record, comments) is None
+            or hashlib.sha256(record.raw_worker_result.encode()).hexdigest()
+            != record.worker_result_sha256
+        ):
+            return False
+        batch = parse_effect_batch(
+            record.raw_worker_result, source, authorized_change=frontier.change
+        )
+        if _implementation_development_save(batch):
+            continue
+        if not (
+            observe_retirement is not None
+            and _review_reentry_intent(record)
+            and not batch.effects
+            and observe_retirement(record)
+        ):
+            return False
+    return True
+
+
+def _legacy_executor_review_gap(
+    repository: str,
+    token: str,
+    *,
+    head: str,
+    reviewed_default: str,
+    current_default: str,
+    current_canonical: tuple[bytes, dict[bytes, bytes]],
+    read: GitHubReader,
+    on_unavailable_target: Callable[[], None],
+) -> bool:
+    """Compare the legacy reviewed checkout to the viable live H/D projection."""
+    if reviewed_default == current_default:
+        return False
+    old_blob = _content_sha_at(repository, token, path=_MARKER_SPEC_PATH, revision=reviewed_default)
+    new_blob = _content_sha_at(repository, token, path=_MARKER_SPEC_PATH, revision=current_default)
+    if old_blob is None or new_blob is None or old_blob == new_blob:
+        return False
+    old = _canonical_sections(
+        _content_text_at(
+            repository, token, path=_MARKER_SPEC_PATH, revision=reviewed_default
+        ).encode()
+    )
+    if old is None or old == current_canonical:
+        return False
+    if (
+        _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=reviewed_default,
+            current_revision=head,
+            read=read,
+        )
+        is None
+        or _content_sha_at(repository, token, path=_MARKER_SPEC_PATH, revision=head) != old_blob
+    ):
+        return False
+    try:
+        _, current = native_openspec_integration(
+            repository, token, head=head, default=current_default
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        on_unavailable_target()
+        raise
+    return current.normalized.get(_MARKER_SPEC_PATH) == ("100644", "blob", new_blob)
+
+
 def qualify_fresh_marker_preparation(
     repository: str,
     token: str,
@@ -17337,6 +18168,8 @@ def qualify_fresh_marker_preparation(
     current_revision: str,
     read: GitHubReader,
     current_dispatch_identity: tuple[int, int] | None = None,
+    observe_review_gap: Callable[[OpenSpecReviewTarget], None] | None = None,
+    review_gap_only: bool = False,
 ) -> bool | ApplicationCompletion:
     """Read current task-marker preparation; not a plan, receipt, or mutation."""
     if (
@@ -17358,7 +18191,7 @@ def qualify_fresh_marker_preparation(
                 repository, token, path=_MARKER_SPEC_PATH, revision=current_revision
             ).encode()
         )
-        if canonical is None or not _exact_fresh_marker_correction_context(canonical, canonical):
+        if canonical is None:
             return False
 
         issue = read(repository, token, f"issues/{source.issue_number}")
@@ -17381,6 +18214,13 @@ def qualify_fresh_marker_preparation(
             read=read,
         )
         if not qualified or frontier is None or frontier.change != change:
+            return False
+        if review_gap_only and (
+            not isinstance(frontier.event, FormalLifecycleEvent)
+            or (frontier.event.role, frontier.event.action, frontier.event.result_kind)
+            != ("reviewer", "review-openspec", "pass")
+            or frontier.event.default_branch_revision == current_revision
+        ):
             return False
         prs = _claimed_open_carriers(
             repository,
@@ -17418,15 +18258,71 @@ def qualify_fresh_marker_preparation(
         if slices is None:
             return False
 
+        review_gap = False
+        target = OpenSpecReviewTarget(
+            repository, pr, change, branch, head, default_branch, current_revision
+        )
+
+        def report_review_gap() -> None:
+            if observe_review_gap is not None:
+                observe_review_gap(target)
+
         def context(event: FormalLifecycleEvent, _task_ids: tuple[str, ...]) -> bool:
+            nonlocal review_gap
             reviewed, historical = event.revision, event.default_branch_revision
-            return (
-                reviewed is not None
-                and historical is not None
-                and openspec_review_revision_applies(
+            eligible, reviewed_tree = _current_review_tree_receipt(event, comments)
+            if not eligible:
+                return False
+            if reviewed_tree is not None:
+                if reviewed != head or historical is None:
+                    return False
+                if historical == current_revision:
+                    return True
+                _, now = native_openspec_integration(
+                    repository, token, head=head, default=current_revision
+                )
+                return _same_projected_review_scope(
+                    repository,
+                    token,
+                    change=change,
+                    head=head,
+                    reviewed_default=historical,
+                    reviewed_tree=reviewed_tree,
+                    current=NativeMarkerNormalization(
+                        head, current_revision, now.tree, now.normalized, now.generated
+                    ),
+                )
+            if (
+                reviewed is None
+                or historical is None
+                or not openspec_review_revision_applies(
                     repository, token, change=change, reviewed_revision=reviewed, head_revision=head
                 )
-                and _marker_governed_path_scope(
+            ):
+                return False
+            if (
+                event == frontier.event
+                and sum(row.get("id") == event.comment_id for row in comments) == 1
+                and reviewed == head
+                and openspec_review_needs_integration(carrier)
+                and _legacy_executor_review_gap(
+                    repository,
+                    token,
+                    head=head,
+                    reviewed_default=historical,
+                    current_default=current_revision,
+                    current_canonical=canonical,
+                    read=read,
+                    on_unavailable_target=report_review_gap,
+                )
+            ):
+                report_review_gap()
+                # Scope derivation may finish, but this is never review applicability.
+                review_gap = True
+                return True
+            return not review_gap_only and (
+                historical == current_revision
+                or _marker_governed_path_scope(
                     repository,
                     token,
                     before=historical,
@@ -17454,6 +18350,8 @@ def qualify_fresh_marker_preparation(
             semantic_context=context,
         )
         if scoped is None:
+            if review_gap_only or review_gap:
+                return False
             correction = _reviewed_correction_marker(
                 repository,
                 token,
@@ -17486,6 +18384,49 @@ def qualify_fresh_marker_preparation(
                 checked for later in slices[index + 1 :] for _, checked in later
             ):
                 return False
+        if review_gap:
+
+            def retired_unentered_formal(record: ApplicationDecisionRecord) -> bool:
+                accepted = _review_application_occurrence(
+                    repository,
+                    token,
+                    source=source,
+                    record=record,
+                    comments=comments,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                if accepted is None:
+                    return False
+                digest, outcome = accepted
+                return (
+                    outcome.accepted_proof is not None
+                    and isinstance(outcome.recovery_artifact, ApplicationRecoveryArtifact)
+                    and _stale_review_never_published(
+                        repository,
+                        token,
+                        record=record,
+                        proof=outcome.accepted_proof,
+                        artifact=outcome.recovery_artifact,
+                        digest=digest,
+                        current_revision=current_revision,
+                        read=read,
+                    )
+                )
+
+            # Keep only ordinary Action preparation. No Effect/Plan is implied.
+            return (
+                issue.get("comments") == len(comments)
+                and _executor_formal_slot_clear(
+                    source, frontier, comments, observe_retirement=retired_unentered_formal
+                )
+                and openspec_review_projection_is_current(
+                    target, token=token, issue_number=source.issue_number
+                )
+                and read(repository, token, f"issues/{source.issue_number}") == issue
+            )
+        if review_gap_only:
+            return False
         # An exact already-ACCEPTED marker is the current owner, not fresh
         # preparation. Use its declared materialization only to locate it;
         # all transport authority still comes from the native source proof.
@@ -18171,7 +19112,23 @@ def main() -> int:
         observed_completion = (
             marker_preparation if isinstance(marker_preparation, ApplicationCompletion) else None
         )
-        if source is not None and marker_preparation is False:
+        if (
+            source is not None
+            and marker_preparation is False
+            and not (
+                decision.disposition == "AUTHORIZE"
+                and decision.selected_routing == ("reviewer", "review-openspec")
+                and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+                and os.environ.get("GITHUB_WORKFLOW_SHA") == args.revision
+                and _has_current_read_only_openspec_review(
+                    repository,
+                    token,
+                    source=source,
+                    current_revision=args.revision,
+                    read=_github_json,
+                )
+            )
+        ):
             try:
                 observed_completion = qualify_application_completion(
                     repository,

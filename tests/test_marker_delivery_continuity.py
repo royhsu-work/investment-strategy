@@ -78,7 +78,10 @@ STRICT_STEPS = (
     "case",
     [
         "exact-t",
+        "projected-ready",
+        "wrong-projection",
         "fresh-independent-successor",
+        "fresh-current-spec-revised",
         "fresh-direct-successor",
         "fresh-clear-red-prior-marker",
         "fresh-clear-red-prior-ordinary",
@@ -139,6 +142,11 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             git.path: unchecked,
             QUALITY: "name: Quality\n",
             governed_path: old_governed,
+            **(
+                {bridge._MARKER_SPEC_PATH: old_governed}
+                if case in {"projected-ready", "wrong-projection"}
+                else {}
+            ),
             ".github/workflows/openspec-validate.yml": "name: OpenSpec\n",
         },
         "Common review base",
@@ -527,8 +535,15 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     )
     decision = bridge.parse_application_decision(accept["body"])
     assert decision is not None
+    revised_spec = case == "fresh-current-spec-revised"
+    projected_ready = case in {"projected-ready", "wrong-projection"} or revised_spec
+    review_tree = "0" * 40
+    if case == "projected-ready" or revised_spec:
+        projected = prepared.marker_normalization
+        assert projected is not None
+        review_tree = projected.tree
     review = comment(
-        713,
+        706 if projected_ready else 713,
         "\n".join(
             (
                 "REVIEW_RESULT",
@@ -537,23 +552,32 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 "Role: reviewer",
                 "Action: review-openspec",
                 "Result: PASS",
-                f"Revision: {lead_target.revision}",
+                f"Revision: {h if projected_ready else lead_target.revision}",
                 f"Default-Branch-Revision: {d}",
-                f"Application-Correlation: application:712:322:{git.issue_change}:"
+                f"Application-Correlation: application:{705 if projected_ready else 712}:322:"
+                f"{git.issue_change}:"
                 f"reviewer:review-openspec:pass:{d}",
                 "Repository-derived successor: Executor / implement-change",
+                *(
+                    (f"Evidence: Default-Branch-Revision: {d} Integration-Tree: {review_tree}",)
+                    if projected_ready
+                    else ()
+                ),
             )
         ),
-        52,
+        3 if projected_ready else 52,
     )
     old_review = comment(
-        706,
+        700 if projected_ready else 706,
         cast(str, review["body"])
         .replace(f"Revision: {t}", f"Revision: {h}")
         .replace(f"Default-Branch-Revision: {d}", f"Default-Branch-Revision: {fork}")
-        .replace("application:712:", "application:705:")
+        .replace(
+            f"application:{705 if projected_ready else 712}:",
+            f"application:{699 if projected_ready else 705}:",
+        )
         .replace(f":review-openspec:pass:{d}", f":review-openspec:pass:{fork}"),
-        2,
+        0 if projected_ready else 2,
     )
     old_event = bridge.parse_formal_result(old_review, current_revision=d)
     assert old_event is not None and old_event.valid
@@ -785,7 +809,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             return {"total_count": len(rows), "workflow_runs": rows}
         if url.path == f"contents/{strict_path}":
             ref_sha = parse_qs(url.query)["ref"][0]
-            assert ref_sha in {t, d} | {revision for revision, _ in native.values()}
+            assert ref_sha in {t, d, git.main} | {revision for revision, _ in native.values()}
             return {
                 "path": strict_path,
                 "type": "file",
@@ -925,6 +949,47 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     result = "more-implementation-required" if case == "earlier-slice" else "ready"
     other_result = "ready" if case == "earlier-slice" else "more-implementation-required"
 
+    handoff: tuple[dict[str, object], ...] = ()
+    if projected_ready:
+
+        def transition(
+            comment_id: int, role: str, action: str, kind: str, successor: str, second: int
+        ) -> dict[str, object]:
+            return comment(
+                comment_id,
+                "\n".join(
+                    (
+                        "ACTION_RESULT",
+                        "Workflow: #322",
+                        f"Change: {git.issue_change}",
+                        f"Role: {role}",
+                        f"Action: {action}",
+                        f"Result: {kind}",
+                        f"Revision: {h}",
+                        f"Default-Branch-Revision: {d}",
+                        f"Application-Correlation: application:{comment_id - 1}:322:"
+                        f"{git.issue_change}:{role}:{action}:{kind.lower().replace('_', '-')}:{d}",
+                        f"Repository-derived successor: {successor}",
+                    )
+                ),
+                second,
+            )
+
+        handoff = (
+            transition(
+                702, "executor", "implement-change", "SPEC_BLOCKER", "Lead / resolve-question", 1
+            ),
+            transition(
+                704,
+                "lead",
+                "resolve-question",
+                "READY_FOR_OPENSPEC_REVIEW",
+                "Reviewer / review-openspec",
+                2,
+            ),
+        )
+        old_review = comment(700, cast(str, old_review["body"]).split("\nEvidence:")[0], 0)
+
     def publication_binding(kind: str) -> dict[str, object] | None:
         return bridge._ordinary_marker_publication_binding(
             git.repository,
@@ -933,22 +998,60 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             frontier=frontier,
             record=decision,
             obligation=settled,
-            comments=(old_review, accept, review),
+            comments=(old_review, *handoff, accept, review),
             lifecycle=(),
             current_revision=d,
-            scope_renewal=(old_event, event),
+            scope_renewal=None if projected_ready else (old_event, event),
             read=publication_read,
             result_kind=kind,
+            fresh_marker_correction=projected_ready,
         )
 
     binding = publication_binding(result)
+    if case == "wrong-projection":
+        assert binding is None
+        return
     if clear:
         assert binding is None
     else:
         assert binding is not None
         assert binding["scope_task_ids"] == ["1.1"] and binding["revision"] == t
-        assert binding["reviewed_revision"] == t and binding["marker_blob"] == git.desired
+        assert binding["reviewed_revision"] == (h if projected_ready else t)
+        assert binding["marker_blob"] == git.desired
         assert binding["strict"] == [[703, 1, 7031]]
+    later_defaults = (
+        ("Advance only main", {"docs/independent.md": "Unrelated change\n"}, True),
+        ("Change governed config", {"openspec/config.yaml": "schema: changed\n"}, False),
+        (
+            "Conflict with implementation",
+            {overlap: after.replace("return value", "return 1") + new_label},
+            False,
+        ),
+    )
+    if case == "projected-ready":
+        for subject, changes, reusable in later_defaults:
+            advanced = git.commit(changes, subject, (d,))
+            git.git("update-ref", "refs/heads/main", advanced, d)
+            git.main = advanced
+            later_binding = bridge._ordinary_marker_publication_binding(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                frontier=frontier,
+                record=decision,
+                obligation=settled,
+                comments=(old_review, *handoff, accept, review),
+                lifecycle=(),
+                current_revision=advanced,
+                scope_renewal=None,
+                read=publication_read,
+                result_kind=result,
+                fresh_marker_correction=True,
+            )
+            assert later_binding == (binding if reusable else None), subject
+            assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+            git.git("update-ref", "refs/heads/main", d, advanced)
+            git.main = d
     if not fresh:
         assert (
             bridge._ordinary_marker_publication_binding(
@@ -970,7 +1073,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     assert publication_binding(other_result) is None
 
     if fresh:
-        scoped_frontier = replace(frontier, event=old_event)
+        scoped_frontier = frontier if revised_spec else replace(frontier, event=old_event)
 
         def successor(revision: str, *, with_effect: bool = False) -> dict[str, str]:
             body = {
@@ -988,7 +1091,10 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         # semantic boundary). Application, native receipts, Git and Quality
         # are read through production code below.
         monkeypatch.setattr(bridge, "_derive_frontier", lambda **_kw: (scoped_frontier, True))
-        monkeypatch.setattr(bridge, "_exact_fresh_marker_correction_context", lambda *_args: True)
+        if case != "fresh-current-spec-revised":
+            monkeypatch.setattr(
+                bridge, "_exact_fresh_marker_correction_context", lambda *_args: True
+            )
         older = comment(
             708,
             cast(str, accept["body"]).replace("Request-Comment: 709", "Request-Comment: 707"),
@@ -1163,6 +1269,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             if endpoint == "issues/322/comments":
                 return (
                     [old_review, older, accept]
+                    + ([review] if revised_spec else [])
                     + ([ready_acceptance] if ready_acceptance else [])
                     + ([repair_acceptance] if repair_acceptance else [])
                     + ([repaired_ready_acceptance] if repaired_ready_acceptance else [])
@@ -1382,6 +1489,49 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             return
         assert mounted_ready.state == "COMPLETE", mounted_ready
         assert bridge.development_predecessor_evidence(mounted_ready, d) == evidence
+        if revised_spec:
+            assert mounted_ready.fresh_marker_source == source_receipt
+            with_ready = False
+            for subject, changes, reusable in later_defaults:
+                advanced = git.commit(changes, subject, (d,))
+                git.git("update-ref", "refs/heads/main", advanced, d)
+                git.main = advanced
+                if reusable:
+                    assert (
+                        bridge._saved_development_quality_obligation(
+                            git.repository,
+                            TOKEN,
+                            record=decision,
+                            accepted_decision_sha256=accepted_digest,
+                            issue_comments=(accept, review),
+                            current_revision=advanced,
+                            run=observed_app_run,
+                            job=observed_app_job,
+                            read=publication_read,
+                        )
+                        == obligation
+                    )
+                observed_at_advanced_default = bridge.qualify_application_completion(
+                    git.repository,
+                    TOKEN,
+                    source=git.source,
+                    current_revision=advanced,
+                    now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+                    read=mounted_read,
+                    _require_current_marker=True,
+                )
+                if reusable:
+                    assert observed_at_advanced_default.state == "RESUMABLE"
+                    assert observed_at_advanced_default.fresh_marker_source == source_receipt
+                    assert observed_at_advanced_default.quality_obligation == obligation
+                else:
+                    assert observed_at_advanced_default.state == "INVALID"
+                    assert observed_at_advanced_default.quality_obligation is None
+                assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+                assert git.git("show", "-s", "--format=%P", f"{t}^") == f"{h} {d}"
+                git.git("update-ref", "refs/heads/main", d, advanced)
+                git.main = d
+            return
 
         preserves = bridge._marker_governed_paths_preserved
 

@@ -6055,6 +6055,16 @@ def test_main_exits_at_carrier_boundary_before_formal_continuation(
     )
     monkeypatch.setattr(bridge, "_machine_result_revision", lambda *_args, **_kwargs: _REVISION)
 
+    from investment_strategy import issue_comment_bridge as dispatch
+
+    monkeypatch.setattr(
+        dispatch,
+        "qualify_development_dispatch_source",
+        lambda *_args, **_kwargs: dispatch.DevelopmentDispatchSource(
+            101, 201, 1, 202, 203, "sha256:" + "a" * 64, _REVISION
+        ),
+    )
+
     def carrier_application(
         *_args: object, **_kwargs: object
     ) -> tuple[EffectBatch, bridge.ApplyResult]:

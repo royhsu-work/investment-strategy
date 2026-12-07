@@ -33,7 +33,7 @@ from investment_strategy.scheduled_agent_carrier import (
     create_exact_git_tree,
     make_carrier_plan,
 )
-from investment_strategy.scheduled_agent_runtime import WorkerRequest
+from investment_strategy.scheduled_agent_runtime import WorkerRequest, normalize_github_issue
 from investment_strategy.scheduled_agent_validation_resource import (
     IncompleteGitHubObservation as _IncompleteGitHubObservation,
 )
@@ -64,6 +64,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _NativeIntegration,
     _open_pr_payload,
     _pending_source_is_current,
+    _pending_source_route,
     _read_exact_ingress_blob,
     _read_source_issue,
     _reconciliation_message,
@@ -77,6 +78,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _valid_sha,
     _verify_git_blob_identity,
     completed_task_bookkeeping_is_current,
+    prove_clean_diverged_openspec_target,
     resolve_validation_resource_target,
     work_product_path_allowed,
 )
@@ -3316,6 +3318,7 @@ def prove_materialization(
     committed_formal_result: bool = False,
     physical_marker_save: bool = False,
     original_development_witness: bool = False,
+    allow_inactive_readback: bool = False,
     marker_producer_plan: CarrierPlan | None = None,
     superseded_marker_plan: CarrierPlan | None = None,
 ) -> MaterializationProof:
@@ -3339,6 +3342,15 @@ def prove_materialization(
         ):
             raise RuntimeError("materialization committed result is not source-qualified")
         request = parse_materialization_payload(payload, source)
+        allow_inactive_readback = allow_inactive_readback and request.pr_number is not None
+        if allow_inactive_readback and (
+            not accepted_intent
+            or accepted_authorization_revision is None
+            or committed_formal_result
+            or accepted_successor_routing is not None
+            or superseded_marker_plan is not None
+        ):
+            raise RuntimeError("materialization readback needs original exact accepted scope")
         if original_development_witness and (
             (source.role, source.action) != ("executor", _IMPLEMENTATION_ACTION)
             or not accepted_intent
@@ -3412,7 +3424,18 @@ def prove_materialization(
             legal_changes.add(request.change)
         if actual_change not in legal_changes:
             raise RuntimeError("materialization immutable Change identity changed")
-        if allow_pending_continuation:
+        if allow_inactive_readback:
+            observed_route = _pending_source_route(
+                repository, token, source, cast(str, actual_change)
+            )
+            if observed_route is None:
+                raise RuntimeError("materialization source Issue identity changed")
+            source_current = (
+                observed_route in {(source.role, source.action), accepted_successor_routing}
+                if allow_pending_continuation
+                else _current_authorized_request(repository, token) == source
+            )
+        elif allow_pending_continuation:
             source_current = _pending_source_is_current(
                 repository,
                 token,
@@ -3422,7 +3445,7 @@ def prove_materialization(
             )
         else:
             source_current = _current_authorized_request(repository, token) == source
-        if not source_current:
+        if not source_current and not allow_inactive_readback:
             raise RuntimeError("materialization source dispatch is stale")
         if (
             source.role == "executor"
@@ -3688,6 +3711,33 @@ def prove_materialization(
         if merged and claimed:
             raise RuntimeError("materialization merged target has a competing active carrier")
         revision = cast(str, revision)
+        lead_live_validation = False
+        if (source.role, source.action) == ("lead", "resolve-question") and not request.files:
+            if (
+                merged
+                or request.pr_number != number
+                or request.branch != branch
+                or request.base_sha != revision
+            ):
+                raise RuntimeError(
+                    "Lead validation-only request no longer identifies the live head"
+                )
+            lead_live_validation = accepted_revision == current_revision
+            if not lead_live_validation:
+                # Read back the legacy consequence at the same H only after
+                # its actual successor took over. Do not validate at a new D.
+                observed_issue = normalize_github_issue(issue)
+                if not (
+                    allow_pending_continuation
+                    and accepted_intent
+                    and accepted_successor_routing == ("reviewer", "review-openspec")
+                    and observed_issue is not None
+                    and observed_issue.authoritative
+                    and observed_issue.routing == accepted_successor_routing
+                ):
+                    raise RuntimeError(
+                        "Lead validation-only request no longer identifies exact default"
+                    )
         native_scope = (
             (physical_marker_save or _ordinary_native_scope(request, source))
             and actual_change == request.change
@@ -3752,6 +3802,11 @@ def prove_materialization(
         ):
             raise RuntimeError("replacement marker readback differs from the exact producer")
         if witness_revision is None:
+            if not source_current:
+                return MaterializationProof(
+                    "CONTRADICTORY",
+                    reason="materialization source dispatch is stale; no exact live witness",
+                )
             if original_development_witness:
                 raise RuntimeError("original development has no qualified write witness")
             if request.expected_change == "unset":
@@ -4117,9 +4172,36 @@ def prove_materialization(
                     if _content_sha_at(repository, token, path=path, revision=effect_default) != (
                         _content_sha_at(repository, token, path=path, revision=revision)
                     ):
-                        raise RuntimeError(
-                            "materialization carrier overlaps default-branch changes"
+                        if not lead_live_validation:
+                            raise RuntimeError(
+                                "materialization carrier overlaps default-branch changes"
+                            )
+                        # Replace the path-overlap veto only for the exact
+                        # attributed open, live H/D no-file validation. The
+                        # full Git projection re-observes H, PR and D; its
+                        # integrated tree never becomes a target or write grant.
+                        projection = prove_clean_diverged_openspec_target(
+                            source,
+                            repository=repository,
+                            token=token,
+                            default_branch=default_branch,
+                            expected_change=request.change,
+                            pr_number=number,
+                            expected_head=revision,
+                            expected_default=current_revision,
+                            expected_pr_identity=carrier_pr_identity(pr),
                         )
+                        if projection is None or not _pending_source_is_current(
+                            repository,
+                            token,
+                            source,
+                            request.change,
+                            accepted_successor_routing=(
+                                accepted_successor_routing if allow_pending_continuation else None
+                            ),
+                        ):
+                            raise RuntimeError("Lead validation-only source or overlap changed")
+                        break  # The projection covers the entire tree, not just this path.
         except (
             OSError,
             json.JSONDecodeError,
@@ -4135,6 +4217,15 @@ def prove_materialization(
             )
         if (authored_parent is not None or original_development_witness) and not merged:
             recheck_native_carrier()
+        if not source_current:
+            # The Git witness is independent of route selection. An inactive
+            # occurrence may record a fact, but cannot return a current
+            # validation target or a plan to write or persist a successor.
+            return MaterializationProof(
+                "UNKNOWN",
+                reason="original action is no longer current",
+                historical_witness=immutable_witness,
+            )
         return MaterializationProof(
             "COMPLETE",
             target=target,

@@ -1401,6 +1401,7 @@ def apply_effect_batch(
     apply_effect: EffectApplier,
     observe_postcondition: PostconditionObserver,
     current_revision: str | None = None,
+    pre_apply_guard: EffectGuard | None = None,
     apply_derived: bool = True,
     defer_issue_comments: bool = False,
     allow_pending_continuation: bool = False,
@@ -1745,6 +1746,23 @@ def apply_effect_batch(
                 operation_stage="BEFORE-WRITE",
                 write_call_entered=False,
             )
+
+        # The extra evidence belongs only to this as-yet unattempted Effect.
+        # Classify its failed GET or predicate before entering the mutator, and
+        # retain the completed prefix if a later derived Effect is blocked.
+        if pre_apply_guard is not None:
+            try:
+                adjacent_ok = pre_apply_guard(effect)
+            except OSError as exc:
+                return interrupted_before_write(index, tuple(completed_indexes), exc)
+            if not adjacent_ok:
+                return rejected(
+                    "effect precondition became stale",
+                    index,
+                    completed_indexes=tuple(completed_indexes),
+                    operation_stage="BEFORE-WRITE",
+                    write_call_entered=False,
+                )
 
         boundary = "derived-effect-postcondition" if is_derived else "effect-postcondition"
         try:
@@ -3715,13 +3733,12 @@ class GitHubEffectAdapter:
                 return False
         elif not at_source_frontier and not at_accepted_successor_frontier:
             return False
-        formal_comments = self._formal_comments(require_complete=terminal_postcondition)
+        formal_comments = self._formal_comments(require_complete=True)
         lifecycle_events = (
-            self._formal_lifecycle_events(require_complete=terminal_postcondition)
-            if formal_comments
-            else ()
+            self._formal_lifecycle_events(require_complete=True) if formal_comments else ()
         )
         qualification_input = build_qualification_input(
+            repository=self.repository,
             issue_number=self.source.issue_number,
             change=self.authorized_change,
             state=observation.state,
@@ -3791,6 +3808,19 @@ class GitHubEffectAdapter:
                     authorization_ancestry=tuple(ancestry),
                 )
         qualified = qualify_current_formal_consequence(qualification_input)
+        if not qualified.qualified and not terminal_postcondition:
+            from investment_strategy.issue_comment_bridge import (
+                observe_unrouted_openspec_review_for_qualification,
+            )
+
+            qualification_input = observe_unrouted_openspec_review_for_qualification(
+                self.repository,
+                self.token,
+                qualification_input,
+                comments=formal_comments,
+                read=_github_json,
+            )
+            qualified = qualify_current_formal_consequence(qualification_input)
         if not terminal_postcondition:
             return qualified.qualified
         # A closed Issue is attributable to this accepted request only when
@@ -4454,6 +4484,7 @@ class GitHubEffectAdapter:
             accepted_authorization_revision=self.authorization_revision,
             allow_pending_continuation=self.allow_pending_continuation,
             accepted_intent=self.accepted_intent,
+            allow_inactive_readback=self.accepted_intent,
             physical_marker_save=self._physical_marker_save,
         )
 

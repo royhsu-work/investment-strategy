@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import subprocess
 from collections.abc import Mapping
+from dataclasses import asdict
 from pathlib import Path
 from typing import cast
 from urllib.parse import unquote
@@ -2782,3 +2783,130 @@ def _apply_public_work_product(fixture: _ProofGitRepository) -> resource.Validat
         authorization_revision=fixture.main,
         accepted_authorization_revision=fixture.authorization,
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "clean-overlap",
+        "actual-conflict",
+        "unknown-objects",
+        "wrong-ref",
+        "default-drifts-during-proof",
+        "head-drifts-during-proof",
+        "implementation-review",
+    ),
+)
+def test_openspec_validation_admits_exact_live_head_after_clean_native_overlap(
+    proof_git: _ProofGitRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Review H without moving it; neither a stale base nor a mergeable flag proves safety."""
+    change = proof_git.issue_change
+    overlap = "src/ordinary.py"
+    baseline = "first = 0\nkeep_1 = 0\nkeep_2 = 0\nkeep_3 = 0\nkeep_4 = 0\nlast = 0\n"
+    carrier_text = baseline.replace("first = 0", "first = 1")
+    default_text = (
+        baseline.replace("first = 0", "first = 2")
+        if case == "actual-conflict"
+        else baseline.replace("last = 0", "last = 2")
+    )
+    fork = proof_git.commit({overlap: baseline}, "Common base", (proof_git.base,))
+    head = proof_git.commit(
+        {overlap: carrier_text, proof_git.path: "Current proposal\n"},
+        "Live governed PR",
+        (fork,),
+    )
+    default = proof_git.commit({overlap: default_text}, "Current default", (fork,))
+    proof_git.main = default
+    proof_git.git("update-ref", "refs/heads/main", default)
+    proof_git.set_head(head)
+    proof_git.prs[0].update(mergeable=True, draft=False)
+    cast(dict[str, object], proof_git.prs[0]["base"])["sha"] = fork
+    if case == "wrong-ref":
+        proof_git.failure = "wrong-ref"
+    action = "review-implementation" if case == "implementation-review" else "review-openspec"
+    proof_git.source = WorkerRequest(322, "reviewer", action)
+    proof_git.routing = action
+
+    # Independent fixture oracle. A real Git conflict must still stop review
+    # even when GitHub's advisory mergeable flag says otherwise.
+    if case == "actual-conflict":
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            proof_git.git("merge-tree", "--write-tree", head, default)
+        assert error.value.returncode == 1
+    else:
+        tree = proof_git.git("merge-tree", "--write-tree", head, default)
+        assert proof_git.git("show", f"{tree}:{overlap}") == carrier_text.replace(
+            "last = 0", "last = 2"
+        ).rstrip("\n")
+
+    next_default = proof_git.commit({"later": "default advances"}, "New default", (default,))
+    next_head = proof_git.commit({"later": "carrier advances"}, "New carrier", (head,))
+    live_head, live_default = head, default
+    original_run = resource._run_candidate_command
+
+    def local_fetch(
+        command: tuple[str, ...], *, cwd: Path, environment: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str] | None:
+        nonlocal live_head, live_default
+        url = f"https://github.com/{proof_git.repository}.git"
+        upstream = (
+            tmp_path / "unavailable.git" if case == "unknown-objects" else proof_git.directory
+        )
+        result = original_run(
+            tuple(upstream.resolve().as_uri() if arg == url else arg for arg in command),
+            cwd=cwd,
+            environment=environment,
+        )
+        # A concurrent writer can change exact inputs after the fetch has
+        # already supplied the old commits. This is not an Application write.
+        if url in command and result is not None and result.returncode == 0:
+            if case == "default-drifts-during-proof":
+                live_default = proof_git.main = next_default
+                proof_git.git("update-ref", "refs/heads/main", live_default)
+            if case == "head-drifts-during-proof":
+                live_head = next_head
+                proof_git.set_head(live_head)
+        return result
+
+    monkeypatch.setattr(resource, "_run_candidate_command", local_fetch)
+    plan = resource.ValidationResourcePlan(
+        True, source=proof_git.source, pr_number=324, expected_change=change
+    )
+
+    def resolve() -> resource.ValidationResourceTarget:
+        return resource.resolve_validation_resource_target(
+            plan,
+            repository=proof_git.repository,
+            token=_FIXTURE_VALUE,
+            default_branch="main",
+        )
+
+    try:
+        if case == "clean-overlap":
+            target = resolve()
+            assert target.revision == head
+            assert target.correlation == "effect-request-322"
+            assert asdict(target).get("review_projection") == asdict(
+                resource.OpenSpecReviewProjection(
+                    repository=proof_git.repository,
+                    pr_number=324,
+                    change=change,
+                    branch=proof_git.branch,
+                    head_sha=head,
+                    default_branch="main",
+                    default_revision=default,
+                    common_revision=fork,
+                    integrated_tree=tree,
+                )
+            )
+        else:
+            with pytest.raises(RuntimeError):
+                resolve()
+    finally:
+        assert proof_git.git("rev-parse", f"refs/heads/{proof_git.branch}") == live_head
+        assert proof_git.git("rev-parse", "refs/heads/main") == live_default
+        assert proof_git.mutations == []

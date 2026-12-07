@@ -202,7 +202,7 @@ def test_native_dispatch_marker_preparation_has_no_new_wire(
         "ready",
         "current-marker-owner",
         "historical-same-h",
-        "other-canonical",
+        "unreadable-current-canonical",
         "duplicate-pr",
         "real-conflict",
         "already-marked",
@@ -355,11 +355,15 @@ def test_preparation_only_asks_about_the_exact_current_slice(
 
         monkeypatch.setattr(bridge, "_proof_witness", witness)
     monkeypatch.setattr(bridge, "_content_text_at", content)
-    monkeypatch.setattr(bridge, "_canonical_sections", lambda body: body)
+    monkeypatch.setattr(
+        bridge,
+        "_canonical_sections",
+        lambda body: None if case == "unreadable-current-canonical" else body,
+    )
     monkeypatch.setattr(
         bridge,
         "_exact_fresh_marker_correction_context",
-        lambda actual, _: case != "other-canonical" and actual == b"candidate normative body",
+        lambda actual, _: actual == b"candidate normative body",
     )
     monkeypatch.setattr(bridge, "_derive_frontier", lambda **_: (frontier, True))
     monkeypatch.setattr(
@@ -394,7 +398,7 @@ def test_preparation_only_asks_about_the_exact_current_slice(
         change=CHANGE,
         current_revision=D,
         read=read,
-        **({"current_dispatch_identity": (500, 22)} if case == "current-marker-owner" else {}),
+        current_dispatch_identity=(500, 22) if case == "current-marker-owner" else None,
     )
     assert result is (
         retained
