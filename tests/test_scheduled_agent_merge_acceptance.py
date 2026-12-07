@@ -845,7 +845,9 @@ def test_guarded_application_binds_checkpoint_to_verified_materialization_revisi
     assert observed == ([revision] if accepted_intent else [None])
 
 
-def test_independent_fresh_semantic_merge_cannot_create_a_formal_result_from_old_pass(monkeypatch):
+def test_independent_fresh_semantic_merge_cannot_create_a_formal_result_from_old_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from investment_strategy import scheduled_agent_application_bridge as app
     from investment_strategy import scheduled_agent_effects as effects
 
@@ -892,7 +894,7 @@ def test_independent_fresh_semantic_merge_cannot_create_a_formal_result_from_old
     )
     reads = []
 
-    def read(_repo, _token, path, **kwargs):
+    def read(_repo: str, _token: str, path: str, **kwargs: object) -> object:
         reads.append(path)
         assert kwargs.get("method", "GET") == "GET"
         if path == "":
@@ -943,7 +945,9 @@ def test_independent_fresh_semantic_merge_cannot_create_a_formal_result_from_old
         request_comment_id=900,
     )
 
-    def effect_layer(projected, **kwargs):
+    def effect_layer(
+        projected: str, **kwargs: object
+    ) -> tuple[effects.EffectBatch, merge_acceptance.ApplyResult]:
         assert not kwargs["accepted_intent"]
         applied = effects.parse_effect_batch(projected, source, authorized_change=change)
         for effect in applied.effects:
