@@ -15471,6 +15471,49 @@ def _fresh_marker_settlement(
         return None
 
 
+def _has_current_read_only_openspec_review(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    current_revision: str,
+    read: GitHubReader,
+) -> bool:
+    """Admit reading the current review target, not persisting or settling an effect."""
+
+    try:
+        issue = read(repository, token, f"issues/{source.issue_number}")
+        if not isinstance(issue, Mapping) or issue.get("state") != "open":
+            return False
+        comments = _paged_list(
+            repository, token, f"issues/{source.issue_number}/comments", read=read
+        )
+        frontier, _ = _derive_frontier(
+            repository=repository,
+            token=token,
+            source=source,
+            current_issue=issue,
+            issue_comments=comments,
+            lifecycle_events=_paged_list(
+                repository, token, f"issues/{source.issue_number}/timeline", read=read
+            ),
+            current_revision=current_revision,
+            read=read,
+        )
+        return frontier is not None and not any(
+            record.issue_number == source.issue_number
+            and (record.role, record.action) == (source.role, source.action)
+            and record.disposition == "ACCEPTED"
+            and (
+                _belongs_to_current_frontier(record.request_comment_id, frontier)
+                or _accepted_intent_owns_frontier(record, frontier, source=source)
+            )
+            for record in _application_decisions(comments)
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def qualify_application_completion(
     repository: str,
     token: str,
@@ -17365,7 +17408,7 @@ def qualify_fresh_marker_preparation(
                 repository, token, path=_MARKER_SPEC_PATH, revision=current_revision
             ).encode()
         )
-        if canonical is None or not _exact_fresh_marker_correction_context(canonical, canonical):
+        if canonical is None:
             return False
 
         issue = read(repository, token, f"issues/{source.issue_number}")
@@ -17433,16 +17476,19 @@ def qualify_fresh_marker_preparation(
                 and openspec_review_revision_applies(
                     repository, token, change=change, reviewed_revision=reviewed, head_revision=head
                 )
-                and _marker_governed_path_scope(
-                    repository,
-                    token,
-                    before=historical,
-                    after=current_revision,
-                    task_path=None,
-                    allow_additive_marker=False,
-                    fresh_marker_correction=True,
+                and (
+                    historical == current_revision
+                    or _marker_governed_path_scope(
+                        repository,
+                        token,
+                        before=historical,
+                        after=current_revision,
+                        task_path=None,
+                        allow_additive_marker=False,
+                        fresh_marker_correction=True,
+                    )
+                    is not None
                 )
-                is not None
             )
 
         scoped = _ordinary_implementation_scope(
@@ -18178,7 +18224,23 @@ def main() -> int:
         observed_completion = (
             marker_preparation if isinstance(marker_preparation, ApplicationCompletion) else None
         )
-        if source is not None and marker_preparation is False:
+        if (
+            source is not None
+            and marker_preparation is False
+            and not (
+                decision.disposition == "AUTHORIZE"
+                and decision.selected_routing == ("reviewer", "review-openspec")
+                and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+                and os.environ.get("GITHUB_WORKFLOW_SHA") == args.revision
+                and _has_current_read_only_openspec_review(
+                    repository,
+                    token,
+                    source=source,
+                    current_revision=args.revision,
+                    read=_github_json,
+                )
+            )
+        ):
             try:
                 observed_completion = qualify_application_completion(
                     repository,
