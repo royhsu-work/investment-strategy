@@ -2885,7 +2885,7 @@ def test_merged_carrier_merge_is_idempotent_without_put(
     monkeypatch.setattr(
         adapter,
         "_source_pull_request",
-        lambda _number, require_open: pr,
+        lambda _number, *, require_open, require_settled_review: pr,
     )
     effect = StagedEffect(
         kind="github-mutation",

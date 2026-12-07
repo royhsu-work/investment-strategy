@@ -29,6 +29,7 @@ TREE = "c" * 40
         "lost-evidence",
         "no-default",
         "wrong-default",
+        "wrong-head",
         "no-longer-diverged",
         "findings-wrong-default",
         "findings-conflict",
@@ -74,7 +75,15 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
     )
     declared_tree = (
         TREE
-        if mode in {"current", "moved", "no-default", "wrong-default", "findings-wrong-default"}
+        if mode
+        in {
+            "current",
+            "moved",
+            "no-default",
+            "wrong-default",
+            "wrong-head",
+            "findings-wrong-default",
+        }
         else "f" * 40
     )
     content = "Independently verified the current integration and Archive content."
@@ -88,10 +97,11 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
             content = f"Evidence: {content}\nIntegration-Tree: {TREE}"
         else:
             content += f" Integration-Tree: {declared_tree}"
+    reviewed_head = "d" * 40 if mode == "wrong-head" else HEAD
     raw = json.dumps(
         {
             "result_kind": "findings" if mode.startswith("findings-") else "pass",
-            "evidence_ref": f"https://github.com/{REPO}/commit/{HEAD}",
+            "evidence_ref": f"https://github.com/{REPO}/commit/{reviewed_head}",
             "result_content": content,
             "requested_effects": [],
         }
@@ -119,9 +129,10 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
             derive_revision()
         assert not checks
         return
-    elif mode in {"no-default", "wrong-default", "findings-wrong-default"}:
+    elif mode in {"no-default", "wrong-default", "wrong-head", "findings-wrong-default"}:
         with pytest.raises(
-            RuntimeError, match="review evidence does not identify the current default"
+            RuntimeError,
+            match="review evidence does not identify the exact current head and default",
         ):
             derive_revision()
         assert not checks

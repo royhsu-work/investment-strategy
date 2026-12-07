@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
+import investment_strategy.issue_comment_bridge as dispatch
 import investment_strategy.native_closing_merge_application as native
 import investment_strategy.scheduled_agent_application_bridge as bridge
 import investment_strategy.scheduled_agent_application_carrier as carrier
@@ -37,7 +38,7 @@ from investment_strategy.scheduled_agent_action_model import (
     next_action,
     role_for,
 )
-from investment_strategy.scheduled_agent_carrier import CarrierPlan
+from investment_strategy.scheduled_agent_carrier import CarrierPlan, carrier_plan_document
 from investment_strategy.workflow_dispatch import classify_dispatch
 
 REPO = "royhsu-work/investment-strategy"
@@ -45,6 +46,7 @@ CHANGE = "qualify-active-formal-consequences"
 MAIN = "4422c8b8661cdc8af3ce699d4dbffdd61b86d7b4"
 HEAD = "2ea915da35926bbcc155ebca30ae1305d7a2bc5a"
 NEW = "e" * 40
+ADVANCED = "1" * 40
 BRANCH = f"agent/{CHANGE}-continuation-232"
 TASK_BLOB = "f" * 40
 
@@ -66,6 +68,7 @@ class GitHubSequence:
         self.clock = 0
         self.requests: dict[int, dict[str, object]] = {}
         self.recovery_predecessor: dict[str, object] | None = None
+        self.merge_plan: dict[str, object] | None = None
         self.interrupt_after: str | None = None
 
     def stamp(self) -> str:
@@ -213,10 +216,9 @@ class GitHubSequence:
             if route == "actions/runs/8001/attempts/1/jobs":
                 return {"total_count": 1, "jobs": [cast(dict[str, object], predecessor["job"])]}
             if route == "actions/runs/8001/artifacts":
-                return {
-                    "total_count": 1,
-                    "artifacts": [cast(dict[str, object], predecessor["artifact"])],
-                }
+                artifacts = predecessor["artifacts"]
+                assert isinstance(artifacts, list)
+                return {"total_count": len(artifacts), "artifacts": artifacts}
         if route.startswith("issues/comments/"):
             number = int(route.rsplit("/", 1)[1])
             if number in self.requests:
@@ -257,7 +259,7 @@ class GitHubSequence:
         if route.startswith("git/ref/heads/"):
             branch = route.removeprefix("git/ref/heads/")
             if branch == "main":
-                return {"object": {"sha": self.main}}
+                return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.main}}
             if branch == BRANCH and not self.merged:
                 return {"object": {"sha": HEAD}}
             assert allow_not_found
@@ -269,6 +271,7 @@ class GitHubSequence:
             MAIN: ("c" * 40,),
             HEAD: (MAIN,),
             NEW: (MAIN, HEAD),
+            ADVANCED: (NEW,),
         }
 
         def lineage(revision: str) -> list[str]:
@@ -285,6 +288,8 @@ class GitHubSequence:
 
         if route.startswith("compare/"):
             old, new = route.removeprefix("compare/").split("...")
+            old = self.main if old == "main" else old
+            new = self.main if new == "main" else new
             historical_baseline = old not in graph
             if historical_baseline:
                 # Historical formal fixture authorizations precede this sequence's main.
@@ -324,7 +329,13 @@ class GitHubSequence:
             sha = route.removeprefix("git/commits/")
             return {
                 "sha": sha,
-                "message": "Observed fixture commit",
+                "message": (
+                    cast(Mapping[str, object], self.merge_plan["expected_postcondition"]).get(
+                        "merge_commit_message", "Observed fixture commit"
+                    )
+                    if sha == NEW and self.merge_plan is not None
+                    else "Observed fixture commit"
+                ),
                 "tree": {"sha": "9" * 40},
                 "parents": [{"sha": p} for p in graph[sha]],
             }
@@ -355,15 +366,15 @@ class GitHubSequence:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         for module in (bridge, native, carrier, materialization, effects, acceptance, resources):
             monkeypatch.setattr(module, "_github_json", self.read)
-        monkeypatch.setattr(
-            bridge,
-            "read_github_artifact_bytes",
-            lambda _repository, _token, _path: (
-                cast(str, self.recovery_predecessor["raw"]).encode("utf-8")
-                if self.recovery_predecessor is not None
-                else pytest.fail("unexpected artifact download")
-            ),
-        )
+
+        def artifact_bytes(_repository: str, _token: str, path: str) -> bytes:
+            assert self.recovery_predecessor is not None
+            items = self.recovery_predecessor["downloads"]
+            assert isinstance(items, dict)
+            return cast(str, items[path]).encode("utf-8")
+
+        for module in (bridge, dispatch):
+            monkeypatch.setattr(module, "read_github_artifact_bytes", artifact_bytes)
         prefix = f"https://api.github.com/repos/{REPO}"
         monkeypatch.setattr(
             runtime,
@@ -389,7 +400,7 @@ class GitHubSequence:
         validation_passed: bool = False,
         legacy_accepted: bool = False,
     ) -> effects.ApplyResult:
-        if kind == "continue-accepted":
+        if kind in {"continue-accepted", "continue-merge"}:
             decisions = [
                 c
                 for c in self.comments
@@ -402,7 +413,8 @@ class GitHubSequence:
             accepted_sha256 = hashlib.sha256(decision["body"].encode()).hexdigest()
             record = effects.parse_application_decision(decision["body"])
             assert record is not None
-            failure_evidence = {
+            origin = HEAD
+            failure_evidence: dict[str, object] = {
                 "reason": "durable postcondition not observed",
                 "unfinished_boundary": "effect-postcondition",
                 "mutation_status": "unknown",
@@ -413,6 +425,18 @@ class GitHubSequence:
                 "failed_effect_sha256": hashlib.sha256(b"accepted-formal-result").hexdigest(),
                 "rejection": None,
             }
+            if kind == "continue-merge":
+                assert self.merge_plan is not None
+                assert record.action == "merge-implementation-pr"
+                origin = record.authorization_revision
+                failure_evidence = {
+                    "reason": "carrier_required",
+                    "unfinished_boundary": "carrier-required",
+                    "mutation_status": "not-complete",
+                    "completed_effect_indexes": [],
+                    "completed_effect_sha256": [],
+                    "carrier_plan_id": self.merge_plan["plan_id"],
+                }
             failure_evidence_sha256 = hashlib.sha256(
                 json.dumps(
                     failure_evidence,
@@ -432,7 +456,7 @@ class GitHubSequence:
                 "trigger_comment_id": request_id,
                 "run_id": 8001,
                 "run_attempt": 1,
-                "current_revision": HEAD,
+                "current_revision": origin,
                 "authorization_revision": record.authorization_revision,
                 "recovery_attempt": 1,
                 "recovery_episode_sha256": "3" * 64,
@@ -453,13 +477,18 @@ class GitHubSequence:
             )
             artifact_digest = "sha256:" + hashlib.sha256(recovery_raw.encode("utf-8")).hexdigest()
             self.recovery_predecessor = {
-                "raw": recovery_raw,
+                "downloads": {"actions/artifacts/8003/zip": recovery_raw},
                 "run": {
                     "id": 8001,
                     "run_attempt": 1,
                     "status": "completed",
-                    "head_sha": HEAD,
+                    "head_sha": origin,
                     "display_title": f"Scheduled Agent Application {request_id}",
+                    "event": "issue_comment",
+                    "path": ".github/workflows/scheduled-agent-application.yml",
+                    "head_branch": "main",
+                    "repository": {"full_name": REPO},
+                    "head_repository": {"full_name": REPO},
                 },
                 "job": {
                     "id": 8002,
@@ -474,14 +503,35 @@ class GitHubSequence:
                         }
                     ],
                 },
-                "artifact": {
-                    "id": 8003,
-                    "name": "application-recovery-evidence",
-                    "expired": False,
-                    "digest": artifact_digest,
-                    "workflow_run": {"id": 8001, "head_sha": HEAD},
-                },
+                "artifacts": [
+                    {
+                        "id": 8003,
+                        "name": "application-recovery-evidence",
+                        "expired": False,
+                        "digest": artifact_digest,
+                        "workflow_run": {"id": 8001, "head_sha": origin},
+                    }
+                ],
             }
+            if kind == "continue-merge":
+                carrier_raw = json.dumps(self.merge_plan, sort_keys=True, separators=(",", ":"))
+                downloads = cast(dict[str, str], self.recovery_predecessor["downloads"])
+                downloads["actions/artifacts/8004/zip"] = carrier_raw
+                artifacts = cast(list[object], self.recovery_predecessor["artifacts"])
+                artifacts.append(
+                    {
+                        "id": 8004,
+                        "name": "carrier-plan.json",
+                        "expired": False,
+                        "digest": "sha256:" + hashlib.sha256(carrier_raw.encode()).hexdigest(),
+                        "workflow_run": {"id": 8001, "head_sha": origin},
+                    }
+                )
+                job = cast(dict[str, object], self.recovery_predecessor["job"])
+                steps = cast(list[object], job["steps"])
+                steps.append(
+                    {"name": "Upload exact external carrier plan", "conclusion": "success"}
+                )
             body = bridge.render_application_continuation_request(
                 repository=REPO,
                 issue_number=record.issue_number,
@@ -627,6 +677,8 @@ class GitHubSequence:
                 # Serialization includes schema, while the runtime value is typed.
                 plan.pop("schema", None)
                 plan = CarrierPlan(**plan)
+                if plan.operation == "pull-request-merge":
+                    self.merge_plan = carrier_plan_document(plan)
             return effects.ApplyResult(
                 observed["applied"], observed.get("reason"), carrier_plan=plan
             )
@@ -697,13 +749,37 @@ def test_merge_and_legacy_accepted_delivery_rereview_use_one_evolving_rest_seque
     # The external actuator observes this exact authorized identity before merge.
     assert first.carrier_plan.requested["expected_head_sha"] == HEAD
     github.merged = True
-    github.main = NEW
-    # Complete current graph evidence proves the exact already-accepted merge;
-    # the fresh process persists only its missing formal result and successor.
-    completed_merge = github.apply("merged", 101, [merge_effect])
-    assert completed_merge.applied and completed_merge.carrier_plan is None
+    github.main = ADVANCED
+    # A new request cannot borrow the old PASS, even for the same closed PR.
+    fresh = github.apply("merged", 101, [merge_effect])
+    assert not fresh.applied and fresh.carrier_plan is None
+    assert fresh.reason == "fresh merge acceptance rejected"
+    assert github.action == "merge-implementation-pr"
+    assert len(github.comments) == before + 1
+    assert github.writes == [["POST", "issues/229/comments"]]
+    # The exact original ACCEPT can instead settle through its own native
+    # Carrier Plan and recovery artifact, without requiring a legacy receipt.
+    completed_merge = github.apply("continue-merge", 100)
+    assert completed_merge.applied and completed_merge.carrier_plan is None, completed_merge
     assert github.action == "finalize-change"
-    assert not any(method == "PUT" for method, _path in github.writes)
+    assert github.writes == [
+        ["POST", "issues/229/comments"],  # original ACCEPT
+        ["POST", "issues/229/comments"],  # exact original MERGE_RESULT
+        ["PATCH", "issues/229"],  # successor, never a merge call
+    ]
+    assert len(github.comments) == before + 2
+    formal = github.comments[-1]["body"]
+    assert formal.startswith("MERGE_RESULT\n")
+    assert f"Revision: {NEW}" in formal.splitlines()
+    assert f"Default-Branch-Revision: {ADVANCED}" in formal.splitlines()
+    correlation = effects.formal_application_correlation(
+        runtime.WorkerRequest(229, "executor", "merge-implementation-pr"),
+        change=CHANGE,
+        result_kind="merged",
+        current_revision=ADVANCED,
+        request_comment_id=100,
+    )
+    assert f"Application-Correlation: {correlation}" in formal.splitlines()
     assert github.apply("more-implementation-required", 102).applied
     assert github.action == "implement-change"
     manifest = {

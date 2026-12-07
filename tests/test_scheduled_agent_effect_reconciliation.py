@@ -2021,7 +2021,6 @@ def test_merge_phase_drift_preserves_original_merge_before_ref_cleanup(
         application, "_formal_body_for_worker", lambda *_a, **_kw: "MERGE_RESULT\nproof"
     )
     monkeypatch.setattr(application, "_github_json", lambda *_a, **_kw: carrier)
-    monkeypatch.setattr(application, "_merged_carrier_is_in_current_default", lambda *_a: True)
     monkeypatch.setattr(application, "_fresh_branch_head", lambda *_a: "b" * 40)
 
     def project(revision: str) -> EffectBatch:
@@ -2058,9 +2057,20 @@ def test_merge_phase_drift_preserves_original_merge_before_ref_cleanup(
         merge_commit_sha="c" * 40,
     )
     next_batch = project("d" * 40)
-    cleanup = next_batch.effects[0]
-    assert json.loads(cleanup.payload_json)["operation"] == "ref-delete"
-    assert cleanup.payload_json != merge.payload_json
+    readback, cleanup, formal = next_batch.effects
+    assert readback.kind == merge.kind == cleanup.kind == "github-mutation"
+    assert json.loads(readback.payload_json) == {
+        **json.loads(merge.payload_json),
+        "readback_only": True,
+    }
+    assert json.loads(cleanup.payload_json) == {
+        "issue_number": 138,
+        "operation": "ref-delete",
+        "ref": "refs/heads/agent/archive-deterministic-recovery",
+        "expected_sha": "b" * 40,
+    }
+    assert formal.kind == "issue-comment"
+    assert json.loads(formal.payload_json)["body"] == "MERGE_RESULT\nproof"
     failure = {
         "reason": "postcondition was unknown",
         "failed_effect_index": 0,

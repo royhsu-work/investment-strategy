@@ -9170,3 +9170,94 @@ def test_second_split_merge_continuation_reuses_exact_formal_readback(
         assert [effect.kind for effect in writes] == (
             ["routing-transition"] if visible and not already_routed else []
         )
+
+
+def test_semantic_merge_projects_one_carrier_before_effect_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same observed merge supplies result revision and read-only effect."""
+    source = WorkerRequest(138, "executor", "merge-archive-pr")
+    raw = _worker_result(action=source.action, role=source.role, result_kind="merged")
+    raw.update(
+        issue_number=source.issue_number,
+        change=_CHANGE,
+        requested_effects=[],
+        _semantic_intent_version=2,
+    )
+    merge = "a" * 40
+    head = "b" * 40
+    reads: list[object] = []
+
+    def observe(**kwargs: object) -> dict[str, object]:
+        reads.append(kwargs["current_revision"])
+        return {
+            "number": 198,
+            "state": "closed",
+            "merged": True,
+            "merged_at": "2026-11-24T08:00:00Z",
+            "merge_commit_sha": merge,
+            "head": {"sha": head, "ref": f"agent/archive-{_CHANGE}"},
+        }
+
+    monkeypatch.setattr(bridge, "_fresh_merge_carrier", observe)
+    monkeypatch.setattr(bridge, "_fresh_branch_head", lambda *_: None)
+    projected = bridge._fresh_application_worker_result(
+        json.dumps(raw),
+        source=source,
+        change=_CHANGE,
+        repository=_REPOSITORY,
+        token=_REPOSITORY,
+        current_revision=_REVISION,
+        default_branch="main",
+        request_comment_id=123,
+    )
+    effects = json.loads(projected)["requested_effects"]
+    payloads = [json.loads(effect["payload_json"]) for effect in effects]
+    assert payloads[0]["readback_only"] is True
+    assert payloads[0]["expected_head_sha"] == head
+    assert f"Revision: {merge}" in payloads[1]["body"]
+    assert reads == [_REVISION]
+
+
+@pytest.mark.parametrize("first_failure", ["unavailable", "missing-merge-time"])
+def test_semantic_merge_does_not_project_formal_from_incomplete_carrier(
+    monkeypatch: pytest.MonkeyPatch, first_failure: str
+) -> None:
+    """A later GitHub observation cannot authorize a draft bound to fallback D."""
+    source = WorkerRequest(138, "executor", "merge-archive-pr")
+    raw = _worker_result(action=source.action, role=source.role, result_kind="merged")
+    raw.update(
+        issue_number=source.issue_number,
+        change=_CHANGE,
+        requested_effects=[],
+        _semantic_intent_version=2,
+    )
+    reads: list[object] = []
+
+    def observe(**kwargs: object) -> dict[str, object]:
+        reads.append(kwargs["current_revision"])
+        if len(reads) == 1 and first_failure == "unavailable":
+            raise RuntimeError("fresh carrier observation unavailable")
+        return {
+            "number": 198,
+            "state": "closed",
+            "merged": True,
+            "merged_at": None if len(reads) == 1 else "2026-11-24T08:00:00Z",
+            "merge_commit_sha": "a" * 40,
+            "head": {"sha": "b" * 40, "ref": f"agent/archive-{_CHANGE}"},
+        }
+
+    monkeypatch.setattr(bridge, "_fresh_merge_carrier", observe)
+    monkeypatch.setattr(bridge, "_fresh_branch_head", lambda *_: None)
+    with pytest.raises(RuntimeError, match="carrier observation"):
+        bridge._fresh_application_worker_result(
+            json.dumps(raw),
+            source=source,
+            change=_CHANGE,
+            repository=_REPOSITORY,
+            token=_REPOSITORY,
+            current_revision=_REVISION,
+            default_branch="main",
+            request_comment_id=123,
+        )
+    assert reads == [_REVISION]

@@ -2649,6 +2649,7 @@ class GitHubEffectAdapter:
         default_branch: str,
         *,
         allow_reconciliation: bool = False,
+        require_settled_review: bool = False,
     ) -> bool:
         if self._settled_merge is not None and (
             self._settled_merge.qualified.plan.target.get("pull_request_number") != number
@@ -2689,7 +2690,10 @@ class GitHubEffectAdapter:
                     and payload.get("state") == "closed"
                     and payload.get("merged") is True
                 )
-                if open_diverged or settled:
+                # Carrier discovery can find a closed PR without qualifying the
+                # merge consequence. Only the effect path consumes the review
+                # predecessor before accepting that occurrence as readback.
+                if open_diverged or (settled and require_settled_review):
                     reviewed = current_reviewed_implementation_head(
                         self.repository,
                         self.token,
@@ -2968,6 +2972,7 @@ class GitHubEffectAdapter:
         *,
         require_open: bool,
         allow_reconciliation: bool = False,
+        require_settled_review: bool = False,
     ) -> Mapping[str, object] | None:
         observation = self._authorized_issue_observation()
         default_branch = self._default_branch()
@@ -2980,6 +2985,7 @@ class GitHubEffectAdapter:
             observation,
             default_branch,
             allow_reconciliation=allow_reconciliation,
+            require_settled_review=require_settled_review,
         ):
             return None
         if require_open and (payload.get("state") != "open" or payload.get("merged") is True):
@@ -3273,6 +3279,7 @@ class GitHubEffectAdapter:
             else self._source_pull_request(
                 number,
                 require_open=operation != "pull-request-merge",
+                require_settled_review=operation == "pull-request-merge",
                 allow_reconciliation=operation == "pull-request-update",
             )
         )
@@ -3389,6 +3396,7 @@ class GitHubEffectAdapter:
             else self._source_pull_request(
                 number,
                 require_open=operation != "pull-request-merge",
+                require_settled_review=operation == "pull-request-merge",
                 allow_reconciliation=operation == "pull-request-update",
             )
         )
@@ -3742,7 +3750,9 @@ class GitHubEffectAdapter:
         if operation == "pull-request-merge":
             number = cast(int, payload["number"])
             expected_head_sha = cast(str, payload["expected_head_sha"])
-            pr_state = self._source_pull_request(number, require_open=False)
+            pr_state = self._source_pull_request(
+                number, require_open=False, require_settled_review=True
+            )
             if pr_state is None or _pull_request_head_sha(pr_state) != expected_head_sha:
                 return False
             if self._historical_merged_pr(pr_state, expected_head_sha):
@@ -4268,7 +4278,9 @@ class GitHubEffectAdapter:
         if operation == "pull-request-merge":
             number = cast(int, payload["number"])
             expected_head_sha = cast(str, payload["expected_head_sha"])
-            current = self._source_pull_request(number, require_open=False)
+            current = self._source_pull_request(
+                number, require_open=False, require_settled_review=True
+            )
             if current is None or _pull_request_head_sha(current) != expected_head_sha:
                 raise RuntimeError("pull request merge source became stale")
             if self._historical_merged_pr(current, expected_head_sha):
@@ -4749,7 +4761,9 @@ class GitHubEffectAdapter:
                 and _pull_request_head_sha(current) == payload.get("expected_head_sha")
             )
         if operation == "pull-request-merge":
-            current = self._source_pull_request(cast(int, payload["number"]), require_open=False)
+            current = self._source_pull_request(
+                cast(int, payload["number"]), require_open=False, require_settled_review=True
+            )
             if current is None or not self._historical_merged_pr(
                 current,
                 cast(str, payload["expected_head_sha"]),

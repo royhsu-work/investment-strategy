@@ -570,8 +570,17 @@ def test_merge_intent_reconstructs_formal_result_only_after_merged_carrier(
         )
     )
     requested = payload["requested_effects"]
-    assert len(requested) == 1
-    formal = json.loads(requested[0]["payload_json"])["body"]
+    assert [effect["kind"] for effect in requested] == ["github-mutation", "issue-comment"]
+    readback = json.loads(requested[0]["payload_json"])
+    assert readback == {
+        "issue_number": 234,
+        "operation": "pull-request-merge",
+        "number": 301,
+        "expected_head_sha": _ARCHIVE_HEAD,
+        "merge_method": "merge",
+        "readback_only": True,
+    }
+    formal = json.loads(requested[1]["payload_json"])["body"]
     assert formal.startswith("MERGE_RESULT\n")
     assert f"Revision: {merge_commit}" in formal
 

@@ -1698,6 +1698,7 @@ def _machine_result_revision(
     current_revision: str,
     default_branch: str,
     on_review_projection: Callable[[OpenSpecReviewTarget], None] | None = None,
+    on_merge_carrier: Callable[[Mapping[str, object]], None] | None = None,
 ) -> str:
     """Derive a work-product revision from fresh carrier evidence.
 
@@ -1770,6 +1771,7 @@ def _machine_result_revision(
                 change=change,
                 current_revision=current_revision,
                 default_branch=default_branch,
+                observe_carrier=on_merge_carrier,
             )
             return merged_revision or current_revision
         else:
@@ -2737,6 +2739,7 @@ def _fresh_merged_carrier_revision(
     change: str,
     current_revision: str,
     default_branch: str,
+    observe_carrier: Callable[[Mapping[str, object]], None] | None = None,
 ) -> str | None:
     """Return the fresh merge commit when the carrier has already merged."""
 
@@ -2750,7 +2753,13 @@ def _fresh_merged_carrier_revision(
             default_branch=default_branch,
         )
     except RuntimeError:
+        if observe_carrier is not None:
+            # Do not bind the formal result to fallback D while the effect is
+            # later projected from a different observation.
+            raise
         return None
+    if observe_carrier is not None:
+        observe_carrier(current)
     if current.get("merged") is not True or current.get("state") != "closed":
         return None
     merged_at = current.get("merged_at")
@@ -2761,6 +2770,8 @@ def _fresh_merged_carrier_revision(
         or not isinstance(merge_commit, str)
         or _SHA.fullmatch(merge_commit) is None
     ):
+        if observe_carrier is not None:
+            raise RuntimeError("fresh merged carrier observation is incomplete")
         return None
     return merge_commit
 
@@ -3108,18 +3119,23 @@ def _fresh_merge_consequence_effect(
     current_revision: str,
     default_branch: str,
     requested_number: int | None = None,
+    observed_carrier: Mapping[str, object] | None = None,
     observe_closed_merge: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, str] | None:
     """Derive the next missing merge consequence and its closed-PR readback."""
 
-    current = _fresh_merge_carrier(
-        repository=repository,
-        token=token,
-        source=source,
-        change=change,
-        current_revision=current_revision,
-        default_branch=default_branch,
-        requested_number=requested_number,
+    current = (
+        observed_carrier
+        if observed_carrier is not None
+        else _fresh_merge_carrier(
+            repository=repository,
+            token=token,
+            source=source,
+            change=change,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            requested_number=requested_number,
+        )
     )
     head = current.get("head")
     expected_head_sha = head.get("sha") if isinstance(head, Mapping) else None
@@ -3226,6 +3242,12 @@ def _fresh_application_worker_result(
 ) -> str:
     """Reconcile fresh repository consequences from immutable semantic input."""
 
+    observed_merge: Mapping[str, object] | None = None
+
+    def observe_merge_carrier(carrier: Mapping[str, object]) -> None:
+        nonlocal observed_merge
+        observed_merge = carrier
+
     try:
         result_revision = _machine_result_revision(
             raw_worker_result,
@@ -3236,6 +3258,11 @@ def _fresh_application_worker_result(
             current_revision=current_revision,
             default_branch=default_branch,
             on_review_projection=on_review_projection,
+            on_merge_carrier=(
+                observe_merge_carrier
+                if source.action in {"merge-implementation-pr", "merge-archive-pr"}
+                else None
+            ),
         )
     except RuntimeError:
         # Materialization is an interruptible repository consequence.  Before
@@ -3380,6 +3407,10 @@ def _fresh_application_worker_result(
             current_revision=current_revision,
             default_branch=default_branch,
             requested_number=legacy_merge_number,
+            # Share one observation within this projection only. Explicit
+            # legacy targets retain their own qualification; the existing
+            # effect guard still freshly rechecks before use.
+            observed_carrier=(observed_merge if legacy_merge_number is None else None),
             observe_closed_merge=closed_merge.append,
         )
         semantic_effects.extend(closed_merge)
