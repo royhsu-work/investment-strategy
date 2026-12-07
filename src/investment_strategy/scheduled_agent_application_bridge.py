@@ -1936,6 +1936,8 @@ def _machine_carrier_head(
         raise RuntimeError("application carrier head is ambiguous")
     if heads:
         selected = heads[0]
+        if review_evidence_target is None:
+            return cast(str, selected.head_sha)
         # A proven live conflict has no integration tree to review. Keep
         # conflict findings on the existing exact carrier revision.
         if (
