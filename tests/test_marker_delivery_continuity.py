@@ -535,9 +535,10 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     )
     decision = bridge.parse_application_decision(accept["body"])
     assert decision is not None
-    projected_ready = case in {"projected-ready", "wrong-projection"}
+    revised_spec = case == "fresh-current-spec-revised"
+    projected_ready = case in {"projected-ready", "wrong-projection"} or revised_spec
     review_tree = "0" * 40
-    if case == "projected-ready":
+    if case == "projected-ready" or revised_spec:
         projected = prepared.marker_normalization
         assert projected is not None
         review_tree = projected.tree
@@ -557,7 +558,11 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 f"{git.issue_change}:"
                 f"reviewer:review-openspec:pass:{d}",
                 "Repository-derived successor: Executor / implement-change",
-                *((f"Evidence: Integration-Tree: {review_tree}",) if projected_ready else ()),
+                *(
+                    (f"Evidence: Default-Branch-Revision: {d} Integration-Tree: {review_tree}",)
+                    if projected_ready
+                    else ()
+                ),
             )
         ),
         3 if projected_ready else 52,
@@ -1035,7 +1040,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     assert publication_binding(other_result) is None
 
     if fresh:
-        scoped_frontier = replace(frontier, event=old_event)
+        scoped_frontier = frontier if revised_spec else replace(frontier, event=old_event)
 
         def successor(revision: str, *, with_effect: bool = False) -> dict[str, str]:
             body = {
@@ -1231,6 +1236,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             if endpoint == "issues/322/comments":
                 return (
                     [old_review, older, accept]
+                    + ([review] if revised_spec else [])
                     + ([ready_acceptance] if ready_acceptance else [])
                     + ([repair_acceptance] if repair_acceptance else [])
                     + ([repaired_ready_acceptance] if repaired_ready_acceptance else [])
@@ -1450,6 +1456,10 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             return
         assert mounted_ready.state == "COMPLETE", mounted_ready
         assert bridge.development_predecessor_evidence(mounted_ready, d) == evidence
+        if revised_spec:
+            assert mounted_ready.fresh_marker_source == source_receipt
+            assert tuple(git.mutations) == writes
+            return
 
         preserves = bridge._marker_governed_paths_preserved
 

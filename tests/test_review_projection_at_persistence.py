@@ -19,19 +19,29 @@ TREE = "c" * 40
 
 
 @pytest.mark.parametrize(
-    "mode", ["current", "moved", "wrong-tree", "no-tree", "disjoint", "lost-evidence"]
+    "mode",
+    [
+        "current",
+        "moved",
+        "wrong-tree",
+        "no-tree",
+        "disjoint",
+        "lost-evidence",
+        "no-default",
+        "wrong-default",
+        "no-longer-diverged",
+    ],
 )
 def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistence(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     source = WorkerRequest(529, "reviewer", "review-openspec")
     observed = ImplementationCarrierQualification(
-        "QUALIFIED" if mode == "disjoint" else "RECONCILIATION_REQUIRED",
-        (
-            "carrier-qualified-after-disjoint-mergeable-default-advance"
-            if mode == "disjoint"
-            else "initial-carrier-requires-default-reconciliation"
-        ),
+        "QUALIFIED" if mode in {"disjoint", "no-longer-diverged"} else "RECONCILIATION_REQUIRED",
+        {
+            "disjoint": "carrier-qualified-after-disjoint-mergeable-default-advance",
+            "no-longer-diverged": "carrier-qualified",
+        }.get(mode, "initial-carrier-requires-default-reconciliation"),
         REPO,
         source.issue_number,
         CHANGE,
@@ -59,8 +69,13 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
     monkeypatch.setattr(
         application, "_prove_clean_diverged_openspec_target", project, raising=False
     )
-    declared_tree = TREE if mode in {"current", "moved"} else "f" * 40
+    declared_tree = (
+        TREE if mode in {"current", "moved", "no-default", "wrong-default"} else "f" * 40
+    )
     content = "Independently verified the current integration and Archive content."
+    if mode != "no-default":
+        declared_default = "d" * 40 if mode == "wrong-default" else DEFAULT
+        content += f" Default-Branch-Revision: {declared_default}"
     if mode != "no-tree":
         if mode == "lost-evidence":
             content = f"Evidence: {content}\nIntegration-Tree: {TREE}"
@@ -88,6 +103,18 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
 
     if mode == "current":
         assert derive_revision() == HEAD
+    elif mode == "no-longer-diverged":
+        with pytest.raises(RuntimeError, match="review projection no longer matches the carrier"):
+            derive_revision()
+        assert not checks
+        return
+    elif mode in {"no-default", "wrong-default"}:
+        with pytest.raises(
+            RuntimeError, match="review evidence does not identify the current default"
+        ):
+            derive_revision()
+        assert not checks
+        return
     else:
         expected = (
             "review projection changed"
@@ -221,3 +248,92 @@ def test_new_review_only_reconstructs_history_when_deliveries_can_be_carried(
         REPO, REPO, change=CHANGE, events=events, latest_review_index=len(events) - 1
     ) == (old_review if prior_delivery else new_review)
     assert observations == ([(old_review, new_review)] if prior_delivery else [])
+
+
+@pytest.mark.parametrize("governed_same", [True, False])
+def test_prior_projected_review_compares_governed_inputs_not_unrelated_default_movement(
+    monkeypatch: pytest.MonkeyPatch, governed_same: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy.scheduled_agent_application_materialization import (
+        NativeMarkerNormalization,
+    )
+    from investment_strategy.scheduled_agent_formal_qualification import (
+        CurrentFrontier,
+        ObservationProvenance,
+        QualificationDecision,
+    )
+    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+
+    previous_default = "d" * 40
+    current_tree = "e" * 40
+    governed = f"openspec/changes/{CHANGE}/tasks.md"
+    old_entries = {governed: ("100644", "blob", "1" * 40)}
+    new_entries = {
+        governed: ("100644", "blob", ("1" if governed_same else "2") * 40),
+        "README.md": ("100644", "blob", "3" * 40),
+    }
+    source = WorkerRequest(529, "executor", "implement-change")
+    review = FormalLifecycleEvent(
+        comment_id=17,
+        issue_number=529,
+        change=CHANGE,
+        role="reviewer",
+        action="review-openspec",
+        result_kind="pass",
+        revision=HEAD,
+        default_branch_revision=previous_default,
+        application_correlation=None,
+        successor=("executor", "implement-change"),
+        terminal=False,
+        valid=True,
+    )
+    frontier = CurrentFrontier(
+        529,
+        CHANGE,
+        ("executor", "implement-change"),
+        review,
+        QualificationDecision(ObservationProvenance.QUALIFIED, "current attributed review", review),
+    )
+    timestamp = "2026-12-07T05:00:00Z"
+    comments = (
+        {
+            "id": 17,
+            "body": (
+                f"REVIEW_RESULT\nEvidence: Default-Branch-Revision: {previous_default} "
+                f"Integration-Tree: {TREE}"
+            ),
+            "user": {"login": "github-actions[bot]"},
+            "performed_via_github_app": {"slug": "github-actions"},
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        },
+    )
+
+    def project(*_args: object, **kwargs: object) -> tuple[str, SimpleNamespace]:
+        assert kwargs["head"] == HEAD and kwargs["default"] == previous_default
+        return "9" * 40, SimpleNamespace(tree=TREE, normalized=old_entries)
+
+    def no_history(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("an attributed current review must not reconstruct historical review transport")
+
+    monkeypatch.setattr(dispatch, "native_openspec_integration", project, raising=False)
+    monkeypatch.setattr(dispatch, "_application_decisions", no_history)
+    assert (
+        dispatch._normalized_marker_review_context(
+            REPO,
+            REPO,
+            source=source,
+            frontier=frontier,
+            review=review,
+            scope=("1.1",),
+            normalization=NativeMarkerNormalization(HEAD, DEFAULT, current_tree, new_entries, {}),
+            default_branch="main",
+            comments=comments,
+            read=no_history,
+            fresh_marker_correction=True,
+        )
+        is governed_same
+    )
