@@ -1,0 +1,149 @@
+"""A current semantic PASS cannot outlive the native projection it reviews."""
+
+import json
+
+import pytest
+
+import investment_strategy.scheduled_agent_application_bridge as application
+from investment_strategy.scheduled_agent_application_carrier import (
+    ImplementationCarrierQualification,
+)
+from investment_strategy.scheduled_agent_runtime import WorkerRequest
+from investment_strategy.scheduled_agent_validation_resource import OpenSpecReviewProjection
+
+REPO = "proof-owner/proof-repository"
+CHANGE = "prove-current-review"
+HEAD = "a" * 40
+DEFAULT = "b" * 40
+TREE = "c" * 40
+
+
+@pytest.mark.parametrize("mode", ["current", "moved", "wrong-tree", "no-tree"])
+def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistence(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    source = WorkerRequest(529, "reviewer", "review-openspec")
+    observed = ImplementationCarrierQualification(
+        "RECONCILIATION_REQUIRED",
+        "initial-carrier-requires-default-reconciliation",
+        REPO,
+        source.issue_number,
+        CHANGE,
+        source.action,
+        530,
+        f"agent/{CHANGE}",
+        HEAD,
+        "main",
+        DEFAULT,
+    )
+    monkeypatch.setattr(application, "_paged_github_list", lambda *_: [{"number": 530}])
+    monkeypatch.setattr(application, "qualify_change_carrier", lambda **_: observed)
+    checks: list[tuple[str | None, str | None]] = []
+
+    def project(*_args: object, **_kwargs: object) -> OpenSpecReviewProjection:
+        checks.append((observed.head_sha, observed.default_revision))
+        if mode == "moved":
+            raise RuntimeError("review projection changed")
+        return OpenSpecReviewProjection(
+            REPO, 530, CHANGE, f"agent/{CHANGE}", HEAD, "main", DEFAULT, "e" * 40, TREE
+        )
+
+    # Actual native Git overlap/ref proof is covered at the validation-resource
+    # interface. This control verifies whether Application consumes that proof.
+    monkeypatch.setattr(
+        application, "_prove_clean_diverged_openspec_target", project, raising=False
+    )
+    declared_tree = TREE if mode in {"current", "moved"} else "f" * 40
+    content = "Independently verified the current integration and Archive content."
+    if mode != "no-tree":
+        content += f" Integration-Tree: {declared_tree}"
+    raw = json.dumps(
+        {
+            "result_kind": "pass",
+            "evidence_ref": f"https://github.com/{REPO}/commit/{HEAD}",
+            "result_content": content,
+            "requested_effects": [],
+        }
+    )
+
+    def derive_revision() -> str:
+        return application._machine_result_revision(
+            raw,
+            source,
+            change=CHANGE,
+            repository=REPO,
+            token=REPO,
+            current_revision=DEFAULT,
+            default_branch="main",
+        )
+
+    if mode == "current":
+        assert derive_revision() == HEAD
+    else:
+        expected = (
+            "review projection changed"
+            if mode == "moved"
+            else "review evidence does not identify the exact integration tree"
+        )
+        with pytest.raises(RuntimeError, match=expected):
+            derive_revision()
+    assert checks == [(HEAD, DEFAULT)]
+
+
+@pytest.mark.parametrize("same_tree", [True, False])
+def test_current_projection_is_consumed_by_the_normalized_marker(
+    monkeypatch: pytest.MonkeyPatch, same_tree: bool
+) -> None:
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy.scheduled_agent_application_materialization import (
+        NativeMarkerNormalization,
+    )
+    from investment_strategy.scheduled_agent_formal_qualification import (
+        CurrentFrontier,
+        ObservationProvenance,
+        QualificationDecision,
+    )
+    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+
+    source = WorkerRequest(529, "executor", "implement-change")
+    review = FormalLifecycleEvent(
+        comment_id=17,
+        issue_number=529,
+        change=CHANGE,
+        role="reviewer",
+        action="review-openspec",
+        result_kind="pass",
+        revision=HEAD,
+        default_branch_revision=DEFAULT,
+        application_correlation=f"application:14:529:{CHANGE}:reviewer:review-openspec:pass:{DEFAULT}",
+        successor=("executor", "implement-change"),
+        terminal=False,
+        valid=True,
+    )
+    frontier = CurrentFrontier(
+        529,
+        CHANGE,
+        ("executor", "implement-change"),
+        review,
+        QualificationDecision(ObservationProvenance.QUALIFIED, "fixture review", review),
+    )
+    tree = TREE if same_tree else "f" * 40
+
+    def read(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("an exact current projection must not read the old review or old canon")
+
+    monkeypatch.setattr(dispatch, "_content_text_at", read)
+    result = dispatch._normalized_marker_review_context(
+        REPO,
+        REPO,
+        source=source,
+        frontier=frontier,
+        review=review,
+        scope=("1.1",),
+        normalization=NativeMarkerNormalization(HEAD, DEFAULT, TREE, {}, {}),
+        default_branch="main",
+        comments=({"id": 17, "body": f"REVIEW_RESULT\nEvidence: Integration-Tree: {tree}"},),
+        read=read,
+        fresh_marker_correction=True,
+    )
+    assert result is same_tree
