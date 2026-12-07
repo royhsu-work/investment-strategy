@@ -1401,6 +1401,7 @@ def apply_effect_batch(
     apply_effect: EffectApplier,
     observe_postcondition: PostconditionObserver,
     current_revision: str | None = None,
+    pre_apply_guard: EffectGuard | None = None,
     apply_derived: bool = True,
     defer_issue_comments: bool = False,
     allow_pending_continuation: bool = False,
@@ -1745,6 +1746,23 @@ def apply_effect_batch(
                 operation_stage="BEFORE-WRITE",
                 write_call_entered=False,
             )
+
+        # The extra evidence belongs only to this as-yet unattempted Effect.
+        # Classify its failed GET or predicate before entering the mutator, and
+        # retain the completed prefix if a later derived Effect is blocked.
+        if pre_apply_guard is not None:
+            try:
+                adjacent_ok = pre_apply_guard(effect)
+            except OSError as exc:
+                return interrupted_before_write(index, tuple(completed_indexes), exc)
+            if not adjacent_ok:
+                return rejected(
+                    "effect precondition became stale",
+                    index,
+                    completed_indexes=tuple(completed_indexes),
+                    operation_stage="BEFORE-WRITE",
+                    write_call_entered=False,
+                )
 
         boundary = "derived-effect-postcondition" if is_derived else "effect-postcondition"
         try:

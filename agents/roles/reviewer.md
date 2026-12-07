@@ -22,9 +22,10 @@ complete before PASS.
 
 When the carrier and main have diverged, review their existing exact native integration projection
 and affected Archive output before using it as current evidence. In the same `result_content`,
-identify the observed main revision and exact reviewed tree. Put `Integration-Tree: <sha>`
-on the `Evidence:` line when using that field. Keep `evidence_ref` on the actual carrier commit. If earlier review cannot be reused, perform the ordinary current review rather
-than trying to reconstruct it. Review does not settle or replay any write.
+include `Default-Branch-Revision: <sha>` and `Integration-Tree: <sha>` on the `Evidence:` line.
+Use the revisions you observed, not a later main lookup. Keep `evidence_ref` on the actual carrier
+commit. If earlier review cannot be reused, perform the ordinary current review. Review does not
+settle or replay any write.
 
 For review-implementation, inspect the exact implementation head, task coverage, focused and full
 quality evidence, mutation boundaries, stale/replay/no-rewind behavior, and absence of unrelated

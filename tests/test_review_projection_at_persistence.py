@@ -30,6 +30,8 @@ TREE = "c" * 40
         "no-default",
         "wrong-default",
         "no-longer-diverged",
+        "findings-wrong-default",
+        "findings-conflict",
     ],
 )
 def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistence(
@@ -41,6 +43,7 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
         {
             "disjoint": "carrier-qualified-after-disjoint-mergeable-default-advance",
             "no-longer-diverged": "carrier-qualified",
+            "findings-conflict": "carrier-confirmed-git-merge-conflict",
         }.get(mode, "initial-carrier-requires-default-reconciliation"),
         REPO,
         source.issue_number,
@@ -70,20 +73,24 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
         application, "_prove_clean_diverged_openspec_target", project, raising=False
     )
     declared_tree = (
-        TREE if mode in {"current", "moved", "no-default", "wrong-default"} else "f" * 40
+        TREE
+        if mode in {"current", "moved", "no-default", "wrong-default", "findings-wrong-default"}
+        else "f" * 40
     )
     content = "Independently verified the current integration and Archive content."
     if mode != "no-default":
-        declared_default = "d" * 40 if mode == "wrong-default" else DEFAULT
+        declared_default = (
+            "d" * 40 if mode in {"wrong-default", "findings-wrong-default"} else DEFAULT
+        )
         content += f" Default-Branch-Revision: {declared_default}"
-    if mode != "no-tree":
+    if mode not in {"no-tree", "findings-conflict"}:
         if mode == "lost-evidence":
             content = f"Evidence: {content}\nIntegration-Tree: {TREE}"
         else:
             content += f" Integration-Tree: {declared_tree}"
     raw = json.dumps(
         {
-            "result_kind": "pass",
+            "result_kind": "findings" if mode.startswith("findings-") else "pass",
             "evidence_ref": f"https://github.com/{REPO}/commit/{HEAD}",
             "result_content": content,
             "requested_effects": [],
@@ -103,12 +110,16 @@ def test_current_semantic_pass_rechecks_diverged_target_before_formal_persistenc
 
     if mode == "current":
         assert derive_revision() == HEAD
+    elif mode == "findings-conflict":
+        assert derive_revision() == HEAD
+        assert not checks
+        return
     elif mode == "no-longer-diverged":
         with pytest.raises(RuntimeError, match="review projection no longer matches the carrier"):
             derive_revision()
         assert not checks
         return
-    elif mode in {"no-default", "wrong-default"}:
+    elif mode in {"no-default", "wrong-default", "findings-wrong-default"}:
         with pytest.raises(
             RuntimeError, match="review evidence does not identify the current default"
         ):

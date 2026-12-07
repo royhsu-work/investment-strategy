@@ -117,6 +117,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
 from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
     parse_formal_result,
+    reviewed_default_revision,
     reviewed_integration_tree,
 )
 from investment_strategy.scheduled_agent_forward_correction_human import (
@@ -127,7 +128,10 @@ from investment_strategy.scheduled_agent_forward_correction_source import (
     AcceptedAudit,
     CurrentCorrectionTarget,
 )
-from investment_strategy.scheduled_agent_merge_acceptance import run_guarded_effect_application
+from investment_strategy.scheduled_agent_merge_acceptance import (
+    PreApplyGuard,
+    run_guarded_effect_application,
+)
 from investment_strategy.scheduled_agent_runtime import (
     WorkerRequest,
     acquire_current_github_preflight,
@@ -135,9 +139,11 @@ from investment_strategy.scheduled_agent_runtime import (
     normalize_github_issue,
 )
 from investment_strategy.scheduled_agent_validation_resource import (
+    OpenSpecReviewProjection,
     ValidationResourceTarget,
     _prove_clean_diverged_openspec_target,
     openspec_review_needs_integration,
+    openspec_review_projection_is_current,
     openspec_review_revision_applies,
 )
 from investment_strategy.scheduled_agent_wire import (
@@ -1679,6 +1685,7 @@ def _machine_result_revision(
     token: str,
     current_revision: str,
     default_branch: str,
+    on_review_projection: Callable[[OpenSpecReviewProjection], None] | None = None,
 ) -> str:
     """Derive a work-product revision from fresh carrier evidence.
 
@@ -1768,10 +1775,18 @@ def _machine_result_revision(
                 review_evidence_target=(
                     _carrier_review_revision(repository, worker.typed_result.result.evidence_ref)
                     if source.action == "review-openspec"
-                    and worker.typed_result.result.kind.value == "pass"
+                    and worker.typed_result.result.kind.value in {"pass", "findings"}
                     else None
                 ),
+                allow_openspec_conflict_findings=(
+                    source.action == "review-openspec"
+                    and worker.typed_result.result.kind.value == "findings"
+                ),
                 reviewed_tree=reviewed_integration_tree(_semantic_evidence(worker.result_content)),
+                reviewed_default=reviewed_default_revision(
+                    _semantic_evidence(worker.result_content)
+                ),
+                on_review_projection=on_review_projection,
             )
         # The typed evidence reference is an immutable observation, never
         # target authority. Semantic review has a different invalidation
@@ -1840,7 +1855,10 @@ def _machine_carrier_head(
     current_revision: str,
     allow_reconciliation_findings: bool = False,
     review_evidence_target: str | None = None,
+    allow_openspec_conflict_findings: bool = False,
     reviewed_tree: str | None = None,
+    reviewed_default: str | None = None,
+    on_review_projection: Callable[[OpenSpecReviewProjection], None] | None = None,
 ) -> str:
     """Resolve the current implementation carrier using its governed lineage.
 
@@ -1918,7 +1936,25 @@ def _machine_carrier_head(
         raise RuntimeError("application carrier head is ambiguous")
     if heads:
         selected = heads[0]
-        if review_evidence_target is not None and openspec_review_needs_integration(selected):
+        # A proven live conflict has no integration tree to review. Keep
+        # conflict findings on the existing exact carrier revision.
+        if (
+            allow_openspec_conflict_findings
+            and selected.reason == "carrier-confirmed-git-merge-conflict"
+        ):
+            if review_evidence_target != selected.head_sha or reviewed_tree is not None:
+                raise RuntimeError("conflict findings do not match the current carrier")
+            return cast(str, selected.head_sha)
+        needs_integration = openspec_review_needs_integration(selected)
+        if (
+            review_evidence_target is not None
+            and reviewed_tree is not None
+            and not needs_integration
+        ):
+            raise RuntimeError("review projection no longer matches the carrier")
+        if review_evidence_target is not None and needs_integration:
+            if reviewed_default != current_revision:
+                raise RuntimeError("review evidence does not identify the current default")
             projection = _prove_clean_diverged_openspec_target(
                 selected,
                 repository=repository,
@@ -1929,6 +1965,8 @@ def _machine_carrier_head(
             )
             if projection is None or reviewed_tree != projection.integrated_tree:
                 raise RuntimeError("review evidence does not identify the exact integration tree")
+            if on_review_projection is not None:
+                on_review_projection(projection)
         return cast(str, selected.head_sha)
 
     # The same qualification owner already admits immutable merged carriers
@@ -3093,6 +3131,7 @@ def _fresh_application_worker_result(
     current_revision: str,
     default_branch: str,
     request_comment_id: int,
+    on_review_projection: Callable[[OpenSpecReviewProjection], None] | None = None,
 ) -> str:
     """Reconcile fresh repository consequences from immutable semantic input."""
 
@@ -3105,6 +3144,7 @@ def _fresh_application_worker_result(
             token=token,
             current_revision=current_revision,
             default_branch=default_branch,
+            on_review_projection=on_review_projection,
         )
     except RuntimeError:
         # Materialization is an interruptible repository consequence.  Before
@@ -9929,6 +9969,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         and semantic_decoded.get("_semantic_intent_version") != 2
         and semantic_decoded.get("requested_effects") == []
     )
+    review_projections: list[OpenSpecReviewProjection] = []
     application_worker_result = (
         semantic_worker_result
         if legacy_empty_intent
@@ -9941,6 +9982,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             current_revision=args.revision,
             default_branch=args.default_branch,
             request_comment_id=plan.request_comment_id,
+            on_review_projection=review_projections.append,
         )
     )
     application_request_body = (
@@ -10492,6 +10534,26 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         and _fresh_event_observation(event, body, repository, token)
     ):
         raise ValueError("WORKER_RESULT comment changed before Phase-A ACCEPT")
+    if (
+        accepted_intent is None
+        and (plan.source.role, plan.source.action) == ("executor", "implement-change")
+        and worker_result.typed_result.result.kind.value == "spec-blocker"
+        and not materializations
+    ):
+        from investment_strategy import issue_comment_bridge as development_dispatch
+
+        receipt = development_dispatch.qualify_development_dispatch_source(
+            repository,
+            token,
+            source=plan.source,
+            request_comment_id=plan.request_comment_id,
+            current_revision=args.revision,
+            default_branch=args.default_branch,
+            read=_github_json,
+            bound_to_source_time=True,
+        )
+        if receipt is None:
+            raise ValueError("review handoff lacks current native dispatch authority")
     settled_reconciliation_base = None
     fresh_marker_admission: FreshMarkerAdmission | None = None
     if physical_only and accepted_intent is None:
@@ -10615,8 +10677,22 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             proven_empty_original_effects: bool
             settled_reconciliation_base: str
             fresh_marker_admission: FreshMarkerAdmission
+            pre_apply_guard: PreApplyGuard
 
         options: _ApplyOptions = {}
+        if review_projections:
+            (projection,) = review_projections
+            issue_number = plan.source.issue_number
+
+            def review_effect_is_current(effect: StagedEffect) -> bool:
+                # Readback of a durable result bypasses this write-entry guard.
+                return not (
+                    effect.kind == "issue-comment" or effect.derived
+                ) or openspec_review_projection_is_current(
+                    projection, token=token, issue_number=issue_number
+                )
+
+            options["pre_apply_guard"] = review_effect_is_current
         if fresh_marker_admission is not None:
             options["fresh_marker_admission"] = fresh_marker_admission
         if accepted_intent is not None:

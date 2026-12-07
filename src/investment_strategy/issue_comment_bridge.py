@@ -174,6 +174,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _task_slices,
     _TaskMarkerDelta,
     _verify_git_blob_identity,
+    native_openspec_integration,
     native_quality_job_timing,
     native_quality_setup_failure_index,
     native_quality_witness_matches,
@@ -10799,13 +10800,24 @@ def _marker_governed_path_scope(
             .encode()
         )
 
+    if fresh_marker_correction:
+        current_marker_body = body(_MARKER_SPEC_PATH, after)
+        current_marker = _canonical_sections(current_marker_body)
+        if current_marker is None or not _exact_fresh_marker_correction_context(
+            current_marker, current_marker
+        ):
+            return None
     if before == after:
         return "PRESERVED"
 
     for path in _ancestor_comparison_paths(repository, token, base_sha=before, revision=after):
         if path.startswith("openspec/specs/") and path.endswith("/spec.md"):
             previous = body(path, before)
-            current = body(path, after)
+            current = (
+                current_marker_body
+                if fresh_marker_correction and path == _MARKER_SPEC_PATH
+                else body(path, after)
+            )
             if previous.rstrip(b"\n") == current.rstrip(b"\n"):
                 continue
             prior, observed = _canonical_sections(previous), _canonical_sections(current)
@@ -11852,6 +11864,44 @@ def _current_review_tree_receipt(
     return tree is not None or "Integration-Tree:" not in body, tree
 
 
+def _same_projected_review_scope(
+    repository: str,
+    token: str,
+    *,
+    change: str,
+    head: str,
+    reviewed_default: str,
+    reviewed_tree: str,
+    current: NativeMarkerNormalization,
+) -> bool:
+    if current.carrier_revision != head:
+        return False
+    if reviewed_tree == current.tree:
+        return True
+    if reviewed_default == current.default_revision:
+        return False
+    _, reviewed = native_openspec_integration(
+        repository, token, head=head, default=reviewed_default
+    )
+    if reviewed.tree != reviewed_tree:
+        return False
+
+    def governed(
+        entries: Mapping[str, tuple[str, str, str]],
+    ) -> dict[str, tuple[str, str, str]]:
+        return {
+            path: value
+            for path, value in entries.items()
+            if path in _PROTECTED_AUTHORITY_PATHS
+            or path == "openspec/config.yaml"
+            or path.startswith(
+                ("agents/", ".github/workflows/", "openspec/specs/", f"openspec/changes/{change}/")
+            )
+        }
+
+    return governed(reviewed.normalized) == governed(current.entries)
+
+
 def _normalized_marker_review_context(
     repository: str,
     token: str,
@@ -11873,13 +11923,21 @@ def _normalized_marker_review_context(
     if revision is None or historical is None:
         return False
 
+    if fresh_marker_correction:
+        eligible, tree = _current_review_tree_receipt(review, comments)
+        if not eligible:
+            return False
+        if tree is not None:
+            return _same_projected_review_scope(
+                repository,
+                token,
+                change=frontier.change,
+                head=revision,
+                reviewed_default=historical,
+                reviewed_tree=tree,
+                current=normalization,
+            )
     if historical == default:
-        if fresh_marker_correction:
-            eligible, tree = _current_review_tree_receipt(review, comments)
-            if not eligible:
-                return False
-            if tree is not None:
-                return revision == head and tree == normalization.tree
         _, head_commit_entries = _revision_tree_snapshot(repository, token, head)
         head_governed = {
             path: _tree_entry_identity(entry)
@@ -12820,7 +12878,6 @@ def _ordinary_marker_publication_binding(
             fresh_marker_correction
             and marker_normalized
             and marker_effect_revision == revision
-            and review.default_branch_revision == current_revision
             and review.revision == marker.base_sha
         ):
             eligible, tree = _current_review_tree_receipt(review, comments)
@@ -12834,10 +12891,37 @@ def _ordinary_marker_publication_binding(
                     return False
                 normalized, inputs = _proof_commit(repository, token, parents[0])
                 observed_tree = normalized.get("tree")
-                return (
-                    tuple(inputs) == (marker.base_sha, current_revision)
-                    and isinstance(observed_tree, Mapping)
-                    and observed_tree.get("sha") == tree
+                if (
+                    tuple(inputs) != (marker.base_sha, current_revision)
+                    or not isinstance(observed_tree, Mapping)
+                    or not isinstance(current_tree := observed_tree.get("sha"), str)
+                ):
+                    return False
+                if review.default_branch_revision == current_revision or current_tree == tree:
+                    return current_tree == tree
+                confirmed_tree, entries = _revision_tree_snapshot(repository, token, parents[0])
+                if confirmed_tree != current_tree:
+                    return False
+                normalized_entries: dict[str, tuple[str, str, str]] = {}
+                for entry_path, entry in entries.items():
+                    mode, kind, sha = entry.get("mode"), entry.get("type"), entry.get("sha")
+                    if kind == "tree":
+                        continue
+                    if not (
+                        isinstance(mode, str) and isinstance(kind, str) and isinstance(sha, str)
+                    ):
+                        return False
+                    normalized_entries[entry_path] = mode, kind, sha
+                return _same_projected_review_scope(
+                    repository,
+                    token,
+                    change=frontier.change,
+                    head=review.revision,
+                    reviewed_default=review.default_branch_revision,
+                    reviewed_tree=tree,
+                    current=NativeMarkerNormalization(
+                        marker.base_sha, current_revision, current_tree, normalized_entries, {}
+                    ),
                 )
         # If this witness required native normalization through the new
         # marker rule, a review predating it cannot cover that use. A genuinely
@@ -13029,7 +13113,9 @@ def qualify_initial_implementation_delivery(
             current_revision=current_revision,
             default_branch=default_branch,
             read=read,
-            bound_to_source_time=True,
+            bound_to_source_time=_deployed_fresh_marker_context(
+                repository, token, current_revision
+            ),
         )
         ingress = read(repository, token, f"issues/comments/{request_comment_id}")
         prefix = github_repository_api_url(repository, "issues/")
@@ -14992,6 +15078,18 @@ def _causal_dispatch_runs(
     )
 
 
+def _deployed_fresh_marker_context(repository: str, token: str, revision: str) -> bool:
+    try:
+        canonical = _canonical_sections(
+            _content_text_at(repository, token, path=_MARKER_SPEC_PATH, revision=revision).encode()
+        )
+        return canonical is not None and _exact_fresh_marker_correction_context(
+            canonical, canonical
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def _marker_called_predecessor(document: Mapping[object, object]) -> Mapping[str, object] | None:
     """Select the existing predecessor receipt for a called-native marker gate."""
     evidence = document.get("_native_development_predecessor")
@@ -15335,6 +15433,23 @@ def _fresh_marker_settlement(
         if publication_probe is not None and (
             record.change != publication_probe.change
             or record.request_comment_id >= publication_probe.request_comment_id
+        ):
+            return None
+        independently_reviewed = False
+        if isinstance(frontier, CurrentFrontier) and isinstance(
+            frontier.event, FormalLifecycleEvent
+        ):
+            review = frontier.event
+            eligible, tree = _current_review_tree_receipt(review, issue_comments)
+            independently_reviewed = (
+                eligible
+                and tree is not None
+                and review.revision == marker.base_sha
+                and review.default_branch_revision == current_revision
+                and record.authorization_revision == current_revision
+            )
+        if not independently_reviewed and not _deployed_fresh_marker_context(
+            repository, token, current_revision
         ):
             return None
         if (

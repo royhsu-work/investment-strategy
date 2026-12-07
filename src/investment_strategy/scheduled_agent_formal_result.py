@@ -64,11 +64,20 @@ def _field(body: str, key: str) -> str | None:
     return values[0]
 
 
+def _reviewed_evidence_sha(body: str, key: str, *, formal_receipt: bool) -> str | None:
+    evidence = (_field(body, "Evidence") or "") if formal_receipt else body
+    claims = re.findall(rf"(?<!\S){re.escape(key)}:[ \t]+(\S+)", evidence)
+    return claims[0] if len(claims) == 1 and _SHA.fullmatch(claims[0]) else None
+
+
 def reviewed_integration_tree(body: str, *, formal_receipt: bool = False) -> str | None:
     """Read the exact tree from the existing independent review evidence."""
-    evidence = (_field(body, "Evidence") or "") if formal_receipt else body
-    claims = re.findall(r"(?<!\S)Integration-Tree:[ \t]+(\S+)", evidence)
-    return claims[0] if len(claims) == 1 and _SHA.fullmatch(claims[0]) else None
+    return _reviewed_evidence_sha(body, "Integration-Tree", formal_receipt=formal_receipt)
+
+
+def reviewed_default_revision(body: str, *, formal_receipt: bool = False) -> str | None:
+    """Read the independently observed default revision from the existing evidence."""
+    return _reviewed_evidence_sha(body, "Default-Branch-Revision", formal_receipt=formal_receipt)
 
 
 def _marker(body: str) -> str | None:
