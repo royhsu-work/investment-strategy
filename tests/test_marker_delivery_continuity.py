@@ -809,7 +809,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             return {"total_count": len(rows), "workflow_runs": rows}
         if url.path == f"contents/{strict_path}":
             ref_sha = parse_qs(url.query)["ref"][0]
-            assert ref_sha in {t, d} | {revision for revision, _ in native.values()}
+            assert ref_sha in {t, d, git.main} | {revision for revision, _ in native.values()}
             return {
                 "path": strict_path,
                 "type": "file",
@@ -1019,6 +1019,39 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         assert binding["reviewed_revision"] == (h if projected_ready else t)
         assert binding["marker_blob"] == git.desired
         assert binding["strict"] == [[703, 1, 7031]]
+    later_defaults = (
+        ("Advance only main", {"docs/independent.md": "Unrelated change\n"}, True),
+        ("Change governed config", {"openspec/config.yaml": "schema: changed\n"}, False),
+        (
+            "Conflict with implementation",
+            {overlap: after.replace("return value", "return 1") + new_label},
+            False,
+        ),
+    )
+    if case == "projected-ready":
+        for subject, changes, reusable in later_defaults:
+            advanced = git.commit(changes, subject, (d,))
+            git.git("update-ref", "refs/heads/main", advanced, d)
+            git.main = advanced
+            later_binding = bridge._ordinary_marker_publication_binding(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                frontier=frontier,
+                record=decision,
+                obligation=settled,
+                comments=(old_review, *handoff, accept, review),
+                lifecycle=(),
+                current_revision=advanced,
+                scope_renewal=None,
+                read=publication_read,
+                result_kind=result,
+                fresh_marker_correction=True,
+            )
+            assert later_binding == (binding if reusable else None), subject
+            assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+            git.git("update-ref", "refs/heads/main", d, advanced)
+            git.main = d
     if not fresh:
         assert (
             bridge._ordinary_marker_publication_binding(
@@ -1458,7 +1491,46 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         assert bridge.development_predecessor_evidence(mounted_ready, d) == evidence
         if revised_spec:
             assert mounted_ready.fresh_marker_source == source_receipt
-            assert tuple(git.mutations) == writes
+            with_ready = False
+            for subject, changes, reusable in later_defaults:
+                advanced = git.commit(changes, subject, (d,))
+                git.git("update-ref", "refs/heads/main", advanced, d)
+                git.main = advanced
+                if reusable:
+                    assert (
+                        bridge._saved_development_quality_obligation(
+                            git.repository,
+                            TOKEN,
+                            record=decision,
+                            accepted_decision_sha256=accepted_digest,
+                            issue_comments=(accept, review),
+                            current_revision=advanced,
+                            run=observed_app_run,
+                            job=observed_app_job,
+                            read=publication_read,
+                        )
+                        == obligation
+                    )
+                observed_at_advanced_default = bridge.qualify_application_completion(
+                    git.repository,
+                    TOKEN,
+                    source=git.source,
+                    current_revision=advanced,
+                    now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+                    read=mounted_read,
+                    _require_current_marker=True,
+                )
+                if reusable:
+                    assert observed_at_advanced_default.state == "RESUMABLE"
+                    assert observed_at_advanced_default.fresh_marker_source == source_receipt
+                    assert observed_at_advanced_default.quality_obligation == obligation
+                else:
+                    assert observed_at_advanced_default.state == "INVALID"
+                    assert observed_at_advanced_default.quality_obligation is None
+                assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+                assert git.git("show", "-s", "--format=%P", f"{t}^") == f"{h} {d}"
+                git.git("update-ref", "refs/heads/main", d, advanced)
+                git.main = d
             return
 
         preserves = bridge._marker_governed_paths_preserved

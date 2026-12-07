@@ -348,3 +348,140 @@ def test_prior_projected_review_compares_governed_inputs_not_unrelated_default_m
         )
         is governed_same
     )
+
+
+@pytest.mark.parametrize("scope_changed", [False, True])
+def test_ordinary_preparation_consumes_current_applicable_projected_review(
+    monkeypatch: pytest.MonkeyPatch, scope_changed: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy.scheduled_agent_formal_qualification import (
+        CurrentFrontier,
+        ObservationProvenance,
+        QualificationDecision,
+    )
+    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+
+    old_default = "d" * 40
+    governed = f"openspec/changes/{CHANGE}/tasks.md"
+    old_entries = {governed: ("100644", "blob", "1" * 40)}
+    new_entries = {
+        governed: ("100644", "blob", ("2" if scope_changed else "1") * 40),
+        "docs/independent.md": ("100644", "blob", "3" * 40),
+    }
+    source = WorkerRequest(529, "executor", "implement-change")
+    observed = {"number": 529, "state": "open"}
+
+    def read(_repo: str, _token: str, path: str) -> object:
+        if path == "":
+            return {"full_name": REPO, "default_branch": "main"}
+        assert path == "issues/529", path
+        return observed
+
+    review = FormalLifecycleEvent(
+        comment_id=17,
+        issue_number=529,
+        change=CHANGE,
+        role="reviewer",
+        action="review-openspec",
+        result_kind="pass",
+        revision=HEAD,
+        default_branch_revision=old_default,
+        application_correlation=None,
+        successor=("executor", "implement-change"),
+        terminal=False,
+        valid=True,
+    )
+    frontier = CurrentFrontier(
+        529,
+        CHANGE,
+        ("executor", "implement-change"),
+        review,
+        QualificationDecision(ObservationProvenance.QUALIFIED, "fixture current frontier", review),
+    )
+    timestamp = "2026-12-07T05:00:00Z"
+    receipt = {
+        "id": 17,
+        "body": (
+            f"REVIEW_RESULT\nEvidence: Default-Branch-Revision: {old_default} "
+            f"Integration-Tree: {TREE}"
+        ),
+        "user": {"login": "github-actions[bot]"},
+        "performed_via_github_app": {"slug": "github-actions"},
+        "created_at": timestamp,
+        "updated_at": timestamp,
+    }
+    monkeypatch.setattr(
+        dispatch,
+        "_paged_list",
+        lambda _r, _t, route, **_kw: (receipt,) if route.endswith("/comments") else (),
+    )
+    monkeypatch.setattr(dispatch, "_derive_frontier", lambda **_: (frontier, True))
+    monkeypatch.setattr(dispatch, "_claimed_open_carriers", lambda *a, **k: ({"number": 530},))
+    monkeypatch.setattr(
+        dispatch,
+        "qualify_implementation_carrier",
+        lambda **_: ImplementationCarrierQualification(
+            "RECONCILIATION_REQUIRED",
+            "initial-carrier-requires-default-reconciliation",
+            REPO,
+            529,
+            CHANGE,
+            source.action,
+            530,
+            f"agent/{CHANGE}",
+            HEAD,
+            "main",
+            DEFAULT,
+        ),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_content_text_at",
+        lambda *a, path, **k: (
+            "## 1. Runtime\n\n- [ ] 1.1 Preserve authorized behavior\n"
+            if path == governed
+            else (
+                "# Workflow\n\n## Purpose\n\nRuntime.\n\n## Requirements\n\n"
+                "### Requirement: Current\n\nPreserve scope.\n"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_ordinary_implementation_scope",
+        lambda *a, semantic_context, **k: (
+            (review, 0) if semantic_context(review, ("1.1",)) else None
+        ),
+    )
+    monkeypatch.setattr(dispatch, "_reviewed_correction_marker", lambda *a, **k: None)
+    monkeypatch.setattr(dispatch, "_marker_governed_path_scope", lambda *a, **k: None)
+    monkeypatch.setattr(dispatch, "openspec_review_revision_applies", lambda *a, **k: True)
+    monkeypatch.setattr(
+        dispatch,
+        "observe_fresh_marker_ordinary_quality",
+        lambda *a, **k: SimpleNamespace(
+            outcome="PASS",
+            attempts=(
+                SimpleNamespace(
+                    outcome="PASS", checkout_revision=HEAD, source_comment_id=None, job_id=37
+                ),
+            ),
+        ),
+    )
+
+    def project(*_args: object, **kwargs: object) -> tuple[str, SimpleNamespace]:
+        assert kwargs["head"] == HEAD and kwargs["default"] in {old_default, DEFAULT}
+        old = kwargs["default"] == old_default
+        return "9" * 40, SimpleNamespace(
+            tree=TREE if old else "e" * 40,
+            normalized=old_entries if old else new_entries,
+            generated={},
+        )
+
+    monkeypatch.setattr(dispatch, "native_openspec_integration", project)
+    assert dispatch.qualify_fresh_marker_preparation(
+        REPO, REPO, source=source, change=CHANGE, current_revision=DEFAULT, read=read
+    ) is (not scope_changed)

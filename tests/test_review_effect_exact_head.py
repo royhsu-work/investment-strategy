@@ -39,6 +39,7 @@ SOURCE = WorkerRequest(529, "reviewer", "review-openspec")
     [
         ("current", ("issue-comment", "routing-transition")),
         ("normal", ("issue-comment", "routing-transition")),
+        ("normal-head-moved", ()),
         ("head-moved", ()),
         ("ref-only-moved", ()),
         ("read-unavailable", ()),
@@ -64,7 +65,7 @@ def test_projection_is_current_at_real_formal_and_routing_effect_entry(
         "evidence_ref": f"https://github.com/{REPO}/commit/{HEAD}",
         "result_content": (
             "Independently reviewed exact head"
-            if mode == "normal"
+            if mode.startswith("normal")
             else f"Default-Branch-Revision: {DEFAULT} Integration-Tree: {TREE}"
         ),
         "requested_effects": [],
@@ -112,9 +113,9 @@ def test_projection_is_current_at_real_formal_and_routing_effect_entry(
         application,
         "qualify_change_carrier",
         lambda **_: ImplementationCarrierQualification(
-            "QUALIFIED" if mode == "normal" else "RECONCILIATION_REQUIRED",
+            "QUALIFIED" if mode.startswith("normal") else "RECONCILIATION_REQUIRED",
             "carrier-qualified"
-            if mode == "normal"
+            if mode.startswith("normal")
             else "initial-carrier-requires-default-reconciliation",
             REPO,
             SOURCE.issue_number,
@@ -143,10 +144,12 @@ def test_projection_is_current_at_real_formal_and_routing_effect_entry(
     monkeypatch.setattr(application, "_write_carrier_outputs", results.append)
 
     def read(_repo: str, _token: str, path: str, **_kwargs: object) -> object:
-        assert mode not in {"normal", "already-durable"}, "no mutation guard for these states"
+        assert mode != "already-durable", "an observed durable result is not replayed"
         assert accepted, "mutation-adjacent read must follow planning and acceptance"
         reads.append(path)
-        moved_head = mode == "head-moved" or (mode == "after-formal" and bool(writes))
+        moved_head = mode in {"head-moved", "normal-head-moved"} or (
+            mode == "after-formal" and bool(writes)
+        )
         head = MOVED if moved_head else HEAD
         default = MOVED if mode == "default-moved" else DEFAULT
         if path == "":
@@ -217,8 +220,8 @@ def test_projection_is_current_at_real_formal_and_routing_effect_entry(
         assert evidence.completed_effect_indexes == ((0,) if mode == "after-formal" else ())
         if mode == "read-unavailable":
             assert evidence.raw_error == "fixture GitHub GET failed: request ID R101"
-    assert len(proofs) == (0 if mode == "normal" else 1)
-    if mode == "current":
+    assert len(proofs) == (0 if mode.startswith("normal") else 1)
+    if mode in {"current", "normal"}:
         assert reads.count(f"pulls/{PR}") == 2
         assert reads.count("git/ref/heads/main") == 2
         formal = cast(str, json.loads(writes[0].payload_json)["body"])
