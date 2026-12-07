@@ -74,6 +74,7 @@ from investment_strategy.scheduled_agent_application_bridge import (
     _github_json as _application_github_json,
 )
 from investment_strategy.scheduled_agent_application_carrier import (
+    _claimed_open_carriers,
     qualify_implementation_carrier,
 )
 from investment_strategy.scheduled_agent_application_materialization import (
@@ -137,6 +138,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
     QualificationDecision,
     QualificationInput,
     _canonical_sections,
+    _exact_fresh_marker_correction_context,
     _exact_marker_recovery_addition,
     _has_exact_marker_rule,
     bind_initial_source_admission,
@@ -165,8 +167,12 @@ from investment_strategy.scheduled_agent_validation_resource import (
     _ancestor_comparison_paths,
     _content_sha_at,
     _content_text_at,
-    _task_marker_update_is_monotonic,
+    _read_exact_ingress_blob,
+    _task_marker_delta,
+    _task_marker_update_is_checkbox_only,
     _task_slices,
+    _TaskMarkerDelta,
+    _verify_git_blob_identity,
     native_quality_job_timing,
     native_quality_setup_failure_index,
     native_quality_witness_matches,
@@ -293,8 +299,12 @@ class ApplicationCompletion:
     marker_transport: MarkerCarrierEvidence | None = dataclasses.field(
         default=None, repr=False, compare=False
     )
+    marker_continuation_body: str | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
     # Only the Application's actual accepted proof can propose an R9 intake.
     accepted_proof: AcceptedPostEffectProof | None = None
+    fresh_marker_source: DevelopmentDispatchSource | None = None
     # Application-owned exact accepted-source proof, not Bridge-local history.
     accepted_record: ApplicationDecisionRecord | None = None
     accepted_decision_sha256: str | None = None
@@ -2030,6 +2040,7 @@ def _qualified_carrier_for_application_run(
     job: QualifiedApplicationJob,
     record: ApplicationDecisionRecord,
     read: GitHubReader,
+    upload_window: tuple[datetime, datetime] | None = None,
     artifact_reader: Callable[[str, str, str], bytes] | None = None,
 ) -> QualifiedCarrierPlan | None:
     """Recover one current-attempt carrier Artifact without replaying its producer."""
@@ -2044,6 +2055,10 @@ def _qualified_carrier_for_application_run(
     if artifact is None:
         return None
 
+    if upload_window is not None:
+        uploaded = _quality_time(artifact.get("created_at"))
+        if uploaded is None or not upload_window[0] <= uploaded <= upload_window[1]:
+            raise RuntimeError("application carrier Artifact is outside its native upload")
     steps = job.steps
     if steps is None:
         raise RuntimeError("application carrier job steps are incomplete")
@@ -2534,6 +2549,7 @@ def read_native_quality_history(
     workflow_blob: str,
     read: GitHubReader = _github_json,
     log_read: Callable[[str, str, int], str] = _github_job_log,
+    verdict_before: datetime | None = None,
 ) -> tuple[NativeQualityAttempt, ...] | None:
     """Reconstruct all ordinary quality attempts for one qualified gate.
 
@@ -2579,7 +2595,7 @@ def read_native_quality_history(
 
     def qualify(
         row: tuple[int, int, str, str, str | None], number: int
-    ) -> NativeQualityAttempt | None:
+    ) -> NativeQualityAttempt | Literal[False] | None:
         run_id, latest, event, status, conclusion = row
         endpoint = f"actions/runs/{run_id}/attempts/{number}"
         try:
@@ -2592,6 +2608,26 @@ def read_native_quality_history(
             and (observed.get("status"), observed.get("conclusion")) != (status, conclusion)
         ):
             return None
+
+        began = ended = None
+        timings: list[NativeQualityJobTiming] = []
+        if verdict_before is not None:
+            if not isinstance(observed, Mapping):
+                return None
+            began = _quality_attempt_started_at(observed, number)
+            if began is None or began == verdict_before:
+                return None
+            if began > verdict_before:
+                # This attempt was not yet present, not a later verdict
+                # attributed to the acceptance being reconstructed.
+                return False
+            ended = _quality_time(observed.get("updated_at"))
+            if (
+                observed.get("status") != "completed"
+                or ended is None
+                or not began <= ended < verdict_before
+            ):
+                return None
 
         def exact_read(repo: str, credential: str, path: str) -> object:
             # Bind the classifier to the same exact source used for comparison,
@@ -2611,7 +2647,15 @@ def read_native_quality_history(
             event=event,
             read=exact_read,
             log_read=log_read,
+            observe_terminal_job=timings.append if verdict_before is not None else None,
         )
+        if verdict_before is not None and attempt.outcome != "NO_VERDICT":
+            if len(timings) != 1 or began is None or ended is None:
+                return None
+            job_start = _quality_time(timings[0].started_at)
+            job_end = _quality_time(timings[0].completed_at)
+            if job_start is None or job_end is None or not began <= job_start <= job_end <= ended:
+                return None
         if number < latest and attempt.outcome == "PENDING":
             return None
         return attempt
@@ -2625,7 +2669,8 @@ def read_native_quality_history(
             attempt = qualify(row, number)
             if attempt is None:
                 return None
-            attempts.append(attempt)
+            if attempt is not False:
+                attempts.append(attempt)
     return tuple(attempts) if snapshot() == first else None
 
 
@@ -3364,6 +3409,7 @@ def plan_native_quality_verification(
     verdict_before: datetime | None = None,
     historical: bool = False,
     observation_revision: str | None = None,
+    bounded_current_marker: bool = False,
 ) -> NativeQualityObservation:
     """Observe both native producers before admitting one read-only local call.
 
@@ -3520,8 +3566,20 @@ def plan_native_quality_verification(
         requests = _quality_dispatch_requests(repository, token, accepted_at, read=read)
         if boundary is None or requests is None or request_comment_id not in requests:
             return None
-        runs = _complete_workflow_runs(
-            repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+        runs = (
+            _causal_application_runs(
+                repository,
+                token,
+                boundary,
+                titles={render_dispatch_run_name(key): key for key in requests},
+                read=read,
+                refuse=lambda gate: None,
+                workflow=_DISPATCH_WORKFLOW,
+            )
+            if bounded_current_marker
+            else _complete_workflow_runs(
+                repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+            )
         )
         if runs is None:
             return None
@@ -3902,6 +3960,7 @@ def qualify_development_dispatch_source(
     expected_source: Mapping[str, object] | None = None,
     historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
     review_handoff: bool = False,
+    bound_to_source_time: bool = False,
 ) -> DevelopmentDispatchSource | None:
     """Qualify the original native dispatch for one physical development ingress.
 
@@ -4005,13 +4064,22 @@ def qualify_development_dispatch_source(
         observed = read(repository, token, f"issues/comments/{dispatch_id}")
         if not isinstance(observed, Mapping) or not same_comment(dispatch, observed):
             return None
-        runs = (
-            historical_runs()
-            if historical_runs is not None
-            else _complete_workflow_runs(
+        if historical_runs is not None:
+            runs = historical_runs()
+        elif bound_to_source_time:
+            runs = _causal_application_runs(
+                repository,
+                token,
+                requested_at,
+                titles={render_dispatch_run_name(dispatch_id): dispatch_id},
+                read=read,
+                refuse=lambda gate: None,
+                workflow=_DISPATCH_WORKFLOW,
+            )
+        else:
+            runs = _complete_workflow_runs(
                 repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
             )
-        )
         if runs is None:
             return None
         matching = [
@@ -4214,10 +4282,16 @@ def _marker_plan_default_disposition(
     default_branch: str,
     read: GitHubReader,
     completed: bool = False,
+    allow_direct: bool = False,
+    refused_pr: Mapping[str, object] | None = None,
 ) -> Literal["UNCHANGED", "PLAN_SUPERSEDED", "BLOCKED"]:
     """Observe the exact original or replacement; never infer absence from a report."""
     objects = _marker_plan_objects(
-        repository, request, WorkerRequest(record.issue_number, record.role, record.action), plan
+        repository,
+        request,
+        WorkerRequest(record.issue_number, record.role, record.action),
+        plan,
+        allow_direct=allow_direct,
     )
     if objects is None:
         return "BLOCKED"
@@ -4268,23 +4342,58 @@ def _marker_plan_default_disposition(
                 is None
             ):
                 return "BLOCKED"
-        actual_t, _ = _proof_commit(repository, token, t)
+        actual_t, actual_parents = _proof_commit(repository, token, t)
         actual_tree = actual_t.get("tree")
         if (
-            actual_t.get("message") != request.message
+            actual_parents != (n,)
+            or actual_t.get("message") != request.message
             or not isinstance(actual_tree, Mapping)
             or actual_tree.get("sha") != tree
-            or not _proof_native_implementation_witness(
-                request,
-                repository=repository,
-                token=token,
-                authored=t,
-                normalization=n,
-                accepted_revision=basis,
-                marker_only=True,
+            or not (
+                _proof_witness(
+                    request,
+                    repository=repository,
+                    token=token,
+                    revision=t,
+                    current_revision=current_revision,
+                    native_authorization_revision=basis,
+                    physical_marker_save=True,
+                )
+                == t
+                if n == request.base_sha
+                else _proof_native_implementation_witness(
+                    request,
+                    repository=repository,
+                    token=token,
+                    authored=t,
+                    normalization=n,
+                    accepted_revision=basis,
+                    marker_only=True,
+                )
             )
         ):
             return "BLOCKED"
+        if refused_pr is not None:
+            refused_base = refused_pr.get("base")
+            refused_sha = refused_base.get("sha") if isinstance(refused_base, Mapping) else None
+            # The exact refusal is a past fact. An independently observed
+            # base-only advance does not resurrect the already spent grant.
+            return (
+                "PLAN_SUPERSEDED"
+                if isinstance(refused_sha, str)
+                and refused_pr == {**live, "base": {**live_base, "sha": refused_sha}}
+                and live_base != prior_base
+                and live_base.get("sha") == current_revision
+                and _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=refused_sha,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                is not None
+                else "BLOCKED"
+            )
         if completed or current_revision == basis:
             return "UNCHANGED" if completed or live_base == prior_base else "BLOCKED"
         if basis != record.authorization_revision:
@@ -4298,6 +4407,8 @@ def _marker_plan_default_disposition(
             return "BLOCKED"
         if not ((default_paths & target_paths) - manifest):
             return "UNCHANGED" if live_base == prior_base else "BLOCKED"
+        if n == request.base_sha:
+            return "BLOCKED"  # Only the existing normalized producer can be replaced.
         # File overlap is sufficient for the existing exact-use gate only
         # when it is relative to the actual merge base of detached T and D′.
         # A live PR's mergeability describes H, not this detached candidate.
@@ -4317,7 +4428,7 @@ def _marker_plan_default_disposition(
         return "BLOCKED"
 
 
-def _same_marker_carrier_never_granted(
+def _same_marker_carrier_grant_denial(
     repository: str,
     token: str,
     *,
@@ -4331,6 +4442,8 @@ def _same_marker_carrier_never_granted(
     default_branch: str,
     current_revision: str,
     continuation: tuple[int, ApplicationContinuationRequest, str] | None = None,
+    refusal: _CarrierBaseRefusal | None = None,
+    initial_dispatch_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
 ) -> str | None:
     # Before the unique immutable ACCEPT, no Dispatch could issue this grant.
     # The counted native inventory still checks for late runs against early sources.
@@ -4365,6 +4478,8 @@ def _same_marker_carrier_never_granted(
         ),
         marker_grant=(record.request_comment_id, carrier.plan, current_request, current_revision),
         required_marker_continuation=continuation,
+        settled_grant=(carrier, refusal) if refusal is not None else None,
+        initial_dispatch_runs=initial_dispatch_runs,
     )
 
 
@@ -4527,6 +4642,7 @@ def _prior_dispatch_handoff_reason(
     settled_grant: tuple[QualifiedCarrierPlan, _CarrierBaseRefusal] | None = None,
     marker_grant: tuple[int, CarrierPlan, int | None, str] | None = None,
     required_marker_continuation: tuple[int, ApplicationContinuationRequest, str] | None = None,
+    initial_dispatch_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
 ) -> str | None:
     """Do not repeat an old plan, or replace it while any possible grant is unresolved."""
 
@@ -4560,12 +4676,16 @@ def _prior_dispatch_handoff_reason(
     # One read-only history observation for this handoff classification.
     # Never re-fetch the same full workflow history once per prior request;
     # the indexed snapshot is not shared across a later mutation boundary.
-    all_runs = _complete_workflow_runs(
-        repository,
-        token,
-        _DISPATCH_WORKFLOW,
-        read=read,
-        require_count=causal_history is not None or superseding_accept is not None,
+    all_runs = (
+        initial_dispatch_runs()
+        if initial_dispatch_runs is not None
+        else _complete_workflow_runs(
+            repository,
+            token,
+            _DISPATCH_WORKFLOW,
+            read=read,
+            require_count=causal_history is not None or superseding_accept is not None,
+        )
     )
     if all_runs is None:
         return "application-completion-carrier-prior-dispatch-unavailable"
@@ -4825,13 +4945,17 @@ def _prior_dispatch_handoff_reason(
                 exact_continuations += 1
         if prior_carrier is None:
             continue
-        if marker_grant is not None and (
-            prior_carrier.request_comment_id == marker_grant[0]
-            or (
-                prior_carrier.plan.repository == marker_grant[1].repository
-                and prior_carrier.plan.target.get("ref") == marker_grant[1].target.get("ref")
-                and prior_carrier.plan.expected.get("ref_sha")
-                == marker_grant[1].expected.get("ref_sha")
+        if (
+            marker_grant is not None
+            and (settled_grant is None or prior_carrier != settled_grant[0])
+            and (
+                prior_carrier.request_comment_id == marker_grant[0]
+                or (
+                    prior_carrier.plan.repository == marker_grant[1].repository
+                    and prior_carrier.plan.target.get("ref") == marker_grant[1].target.get("ref")
+                    and prior_carrier.plan.expected.get("ref_sha")
+                    == marker_grant[1].expected.get("ref_sha")
+                )
             )
         ):
             return "application-completion-carrier-outcome-missing"
@@ -6017,6 +6141,65 @@ def _saved_development_quality_obligation(
     )
 
 
+def _marker_carrier_upload_window(
+    exact_job: object,
+    *,
+    run: Mapping[str, object],
+    job: QualifiedApplicationJob,
+    source_at: datetime,
+    continued: bool = False,
+) -> tuple[datetime, datetime] | None:
+    if (
+        not isinstance(exact_job, Mapping)
+        or any(
+            exact_job.get(key) != expected
+            for key, expected in (
+                ("id", job.id),
+                ("run_id", run.get("id")),
+                ("run_attempt", 1),
+                ("head_sha", run.get("head_sha")),
+                ("name", "apply"),
+                ("status", "completed"),
+                ("conclusion", "success"),
+            )
+        )
+        or (job.status, job.conclusion, run.get("conclusion"))
+        != ("completed", "success", "success")
+    ):
+        return None
+    started, finished = (
+        _quality_time(exact_job.get(key)) for key in ("started_at", "completed_at")
+    )
+    run_started = _quality_time(run.get("run_started_at"))
+    run_finished = _quality_time(run.get("updated_at"))
+    steps = exact_job.get("steps")
+    if (
+        started is None
+        or finished is None
+        or run_started is None
+        or run_finished is None
+        or not isinstance(steps, list)
+    ):
+        return None
+    if not run_started <= started <= finished <= run_finished:
+        return None
+    if continued and not source_at <= run_started:
+        return None
+    if not continued and not started <= source_at <= finished:
+        return None
+    uploads = [
+        step
+        for step in steps
+        if isinstance(step, Mapping) and step.get("name") == "Upload exact external carrier plan"
+    ]
+    if len(uploads) != 1 or uploads[0].get("conclusion") != "success":
+        return None
+    began, ended = (_quality_time(uploads[0].get(key)) for key in ("started_at", "completed_at"))
+    if began is None or ended is None or not max(source_at, started) <= began <= ended <= finished:
+        return None
+    return began, ended
+
+
 def _application_job(
     repository: str,
     token: str,
@@ -6032,16 +6215,46 @@ def _application_job(
     issue_comments: tuple[Mapping[str, object], ...] = (),
     historical_correction: HistoricalCorrectionObservation | None = None,
     marker_continuation: tuple[int, ApplicationContinuationRequest, str] | None = None,
+    marker_origin: tuple[datetime, datetime, str] | None = None,
+    marker_readback_only: bool = False,
+    own_ingress_at: datetime | None = None,
+    initial_dispatch_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
+    observed_marker_runs: tuple[Mapping[str, object], ...] | None = None,
 ) -> ApplicationCompletion:
     """Locate one exact application run and prefer its durable carrier handoff."""
 
-    runs = _application_runs(
-        repository,
-        token,
-        request_comment_id,
-        read=read,
-        transport_comment_ids=transport_comment_ids,
-    )
+    if marker_origin is not None:
+        own_ingress_at = marker_origin[0]
+    if own_ingress_at is None:
+        runs = _application_runs(
+            repository,
+            token,
+            request_comment_id,
+            read=read,
+            transport_comment_ids=transport_comment_ids,
+        )
+    else:
+        titles = {
+            render_application_run_name(comment_id): comment_id
+            for comment_id in transport_comment_ids or (request_comment_id,)
+        }
+        observed_runs = (
+            observed_marker_runs
+            if observed_marker_runs is not None
+            else _causal_application_runs(
+                repository,
+                token,
+                own_ingress_at,
+                titles=titles,
+                read=read,
+                refuse=lambda _: None,
+            )
+        )
+        runs = (
+            None
+            if observed_runs is None
+            else tuple(row for row in observed_runs if row.get("display_title") in titles)
+        )
     if runs is None or not runs:
         return ApplicationCompletion(
             "INVALID",
@@ -6064,6 +6277,57 @@ def _application_job(
             "application-completion-run-identity-incomplete",
             request_comment_id=request_comment_id,
         )
+    if marker_origin is not None:
+        owner = run.get("repository")
+        head_owner = run.get("head_repository")
+        created = _quality_time(run.get("created_at"))
+        producer_revision = run.get("head_sha")
+        if (
+            created is None
+            or created < marker_origin[0]
+            or (not transport_comment_ids and created > marker_origin[1])
+            or run_attempt != 1
+            or run.get("head_branch") != marker_origin[2]
+            or run.get("event") != "issue_comment"
+            or run.get("path") != f".github/workflows/{_APPLICATION_WORKFLOW}"
+            or record is None
+            or not isinstance(producer_revision, str)
+            or _SHA.fullmatch(producer_revision) is None
+            or (not transport_comment_ids and producer_revision != record.authorization_revision)
+            or not isinstance(owner, Mapping)
+            or owner.get("full_name") != repository
+            or not isinstance(head_owner, Mapping)
+            or head_owner.get("full_name") != repository
+        ):
+            return ApplicationCompletion(
+                "INVALID", "application-completion-run-identity-incomplete", request_comment_id
+            )
+        if (
+            transport_comment_ids
+            and producer_revision != current_revision
+            and (
+                not marker_readback_only
+                or not isinstance(current_revision, str)
+                or _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=producer_revision,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                is None
+                or not _marker_governed_paths_preserved(
+                    repository,
+                    token,
+                    before=producer_revision,
+                    after=current_revision,
+                    fresh_marker_correction=True,
+                )
+            )
+        ):
+            return ApplicationCompletion(
+                "INVALID", "application-completion-run-identity-incomplete", request_comment_id
+            )
     if run.get("status") != "completed":
         return ApplicationCompletion(
             "RESUMABLE",
@@ -6087,6 +6351,112 @@ def _application_job(
             request_comment_id=request_comment_id,
         )
     job_id = job.id
+    upload_window = None
+    if marker_origin is not None and (
+        job.steps is not None and ("Upload exact external carrier plan", "success") in job.steps
+    ):
+        exact_job = read(repository, token, f"actions/jobs/{job_id}")
+        upload_window = _marker_carrier_upload_window(
+            exact_job,
+            run=run,
+            job=job,
+            source_at=marker_origin[1],
+            continued=bool(transport_comment_ids),
+        )
+        if upload_window is None:
+            return ApplicationCompletion(
+                "INVALID", "application-completion-carrier-evidence-invalid", request_comment_id
+            )
+
+    if marker_readback_only and transport_comment_ids:
+        # This mode is strictly observed readback. The existing continuation
+        # receipt binds the same original ACCEPT and exact replacement producer
+        # before the ordinary Materialization witness may consume T′.
+        saved = None
+        if (
+            record is not None
+            and accepted_decision_sha256 is not None
+            and current_revision
+            and upload_window is not None
+        ):
+            try:
+                carrier = _qualified_carrier_for_application_run(
+                    repository,
+                    token,
+                    request_comment_id,
+                    run=run,
+                    run_id=run_id,
+                    run_attempt=run_attempt,
+                    job=job,
+                    record=record,
+                    read=read,
+                    upload_window=upload_window,
+                )
+                recovery = read_application_recovery_artifact(
+                    repository,
+                    token,
+                    run_id=run_id,
+                    run_attempt=run_attempt,
+                    job_id=job_id,
+                    request_comment_id=request_comment_id,
+                    accepted_decision_sha256=accepted_decision_sha256,
+                    read=read,
+                    artifact_reader=read_github_artifact_bytes,
+                    strict_read=True,
+                )
+                replacement = _resumed_marker_carrier_receipt(
+                    repository,
+                    token,
+                    record=record,
+                    digest=accepted_decision_sha256,
+                    run=run,
+                    job=job,
+                    carrier=carrier,
+                    recovery=recovery,
+                    read=read,
+                )
+                if replacement is not None:
+                    saved = _saved_development_quality_obligation(
+                        repository,
+                        token,
+                        record=record,
+                        accepted_decision_sha256=accepted_decision_sha256,
+                        issue_comments=issue_comments,
+                        current_revision=current_revision,
+                        run=run,
+                        job=job,
+                        read=read,
+                        marker_producer=replacement,
+                        resumed_carrier=carrier,
+                        resumed_recovery=recovery,
+                    )
+            except (OSError, RuntimeError, TypeError, ValueError):
+                pass
+        if (
+            saved is None
+            or upload_window is None
+            or not saved.marker_normalized
+            or saved.marker_effect_revision != saved.revision
+        ):
+            return ApplicationCompletion(
+                "INVALID", "development-current-marker-readback-unqualified"
+            )
+        # The exact replacement is immutable even when the observed carrier
+        # advanced. Only the ordinary settled prefix can recognize a later
+        # accepted save; this witness never supplies its verification.
+        return ApplicationCompletion(
+            "RESUMABLE",
+            (
+                "verification-obligation-pending"
+                if saved.carrier_revision == saved.revision
+                else "application-completion-historical-save-unsettled"
+            ),
+            request_comment_id=request_comment_id,
+            job_id=job_id,
+            quality_obligation=replace(
+                saved, quality_not_before=upload_window[0].isoformat().replace("+00:00", "Z")
+            ),
+        )
 
     # A physical-only accepted save has no formal consequence to replay.
     # Only a terminal native Application plus the canonical write witness can
@@ -6110,6 +6480,56 @@ def _application_job(
                     job=job,
                     read=read,
                 )
+                if obligation is not None and marker_origin is not None:
+                    # Read the original producer's exact plan, not the plans
+                    # for historical intents. The Materialization witness above
+                    # already re-read H/N/T, full tree, PR and live refs.
+                    marker = _accepted_marker_request(record)
+                    plan = (
+                        None
+                        if marker is None or upload_window is None
+                        else _qualified_carrier_for_application_run(
+                            repository,
+                            token,
+                            request_comment_id,
+                            run=run,
+                            run_id=run_id,
+                            run_attempt=run_attempt,
+                            job=job,
+                            record=record,
+                            read=read,
+                            upload_window=upload_window,
+                        )
+                    )
+                    if (
+                        plan is None
+                        or marker is None
+                        or obligation.marker_effect_revision != obligation.revision
+                        or plan.plan.authorization_revision != record.authorization_revision
+                        or (
+                            objects := _marker_plan_objects(
+                                repository,
+                                marker,
+                                source,
+                                plan.plan,
+                                allow_direct=not obligation.marker_normalized,
+                            )
+                        )
+                        is None
+                    ):
+                        obligation = None
+                    else:
+                        parent, target, tree = objects
+                        commit, parents = _proof_commit(repository, token, target)
+                        actual_tree = commit.get("tree")
+                        if (
+                            target != obligation.revision
+                            or (parent != marker.base_sha) != obligation.marker_normalized
+                            or parents != (parent,)
+                            or not isinstance(actual_tree, Mapping)
+                            or actual_tree.get("sha") != tree
+                        ):
+                            obligation = None
                 if obligation is not None:
                     return ApplicationCompletion(
                         "RESUMABLE",
@@ -6125,6 +6545,9 @@ def _application_job(
         except (HTTPError, OSError, RuntimeError, TypeError, ValueError):
             # Failure to prove the saved work is never a verification target.
             pass
+
+    if marker_readback_only:
+        return ApplicationCompletion("INVALID", "development-current-marker-readback-unqualified")
 
     # Reconcile the final durable Effect for a terminal no-carrier run before
     # considering optional recovery/diagnostic artifacts. Error text is not a
@@ -6399,6 +6822,7 @@ def _application_job(
                 job=job,
                 record=record,
                 read=read,
+                upload_window=upload_window,
             )
         except (OSError, RuntimeError, ValueError):
             return ApplicationCompletion(
@@ -6427,6 +6851,8 @@ def _application_job(
                 and manifest.pr_number is not None
                 and qualified_carrier.plan.operation == "pull-request-head-update"
             )
+            marker = _accepted_marker_request(record)
+            scoped_marker = marker_origin is not None and marker is not None
             refusals: list[_CarrierBaseRefusal] = []
             outcome_state, outcome_reason = _carrier_outcome_status(
                 recent_comments=recent_comments,
@@ -6437,7 +6863,7 @@ def _application_job(
                 accepted_decision_sha256=accepted_decision_sha256,
                 recovery_artifact=recovery_artifact,
                 qualified_carrier=qualified_carrier,
-                on_base_refusal=refusals.append if scoped else None,
+                on_base_refusal=refusals.append if scoped or scoped_marker else None,
             )
             if outcome_state == "BLOCKED":
                 return ApplicationCompletion(
@@ -6446,10 +6872,12 @@ def _application_job(
                     request_comment_id=request_comment_id,
                     recovery_artifact=recovery_artifact,
                 )
-            marker = _accepted_marker_request(record)
-            if marker is not None and qualified_carrier.plan.requested.get("commit_parents") == [
-                marker.base_sha
-            ]:
+
+            if (
+                marker_origin is None
+                and marker is not None
+                and qualified_carrier.plan.requested.get("commit_parents") == [marker.base_sha]
+            ):
                 marker = None  # Existing direct-marker carrier is not a normalized plan.
             replacement = None
             if (
@@ -6481,6 +6909,12 @@ def _application_job(
                         request_comment_id=request_comment_id,
                         recovery_artifact=recovery_artifact,
                     )
+            if marker_origin is not None and transport_comment_ids and replacement is None:
+                return ApplicationCompletion(
+                    "INVALID",
+                    "application-completion-replacement-marker-source-unqualified",
+                    request_comment_id=request_comment_id,
+                )
             if (
                 accepted_decision_sha256 is not None
                 and current_revision
@@ -6518,6 +6952,9 @@ def _application_job(
                     )
             if marker is not None:
                 branch = run.get("head_branch")
+                marker_refusal = (
+                    refusals[0] if scoped_marker and outcome_state == "BASE_REFUSED" else None
+                )
                 marker_live = (
                     _marker_plan_default_disposition(
                         repository,
@@ -6529,6 +6966,8 @@ def _application_job(
                         default_branch=branch,
                         read=read,
                         completed=outcome_state == "COMPLETE",
+                        allow_direct=marker_origin is not None,
+                        refused_pr=None if marker_refusal is None else marker_refusal.observed_pr,
                     )
                     if current_revision is not None and isinstance(branch, str)
                     else "BLOCKED"
@@ -6545,7 +6984,7 @@ def _application_job(
                         recovery_artifact=recovery_artifact,
                     )
                 if outcome_state != "COMPLETE":
-                    if outcome_state != "NONE" or (
+                    if outcome_state not in {"NONE", "BASE_REFUSED"} or (
                         current_dispatch_request_comment_id is None and marker_continuation is None
                     ):
                         return ApplicationCompletion(
@@ -6554,7 +6993,7 @@ def _application_job(
                             request_comment_id=request_comment_id,
                             recovery_artifact=recovery_artifact,
                         )
-                    denial = _same_marker_carrier_never_granted(
+                    denial = _same_marker_carrier_grant_denial(
                         repository,
                         token,
                         record=record,
@@ -6567,7 +7006,18 @@ def _application_job(
                         default_branch=branch,
                         current_revision=current_revision,
                         continuation=marker_continuation,
+                        refusal=marker_refusal,
+                        initial_dispatch_runs=initial_dispatch_runs,
                     )
+                    if marker_refusal is not None and denial is None:
+                        # This grant is definitively spent without a write.
+                        # It does not authorize a replacement of its ACCEPT.
+                        return ApplicationCompletion(
+                            "ABORTED",
+                            "application-completion-terminal-effect-not-applied",
+                            request_comment_id=request_comment_id,
+                            job_id=job_id,
+                        )
                     superseded = marker_live == "PLAN_SUPERSEDED"
                     return ApplicationCompletion(
                         "RESUMABLE" if denial is None else "INVALID",
@@ -6989,6 +7439,7 @@ def _causal_application_runs(
     titles: Mapping[str, int],
     read: GitHubReader,
     refuse: Callable[[str], None],
+    workflow: str = _APPLICATION_WORKFLOW,
 ) -> tuple[Mapping[str, object], ...] | None:
     """Prove the visible issue_comment census from ingress through an open tail.
 
@@ -6996,7 +7447,7 @@ def _causal_application_runs(
     creation second impossible. GitHub's 1,000-result search cap is not an
     end-of-history marker: split only saturated ranges into disjoint seconds.
     """
-    path = f"actions/workflows/{quote(_APPLICATION_WORKFLOW, safe='')}/runs"
+    path = f"actions/workflows/{quote(workflow, safe='')}/runs"
     second = timedelta(seconds=1)
 
     def wire(at: datetime) -> str:
@@ -7719,6 +8170,7 @@ def _accepted_application_state(
     current_dispatch_request_comment_id: int | None = None,
     historical_correction: HistoricalCorrectionObservation | None = None,
     marker_continuation: tuple[int, ApplicationContinuationRequest, str] | None = None,
+    own_ingress_at: datetime | None = None,
 ) -> ApplicationCompletion:
     worker = _application_worker_for_record(record, source)
     if worker is None or record.disposition != "ACCEPTED":
@@ -7870,6 +8322,7 @@ def _accepted_application_state(
             issue_comments=issue_comments,
             historical_correction=historical_correction,
             marker_continuation=marker_continuation,
+            own_ingress_at=own_ingress_at,
         )
 
     # New semantic envelopes resume Phase B even with zero worker Effects.
@@ -8882,6 +9335,8 @@ def _continuation_transport_comment_ids(
     recent_comments: tuple[Mapping[str, object], ...],
     token: str,
     read: GitHubReader,
+    discover_runs: Callable[[tuple[int, ...]], tuple[Mapping[str, object], ...] | None]
+    | None = None,
 ) -> tuple[int, ...] | None:
     """Find fresh transport comments for one immutable accepted intent.
 
@@ -8948,12 +9403,17 @@ def _continuation_transport_comment_ids(
             matches[comment_id] = continuation
     if not matches:
         return ()
-    workflow_runs = _application_runs(
-        repository,
-        token,
-        record.request_comment_id,
-        read=read,
-        transport_comment_ids=(record.request_comment_id, *sorted(matches)),
+    discovered_ids = (record.request_comment_id, *sorted(matches))
+    workflow_runs = (
+        discover_runs(discovered_ids)
+        if discover_runs is not None
+        else _application_runs(
+            repository,
+            token,
+            record.request_comment_id,
+            read=read,
+            transport_comment_ids=discovered_ids,
+        )
     )
     return _continuation_leaf_comment_ids(
         request_comment_id=record.request_comment_id,
@@ -9058,6 +9518,8 @@ def _application_continuation_body(
     predecessor_evidence: ApplicationRecoveryArtifact | ApplicationExceptionArtifact | None = None,
     read: GitHubReader = _github_json,
     current_revision: str | None = None,
+    observed_comments: tuple[tuple[Mapping[str, object], ...], tuple[Mapping[str, object], ...]]
+    | None = None,
 ) -> str | None:
     """Render one exact continuation transport for a qualified predecessor."""
 
@@ -9068,11 +9530,15 @@ def _application_continuation_body(
         in cast(list[str], predecessor_evidence.document["prior_failure_evidence_sha256"])
     ):
         return None
-    issue_comments = _paged_list(
-        repository,
-        token,
-        f"issues/{source.issue_number}/comments?sort=created&direction=asc",
-        read=read,
+    issue_comments = (
+        observed_comments[0]
+        if observed_comments is not None
+        else _paged_list(
+            repository,
+            token,
+            f"issues/{source.issue_number}/comments?sort=created&direction=asc",
+            read=read,
+        )
     )
     matches: list[tuple[str, str]] = []
     for comment in issue_comments:
@@ -9146,11 +9612,15 @@ def _application_continuation_body(
     # Observe the complete repository-wide lineage since the immutable ACCEPT;
     # the current-day shard alone cannot prove that a predecessor is unused.
     history_query = urlencode({"sort": "created", "direction": "asc", "since": matches[0][1]})
-    comments = _paged_list(
-        repository,
-        token,
-        f"issues/comments?{history_query}",
-        read=read,
+    comments = (
+        observed_comments[1]
+        if observed_comments is not None
+        else _paged_list(
+            repository,
+            token,
+            f"issues/comments?{history_query}",
+            read=read,
+        )
     )
     existing_correlations = {
         comment_id
@@ -9177,6 +9647,7 @@ def _development_acceptance_source(
     default_branch: str,
     read: GitHubReader,
     historical_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
+    bound_to_source_time: bool = False,
 ) -> DevelopmentDispatchSource | None:
     document = json.loads(record.raw_worker_result)
     stored = document.get("_native_development_dispatch") if isinstance(document, dict) else None
@@ -9196,6 +9667,7 @@ def _development_acceptance_source(
         read=read,
         expected_source=stored,
         historical_runs=historical_runs,
+        bound_to_source_time=bound_to_source_time,
     )
     return qualified if qualified is not None and asdict(qualified) == stored else None
 
@@ -10297,11 +10769,14 @@ def _marker_governed_path_scope(
     task_path: str | None,
     allow_additive_marker: bool,
     allow_marker_recovery: bool = False,
-) -> Literal["PRESERVED", "ADDITIVE_MARKER", "MARKER_RECOVERY"] | None:
-    """Distinguish preserved meaning from the sole exact released marker addition."""
-    if before == after:
-        return "PRESERVED"
-    scope: Literal["PRESERVED", "ADDITIVE_MARKER", "MARKER_RECOVERY"] = "PRESERVED"
+    fresh_marker_correction: bool = False,
+) -> Literal["PRESERVED", "ADDITIVE_MARKER", "MARKER_RECOVERY", "FRESH_MARKER_CORRECTION"] | None:
+    """Distinguish preserved meaning from exact, scope-limited marker changes."""
+    if fresh_marker_correction and (allow_marker_recovery or allow_additive_marker):
+        return None
+    scope: Literal["PRESERVED", "ADDITIVE_MARKER", "MARKER_RECOVERY", "FRESH_MARKER_CORRECTION"] = (
+        "PRESERVED"
+    )
 
     def body(path: str, sha: str) -> bytes:
         return (
@@ -10310,14 +10785,36 @@ def _marker_governed_path_scope(
             .encode()
         )
 
+    if fresh_marker_correction:
+        current_marker_body = body(_MARKER_SPEC_PATH, after)
+        current_marker = _canonical_sections(current_marker_body)
+        if current_marker is None or not _exact_fresh_marker_correction_context(
+            current_marker, current_marker
+        ):
+            return None
+    if before == after:
+        return "PRESERVED"
+
     for path in _ancestor_comparison_paths(repository, token, base_sha=before, revision=after):
         if path.startswith("openspec/specs/") and path.endswith("/spec.md"):
-            previous, current = body(path, before), body(path, after)
+            previous = body(path, before)
+            current = (
+                current_marker_body
+                if fresh_marker_correction and path == _MARKER_SPEC_PATH
+                else body(path, after)
+            )
             if previous.rstrip(b"\n") == current.rstrip(b"\n"):
                 continue
             prior, observed = _canonical_sections(previous), _canonical_sections(current)
             if prior is not None and observed is not None:
                 if prior == observed:
+                    continue
+                if (
+                    fresh_marker_correction
+                    and path == _MARKER_SPEC_PATH
+                    and _exact_fresh_marker_correction_context(prior, observed)
+                ):
+                    scope = "FRESH_MARKER_CORRECTION"
                     continue
                 if (
                     allow_marker_recovery
@@ -10343,7 +10840,7 @@ def _marker_governed_path_scope(
                     continue
         elif (
             path == task_path
-            and _task_marker_update_is_monotonic(
+            and _task_marker_update_is_checkbox_only(
                 _content_text_at(repository, token, path=path, revision=before),
                 _content_text_at(repository, token, path=path, revision=after),
             )
@@ -10365,6 +10862,7 @@ def _marker_governed_paths_preserved(
     after: str,
     task_path: str | None = None,
     unused_marker_rule: bool = False,
+    fresh_marker_correction: bool = False,
 ) -> bool:
     """Exact complete governed body applicability for physical marker delivery."""
     return (
@@ -10375,6 +10873,7 @@ def _marker_governed_paths_preserved(
             after=after,
             task_path=task_path,
             allow_additive_marker=unused_marker_rule,
+            fresh_marker_correction=fresh_marker_correction,
         )
         is not None
     )
@@ -10390,7 +10889,8 @@ def _review_renewal_scope(
     current_revision: str,
     allow_additive_marker: bool,
     allow_marker_recovery: bool = False,
-) -> Literal["PRESERVED", "ADDITIVE_MARKER", "MARKER_RECOVERY"] | None:
+    fresh_marker_correction: bool = False,
+) -> Literal["PRESERVED", "ADDITIVE_MARKER", "MARKER_RECOVERY", "FRESH_MARKER_CORRECTION"] | None:
     """Review renewal may not redefine the already-approved change or authority."""
     if (
         original.revision is None
@@ -10405,7 +10905,7 @@ def _review_renewal_scope(
     active = {path for path in paths if path.startswith(f"openspec/changes/{change}/")}
     if active and (
         active != {task_path}
-        or not _task_marker_update_is_monotonic(
+        or not _task_marker_update_is_checkbox_only(
             _content_text_at(repository, token, path=task_path, revision=original.revision),
             _content_text_at(repository, token, path=task_path, revision=renewed.revision),
         )
@@ -10419,6 +10919,7 @@ def _review_renewal_scope(
         task_path=None,
         allow_additive_marker=allow_additive_marker,
         allow_marker_recovery=allow_marker_recovery,
+        fresh_marker_correction=fresh_marker_correction,
     )
 
 
@@ -10512,6 +11013,7 @@ def _qualified_review_delivery_history(
     current_revision: str,
     read: GitHubReader,
     proposed_clarification: FindingScopeClarification | None = None,
+    allow_open_progress: bool = False,
 ) -> (
     tuple[
         list[Mapping[str, object] | None],
@@ -10604,6 +11106,7 @@ def _qualified_review_delivery_history(
             if (
                 finding_binding is not None
                 or latest_event.result_kind != "ready"
+                or event.revision is None
                 or latest_event.revision != event.revision
             ):
                 return None
@@ -10615,7 +11118,7 @@ def _qualified_review_delivery_history(
                 finding=event,
                 comments=comments,
                 slices=slices,
-                revision=revision,
+                revision=event.revision if allow_open_progress else revision,
                 current_revision=current_revision,
                 read=read,
             )
@@ -10676,7 +11179,7 @@ def _qualified_review_delivery_history(
                 original=original,
                 path=f"openspec/changes/{frontier.change}/tasks.md",
                 round_revision=round_revision,
-                revision=revision,
+                revision=round_revision if allow_open_progress else revision,
             )
             if remaining is None:
                 return None
@@ -10711,16 +11214,36 @@ def _qualified_review_delivery_history(
             return None
         index = matching[0]
         original_scope = original[index]
-        if original_scope is None or any(
-            occurrence.get(key) != original_scope.get(key)
+        if original_scope is None:
+            return None
+        original_marker_retained = all(
+            occurrence.get(key) == original_scope.get(key)
             for key in (
                 "marker_request_comment_id",
                 "marker_accepted_decision_sha256",
                 "marker_revision",
                 "marker_blob",
             )
-        ):
-            return None
+        )
+        if not original_marker_retained:
+            marker_revision = occurrence.get("marker_revision")
+            if (
+                not isinstance(marker_revision, str)
+                or _SHA.fullmatch(marker_revision) is None
+                or marker_revision == round_revision
+                or _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=round_revision,
+                    current_revision=marker_revision,
+                    read=read,
+                )
+                is None
+                or not remaining
+                or index != remaining[0]
+                or any(occurrence.get(key) != value for key, value in finding_binding.items())
+            ):
+                return None
         if any(key in occurrence for key in finding_binding):
             if (
                 not remaining
@@ -11145,6 +11668,7 @@ def _reviewed_correction_marker(
     revision: str,
     current_revision: str,
     read: GitHubReader,
+    allow_open_progress: bool = False,
 ) -> (
     tuple[
         FormalLifecycleEvent,
@@ -11161,7 +11685,9 @@ def _reviewed_correction_marker(
     """Reuse the next affected approved group's delivered marker."""
     if (
         not slices
-        or not all(checked for group in slices for _, checked in group)
+        or (
+            not allow_open_progress and not all(checked for group in slices for _, checked in group)
+        )
         or not isinstance(frontier.event, FormalLifecycleEvent)
         or not frontier.event.valid
     ):
@@ -11254,12 +11780,22 @@ def _reviewed_correction_marker(
         revision=revision,
         current_revision=current_revision,
         read=read,
+        allow_open_progress=allow_open_progress,
     )
     if history is None:
         return None
     original_evidence, latest_delivery, finding_binding, remaining_indices = history
     if not remaining_indices or not finding_binding:
         return None
+    if allow_open_progress:
+        path = f"openspec/changes/{frontier.change}/tasks.md"
+        at_finding = _content_text_at(repository, token, path=path, revision=finding.revision)
+        current = _content_text_at(repository, token, path=path, revision=revision)
+        if at_finding != current:
+            delta = _task_marker_delta(at_finding, current)
+            scope = {task_id for task_id, _ in slices[remaining_indices[0]]}
+            if delta is None or not set(delta.checked + delta.cleared).issubset(scope):
+                return None
     correction_kind = "more-implementation-required" if len(remaining_indices) > 1 else "ready"
     evidence = original_evidence[remaining_indices[0]]
     if evidence is None:
@@ -11303,6 +11839,7 @@ def _normalized_marker_review_context(
     comments: tuple[Mapping[str, object], ...],
     read: GitHubReader,
     allow_marker_recovery: bool = False,
+    fresh_marker_correction: bool = False,
 ) -> bool:
     """Observe exact prior scope and deployed canonical default, not release approval."""
     revision, historical = review.revision, review.default_branch_revision
@@ -11311,6 +11848,16 @@ def _normalized_marker_review_context(
         return False
 
     if historical == default:
+        if fresh_marker_correction:
+            canonical = _canonical_sections(
+                _content_text_at(
+                    repository, token, path=_MARKER_SPEC_PATH, revision=default
+                ).encode()
+            )
+            if canonical is None or not _exact_fresh_marker_correction_context(
+                canonical, canonical
+            ):
+                return False
         _, head_commit_entries = _revision_tree_snapshot(repository, token, head)
         head_governed = {
             path: _tree_entry_identity(entry)
@@ -11463,7 +12010,363 @@ def _normalized_marker_review_context(
         normalized=snapshot(normalization.tree, projected=normalization),
         historical_default_is_ancestor=True,
         allow_marker_recovery=allow_marker_recovery,
+        fresh_marker_correction=fresh_marker_correction,
     )
+
+
+def observe_fresh_marker_ordinary_quality(
+    repository: str,
+    token: str,
+    *,
+    request: MaterializationRequest,
+    current_revision: str,
+    default_branch: str,
+    read: GitHubReader = _github_json,
+    log_read: Callable[[str, str, int], str] = _github_job_log,
+) -> NativeQualityObservation:
+    """Observe exact ordinary H verdict without borrowing historical ACCEPT authority.
+
+    This proof concerns the live PR and ordinary GitHub Quality producers only.
+    In particular, it does not authorize a marker, resolve an older effect, or
+    discharge a separate current Quality obligation with a conflicting verdict.
+    """
+
+    def live_pr() -> Mapping[str, object] | None:
+        pr = read(repository, token, f"pulls/{request.pr_number}")
+        if not isinstance(pr, Mapping):
+            return None
+        identity = carrier_pr_identity(pr)
+        base = identity["base"]
+        if (
+            identity["number"] != request.pr_number
+            or identity["state"] != "open"
+            or identity["merged"] is not False
+            or identity["head"]
+            != {"repo": repository, "ref": request.branch, "sha": request.base_sha}
+            or not isinstance(base, Mapping)
+            or base.get("repo") != repository
+            or base.get("ref") != default_branch
+            or not isinstance(reported_base := base.get("sha"), str)
+            or _SHA.fullmatch(reported_base) is None
+        ):
+            return None
+        for branch, revision in (
+            (request.branch, request.base_sha),
+            (default_branch, current_revision),
+        ):
+            ref = read(repository, token, f"git/ref/heads/{quote(branch, safe='/')}")
+            obj = ref.get("object") if isinstance(ref, Mapping) else None
+            if not isinstance(obj, Mapping) or obj.get("sha") != revision:
+                return None
+        return identity
+
+    if (
+        request.pr_number is None
+        or request.branch == default_branch
+        or _SHA.fullmatch(request.base_sha) is None
+        or _SHA.fullmatch(current_revision) is None
+    ):
+        return NativeQualityObservation("INDETERMINATE", diagnostic="fresh-marker-quality-input")
+    try:
+        repo = read(repository, token, "")
+        if (
+            not isinstance(repo, Mapping)
+            or repo.get("full_name") != repository
+            or repo.get("default_branch") != default_branch
+        ):
+            return NativeQualityObservation(
+                "INDETERMINATE", diagnostic="fresh-marker-quality-repository"
+            )
+        initial = live_pr()
+        if initial is None:
+            return NativeQualityObservation(
+                "INDETERMINATE", diagnostic="fresh-marker-quality-initial-head"
+            )
+        blob = _quality_workflow_blob(repository, token, current_revision, read=read)
+        if (
+            blob is None
+            or _quality_workflow_blob(repository, token, request.base_sha, read=read) != blob
+        ):
+            return NativeQualityObservation(
+                "INDETERMINATE", diagnostic="fresh-marker-quality-workflow"
+            )
+        attempts = read_native_quality_history(
+            repository,
+            token,
+            request.base_sha,
+            branch=request.branch,
+            workflow_blob=blob,
+            read=read,
+            log_read=log_read,
+        )
+        # The ordinary history reader already brackets its exact attempt reads
+        # with complete inventories. Here bracket that history with PR/ref truth.
+        if live_pr() != initial:
+            return NativeQualityObservation(
+                "INDETERMINATE", diagnostic="fresh-marker-quality-head-changed"
+            )
+        return NativeQualityObservation(reduce_native_quality_attempts(attempts), attempts)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return NativeQualityObservation("INDETERMINATE", diagnostic="fresh-marker-quality-read")
+
+
+@dataclass(frozen=True)
+class FreshMarkerAdmission:
+    """Invocation-local proof for an independently authorized task marker."""
+
+    repository: str
+    source: WorkerRequest
+    request_comment_id: int
+    request_body_sha256: str
+    dispatch: DevelopmentDispatchSource
+    materialization: MaterializationProof
+    quality: NativeQualityObservation | None
+    delta: _TaskMarkerDelta | None = None
+    predecessor: dict[str, object] | None = None
+
+
+def _read_marker_delta(
+    repository: str, token: str, request: MaterializationRequest
+) -> _TaskMarkerDelta | None:
+    """Read the immutable preimage and desired task blob, not a worker's direction claim."""
+    (file,) = request.files
+    if file.expected_sha is None:
+        return None
+    old = _read_exact_ingress_blob(repository, token, file.expected_sha)
+    desired = _read_exact_ingress_blob(repository, token, file.blob_sha)
+    _verify_git_blob_identity(file.expected_sha, old)
+    _verify_git_blob_identity(file.blob_sha, desired)
+    return _task_marker_delta(old.decode("utf-8"), desired.decode("utf-8"))
+
+
+def qualify_fresh_marker_admission(
+    repository: str,
+    token: str,
+    *,
+    request: MaterializationRequest,
+    source: WorkerRequest,
+    request_comment_id: int,
+    application_request_body: str,
+    current_revision: str,
+    default_branch: str,
+    read: GitHubReader = _github_json,
+    log_read: Callable[[str, str, int], str] = _github_job_log,
+    observe_current_git: Callable[[MaterializationProof], None] | None = None,
+    observe_bounded_quality: Callable[[], None] | None = None,
+) -> FreshMarkerAdmission | None:
+    """Read one marker and its current scope; never settle old history.
+
+    A consumer still has to attribute a new ACCEPT and exact Carrier/Quality
+    obligations to this invocation. This proof neither changes the ref nor
+    converts an unknown previous decision into a terminal one.
+    """
+    if (
+        (source.role, source.action) != ("executor", "implement-change")
+        or _positive_int(request_comment_id) is None
+        or request.issue_number != source.issue_number
+        or request.change != request.expected_change
+        or request.pr_number is None
+        or len(request.files) != 1
+        or (file := request.files[0]).path != f"openspec/changes/{request.change}/tasks.md"
+        or file.expected_sha is None
+        or file.expected_sha == file.blob_sha
+    ):
+        return None
+
+    endpoint = f"issues/comments/{request_comment_id}"
+
+    def matching_ingress() -> Mapping[object, object] | None:
+        observed = read(repository, token, endpoint)
+        if (
+            not isinstance(observed, Mapping)
+            or observed.get("id") != request_comment_id
+            or observed.get("body") != application_request_body
+        ):
+            return None
+        return observed
+
+    try:
+        ingress = matching_ingress()
+        if ingress is None:
+            return None
+        if not application_request_body.startswith("WORKER_RESULT\n"):
+            wire = parse_application_request(application_request_body)
+            if wire is None or wire.authorization_revision != current_revision:
+                return None
+        batch = _development_phase_a_batch(ingress, source, request.change)
+        if not _implementation_development_save(batch) or _implementation_development_save(
+            batch, include_task_markers=False
+        ):
+            return None
+        payload = json.loads(batch.effects[0].payload_json)
+        if find_materialization_payload(payload, source) != request:
+            return None
+
+        # Use the same exact comment for body and receipt binding; a fresh
+        # readback below checks that it did not change during observation.
+        def read_receipt(repo: str, credential: str, path: str) -> object:
+            if path == endpoint:
+                return ingress
+            return read(repo, credential, path)
+
+        receipt = qualify_development_dispatch_source(
+            repository,
+            token,
+            source=source,
+            request_comment_id=request_comment_id,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            read=read_receipt,
+        )
+        if receipt is None:
+            return None
+        proof = prove_materialization(
+            payload,
+            source,
+            repository=repository,
+            token=token,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            accepted_authorization_revision=current_revision,
+            physical_marker_save=True,
+        )
+        if observe_current_git is not None:
+            observe_current_git(proof)
+        normalization = proof.marker_normalization
+        if normalization is None:
+            canonical = _canonical_sections(
+                _content_text_at(
+                    repository, token, path=_MARKER_SPEC_PATH, revision=current_revision
+                ).encode()
+            )
+            if canonical is None or not _exact_fresh_marker_correction_context(
+                canonical, canonical
+            ):
+                return None
+        if (
+            proof.disposition != "INCOMPLETE"
+            or proof.application_request != request
+            or proof.carrier_plan is not None
+        ):
+            return None
+        delta = _read_marker_delta(repository, token, request)
+        if delta is None or not _qualify_marker_save_scope(
+            repository,
+            token,
+            request=request,
+            source=source,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            scope_renewal=None,
+            read=read,
+            marker_normalization=normalization,
+            fresh_marker_correction=True,
+            delta=delta,
+        ):
+            return None
+        quality = None
+        predecessor = None
+        if delta.checked:
+            quality = observe_fresh_marker_ordinary_quality(
+                repository,
+                token,
+                request=request,
+                current_revision=current_revision,
+                default_branch=default_branch,
+                read=read,
+                log_read=log_read,
+            )
+            if quality.outcome == "NO_VERDICT":
+                # No push/PR verdict does not mean no exact current PASS.
+                # Use the bounded existing current-marker owner only, never
+                # the generic historical fallback for this admission.
+                issue_url = ingress.get("issue_url")
+                prefix = github_repository_api_url(repository, "issues/")
+                if not isinstance(issue_url, str) or not issue_url.startswith(prefix):
+                    return None
+                shard = _positive_int_string(issue_url.removeprefix(prefix))
+                if shard is None:
+                    return None
+
+                def observe_requested_head(revision: str, branch: str) -> None:
+                    if observe_bounded_quality is not None and (revision, branch) == (
+                        request.base_sha,
+                        request.branch,
+                    ):
+                        observe_bounded_quality()
+
+                qualified = qualify_application_completion(
+                    repository,
+                    token,
+                    source=source,
+                    current_revision=current_revision,
+                    read=read,
+                    current_dispatch_request_comment_id=receipt.dispatch_request_comment_id,
+                    current_dispatch_issue_number=shard,
+                    phase_a_request_comment_id=request_comment_id,
+                    _require_current_marker=True,
+                    _observe_current_marker=observe_requested_head,
+                )
+                obligation = qualified.settled_quality_obligation
+                quality = qualified.quality_observation
+                if (
+                    obligation is None
+                    or (obligation.revision, obligation.carrier_revision)
+                    != (request.base_sha, request.base_sha)
+                    or (obligation.branch, obligation.default_branch)
+                    != (request.branch, default_branch)
+                    or qualified.fresh_marker_source is None
+                    or quality is None
+                    or quality.outcome != "PASS"
+                    or not any(
+                        row.outcome == "PASS"
+                        and row.checkout_revision == request.base_sha
+                        and row.source_comment_id is not None
+                        and row.job_id is not None
+                        for row in quality.attempts or ()
+                    )
+                    or (
+                        predecessor := development_predecessor_evidence(qualified, current_revision)
+                    )
+                    is None
+                ):
+                    return None
+            elif quality.outcome != "PASS" or not any(
+                row.outcome == "PASS"
+                and row.checkout_revision == request.base_sha
+                and row.source_comment_id is None
+                and row.job_id is not None
+                for row in quality.attempts or ()
+            ):
+                return None
+        if matching_ingress() != ingress:
+            return None
+        current_issue = read(repository, token, f"issues/{source.issue_number}")
+        current = (
+            normalize_github_issue(current_issue) if isinstance(current_issue, Mapping) else None
+        )
+        if (
+            current is None
+            or not current.authoritative
+            or current.issue_number != request.issue_number
+            or current.change != request.change
+            or current.state != "open"
+            or current.routing != (source.role, source.action)
+        ):
+            return None
+        return FreshMarkerAdmission(
+            repository,
+            source,
+            request_comment_id,
+            hashlib.sha256(application_request_body.encode()).hexdigest(),
+            receipt,
+            proof,
+            quality,
+            delta,
+            predecessor,
+        )
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return None
 
 
 def qualify_initial_marker_save(
@@ -11554,8 +12457,10 @@ def _qualify_marker_save_scope(
     read: GitHubReader,
     marker_normalization: NativeMarkerNormalization | None,
     allow_marker_recovery: bool = False,
+    fresh_marker_correction: bool = False,
+    delta: _TaskMarkerDelta | None = None,
 ) -> bool:
-    if request.pr_number is None:
+    if request.pr_number is None or (fresh_marker_correction and allow_marker_recovery):
         return False
     carrier = qualify_implementation_carrier(
         repository=repository,
@@ -11616,9 +12521,36 @@ def _qualify_marker_save_scope(
                 comments=comments,
                 read=read,
                 allow_marker_recovery=allow_marker_recovery,
+                fresh_marker_correction=fresh_marker_correction,
             )
 
         semantic_context = context
+    elif fresh_marker_correction:
+
+        def direct_context(review: FormalLifecycleEvent, _scope: tuple[str, ...]) -> bool:
+            return (
+                review.revision is not None
+                and review.default_branch_revision is not None
+                and openspec_review_revision_applies(
+                    repository,
+                    token,
+                    change=request.change,
+                    reviewed_revision=review.revision,
+                    head_revision=request.base_sha,
+                )
+                and _marker_governed_path_scope(
+                    repository,
+                    token,
+                    before=review.default_branch_revision,
+                    after=current_revision,
+                    task_path=None,
+                    allow_additive_marker=False,
+                    fresh_marker_correction=True,
+                )
+                is not None
+            )
+
+        semantic_context = direct_context
     file = request.files[0]
     content = _content_text_at(repository, token, path=file.path, revision=request.base_sha)
     slices = _task_slices(content)
@@ -11640,19 +12572,74 @@ def _qualify_marker_save_scope(
         scope_renewal=scope_renewal,
         semantic_context=semantic_context,
     )
+    correcting = scoped is None
     if scoped is None:
+        # An independently authorized implementation-review correction owns
+        # only the next affected group, never arbitrary historical tasks.
+        if not fresh_marker_correction or delta is None:
+            return False
+        reviewed = _reviewed_correction_marker(
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            comments=comments,
+            lifecycle=lifecycle,
+            slices=slices,
+            branch=request.branch,
+            revision=request.base_sha,
+            current_revision=current_revision,
+            read=read,
+            allow_open_progress=True,
+        )
+        if reviewed is None or reviewed[2].pr_number != request.pr_number:
+            return False
+        review, _, _, _, prior_scope, _, _, _ = reviewed
+        scope = prior_scope.get("scope_task_ids")
+        if not isinstance(scope, list) or not all(isinstance(item, str) for item in scope):
+            return False
+        indices = _reviewed_task_group_indices(slices, tuple(scope))
+        if indices is None or len(indices) != 1:
+            return False
+        if semantic_context is None or not semantic_context(review, tuple(scope)):
+            return False
+        index = next(iter(indices))
+    else:
+        _, index = scoped
+    scope_ids = tuple(task_id for task_id, _ in slices[index])
+    if (
+        not correcting
+        and (delta is None or delta.checked)
+        and any(checked for group in slices[index + 1 :] for _, checked in group)
+    ):
         return False
-    _, index = scoped
-    if any(checked for group in slices[index:] for _, checked in group):
-        return False
-    return task_checkpoint_is_exact(
-        repository,
-        token,
-        expected_change=request.change,
-        base_sha=request.base_sha,
-        file=file,
-        completed_task_ids=tuple(task_id for task_id, _ in slices[index]),
-    ) and bool(
+    if delta is not None and delta.cleared:
+        if not fresh_marker_correction or not set(delta.checked + delta.cleared).issubset(
+            scope_ids
+        ):
+            return False
+        if not delta.checked:
+            return True
+        # Exactly the positive delta a normal first-incomplete-slice mark
+        # could make. The clear keeps the resulting slice open.
+        pending = tuple(task_id for task_id, checked in slices[index] if not checked)
+        first_incomplete = next(
+            (number for number, group in enumerate(slices) if not all(done for _, done in group)),
+            None,
+        )
+        if first_incomplete != index or delta.checked != pending:
+            return False
+    else:
+        if not task_checkpoint_is_exact(
+            repository,
+            token,
+            expected_change=request.change,
+            base_sha=request.base_sha,
+            file=file,
+            completed_task_ids=scope_ids,
+        ):
+            return False
+    return bool(
         _native_strict_marker_evidence(
             repository,
             token,
@@ -11775,6 +12762,7 @@ def _ordinary_marker_publication_binding(
     marker_obligation: NativeQualityObligation | None = None,
     accepted_strict: object = None,
     accepted_strict_before: datetime | None = None,
+    fresh_marker_correction: bool = False,
 ) -> dict[str, object] | None:
     """Bind the actual settled marker to the same approved scope for either publication path."""
     revision = obligation.revision
@@ -11811,13 +12799,14 @@ def _ordinary_marker_publication_binding(
         # If this witness required native normalization through the new
         # marker rule, a review predating it cannot cover that use. A genuinely
         # disjoint marker did not rely on the new rule at all.
-        unused_marker_rule = not marker_normalized
+        unused_marker_rule = not marker_normalized and not fresh_marker_correction
         return _marker_governed_paths_preserved(
             repository,
             token,
             before=review.default_branch_revision,
             after=current_revision,
             unused_marker_rule=unused_marker_rule,
+            fresh_marker_correction=fresh_marker_correction,
         ) and (
             openspec_review_revision_applies(
                 repository,
@@ -11833,6 +12822,7 @@ def _ordinary_marker_publication_binding(
                 after=revision,
                 task_path=path,
                 unused_marker_rule=unused_marker_rule,
+                fresh_marker_correction=fresh_marker_correction,
             )
         )
 
@@ -11852,16 +12842,40 @@ def _ordinary_marker_publication_binding(
         scope_renewal=scope_renewal,
         semantic_context=applicable,
     )
+    finding_binding: Mapping[str, object] = {}
     if scoped is None:
+        if not fresh_marker_correction:
+            return None
+        correction = _reviewed_correction_marker(
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            comments=comments,
+            lifecycle=lifecycle,
+            slices=slices,
+            branch=marker.branch,
+            revision=revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        if correction is None or correction[2].pr_number != marker.pr_number:
+            return None
+        review, _, _, _, original_scope, _, expected_kind, finding_binding = correction
+        wanted_scope = original_scope.get("scope_task_ids")
+        matching = [group for group in slices if [task_id for task_id, _ in group] == wanted_scope]
+        if len(matching) != 1 or not applicable(review, ()):
+            return None
+        group = matching[0]
+    else:
+        review, index = scoped
+        if any(checked for group in slices[index + 1 :] for _, checked in group):
+            return None
+        expected_kind = "ready" if index == len(slices) - 1 else "more-implementation-required"
+        group = slices[index]
+    if not all(checked for _, checked in group) or result_kind != expected_kind:
         return None
-    review, index = scoped
-    if (
-        not all(checked for _, checked in slices[index])
-        or any(checked for group in slices[index + 1 :] for _, checked in group)
-        or result_kind != ("ready" if index == len(slices) - 1 else "more-implementation-required")
-    ):
-        return None
-    scope = tuple(task_id for task_id, _ in slices[index])
+    scope = tuple(task_id for task_id, _ in group)
     file = marker.files[0]
     digest = _accepted_decision_sha256(record, comments)
     if (
@@ -11933,6 +12947,7 @@ def _ordinary_marker_publication_binding(
         [list(attempt) for attempt in strict] if accepted_boundary is None else accepted_strict
     )
     return {
+        **finding_binding,
         "scope_task_ids": list(scope),
         "revision": revision,
         "pr_number": marker.pr_number,
@@ -11971,6 +12986,9 @@ def qualify_initial_implementation_delivery(
             current_revision=current_revision,
             default_branch=default_branch,
             read=read,
+            bound_to_source_time=_deployed_fresh_marker_context(
+                repository, token, current_revision
+            ),
         )
         ingress = read(repository, token, f"issues/comments/{request_comment_id}")
         prefix = github_repository_api_url(repository, "issues/")
@@ -12088,6 +13106,7 @@ def qualify_initial_implementation_delivery(
                 scope_renewal=completion.scope_renewal,
                 read=read,
                 marker_obligation=None if origin is None else origin[1],
+                fresh_marker_correction=completion.fresh_marker_source is not None,
             )
             if binding is None:
                 return None
@@ -12571,6 +13590,7 @@ def _settled_development_prefix(
     publication_frontier: CurrentFrontier | None = None,
     publication_comments: tuple[Mapping[str, object], ...] | None = None,
     scope_renewal: tuple[FormalLifecycleEvent, FormalLifecycleEvent] | None = None,
+    fresh_marker: _FreshMarkerSettlement | None = None,
     historical_accepted_state: Callable[
         [ApplicationDecisionRecord, WorkerRequest, HistoricalCorrectionObservation],
         ApplicationCompletion,
@@ -12940,6 +13960,12 @@ def _settled_development_prefix(
                         reject("publication-delivery-binding")
                         return None
                     marker_id = _positive_int(delivery.get("marker_request_comment_id"))
+                    if (
+                        fresh_marker is not None
+                        and marker_id != fresh_marker.record.request_comment_id
+                    ):
+                        reject("publication-current-marker-identity")
+                        return None
                     markers = [
                         item for item in settled_records if item.request_comment_id == marker_id
                     ]
@@ -13081,14 +14107,19 @@ def _settled_development_prefix(
                 carrier_base = obligation.carrier_base
                 default_branch = obligation.default_branch
             read_gate = "accepted-dispatch-source"
-            receipt = _development_acceptance_source(
-                repository,
-                token,
-                source=source,
-                record=record,
-                default_branch=default_branch,
-                read=read,
-                historical_runs=read_historical_runs,
+            receipt = (
+                fresh_marker.dispatch
+                if fresh_marker is not None and record == fresh_marker.record
+                else _development_acceptance_source(
+                    repository,
+                    token,
+                    source=source,
+                    record=record,
+                    default_branch=default_branch,
+                    read=read,
+                    historical_runs=read_historical_runs if fresh_marker is None else None,
+                    bound_to_source_time=fresh_marker is not None,
+                )
             )
             if receipt is None or receipt.dispatch_request_comment_id in seen_dispatch:
                 reject("accepted-dispatch-source")
@@ -13214,7 +14245,10 @@ def _settled_development_prefix(
                         and not marker_row
                         and _ordinary_failure_references(evidence.get("attempts"), old.revision)
                     ):
-                        if old.marker_normalized and old.marker_effect_revision == old.revision:
+                        if old.marker_effect_revision == old.revision and (
+                            old.marker_normalized
+                            or (fresh_marker is not None and previous == fresh_marker.record)
+                        ):
                             normalized_marker_repair_origin = previous, old
                     else:
                         normalized_marker_repair_origin = None
@@ -13402,6 +14436,7 @@ def _settled_development_prefix(
                     accepted_strict=publication.get("strict"),
                     accepted_strict_before=stamp,
                     read=read,
+                    fresh_marker_correction=fresh_marker is not None,
                     marker_obligation=marker_obligation
                     if normalized_marker_repair_origin is not None
                     else None,
@@ -13457,6 +14492,8 @@ def _current_development_completion(
     phase_a: bool,
     accepted_decision_sha256: str | None,
     read: GitHubReader,
+    fresh_marker_source: DevelopmentDispatchSource | None = None,
+    bounded_marker_scope: bool = False,
 ) -> ApplicationCompletion:
     """Re-observe a saved W's own verdict at the shared authorization boundary."""
     obligation = completion.quality_obligation
@@ -13474,13 +14511,14 @@ def _current_development_completion(
         )
 
     try:
-        original_source = _development_acceptance_source(
+        original_source = fresh_marker_source or _development_acceptance_source(
             repository,
             token,
             source=source,
             record=record,
             default_branch=obligation.default_branch,
             read=read,
+            bound_to_source_time=bounded_marker_scope,
         )
         if (
             original_source is None
@@ -13492,8 +14530,12 @@ def _current_development_completion(
                 state="INVALID",
                 reason="application-completion-development-source-invalid",
             )
-        runs = _complete_workflow_runs(
-            repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+        runs = (
+            _causal_dispatch_runs(repository, token, dispatch_request_id, read=read)
+            if bounded_marker_scope
+            else _complete_workflow_runs(
+                repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+            )
         )
         if runs is None:
             return indeterminate("completion-dispatch-history-unqualified")
@@ -13561,6 +14603,7 @@ def _current_development_completion(
             read=read,
             observe_only=phase_a,
             verdict_before=boundary,
+            bounded_current_marker=bounded_marker_scope,
         )
         if observation.outcome not in (
             ("PASS", "FAIL")
@@ -13598,6 +14641,7 @@ def _current_development_completion(
             settled_quality_obligation=obligation,
             settled_development_records=completion.settled_development_records or (record,),
             accepted_record=record,
+            fresh_marker_source=fresh_marker_source,
             accepted_decision_sha256=accepted_decision_sha256,
         )
     except HTTPError as error:
@@ -13695,6 +14739,8 @@ def _retain_current_marker_carrier(
     record: ApplicationDecisionRecord,
     result: ApplicationCompletion,
     accepted_digest: str | None,
+    *,
+    allow_direct: bool = False,
 ) -> bool:
     """Retain one already-qualified marker transport, not an Application retry."""
     if (
@@ -13730,11 +14776,16 @@ def _retain_current_marker_carrier(
     ):
         return False
     marker = _accepted_marker_request(record)
-    return marker is not None and _marker_plan_objects(repository, marker, source, plan) is not None
+    return (
+        marker is not None
+        and _marker_plan_objects(repository, marker, source, plan, allow_direct=allow_direct)
+        is not None
+    )
 
 
 def _observe_current_marker_owner(
     repository: str,
+    token: str,
     *,
     source: WorkerRequest,
     record: ApplicationDecisionRecord,
@@ -13748,16 +14799,25 @@ def _observe_current_marker_owner(
         obligation is None
         or obligation.carrier_revision != obligation.revision
         or result.request_comment_id != record.request_comment_id
-        or len(result.settled_development_records) < 2
-        or result.settled_development_records[-1] != record
+        or (
+            result.fresh_marker_source is None
+            and (
+                len(result.settled_development_records) < 2
+                or result.settled_development_records[-1] != record
+            )
+        )
+        or (
+            result.fresh_marker_source is not None
+            and result.settled_development_records != (record,)
+        )
         or result.qualified_carrier is not None
         or result.accepted_proof is not None
         or result.recovery_artifact is not None
         or result.qualified_delivery_evidence is not None
     ):
         return None
-    marker = (
-        obligation.marker_normalized and obligation.marker_effect_revision == obligation.revision
+    marker = obligation.marker_effect_revision == obligation.revision and (
+        obligation.marker_normalized or result.fresh_marker_source is not None
     )
     origin = result.normalized_marker_repair_origin
     correction = (
@@ -13805,16 +14865,41 @@ def _observe_current_marker_owner(
             return None
         if own is None:
             return result
-        if not failure or not isinstance(own, Mapping):
+        if not isinstance(own, Mapping):
             return None
-        # Caller still owns fresh Phase A authority and the ordinary physical
-        # guards. An exact ordinary FAIL only supplies its predecessor evidence.
         candidate = _development_phase_a_batch(own, source, record.change)
-        if not _implementation_development_save(candidate, include_task_markers=False):
-            return None
         old_request = find_materialization_payload(
             json.loads(original.effects[0].payload_json), source
         )
+        reopened = False
+        if marker and result.fresh_marker_source is not None and passed:
+            if old_request is None:
+                return None
+            delta = _read_marker_delta(repository, token, old_request)
+            if delta is None:
+                return None
+            reopened = bool(delta.cleared)
+            if not reopened:
+                typed = candidate.typed_result
+                if (
+                    decisive is None
+                    or candidate.effects
+                    or typed is None
+                    or typed.result.kind.value not in ("ready", "more-implementation-required")
+                    or typed.result.evidence_ref
+                    not in (
+                        obligation.revision,
+                        f"https://github.com/{repository}/commit/{obligation.revision}",
+                    )
+                ):
+                    return None
+                return replace(result, request_comment_id=None, job_id=None)
+        if not (failure or reopened):
+            return None
+        # Re-marking remains a separately authorized save. The current
+        # settled owner only supplies exact predecessor Quality at H.
+        if not _implementation_development_save(candidate, include_task_markers=reopened):
+            return None
         request = find_materialization_payload(
             json.loads(candidate.effects[0].payload_json), source
         )
@@ -13827,7 +14912,555 @@ def _observe_current_marker_owner(
         ):
             return None
         return replace(result, request_comment_id=None, job_id=None)
-    except (OSError, TypeError, ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class _FreshMarkerSettlement:
+    """Source-bound, read-only observation of an existing native H→T effect."""
+
+    record: ApplicationDecisionRecord
+    dispatch: DevelopmentDispatchSource
+    result: ApplicationCompletion
+    ingress_at: str
+
+
+def _causal_dispatch_runs(
+    repository: str, token: str, request_id: int, *, read: GitHubReader
+) -> tuple[Mapping[str, object], ...] | None:
+    row = read(repository, token, f"issues/comments/{request_id}")
+    if (
+        not isinstance(row, Mapping)
+        or row.get("id") != request_id
+        or row.get("created_at") != row.get("updated_at")
+        or (at := _github_created_second(row.get("created_at"))) is None
+        or not isinstance(body := row.get("body"), str)
+        or parse_dispatch_request(body) is None
+        or not _trusted_connector_comment(row, repository.split("/", 1)[0])
+    ):
+        return None
+    return _causal_application_runs(
+        repository,
+        token,
+        at,
+        titles={render_dispatch_run_name(request_id): request_id},
+        read=read,
+        refuse=lambda _: None,
+        workflow=_DISPATCH_WORKFLOW,
+    )
+
+
+def _deployed_fresh_marker_context(repository: str, token: str, revision: str) -> bool:
+    try:
+        canonical = _canonical_sections(
+            _content_text_at(repository, token, path=_MARKER_SPEC_PATH, revision=revision).encode()
+        )
+        return canonical is not None and _exact_fresh_marker_correction_context(
+            canonical, canonical
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _marker_called_predecessor(document: Mapping[object, object]) -> Mapping[str, object] | None:
+    """Select the existing predecessor receipt for a called-native marker gate."""
+    evidence = document.get("_native_development_predecessor")
+    attempts = evidence.get("attempts") if isinstance(evidence, Mapping) else None
+    if not isinstance(attempts, list) or not any(
+        isinstance(row, Mapping) and _positive_int(row.get("source_comment_id")) is not None
+        for row in attempts
+    ):
+        return None
+    return cast(Mapping[str, object], evidence)
+
+
+def _fresh_marker_request(record: ApplicationDecisionRecord) -> MaterializationRequest | None:
+    request = _accepted_marker_request(record)
+    if request is None:
+        return None
+    raw = json.loads(record.raw_worker_result)
+    return (
+        request
+        if isinstance(raw, Mapping)
+        and (
+            "_native_development_predecessor" not in raw
+            or _marker_called_predecessor(raw) is not None
+        )
+        and isinstance(receipt := raw.get("_native_development_dispatch"), Mapping)
+        and receipt.get("authorization_revision") == record.authorization_revision
+        else None
+    )
+
+
+def _observed_accepted_ingress(
+    repository: str,
+    token: str,
+    record: ApplicationDecisionRecord,
+    issue_comments: tuple[Mapping[str, object], ...],
+    *,
+    read: GitHubReader,
+    refresh_acceptance: bool = False,
+) -> tuple[str, str, datetime, datetime] | None:
+    """Read one immutable Application ingress and ACCEPT, not historical effect status."""
+    rows = [
+        row
+        for row in issue_comments
+        if is_github_actions_comment(row)
+        and isinstance(row.get("body"), str)
+        and parse_application_decision(row.get("body")) == record
+    ]
+    if len(rows) != 1:
+        return None
+    accepted = rows[0]
+    accepted_id = _positive_int(accepted.get("id"))
+    accepted_at = _quality_time(accepted.get("created_at"))
+    if (
+        accepted_id is None
+        or accepted_at is None
+        or accepted.get("updated_at") != accepted.get("created_at")
+        or accepted.get("issue_url")
+        != github_repository_api_url(repository, f"issues/{record.issue_number}")
+    ):
+        return None
+    if refresh_acceptance:
+        observed = read(repository, token, f"issues/comments/{accepted_id}")
+        if (
+            not isinstance(observed, Mapping)
+            or not is_github_actions_comment(observed)
+            or any(
+                observed.get(key) != accepted.get(key)
+                for key in ("id", "body", "issue_url", "created_at", "updated_at")
+            )
+        ):
+            return None
+    ingress = read(repository, token, f"issues/comments/{record.request_comment_id}")
+    if (
+        not isinstance(ingress, Mapping)
+        or not github_original_request_matches(ingress, record, repository)
+        or ingress.get("updated_at") != ingress.get("created_at")
+        or not isinstance(stamp := ingress.get("created_at"), str)
+        or (ingress_at := _github_created_second(stamp)) is None
+        or ingress_at >= accepted_at
+    ):
+        return None
+    digest = hashlib.sha256(cast(str, accepted["body"]).encode()).hexdigest()
+    return digest, stamp, ingress_at, accepted_at
+
+
+def _bound_marker_application_origin(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    issue_comments: tuple[Mapping[str, object], ...],
+    recent_comments: tuple[Mapping[str, object], ...],
+    earliest: datetime,
+    accepted_time: datetime,
+    read: GitHubReader,
+) -> tuple[datetime, datetime, tuple[int, ...], tuple[Mapping[str, object], ...] | None] | None:
+    """Resolve one original marker or its exact continuation leaf, without a write."""
+    observed_marker_runs = None
+
+    def discover_marker_runs(
+        identifiers: tuple[int, ...],
+    ) -> tuple[Mapping[str, object], ...] | None:
+        nonlocal observed_marker_runs
+        observed_marker_runs = _causal_application_runs(
+            repository,
+            token,
+            earliest,
+            titles={render_application_run_name(item): item for item in identifiers},
+            read=read,
+            refuse=lambda _: None,
+        )
+        return observed_marker_runs
+
+    transports = _continuation_transport_comment_ids(
+        repository=repository,
+        owner=repository.split("/", 1)[0],
+        token=token,
+        read=read,
+        source=source,
+        record=record,
+        issue_comments=issue_comments,
+        recent_comments=recent_comments,
+        discover_runs=discover_marker_runs,
+    )
+    if transports is None or len(transports) > 1:
+        return None
+    producer_at, producer_source_at = earliest, accepted_time
+    if transports:
+        leaf = [item for item in recent_comments if item.get("id") == transports[0]]
+        if len(leaf) != 1 or leaf[0].get("created_at") != leaf[0].get("updated_at"):
+            return None
+        leaf_stamp = _github_created_second(leaf[0].get("created_at"))
+        if leaf_stamp is None or leaf_stamp <= accepted_time:
+            return None
+        producer_at = producer_source_at = leaf_stamp
+    return producer_at, producer_source_at, transports, observed_marker_runs
+
+
+def _observe_bound_marker_application(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    issue_comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    default_branch: str,
+    basis: tuple[str, str, datetime, datetime],
+    read: GitHubReader,
+    read_recent: Callable[[str], tuple[Mapping[str, object], ...]],
+) -> tuple[ApplicationCompletion, tuple[int, ...]] | None:
+    digest, ingress_stamp, ingress_at, accepted_at = basis
+    origin = _bound_marker_application_origin(
+        repository,
+        token,
+        source=source,
+        record=record,
+        issue_comments=issue_comments,
+        recent_comments=read_recent(ingress_stamp),
+        earliest=ingress_at,
+        accepted_time=accepted_at,
+        read=read,
+    )
+    if origin is None:
+        return None
+    producer_at, producer_source_at, transports, observed_marker_runs = origin
+    result = _application_job(
+        repository,
+        token,
+        record.request_comment_id,
+        record=record,
+        read=read,
+        accepted_decision_sha256=digest,
+        issue_comments=issue_comments,
+        current_revision=current_revision,
+        marker_origin=(producer_at, producer_source_at, default_branch),
+        marker_readback_only=True,
+        observed_marker_runs=observed_marker_runs,
+        transport_comment_ids=transports,
+    )
+    return result, transports
+
+
+def _requalify_marker_called_predecessor(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    marker: MaterializationRequest,
+    receipt: DevelopmentDispatchSource,
+    evidence: Mapping[str, object],
+    decisions: tuple[ApplicationDecisionRecord, ...],
+    issue_comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    default_branch: str,
+    ingress_at: datetime,
+    read: GitHubReader,
+    read_recent: Callable[[str], tuple[Mapping[str, object], ...]],
+) -> bool:
+    """Reobserve the one sealed prior H and its original native Quality gate."""
+    attempt_refs = evidence.get("attempts")
+    predecessors = [
+        item
+        for item in decisions
+        if item.request_comment_id == _positive_int(evidence.get("request_comment_id"))
+    ]
+    if (
+        len(predecessors) != 1
+        or not isinstance(attempt_refs, list)
+        or not attempt_refs
+        or any(
+            not isinstance(row, Mapping)
+            or row.get("outcome") != "PASS"
+            or row.get("checkout_revision") != marker.base_sha
+            or _positive_int(row.get("job_id")) is None
+            for row in attempt_refs
+        )
+    ):
+        return False
+    predecessor = predecessors[0]
+    previous = _fresh_marker_request(predecessor)
+    if (
+        previous is None
+        or predecessor.request_comment_id >= record.request_comment_id
+        or (predecessor.issue_number, predecessor.change) != (record.issue_number, record.change)
+        or (previous.pr_number, previous.branch) != (marker.pr_number, marker.branch)
+    ):
+        return False
+    previous_delta = _read_marker_delta(repository, token, previous)
+    if previous_delta is None or not previous_delta.cleared:
+        return False
+    basis = _observed_accepted_ingress(repository, token, predecessor, issue_comments, read=read)
+    if basis is None:
+        return False
+    digest, _, _, accepted_at = basis
+    boundary = _development_planning_boundary(repository, token, receipt=receipt, read=read)
+    if boundary is None or not accepted_at < boundary < ingress_at:
+        return False
+    prior_application = _observe_bound_marker_application(
+        repository,
+        token,
+        source=source,
+        record=predecessor,
+        issue_comments=issue_comments,
+        current_revision=current_revision,
+        default_branch=default_branch,
+        basis=basis,
+        read=read,
+        read_recent=read_recent,
+    )
+    if prior_application is None:
+        return False
+    saved, _ = prior_application
+    obligation = saved.quality_obligation
+    if (
+        obligation is None
+        or (obligation.revision, obligation.marker_effect_revision)
+        != (marker.base_sha, marker.base_sha)
+        or (obligation.branch, obligation.default_branch) != (marker.branch, default_branch)
+        or obligation.forward_correction_comment_id is not None
+    ):
+        return False
+    # Use the definition applicable to the original successor's authorization,
+    # not an unrelated workflow that may be deployed now.
+    blob = _quality_workflow_blob(repository, token, receipt.authorization_revision, read=read)
+    if blob is None:
+        return False
+    gate = _development_quality_gate_id(
+        repository, predecessor, digest, obligation.revision, obligation.branch, blob
+    )
+    expected = {
+        "request_comment_id": predecessor.request_comment_id,
+        "accepted_decision_sha256": digest,
+        "revision": obligation.revision,
+        "branch": obligation.branch,
+        "workflow_blob": blob,
+        "obligation_id": gate,
+        "authorization_revision": receipt.authorization_revision,
+        "attempts": attempt_refs,
+    }
+    return evidence == expected and _historical_development_verdict(
+        repository,
+        token,
+        obligation=obligation,
+        evidence=evidence,
+        boundary=boundary,
+        read=read,
+    )
+
+
+def _fresh_marker_settlement(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    decisions: tuple[ApplicationDecisionRecord, ...],
+    issue_comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    issue: Mapping[str, object],
+    lifecycle: tuple[Mapping[str, object], ...],
+    publication_probe: ApplicationDecisionRecord | None,
+    read: GitHubReader,
+    read_recent: Callable[[str], tuple[Mapping[str, object], ...]],
+) -> _FreshMarkerSettlement | ApplicationCompletion | None:
+    """Join immutable admission and exact current Git evidence before old transport reads."""
+    candidates = [
+        (record, marker)
+        for record in decisions
+        if record.issue_number == source.issue_number
+        and (marker := _fresh_marker_request(record)) is not None
+    ]
+    if not candidates:
+        return None
+    try:
+        frontier, qualified = _derive_frontier(
+            repository=repository,
+            token=token,
+            source=source,
+            current_issue=issue,
+            issue_comments=issue_comments,
+            lifecycle_events=lifecycle,
+            current_revision=current_revision,
+            read=read,
+        )
+        # The existing retained-publication probe below independently qualifies
+        # the pre-publication frontier when its exact formal result already exists.
+        if publication_probe is None:
+            if not qualified or not isinstance(frontier, CurrentFrontier):
+                return None
+            candidates = [
+                (record, marker)
+                for record, marker in candidates
+                if record.change == frontier.change
+                and _belongs_to_current_frontier(record.request_comment_id, frontier)
+            ]
+        if not candidates:
+            return None
+        record, marker = max(candidates, key=lambda pair: pair[0].request_comment_id)
+        if publication_probe is not None and (
+            record.change != publication_probe.change
+            or record.request_comment_id >= publication_probe.request_comment_id
+        ):
+            return None
+        if not _deployed_fresh_marker_context(repository, token, current_revision):
+            return None
+        if (
+            record.authorization_revision != current_revision
+            and not _marker_governed_paths_preserved(
+                repository,
+                token,
+                before=record.authorization_revision,
+                after=current_revision,
+                fresh_marker_correction=True,
+            )
+        ):
+            return None
+        basis = _observed_accepted_ingress(repository, token, record, issue_comments, read=read)
+        if basis is None:
+            return None
+        _, ingress_stamp, ingress_at, accepted_at = basis
+        repo = read(repository, token, "")
+        default_branch = repo.get("default_branch") if isinstance(repo, Mapping) else None
+        if not isinstance(default_branch, str):
+            return None
+        application = _observe_bound_marker_application(
+            repository,
+            token,
+            source=source,
+            record=record,
+            issue_comments=issue_comments,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            basis=basis,
+            read=read,
+            read_recent=read_recent,
+        )
+        if application is None:
+            return ApplicationCompletion(
+                "INVALID", "development-current-marker-readback-unqualified"
+            )
+        result, transports = application
+        obligation = result.quality_obligation
+        if obligation is None:
+            return result if transports else None
+        receipt = _development_acceptance_source(
+            repository,
+            token,
+            source=source,
+            record=record,
+            default_branch=obligation.default_branch,
+            read=read,
+            bound_to_source_time=True,
+        )
+        if receipt is None:
+            return None
+        delta = _read_marker_delta(repository, token, marker)
+        if delta is None:
+            return None
+        document = json.loads(record.raw_worker_result)
+        predecessor = _marker_called_predecessor(document)
+        if predecessor is not None and (
+            not delta.checked
+            or not _requalify_marker_called_predecessor(
+                repository,
+                token,
+                source=source,
+                record=record,
+                marker=marker,
+                receipt=receipt,
+                evidence=predecessor,
+                decisions=decisions,
+                issue_comments=issue_comments,
+                current_revision=current_revision,
+                default_branch=default_branch,
+                ingress_at=ingress_at,
+                read=read,
+                read_recent=read_recent,
+            )
+        ):
+            return ApplicationCompletion(
+                "INVALID", "development-current-marker-predecessor-unqualified"
+            )
+        if delta.checked and predecessor is None:
+            blob = _quality_workflow_blob(
+                repository, token, receipt.authorization_revision, read=read
+            )
+            if (
+                blob is None
+                or _quality_workflow_blob(repository, token, marker.base_sha, read=read) != blob
+            ):
+                return None
+            history = read_native_quality_history(
+                repository,
+                token,
+                marker.base_sha,
+                branch=marker.branch,
+                workflow_blob=blob,
+                verdict_before=accepted_at,
+                read=read,
+                log_read=_github_job_log,
+            )
+            if reduce_native_quality_attempts(history) != "PASS":
+                return None
+        # T owns its own obligation. Preserve earlier ACCEPTs as historical
+        # records, not write grants or a claim that their effects settled.
+        prior = [
+            item
+            for item in decisions
+            if item != record
+            and item.issue_number == source.issue_number
+            and (item.role, item.action) == (source.role, source.action)
+            and item.disposition == "ACCEPTED"
+            and item.request_comment_id < record.request_comment_id
+        ]
+        for other in prior:
+            if frontier is not None and not _belongs_to_current_frontier(
+                other.request_comment_id, frontier
+            ):
+                continue
+            if other.change != record.change:
+                return None
+            original = parse_effect_batch(
+                other.raw_worker_result, source, authorized_change=other.change
+            )
+            if not _implementation_development_save(original):
+                return None
+            older = find_materialization_payload(
+                json.loads(original.effects[0].payload_json), source
+            )
+            if older is None or (older.pr_number, older.branch) != (
+                marker.pr_number,
+                marker.branch,
+            ):
+                return None
+            if older.base_sha == marker.base_sha:
+                if _implementation_development_save(original, include_task_markers=False):
+                    return None  # A different same-H owner is still a contender.
+            elif older.base_sha in (obligation.revision, obligation.carrier_revision):
+                return None  # Keep an earlier intent targeting today's head as a contender.
+            # An older intent for a different immutable preimage cannot claim
+            # this already verified non-force write. Retain its own history
+            # without requiring its run, effect, or older Git evidence.
+            comments = [
+                row
+                for row in issue_comments
+                if is_github_actions_comment(row)
+                and parse_application_decision(row.get("body")) == other
+            ]
+            if (
+                len(comments) != 1
+                or (stamp := _quality_time(comments[0].get("created_at"))) is None
+                or stamp >= ingress_at
+            ):
+                return None
+        return _FreshMarkerSettlement(record, receipt, result, ingress_stamp)
+    except (OSError, RuntimeError, ValueError, TypeError, LookupError):
         return None
 
 
@@ -13845,6 +15478,8 @@ def qualify_application_completion(
     _publication_probe: ApplicationDecisionRecord | None = None,
     _marker_continuation: tuple[ApplicationDecisionRecord, int, ApplicationContinuationRequest]
     | None = None,
+    _require_current_marker: bool = False,
+    _observe_current_marker: Callable[[str, str], None] | None = None,
 ) -> ApplicationCompletion:
     """Return one exhaustive consequence disposition from durable evidence."""
 
@@ -13857,11 +15492,67 @@ def qualify_application_completion(
         f"issues/{source.issue_number}/comments?sort=created&direction=asc",
         read=read,
     )
+    decisions = _application_decisions(issue_comments)
+    issue = None
+    lifecycle = None
+    fresh_marker = None
+    observations: dict[str, tuple[Mapping[str, object], ...]] = {}
+
+    def read_recent(boundary: str) -> tuple[Mapping[str, object], ...]:
+        if boundary not in observations:
+            query = urlencode({"sort": "created", "direction": "asc", "since": boundary})
+            observations[boundary] = _paged_list(
+                repository,
+                token,
+                f"issues/comments?{query}",
+                read=read,
+            )
+        return observations[boundary]
+
+    if (
+        (source.role, source.action) == ("executor", "implement-change")
+        and _marker_continuation is None
+        and any(
+            record.issue_number == source.issue_number and _fresh_marker_request(record) is not None
+            for record in decisions
+        )
+    ):
+        issue = read(repository, token, f"issues/{source.issue_number}")
+        if isinstance(issue, Mapping):
+            lifecycle = _paged_list(
+                repository,
+                token,
+                f"issues/{source.issue_number}/timeline",
+                read=read,
+            )
+            fresh_marker = _fresh_marker_settlement(
+                repository,
+                token,
+                source=source,
+                decisions=decisions,
+                issue_comments=issue_comments,
+                current_revision=current_revision,
+                issue=issue,
+                lifecycle=lifecycle,
+                publication_probe=_publication_probe,
+                read=read,
+                read_recent=read_recent,
+            )
+    if isinstance(fresh_marker, _FreshMarkerSettlement) and _observe_current_marker is not None:
+        observed_gate = fresh_marker.result.quality_obligation
+        if observed_gate is not None and observed_gate.revision == observed_gate.carrier_revision:
+            _observe_current_marker(observed_gate.revision, observed_gate.branch)
+    if isinstance(fresh_marker, ApplicationCompletion):
+        return fresh_marker
+    if _require_current_marker and fresh_marker is None:
+        return ApplicationCompletion("INVALID", "development-current-marker-readback-unqualified")
+    if fresh_marker is not None:
+        since = fresh_marker.ingress_at
     # Recovery lineage can cross midnight and Runtime shards. Keep the global
     # observation window open from the current ACCEPTED intent, even when the
     # intent is older than the ordinary 30-day ingress lookback.
     earliest_acceptance: str | None = None
-    for comment in issue_comments:
+    for comment in issue_comments if fresh_marker is None else ():
         if not is_github_actions_comment(comment):
             continue
         record = parse_application_decision(comment.get("body"))
@@ -13898,12 +15589,7 @@ def qualify_application_completion(
             default=earliest_acceptance,
         )
         since = min(since, boundary)
-    recent = _paged_list(
-        repository,
-        token,
-        f"issues/comments?{urlencode({'sort': 'created', 'direction': 'asc', 'since': since})}",
-        read=read,
-    )
+    recent = read_recent(since)
     runtime_comments = recent
     if current_dispatch_request_comment_id is not None:
         runtime_issue_number = _positive_int(current_dispatch_issue_number)
@@ -13941,7 +15627,6 @@ def qualify_application_completion(
                 "INVALID",
                 "application-completion-carrier-history-incomplete",
             )
-    decisions = _application_decisions(issue_comments)
     if _publication_probe is not None and (
         decisions.count(_publication_probe) != 1
         or _publication_probe.disposition != "ACCEPTED"
@@ -13954,6 +15639,10 @@ def qualify_application_completion(
         if record.issue_number == source.issue_number
         and record.role == source.role
         and record.action == source.action
+        and (
+            fresh_marker is None
+            or record.request_comment_id >= fresh_marker.record.request_comment_id
+        )
     ]
     candidates: dict[int, _IngressCandidate] = {}
     other_role_candidates: dict[int, tuple[WorkerRequest, _IngressCandidate]] = {}
@@ -14021,6 +15710,10 @@ def qualify_application_completion(
             return ApplicationCompletion("INVALID", "application-completion-phase-a-source-invalid")
 
     for comment in (*recent, *issue_comments):
+        if fresh_marker is not None and (
+            (stamp := _comment_time(comment)) is not None and stamp < since
+        ):
+            continue
         if (
             phase_a_request_comment_id is not None
             and comment.get("id") == phase_a_request_comment_id
@@ -14171,20 +15864,17 @@ def qualify_application_completion(
         elif comment_id not in invalid_request_ids:
             candidates[comment_id] = candidate
 
-    # Absence of ingress is meaningful only relative to a qualified current
-    # occurrence. All candidates, including the empty set, share that proof.
-    issue = read(repository, token, f"issues/{source.issue_number}")
+    if issue is None:
+        issue = read(repository, token, f"issues/{source.issue_number}")
     if not isinstance(issue, Mapping):
-        return ApplicationCompletion(
-            "INVALID",
-            "application-completion-current-issue-unavailable",
+        return ApplicationCompletion("INVALID", "application-completion-current-issue-unavailable")
+    if lifecycle is None:
+        lifecycle = _paged_list(
+            repository,
+            token,
+            f"issues/{source.issue_number}/timeline",
+            read=read,
         )
-    lifecycle = _paged_list(
-        repository,
-        token,
-        f"issues/{source.issue_number}/timeline",
-        read=read,
-    )
 
     # One accepted-source proof owner for unqualified, predecessor and
     # current frontiers. Reconstruct the continuation transport from this
@@ -14203,6 +15893,8 @@ def qualify_application_completion(
                 "development-publication-observation",
                 request_comment_id=accepted_record.request_comment_id,
             )
+        if fresh_marker is not None and accepted_record == fresh_marker.record:
+            return fresh_marker.result
         transports = _continuation_transport_comment_ids(
             repository=repository,
             owner=owner,
@@ -14232,6 +15924,17 @@ def qualify_application_completion(
             # Observe the immutable predecessor, never the executing continuation job.
             transports = ()
             marker_continuation = (trigger, wire, current_revision)
+        ingress_at = None
+        if fresh_marker is not None:
+            ingress_at = _github_created_second(
+                ingress_created_at.get(accepted_record.request_comment_id)
+            )
+            if ingress_at is None:
+                return ApplicationCompletion(
+                    "INVALID",
+                    "development-current-marker-successor-ingress-unqualified",
+                    request_comment_id=accepted_record.request_comment_id,
+                )
         return _accepted_application_state(
             repository=repository,
             token=token,
@@ -14249,6 +15952,7 @@ def qualify_application_completion(
             historical_correction=historical_correction,
             continuation_transport_comment_ids=transports,
             marker_continuation=marker_continuation,
+            own_ingress_at=ingress_at,
         )
 
     frontier, frontier_qualified = _derive_frontier(
@@ -14398,6 +16102,14 @@ def qualify_application_completion(
             publication_comments = tuple(
                 item for item in issue_comments if item.get("id") != observed_result.comment_id
             )
+
+    if fresh_marker is not None and (
+        not frontier_qualified
+        or frontier is None
+        or fresh_marker.record.change != frontier.change
+        or not _belongs_to_current_frontier(fresh_marker.record.request_comment_id, frontier)
+    ):
+        return ApplicationCompletion("INVALID", "development-current-marker-frontier-unqualified")
 
     if not frontier_qualified:
         # A durable ACCEPTED intent is the source of truth for its immutable
@@ -14892,7 +16604,11 @@ def qualify_application_completion(
     # no repository effect occurred to warrant a semantic successor. When a
     # genuinely newer ingress is observed, retire that one no-effect ACCEPT
     # instead of allowing two immutable accepts to create a permanent loop.
-    if relevant_decisions and (current_request_ids or len(relevant_decisions) > 1):
+    if (
+        fresh_marker is None
+        and relevant_decisions
+        and (current_request_ids or len(relevant_decisions) > 1)
+    ):
         aborted_ids = _proven_aborted_predecessors(
             repository,
             token,
@@ -14974,7 +16690,8 @@ def qualify_application_completion(
             if _publication_probe is not None or scope_renewal is not None
             else None,
             publication_comments=publication_comments,
-            historical_accepted_state=accepted_state,
+            fresh_marker=fresh_marker,
+            historical_accepted_state=accepted_state if fresh_marker is None else None,
         )
 
     settled_prefix: tuple[ApplicationDecisionRecord, ApplicationCompletion] | None = None
@@ -15103,7 +16820,35 @@ def qualify_application_completion(
         phase_a=phase_a_request_comment_id is not None,
         accepted_decision_sha256=accepted_digest,
         read=read,
+        fresh_marker_source=(
+            fresh_marker.dispatch
+            if fresh_marker is not None and record == fresh_marker.record
+            else None
+        ),
+        bounded_marker_scope=fresh_marker is not None,
     )
+    if fresh_marker is not None and record == fresh_marker.record:
+        result = replace(
+            result, settled_development_records=(record,), fresh_marker_source=fresh_marker.dispatch
+        )
+        observed_marker = _observe_current_marker_owner(
+            repository,
+            token,
+            source=source,
+            record=record,
+            result=result,
+            current_revision=current_revision,
+            own=own,
+        )
+        return observed_marker or ApplicationCompletion(
+            "INVALID", "development-current-marker-successor-unqualified"
+        )
+    if (
+        fresh_marker is not None
+        and result.normalized_marker_repair_origin is not None
+        and result.normalized_marker_repair_origin[0] == fresh_marker.record
+    ):
+        result = replace(result, fresh_marker_source=fresh_marker.dispatch)
     current_owner = _belongs_to_current_frontier(record.request_comment_id, frontier)
     if recovery_scope_only and not current_owner:
         return ApplicationCompletion("INVALID", "development-review-continuity-unqualified")
@@ -15120,6 +16865,7 @@ def qualify_application_completion(
         # read-only Quality, not publication, another marker, or replay.
         observed_marker = _observe_current_marker_owner(
             repository,
+            token,
             source=source,
             record=record,
             result=result,
@@ -15432,6 +17178,456 @@ def _request_identity(event: Mapping[str, object]) -> tuple[int, int] | None:
     ):
         return None
     return issue_number, comment_id
+
+
+def _current_prewrite_marker_completion(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    default_branch: str,
+    current_revision: str,
+    issue_comments: tuple[Mapping[str, object], ...],
+    dispatch_identity: tuple[int, int],
+    read: GitHubReader,
+) -> ApplicationCompletion:
+    """Observe the new marker's source, then use the existing Carrier handoff."""
+    runtime_issue, request_id = dispatch_identity
+    blocked = ApplicationCompletion(
+        "INVALID", "application-completion-carrier-history-unavailable", record.request_comment_id
+    )
+    try:
+        if (
+            _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=record.authorization_revision,
+                current_revision=current_revision,
+                read=read,
+            )
+            is None
+        ):
+            return blocked
+        basis = _observed_accepted_ingress(
+            repository, token, record, issue_comments, read=read, refresh_acceptance=True
+        )
+        if basis is None or _application_worker_for_record(record, source) is None:
+            return blocked
+        digest, _, earliest, accepted_time = basis
+
+        # Both checks start from the same authoritative native read. The
+        # existing no-prior-grant reducer still independently rechecks.
+        dispatch_inventory = _complete_workflow_runs(
+            repository, token, _DISPATCH_WORKFLOW, read=read, require_count=True
+        )
+        if dispatch_inventory is None:
+            return blocked
+
+        def initial_dispatch_runs() -> tuple[Mapping[str, object], ...]:
+            return dispatch_inventory
+
+        receipt = _development_acceptance_source(
+            repository,
+            token,
+            source=source,
+            record=record,
+            default_branch=default_branch,
+            read=read,
+            historical_runs=initial_dispatch_runs,
+        )
+        if receipt is None:
+            return blocked
+        original_request = read(
+            repository, token, f"issues/comments/{receipt.dispatch_request_comment_id}"
+        )
+        since = _comment_time(original_request) if isinstance(original_request, Mapping) else None
+        if since is None:
+            return blocked
+        # Reuse the one fresh continuation/dispatch comment window. Retain
+        # counted native run exclusion below: an older-run trigger can still
+        # finish after this acceptance, even on a different checkout origin.
+        history_query = urlencode({"sort": "created", "direction": "asc", "since": since})
+        history = _paged_list(
+            repository,
+            token,
+            f"issues/comments?{history_query}",
+            read=read,
+        )
+        if not isinstance(original_request, Mapping):
+            return blocked
+        if not any(item.get("id") == receipt.dispatch_request_comment_id for item in history):
+            history = (original_request, *history)
+        # Match today's actual runtime request; an earlier unrelated shard is
+        # neither a current handoff nor an inventory boundary.
+        runtime_comments = _runtime_shard_comments(
+            repository,
+            token,
+            runtime_shard_issue_number=runtime_issue,
+            source_issue_number=source.issue_number,
+            source_issue_comments=issue_comments,
+            read=read,
+        )
+        current = [item for item in runtime_comments if item.get("id") == request_id]
+        if (
+            len(current) != 1
+            or not _trusted_connector_comment(current[0], repository.split("/", 1)[0])
+            or not isinstance(body := current[0].get("body"), str)
+            or parse_dispatch_request(body) is None
+        ):
+            return blocked
+        origin = _bound_marker_application_origin(
+            repository,
+            token,
+            source=source,
+            record=record,
+            issue_comments=issue_comments,
+            recent_comments=history,
+            earliest=earliest,
+            accepted_time=accepted_time,
+            read=read,
+        )
+        if origin is None:
+            return blocked
+        producer_at, producer_source_at, transports, observed_marker_runs = origin
+        result = _application_job(
+            repository,
+            token,
+            record.request_comment_id,
+            read=read,
+            record=record,
+            accepted_decision_sha256=digest,
+            current_revision=current_revision,
+            current_dispatch_request_comment_id=request_id,
+            issue_comments=issue_comments,
+            recent_comments=history,
+            marker_origin=(producer_at, producer_source_at, default_branch),
+            initial_dispatch_runs=initial_dispatch_runs,
+            transport_comment_ids=transports,
+            observed_marker_runs=observed_marker_runs,
+        )
+        if _retain_current_marker_carrier(
+            repository, source, record, result, digest, allow_direct=True
+        ):
+            body = _application_continuation_body(
+                repository=repository,
+                token=token,
+                source=source,
+                request_comment_id=record.request_comment_id,
+                predecessor_evidence=result.recovery_artifact,
+                current_revision=current_revision,
+                read=read,
+                observed_comments=(issue_comments, history),
+            )
+            return blocked if body is None else replace(result, marker_continuation_body=body)
+        # Do not use an unrelated recovery/exception as current marker authority.
+        if result.reason == "application-completion-carrier-required":
+            return blocked  # The wire requires both a qualified Plan and continuation.
+        return replace(result, qualified_carrier=None, recovery_artifact=None)
+    except (OSError, RuntimeError, TypeError, ValueError, LookupError, StopIteration):
+        return blocked
+
+
+def qualify_fresh_marker_preparation(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    change: str,
+    current_revision: str,
+    read: GitHubReader,
+    current_dispatch_identity: tuple[int, int] | None = None,
+) -> bool | ApplicationCompletion:
+    """Read current task-marker preparation; not a plan, receipt, or mutation."""
+    if (
+        (source.role, source.action) != ("executor", "implement-change")
+        or not change
+        or change == "unset"
+        or _SHA.fullmatch(current_revision) is None
+    ):
+        return False
+    try:
+        root = read(repository, token, "")
+        if not isinstance(root, Mapping) or root.get("full_name") != repository:
+            return False
+        default_branch = root.get("default_branch")
+        if not isinstance(default_branch, str) or not default_branch:
+            return False
+        canonical = _canonical_sections(
+            _content_text_at(
+                repository, token, path=_MARKER_SPEC_PATH, revision=current_revision
+            ).encode()
+        )
+        if canonical is None or not _exact_fresh_marker_correction_context(canonical, canonical):
+            return False
+
+        issue = read(repository, token, f"issues/{source.issue_number}")
+        if not isinstance(issue, Mapping) or issue.get("state") != "open":
+            return False
+        comments = _paged_list(
+            repository, token, f"issues/{source.issue_number}/comments", read=read
+        )
+        lifecycle = _paged_list(
+            repository, token, f"issues/{source.issue_number}/timeline", read=read
+        )
+        frontier, qualified = _derive_frontier(
+            repository=repository,
+            token=token,
+            source=source,
+            current_issue=issue,
+            issue_comments=comments,
+            lifecycle_events=lifecycle,
+            current_revision=current_revision,
+            read=read,
+        )
+        if not qualified or frontier is None or frontier.change != change:
+            return False
+        prs = _claimed_open_carriers(
+            repository,
+            token,
+            issue_number=source.issue_number,
+            change=change,
+            default_branch=default_branch,
+            read=read,
+        )
+        pr = _positive_int(prs[0].get("number")) if len(prs) == 1 else None
+        if pr is None:
+            return False
+        carrier = qualify_implementation_carrier(
+            repository=repository,
+            token=token,
+            source=source,
+            change=change,
+            pr_number=pr,
+            current_revision=current_revision,
+            read=read,
+        )
+        branch, head = carrier.branch, carrier.head_sha
+        if (
+            carrier.disposition not in {"QUALIFIED", "RECONCILIATION_REQUIRED"}
+            or carrier.reason == "carrier-confirmed-git-merge-conflict"
+            or branch is None
+            or head is None
+            or carrier.default_branch != default_branch
+            or carrier.default_revision != current_revision
+        ):
+            return False
+
+        path = f"openspec/changes/{change}/tasks.md"
+        slices = _task_slices(_content_text_at(repository, token, path=path, revision=head))
+        if slices is None:
+            return False
+
+        def context(event: FormalLifecycleEvent, _task_ids: tuple[str, ...]) -> bool:
+            reviewed, historical = event.revision, event.default_branch_revision
+            return (
+                reviewed is not None
+                and historical is not None
+                and openspec_review_revision_applies(
+                    repository, token, change=change, reviewed_revision=reviewed, head_revision=head
+                )
+                and _marker_governed_path_scope(
+                    repository,
+                    token,
+                    before=historical,
+                    after=current_revision,
+                    task_path=None,
+                    allow_additive_marker=False,
+                    fresh_marker_correction=True,
+                )
+                is not None
+            )
+
+        scoped = _ordinary_implementation_scope(
+            repository,
+            token,
+            source=source,
+            frontier=frontier,
+            comments=comments,
+            lifecycle=lifecycle,
+            slices=slices,
+            branch=branch,
+            pr_number=pr,
+            revision=head,
+            current_revision=current_revision,
+            read=read,
+            semantic_context=context,
+        )
+        if scoped is None:
+            correction = _reviewed_correction_marker(
+                repository,
+                token,
+                source=source,
+                frontier=frontier,
+                comments=comments,
+                lifecycle=lifecycle,
+                slices=slices,
+                branch=branch,
+                revision=head,
+                current_revision=current_revision,
+                read=read,
+                allow_open_progress=True,
+            )
+            if correction is None or correction[2].pr_number != pr:
+                return False
+            review, _, _, _, original_scope, _, _, _ = correction
+            matching = [
+                group
+                for group in slices
+                if [task_id for task_id, _ in group] == original_scope.get("scope_task_ids")
+            ]
+            if len(matching) != 1 or not context(review, ()):
+                return False
+            group = matching[0]
+        else:
+            _, index = scoped
+            group = slices[index]
+            if not any(checked for _, checked in group) and any(
+                checked for later in slices[index + 1 :] for _, checked in later
+            ):
+                return False
+        # An exact already-ACCEPTED marker is the current owner, not fresh
+        # preparation. Use its declared materialization only to locate it;
+        # all transport authority still comes from the native source proof.
+        matches = []
+        possible_current_markers: list[
+            tuple[ApplicationDecisionRecord, MaterializationRequest]
+        ] = []
+        for record in _application_decisions(comments):
+            if (
+                record.issue_number != source.issue_number
+                or record.change != change
+                or (marker := _fresh_marker_request(record)) is None
+                or (marker.pr_number, marker.branch) != (pr, branch)
+            ):
+                continue
+            if record.authorization_revision != current_revision:
+                committed = _canonical_sections(
+                    _content_text_at(
+                        repository,
+                        token,
+                        path=_MARKER_SPEC_PATH,
+                        revision=record.authorization_revision,
+                    ).encode()
+                )
+                if committed is None or not _exact_fresh_marker_correction_context(
+                    committed, committed
+                ):
+                    continue  # Same H is not the same deployed authority.
+            if marker.base_sha != head:
+                # This can be the already-written current marker, not a
+                # pending write from H. Leave its exact readback and Quality
+                # obligation with the existing Dispatch completion owner.
+                if marker.files and _belongs_to_current_frontier(
+                    record.request_comment_id, frontier
+                ):
+                    possible_current_markers.append((record, marker))
+                continue
+            matches.append(record)
+        if matches:
+            if current_dispatch_identity is None:
+                return ApplicationCompletion(
+                    "AMBIGUOUS", "application-completion-request-binding-ambiguous"
+                )
+            owners = [
+                result
+                for record in matches
+                if (
+                    result := _current_prewrite_marker_completion(
+                        repository,
+                        token,
+                        source=source,
+                        record=record,
+                        default_branch=default_branch,
+                        current_revision=current_revision,
+                        issue_comments=comments,
+                        dispatch_identity=current_dispatch_identity,
+                        read=read,
+                    )
+                ).state
+                != "ABORTED"
+            ]
+            if read(repository, token, f"issues/{source.issue_number}") != issue:
+                return ApplicationCompletion(
+                    "INVALID", "application-completion-current-issue-unavailable"
+                )
+            if len(owners) > 1:
+                return ApplicationCompletion(
+                    "AMBIGUOUS", "application-completion-request-binding-ambiguous"
+                )
+            if owners:
+                return owners[0]
+        # A checked task may need to reopen verification even on a RED H.
+        # This gives the current role its ordinary dispatch opportunity only;
+        # Phase A alone admits the actual exact checkbox-only mutation.
+        if any(checked for _, checked in group):
+            if possible_current_markers:
+                live_blob = _content_sha_at(repository, token, path=path, revision=head)
+                possible_current_markers = [
+                    (candidate, marker)
+                    for candidate, marker in possible_current_markers
+                    if marker.files[0].blob_sha == live_blob
+                ]
+            if possible_current_markers:
+                commit, parents = _proof_commit(repository, token, head)
+                marker_matches_at_head = [
+                    (candidate, marker)
+                    for candidate, marker in possible_current_markers
+                    if commit.get("message") == marker.message
+                ]
+                # Check the head's own authored delta before consulting any
+                # earlier base; marker-only bytes carried by later code are
+                # not an authored marker at this exact revision.
+                if marker_matches_at_head and (
+                    len(parents) != 1
+                    or _proof_ancestry(repository, token, parents[0], head) != {path}
+                ):
+                    marker_matches_at_head = []
+                for historical_record, historical_manifest in marker_matches_at_head:
+                    if (
+                        _proof_witness(
+                            historical_manifest,
+                            repository=repository,
+                            token=token,
+                            revision=head,
+                            current_revision=historical_record.authorization_revision,
+                            native_authorization_revision=historical_record.authorization_revision,
+                            physical_marker_save=True,
+                        )
+                        == head
+                    ):
+                        # Only the exact written T owns its existing obligation.
+                        # The same checkbox bytes in a later code save do not
+                        # force it back through historical marker transport.
+                        return False
+            return read(repository, token, f"issues/{source.issue_number}") == issue
+        # Reuse exact ordinary GREEN as a readiness signal, not as a write
+        # gate or for the eventual authored result. Pending/RED H retains its
+        # original Dispatch path. The observer brackets Quality with PR/refs.
+        request = MaterializationRequest(
+            source.issue_number, change, change, branch, head, "", (), pr
+        )
+        quality = observe_fresh_marker_ordinary_quality(
+            repository,
+            token,
+            request=request,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            read=read,
+        )
+        return (
+            quality.outcome == "PASS"
+            and any(
+                row.outcome == "PASS"
+                and row.checkout_revision == head
+                and row.source_comment_id is None
+                and row.job_id is not None
+                for row in quality.attempts or ()
+            )
+            and read(repository, token, f"issues/{source.issue_number}") == issue
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def plan_dispatch_decision(
@@ -15948,11 +18144,36 @@ def main() -> int:
         preflight = acquire_current_github_preflight(repository, token)
         decision = classify_dispatch(preflight)
         source = _completion_source(preflight, decision)
-        if source is None:
-            completion = ApplicationCompletion("NONE", "application-completion-none")
-        else:
+        marker_preparation: bool | ApplicationCompletion = False
+        if (
+            decision.disposition == "AUTHORIZE"
+            and decision.selected_routing == ("executor", "implement-change")
+            and source is not None
+            and isinstance(preflight, DispatchPreflight)
+            and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+            and os.environ.get("GITHUB_WORKFLOW_SHA") == args.revision
+        ):
+            change = next(
+                (row.change for row in preflight.issues if row.issue_number == source.issue_number),
+                None,
+            )
+            marker_preparation = change is not None and qualify_fresh_marker_preparation(
+                repository,
+                token,
+                source=source,
+                change=change,
+                current_revision=args.revision,
+                read=_github_json,
+                current_dispatch_identity=identity,
+            )
+        # The same wait/decision/output tail still owns preparation. Only
+        # the legacy historical observation is unnecessary with fresh proof.
+        observed_completion = (
+            marker_preparation if isinstance(marker_preparation, ApplicationCompletion) else None
+        )
+        if source is not None and marker_preparation is False:
             try:
-                completion = qualify_application_completion(
+                observed_completion = qualify_application_completion(
                     repository,
                     token,
                     source=source,
@@ -15971,7 +18192,7 @@ def main() -> int:
                     f"type={type(exc).__qualname__}",
                     file=sys.stderr,
                 )
-                completion = ApplicationCompletion(
+                observed_completion = ApplicationCompletion(
                     "INVALID",
                     "application-completion-proof-exception:"
                     f"issue-{source.issue_number}:{source.action}",
@@ -15979,18 +18200,20 @@ def main() -> int:
         continuation_body = None
         quality_call = None
         if (
-            completion.quality_obligation is not None
+            observed_completion is not None
+            and observed_completion.quality_obligation is not None
             and (
-                completion.state == "RESUMABLE"
+                observed_completion.state == "RESUMABLE"
                 or (
-                    completion.state == "INVALID"
-                    and completion.quality_obligation.forward_correction_comment_id is not None
+                    observed_completion.state == "INVALID"
+                    and observed_completion.quality_obligation.forward_correction_comment_id
+                    is not None
                 )
             )
-            and completion.quality_obligation.carrier_revision
-            == completion.quality_obligation.revision
+            and observed_completion.quality_obligation.carrier_revision
+            == observed_completion.quality_obligation.revision
         ):
-            obligation = completion.quality_obligation
+            obligation = observed_completion.quality_obligation
             decision = replace(
                 decision,
                 selected_issue_id=None,
@@ -16008,7 +18231,7 @@ def main() -> int:
                 and run_id is not None
                 and run_attempt is not None
             ):
-                observation = completion.quality_observation
+                observation = observed_completion.quality_observation
                 if observation is None:
                     observation = plan_native_quality_verification(
                         repository,
@@ -16070,25 +18293,32 @@ def main() -> int:
                 else:
                     diagnostic = "native-run-identity"
                 print("native_quality_refusal=" + diagnostic, file=sys.stderr)
-        elif completion.state in {"RESUMABLE", "INVALID", "AMBIGUOUS"}:
+        elif observed_completion is not None and observed_completion.state in {
+            "RESUMABLE",
+            "INVALID",
+            "AMBIGUOUS",
+        }:
             if (
-                completion.reason
+                observed_completion.reason
                 in {
                     "application-completion-rerun-limit",
                     "application-completion-continuation-required",
                     "application-completion-carrier-required",
                 }
                 and source is not None
-                and completion.request_comment_id is not None
+                and observed_completion.request_comment_id is not None
             ):
                 try:
-                    continuation_body = _application_continuation_body(
-                        repository=repository,
-                        token=token,
-                        source=source,
-                        request_comment_id=completion.request_comment_id,
-                        predecessor_evidence=completion.recovery_artifact,
-                        current_revision=args.revision,
+                    continuation_body = (
+                        observed_completion.marker_continuation_body
+                        or _application_continuation_body(
+                            repository=repository,
+                            token=token,
+                            source=source,
+                            request_comment_id=observed_completion.request_comment_id,
+                            predecessor_evidence=observed_completion.recovery_artifact,
+                            current_revision=args.revision,
+                        )
                     )
                 except (HTTPError, OSError, RuntimeError, ValueError, json.JSONDecodeError):
                     # The accepted-decision evidence is not uniquely readable;
@@ -16099,7 +18329,7 @@ def main() -> int:
                 selected_issue_id=None,
                 selected_routing=None,
                 disposition="FAIL_CLOSED",
-                reason=completion.reason,
+                reason=observed_completion.reason,
             )
         decision = apply_derived_human_wait(
             decision,
@@ -16112,7 +18342,9 @@ def main() -> int:
             default_branch_revision=args.revision,
             decision=decision,
             application_continuation=continuation_body,
-            qualified_carrier=completion.qualified_carrier,
+            qualified_carrier=None
+            if observed_completion is None
+            else observed_completion.qualified_carrier,
             quality_call=quality_call,
         )
     _write_outputs(args.github_output, plan)

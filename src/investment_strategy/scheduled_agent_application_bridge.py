@@ -16,10 +16,14 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Never, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, Never, TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+if TYPE_CHECKING:
+    from investment_strategy.issue_comment_bridge import FreshMarkerAdmission
+
 
 from investment_strategy.scheduled_agent_action_model import (
     Action as ModelAction,
@@ -2200,6 +2204,8 @@ def _application_owned_worker_result(
     decoded["role"] = source.role
     decoded["action"] = source.action
     decoded["change"] = change
+    decoded.pop("_native_development_dispatch", None)
+    decoded.pop("_native_development_predecessor", None)
     if _implementation_development_save(
         parse_effect_batch(raw_worker_result, source, authorized_change=change)
     ):
@@ -9665,9 +9671,58 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 request_comment_id=event_comment_id,
                 request_body=body,
             )
+    raw_marker_scoped_lookup = False
+    if (
+        continuation is None
+        and accepted_intent is None
+        and event_comment_id is not None
+        and request is None
+        and args.run_attempt == 1
+        and isinstance(body, str)
+        and body.startswith("WORKER_RESULT\n")
+    ):
+        # A current, intact raw marker has its own authoritative source.
+        # Use that one Issue for same-request idempotency; never have a
+        # missing row on an unrelated Issue prevent a new current marker.
+        raw = body.partition("\n")[2]
+        try:
+            marker_source = _claimed_source(raw)
+            marker_batch = None if marker_source is None else parse_effect_batch(raw, marker_source)
+        except (TypeError, ValueError, RuntimeError):
+            marker_source, marker_batch = None, None
+        if (
+            marker_source is not None
+            and marker_batch is not None
+            and _implementation_development_save(marker_batch)
+            and not _implementation_development_save(marker_batch, include_task_markers=False)
+        ):
+            preflight = acquire_current_github_preflight(repository, token)
+            authority = classify_dispatch(preflight)
+            if (
+                authority.disposition == "AUTHORIZE"
+                and authority.selected_issue_id == marker_source.issue_number
+                and authority.selected_routing == (marker_source.role, marker_source.action)
+            ):
+                try:
+                    intact = not _fresh_event_observation(event, body, repository, token)
+                except (OSError, RuntimeError, ValueError):
+                    # Inability to qualify this as a *new* ingress is not
+                    # a reason to hide an existing accepted intent.
+                    intact = False
+                if intact:
+                    accepted_intent = _application_decision_for_request(
+                        repository=repository,
+                        token=token,
+                        issue_number=marker_source.issue_number,
+                        request_comment_id=event_comment_id,
+                        request_body=body,
+                    )
+                    raw_marker_scoped_lookup = True
+
     if (
         event_comment_id is not None
         and accepted_intent is None
+        and not raw_marker_scoped_lookup
         and (request is None or args.run_attempt > 1)
     ):
         # A rerun is a Phase-B continuation boundary.  Resolve the immutable
@@ -9727,7 +9782,9 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         # The real issue_comment.created Actions entrypoint owns this
         # canonicalization, before Phase A. Its original event is retained as
         # the only durable request/comment identity.
-        fresh_raw_mutated = _fresh_event_observation(event, body, repository, token)
+        fresh_raw_mutated = not raw_marker_scoped_lookup and _fresh_event_observation(
+            event, body, repository, token
+        )
         if fresh_raw_mutated:
             raise ValueError("WORKER_RESULT current comment was mutated before ACCEPT")
         if preflight is None:
@@ -10408,6 +10465,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     ):
         raise ValueError("WORKER_RESULT comment changed before Phase-A ACCEPT")
     settled_reconciliation_base = None
+    fresh_marker_admission: FreshMarkerAdmission | None = None
     if physical_only and accepted_intent is None:
         from dataclasses import asdict
 
@@ -10419,54 +10477,93 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         )
         if ingress_shard is None or plan.request_comment_id != event_comment_id:
             raise ValueError("development ingress identity is unavailable")
-        receipt = development_dispatch.qualify_development_dispatch_source(
-            repository,
-            token,
-            source=plan.source,
-            request_comment_id=plan.request_comment_id,
-            current_revision=args.revision,
-            default_branch=args.default_branch,
-        )
-        if receipt is None:
-            raise ValueError("development ingress lacks exact native dispatch authority")
-        frontier = development_dispatch.qualify_application_completion(
-            repository,
-            token,
-            source=plan.source,
-            current_revision=args.revision,
-            current_dispatch_request_comment_id=receipt.dispatch_request_comment_id,
-            current_dispatch_issue_number=ingress_shard,
-            phase_a_request_comment_id=plan.request_comment_id,
-        )
-        if frontier.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
-            raise ValueError("development ingress has an unsettled or competing predecessor")
-        if marker_only and (
-            frontier.settled_quality_obligation is None
-            or frontier.quality_observation is None
-            or frontier.quality_observation.outcome != "PASS"
-        ):
-            raise ValueError("development ingress lacks exact native marker GREEN")
         document = json.loads(application_worker_result)
-        document["_native_development_dispatch"] = asdict(receipt)
-        if frontier.settled_quality_obligation is not None:
-            predecessor = development_dispatch.development_predecessor_evidence(
-                frontier, args.revision
+        if marker_only and parsed_materialization is not None:
+            current_marker_git: list[MaterializationProof] = []
+            bounded_quality_checked = False
+
+            def mark_bounded_quality() -> None:
+                nonlocal bounded_quality_checked
+                bounded_quality_checked = True
+
+            fresh_marker_admission = development_dispatch.qualify_fresh_marker_admission(
+                repository,
+                token,
+                source=plan.source,
+                request=parsed_materialization,
+                request_comment_id=plan.request_comment_id,
+                application_request_body=application_request_body,
+                current_revision=args.revision,
+                default_branch=args.default_branch,
+                read=_github_json,
+                observe_current_git=current_marker_git.append,
+                observe_bounded_quality=mark_bounded_quality,
             )
-            if (
-                predecessor is None
-                or parsed_materialization is None
-                or parsed_materialization.base_sha != frontier.settled_quality_obligation.revision
-                or parsed_materialization.branch != frontier.settled_quality_obligation.branch
+            if bounded_quality_checked and fresh_marker_admission is None:
+                raise ValueError("current marker has no qualified exact preimage Quality verdict")
+            if current_marker_git:
+                observed = current_marker_git[0]
+                if observed.disposition in {"UNKNOWN", "CONTRADICTORY"}:
+                    # A refusal of the affected current Git operation is not
+                    # an ordinary ingress that can fall back to old histories.
+                    # The normal accepted-intent path still owns any original
+                    # already-written effect readback; new transport cannot
+                    # replay it or assign it to a previous ACCEPT.
+                    raise ValueError(
+                        f"fresh marker current Git {observed.disposition}: {observed.reason}"
+                    )
+        if fresh_marker_admission is None:
+            # Normal physical ingress retains the existing predecessor
+            # predicate. A qualified fresh marker's receipt is instead sealed
+            # by the one Effects owner, from its typed invocation witness.
+            receipt = development_dispatch.qualify_development_dispatch_source(
+                repository,
+                token,
+                source=plan.source,
+                request_comment_id=plan.request_comment_id,
+                current_revision=args.revision,
+                default_branch=args.default_branch,
+            )
+            if receipt is None:
+                raise ValueError("development ingress lacks exact native dispatch authority")
+            frontier = development_dispatch.qualify_application_completion(
+                repository,
+                token,
+                source=plan.source,
+                current_revision=args.revision,
+                current_dispatch_request_comment_id=receipt.dispatch_request_comment_id,
+                current_dispatch_issue_number=ingress_shard,
+                phase_a_request_comment_id=plan.request_comment_id,
+            )
+            if frontier.state not in ("NONE", "COMPLETE", "ABORTED", "REJECTED"):
+                raise ValueError("development ingress has an unsettled or competing predecessor")
+            if marker_only and (
+                frontier.settled_quality_obligation is None
+                or frontier.quality_observation is None
+                or frontier.quality_observation.outcome != "PASS"
             ):
-                raise ValueError("development ingress lacks exact settled predecessor")
-            document["_native_development_predecessor"] = predecessor
-            if (
-                raw_transport
-                and not marker_only
-                and frontier.settled_quality_obligation.carrier_revision
-                == parsed_materialization.base_sha
-            ):
-                settled_reconciliation_base = parsed_materialization.base_sha
+                raise ValueError("development ingress lacks exact native marker GREEN")
+            document["_native_development_dispatch"] = asdict(receipt)
+            if frontier.settled_quality_obligation is not None:
+                predecessor = development_dispatch.development_predecessor_evidence(
+                    frontier, args.revision
+                )
+                if (
+                    predecessor is None
+                    or parsed_materialization is None
+                    or parsed_materialization.base_sha
+                    != frontier.settled_quality_obligation.revision
+                    or parsed_materialization.branch != frontier.settled_quality_obligation.branch
+                ):
+                    raise ValueError("development ingress lacks exact settled predecessor")
+                document["_native_development_predecessor"] = predecessor
+                if (
+                    raw_transport
+                    and not marker_only
+                    and frontier.settled_quality_obligation.carrier_revision
+                    == parsed_materialization.base_sha
+                ):
+                    settled_reconciliation_base = parsed_materialization.base_sha
         application_worker_result = json.dumps(document, sort_keys=True, separators=(",", ":"))
 
     try:
@@ -10489,8 +10586,11 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             reconcile_only: bool
             proven_empty_original_effects: bool
             settled_reconciliation_base: str
+            fresh_marker_admission: FreshMarkerAdmission
 
         options: _ApplyOptions = {}
+        if fresh_marker_admission is not None:
+            options["fresh_marker_admission"] = fresh_marker_admission
         if accepted_intent is not None:
             options["accepted_intent"] = True
         if predecessor_disposition == "INDETERMINATE" or (

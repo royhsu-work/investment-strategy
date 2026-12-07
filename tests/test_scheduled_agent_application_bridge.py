@@ -8512,6 +8512,12 @@ def test_development_phase_a_requalifies_native_source_and_shared_frontier(
     monkeypatch.setattr(
         bridge, "_find_application_decision_from_current_frontier", lambda **_kwargs: None
     )
+
+    def own_marker_lookup(**kwargs: object) -> None:
+        assert case.startswith("marker-")
+        assert kwargs["issue_number"] == source.issue_number and kwargs["request_comment_id"] == 102
+
+    monkeypatch.setattr(bridge, "_application_decision_for_request", own_marker_lookup)
     monkeypatch.setattr(
         bridge,
         "qualify_implementation_carrier",

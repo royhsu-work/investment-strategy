@@ -8352,6 +8352,8 @@ def test_ordinary_native_normalization_has_one_exact_carrier_effect(
         "unchanged-marker-preimage",
         "changed-marker-preimage",
         "disjoint-marker",
+        "normalized-uncheck",
+        "disjoint-uncheck",
         "changed-mode-only",
         "authored-normative-drift",
         "protected-overlap",
@@ -8369,16 +8371,21 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     proof_git.source = WorkerRequest(322, "executor", "implement-change")
     proof_git.routing = proof_git.source.action
     proof_git.path = f"openspec/changes/{_CHANGE}/tasks.md"
-    proof_git.message = "Save completed task 1.1"
+    clear = case.endswith("-uncheck")
+    disjoint_marker = case.startswith("disjoint-")
+    proof_git.message = "Save task 1.1 progress"
     # Model an approved, satisfied task at the existing carrier. Source authority
     # is the proof_git policy fixture; this is not evidence of native approval.
     unchecked = "## 1. Implementation\n\n- [ ] 1.1 Return the caller value unchanged\n"
     checked = unchecked.replace("- [ ] 1.1", "- [x] 1.1")
-    advanced_tasks = unchecked + "\nThe acceptance check uses an empty caller value as well.\n"
+    old, desired = (checked, unchecked) if clear else (unchecked, checked)
+    advanced_tasks = old + "\nThe acceptance check uses an empty caller value as well.\n"
     overlap = "agents/protected.py" if case == "protected-overlap" else "src/overlap.py"
     workflow = ".github/workflows/default-owned.yml"
     expected_mode = (
-        "100755" if case in {"unchanged-marker-preimage", "disjoint-marker"} else "100644"
+        "100755"
+        if case in {"unchanged-marker-preimage", "normalized-uncheck"} or disjoint_marker
+        else "100644"
     )
     context = "".join(f"# Unchanged context {i}\n" for i in range(10))
     carrier_before = "def preserve(value):\n    return None\n"
@@ -8386,7 +8393,7 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     default_before = "DEFAULT_LABEL = 'old'\n"
     default_after = "DEFAULT_LABEL = 'current'\n"
     fork = proof_git.commit(
-        {overlap: carrier_before + context + default_before, proof_git.path: unchecked},
+        {overlap: carrier_before + context + default_before, proof_git.path: old},
         "Common",
         (proof_git.base,),
         modes={proof_git.path: expected_mode},
@@ -8404,7 +8411,7 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     )
     default_changes = (
         {"docs/disjoint.txt": default_after}
-        if case == "disjoint-marker"
+        if disjoint_marker
         else {overlap: carrier_before + context + default_after}
     )
     if case == "changed-marker-preimage":
@@ -8428,7 +8435,7 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     candidate = (
         checked + "\nUnapproved normative edit.\n"
         if case == "authored-normative-drift"
-        else checked
+        else desired
     )
     proof_git.desired = proof_git.blob(candidate)
     payload = proof_git.payload()
@@ -8438,22 +8445,22 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     assert proof_git.git("merge-base", "--all", h, d) == fork
     assert overlap in proof_git.git("diff", "--name-only", fork, h).splitlines()
     assert (overlap in proof_git.git("diff", "--name-only", fork, d).splitlines()) == (
-        case != "disjoint-marker"
+        not disjoint_marker
     )
     g = proof_git.git("merge-tree", "--write-tree", h, d)
     assert proof_git.git("rev-parse", f"{g}:{overlap}") == proof_git.blob(
-        carrier_after + context + (default_before if case == "disjoint-marker" else default_after)
+        carrier_after + context + (default_before if disjoint_marker else default_after)
     )
     assert proof_git.entries(h)[proof_git.path] == {
         "path": proof_git.path,
         "mode": expected_mode,
         "type": "blob",
-        "sha": proof_git.blob(unchecked),
+        "sha": proof_git.blob(old),
     }
     assert proof_git.entries(g)[proof_git.path] == {
         **proof_git.entries(h)[proof_git.path],
         "mode": "100755" if case == "changed-mode-only" else expected_mode,
-        "sha": proof_git.blob(advanced_tasks if case == "changed-marker-preimage" else unchecked),
+        "sha": proof_git.blob(advanced_tasks if case == "changed-marker-preimage" else old),
     }
 
     # Replace transport only. Observe the PR file list and Git bytes exactly;
@@ -8466,7 +8473,7 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
                 "sha": proof_git.entries(h)[proof_git.path]["sha"],
                 "type": "file",
                 "encoding": "base64",
-                "content": base64.b64encode(unchecked.encode()).decode(),
+                "content": base64.b64encode(old.encode()).decode(),
             }
         if path.startswith("git/blobs/"):
             oid = path.removeprefix("git/blobs/")
@@ -8545,7 +8552,7 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
             overlap: proof_git.entries(g)[overlap],
             proof_git.path: marked_entry,
         }
-    if case not in {"unchanged-marker-preimage", "disjoint-marker"}:
+    if case not in {"unchanged-marker-preimage", "normalized-uncheck"} and not disjoint_marker:
         assert observe().disposition == "CONTRADICTORY"
         with pytest.raises(RuntimeError) as refused:
             apply()
@@ -8556,7 +8563,7 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
 
     prepared = observe()
     assert prepared.disposition == "INCOMPLETE", prepared
-    if case == "disjoint-marker":
+    if disjoint_marker:
         assert prepared.marker_normalization is None
         with pytest.raises(CarrierRequired) as disjoint:
             apply()
@@ -8592,7 +8599,7 @@ def test_marker_save_normalizes_clean_outside_overlap_before_single_ref_handoff(
     assert normalization.entries[proof_git.path] == (
         expected_mode,
         "blob",
-        proof_git.blob(unchecked),
+        proof_git.blob(old),
     )
     assert observe(marker=False).marker_normalization is None
     assert proof_git.mutations == []

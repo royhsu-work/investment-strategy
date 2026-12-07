@@ -10,9 +10,9 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -111,6 +111,10 @@ from investment_strategy.workflow_dispatch import (
     classify_dispatch,
     pending_continuation_candidate,
 )
+
+if TYPE_CHECKING:
+    from investment_strategy.issue_comment_bridge import FreshMarkerAdmission
+
 
 _FORMAL_RESULT_MARKERS = frozenset({"ACTION_RESULT", "REVIEW_RESULT", "MERGE_RESULT"})
 _FORMAL_CHECKPOINT_MARKER = "SLICE_CHECKPOINT"
@@ -2033,6 +2037,7 @@ class GitHubEffectAdapter:
         self._settled_reconciliation_base = settled_reconciliation_base
         self._physical_development_save = physical_development_save
         self._qualified_marker_proof: MaterializationProof | None = None
+        self._fresh_marker_admission: FreshMarkerAdmission | None = None
         self._marker_acceptance_observed = False
         self._qualified_delivery_evidence: dict[str, object] | None = None
         self._accepted_correction_observer = (
@@ -2046,6 +2051,51 @@ class GitHubEffectAdapter:
         self._idempotent_merges: set[StagedEffect] = set()
         self._merge_metadata: dict[str, tuple[str, str]] = {}
         self._materialization_targets: dict[StagedEffect, ValidationResourceTarget] = {}
+
+    def bind_fresh_marker_admission(
+        self,
+        qualification: FreshMarkerAdmission,
+        *,
+        application_request_body: str | None,
+    ) -> None:
+        """Attach the Application-owned proof, never a worker evidence field."""
+        materialization = qualification.materialization
+        request = materialization.application_request
+        if (
+            self._fresh_marker_admission is not None
+            or not self._physical_marker_save
+            or self.accepted_intent
+            or self.allow_pending_continuation
+            or self.request_comment_id is None
+            or qualification.repository != self.repository
+            or qualification.source != self.source
+            or qualification.request_comment_id != self.request_comment_id
+            or qualification.dispatch.authorization_revision != self.current_revision
+            or qualification.dispatch.authorization_revision != self.authorization_revision
+            or application_request_body is None
+            or qualification.request_body_sha256 != _sha256_text(application_request_body)
+            or (
+                (qualification.quality is None or qualification.quality.outcome != "PASS")
+                and not (
+                    qualification.quality is None
+                    and qualification.delta is not None
+                    and qualification.delta.cleared
+                    and not qualification.delta.checked
+                )
+            )
+            or materialization.disposition != "INCOMPLETE"
+            or materialization.carrier_plan is not None
+            or (
+                materialization.marker_normalization is not None
+                and materialization.marker_normalization.default_revision != self.current_revision
+            )
+            or request is None
+            or request.pr_number is None
+            or request.issue_number != self.source.issue_number
+            or request.change != self.authorized_change
+        ):
+            raise RuntimeError("fresh marker proof does not bind this Application invocation")
+        self._fresh_marker_admission = qualification
 
     def _delivery_carrier_matches(self) -> bool:
         evidence = self._qualified_delivery_evidence
@@ -3240,6 +3290,35 @@ class GitHubEffectAdapter:
                 # The accepted marker's original effect is observed before
                 # mutation guards. A missing postcondition is not a new grant.
                 return False
+            if self._fresh_marker_admission is not None and not self._marker_acceptance_observed:
+                # Phase A already qualified source, scope, exact Quality and
+                # the full Git projection. Before ACCEPT, only recheck its
+                # live PR/ref identities; the same guard after ACCEPT
+                # re-proves the mechanical target and compares it below.
+                proof = self._fresh_marker_admission.materialization
+                if proof.application_request != request or request.pr_number is None:
+                    return False
+                save = proof.native_implementation_save
+                if save is None:
+                    # The existing direct path repeats its complete live
+                    # preimage proof before ACCEPT; no normalization is expected.
+                    self._qualified_marker_proof = proof
+                else:
+                    pr = _github_json(self.repository, self.token, f"pulls/{request.pr_number}")
+                    raw_ref = _github_json(
+                        self.repository, self.token, _ref_api_path(f"refs/heads/{request.branch}")
+                    )
+                    referent = raw_ref.get("object") if isinstance(raw_ref, Mapping) else None
+                    if (
+                        save.bound_pr is None
+                        or not isinstance(pr, Mapping)
+                        or carrier_pr_identity(pr) != save.bound_pr
+                        or not isinstance(referent, Mapping)
+                        or referent.get("sha") != request.base_sha
+                    ):
+                        return False
+                    self._qualified_marker_proof = proof
+                    return True
             proof = prove_materialization(
                 payload,
                 self.source,
@@ -4214,6 +4293,23 @@ class GitHubEffectAdapter:
             decoded.pop("_native_implementation_delivery", None)
             if disposition == "ACCEPTED" and self._qualified_delivery_evidence is not None:
                 decoded["_native_implementation_delivery"] = self._qualified_delivery_evidence
+            stored_worker_result = json.dumps(decoded, sort_keys=True, separators=(",", ":"))
+        if isinstance(decoded, dict) and self._fresh_marker_admission is not None:
+            # Preserve the existing immutable ACCEPT envelope, but source its
+            # receipt only from this invocation's bound native witness. The
+            # correction cannot carry an unrelated predecessor attribution.
+            decoded.pop("_native_development_dispatch", None)
+            decoded.pop("_native_development_predecessor", None)
+            if disposition == "ACCEPTED":
+                if self._qualified_marker_proof != self._fresh_marker_admission.materialization:
+                    return False
+                decoded["_native_development_dispatch"] = asdict(
+                    self._fresh_marker_admission.dispatch
+                )
+                if self._fresh_marker_admission.predecessor is not None:
+                    decoded["_native_development_predecessor"] = (
+                        self._fresh_marker_admission.predecessor
+                    )
             stored_worker_result = json.dumps(decoded, sort_keys=True, separators=(",", ":"))
         body = render_application_decision_body(
             request_comment_id=self.request_comment_id,
