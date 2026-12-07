@@ -37,6 +37,7 @@ from investment_strategy.scheduled_agent_formal_qualification import Qualificati
 from investment_strategy.scheduled_agent_runtime import WorkerRequest
 from investment_strategy.workflow_dispatch import ObservationProvenance
 
+from .test_issue_comment_bridge import _formal_frontier_comment
 from .test_scheduled_agent_application_materialization import _ProofGitRepository
 
 TOKEN = "local-test-token"  # noqa: S105
@@ -82,6 +83,10 @@ STRICT_STEPS = (
         "wrong-projection",
         "fresh-independent-successor",
         "fresh-current-spec-revised",
+        "fresh-frontier-committed",
+        "fresh-frontier-duplicate",
+        "fresh-frontier-uncommitted",
+        "fresh-frontier-missing-live-ingress",
         "fresh-direct-successor",
         "fresh-clear-red-prior-marker",
         "fresh-clear-red-prior-ordinary",
@@ -535,8 +540,10 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     )
     decision = bridge.parse_application_decision(accept["body"])
     assert decision is not None
-    revised_spec = case == "fresh-current-spec-revised"
+    cross_role = case.startswith("fresh-frontier-")
+    revised_spec = case == "fresh-current-spec-revised" or cross_role
     projected_ready = case in {"projected-ready", "wrong-projection"} or revised_spec
+    review_request = 703 if cross_role else 705
     review_tree = "0" * 40
     if case == "projected-ready" or revised_spec:
         projected = prepared.marker_normalization
@@ -554,7 +561,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 "Result: PASS",
                 f"Revision: {h if projected_ready else lead_target.revision}",
                 f"Default-Branch-Revision: {d}",
-                f"Application-Correlation: application:{705 if projected_ready else 712}:322:"
+                "Application-Correlation: "
+                f"application:{review_request if projected_ready else 712}:322:"
                 f"{git.issue_change}:"
                 f"reviewer:review-openspec:pass:{d}",
                 "Repository-derived successor: Executor / implement-change",
@@ -573,7 +581,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         .replace(f"Revision: {t}", f"Revision: {h}")
         .replace(f"Default-Branch-Revision: {d}", f"Default-Branch-Revision: {fork}")
         .replace(
-            f"application:{705 if projected_ready else 712}:",
+            f"application:{review_request if projected_ready else 712}:",
             f"application:{699 if projected_ready else 705}:",
         )
         .replace(f":review-openspec:pass:{d}", f":review-openspec:pass:{fork}"),
@@ -1090,8 +1098,9 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         # Stage-A/approved-scope evidence (separate contract tests cover that
         # semantic boundary). Application, native receipts, Git and Quality
         # are read through production code below.
-        monkeypatch.setattr(bridge, "_derive_frontier", lambda **_kw: (scoped_frontier, True))
-        if case != "fresh-current-spec-revised":
+        if not cross_role:
+            monkeypatch.setattr(bridge, "_derive_frontier", lambda **_kw: (scoped_frontier, True))
+        if not revised_spec:
             monkeypatch.setattr(
                 bridge, "_exact_fresh_marker_correction_context", lambda *_args: True
             )
@@ -1206,6 +1215,91 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
 
         monkeypatch.setattr(bridge, "_content_text_at", read_fixture_content)
 
+        # The parent Reviewer ingress belongs to the pre-marker interval, not
+        # to the bounded sample. Its ACCEPT and exact formal route move remain
+        # on the source Issue, independently of the live transport suffix.
+        review_raw = json.dumps(
+            {
+                "issue_number": git.source.issue_number,
+                "change": git.issue_change,
+                "role": "reviewer",
+                "action": "review-openspec",
+                "result_kind": "pass",
+                "evidence_ref": f"https://github.com/{git.repository}/commit/{h}",
+                "result_content": f"Default-Branch-Revision: {d} Integration-Tree: {review_tree}",
+                "requested_effects": [],
+                "_semantic_intent_version": 2,
+            }
+        )
+        review_body = "WORKER_RESULT\n" + review_raw
+        review_accept = comment(
+            704,
+            "\n".join(
+                (
+                    "APPLICATION_DECISION",
+                    f"Request-Comment: {review_request}",
+                    f"Request-Body-SHA256: {hashlib.sha256(review_body.encode()).hexdigest()}",
+                    f"Authorization-Revision: {d}",
+                    f"Issue: {git.source.issue_number}",
+                    "Role: reviewer",
+                    "Action: review-openspec",
+                    f"Change: {git.issue_change}",
+                    "Result-Kind: pass",
+                    "Disposition: ACCEPTED",
+                    f"Worker-Result-SHA256: {hashlib.sha256(review_raw.encode()).hexdigest()}",
+                    f"Application-Intent-B64: {base64.b64encode(review_raw.encode()).decode()}",
+                    "Reason: application accepted",
+                )
+            ),
+            2,
+        )
+        proposal = comment(
+            700,
+            cast(
+                str,
+                _formal_frontier_comment(
+                    700,
+                    role="lead",
+                    action="propose-change",
+                    result="ready-for-openspec-review",
+                    successor="Reviewer / review-openspec",
+                    request_id=699,
+                    issue_number=git.source.issue_number,
+                    change=git.issue_change,
+                    revision=d,
+                )["body"],
+            ),
+            0,
+        )
+
+        def route_move(
+            receipt: dict[str, object], before: str, after: str, second: int
+        ) -> list[dict[str, object]]:
+            stamp = f"2026-10-04T06:00:{second:02d}Z"
+            return [
+                {"id": receipt["id"], "event": "commented", "created_at": receipt["created_at"]},
+                {
+                    "id": 9000 + second,
+                    "event": "unlabeled",
+                    "created_at": stamp,
+                    "label": {"name": f"action:{before}"},
+                },
+                {
+                    "id": 9001 + second,
+                    "event": "labeled",
+                    "created_at": stamp,
+                    "label": {"name": f"action:{after}"},
+                },
+            ]
+
+        review_comments = [proposal, review_accept, review]
+        if case == "fresh-frontier-duplicate":
+            review_comments.insert(2, {**review_accept, "id": 705})
+        review_timeline = route_move(proposal, "propose-change", "review-openspec", 1)
+        review_timeline += route_move(review, "review-openspec", "implement-change", 4)
+        if case == "fresh-frontier-uncommitted":
+            review_timeline = review_timeline[:-2]
+
         def mounted_read(repo: str, token: str, route: str) -> object:
             parts = urlsplit(route)
             endpoint = parts.path
@@ -1266,16 +1360,19 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                             }
                         ],
                     }
+            if cross_role and endpoint == f"issues/comments/{review_request}":
+                raise AssertionError("committed predecessor ingress is outside the live suffix")
             if endpoint == "issues/322/comments":
                 return (
-                    [old_review, older, accept]
-                    + ([review] if revised_spec else [])
+                    (review_comments if cross_role else [old_review])
+                    + [older, accept]
+                    + ([review] if revised_spec and not cross_role else [])
                     + ([ready_acceptance] if ready_acceptance else [])
                     + ([repair_acceptance] if repair_acceptance else [])
                     + ([repaired_ready_acceptance] if repaired_ready_acceptance else [])
                 )
             if endpoint == "issues/322/timeline":
-                return []
+                return review_timeline if cross_role else []
             if endpoint in ("issues/comments", "issues/802/comments"):
                 if endpoint == "issues/comments":
                     assert parse_qs(parts.query).get("since") in (
@@ -1369,23 +1466,60 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 }
             return publication_read(repo, token, route)
 
-        quality_before_clear_observation = len(observed)
-        mounted_result = bridge.qualify_application_completion(
-            git.repository,
-            TOKEN,
-            source=git.source,
-            current_revision=d,
-            now=datetime(2026, 10, 4, 7, tzinfo=UTC),
-            read=mounted_read,
-        )
-        assert mounted_result.state == "RESUMABLE", mounted_result
-        assert mounted_result.quality_obligation == obligation
-        if clear:
-            assert mounted_result.fresh_marker_source == source_receipt
-            assert h not in observed[quality_before_clear_observation:]
-            assert git.git("show", f"{t}:{git.path}") == unchecked.rstrip()
+        if case == "fresh-frontier-committed":
+            # Sanity-check the actual persisted consequence contract in
+            # isolation. It has no transport and must need no job read.
+            review_record = bridge.parse_application_decision(review_accept["body"])
+            assert review_record is not None
 
-        with_ready = True
+            def committed_only(repo: str, token: str, path: str) -> object:
+                assert not path.startswith(("actions/", "issues/comments")), path
+                return mounted_read(repo, token, path)
+
+            consequence = bridge._accepted_application_state(
+                repository=git.repository,
+                token=TOKEN,
+                source=WorkerRequest(git.source.issue_number, "reviewer", "review-openspec"),
+                record=review_record,
+                issue_comments=tuple(review_comments),
+                lifecycle_events=tuple(review_timeline),
+                current_issue=cast(
+                    Mapping[str, object], mounted_read(git.repository, TOKEN, "issues/322")
+                ),
+                current_revision=d,
+                read=committed_only,
+            )
+            assert consequence.state == "COMPLETE", consequence
+            assert consequence.request_comment_id == review_request
+
+        missing_live = case == "fresh-frontier-missing-live-ingress"
+        quality_before_clear_observation = len(observed)
+        if not missing_live:
+            mounted_result = bridge.qualify_application_completion(
+                git.repository,
+                TOKEN,
+                source=git.source,
+                current_revision=d,
+                now=datetime(2026, 10, 4, 7, tzinfo=UTC),
+                read=mounted_read,
+                _require_current_marker=cross_role,
+            )
+            if case in ("fresh-frontier-duplicate", "fresh-frontier-uncommitted"):
+                assert mounted_result.state in ("INVALID", "AMBIGUOUS"), mounted_result
+                assert mounted_result.quality_obligation is None
+                assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+                return
+            assert mounted_result.state == "RESUMABLE", (
+                mounted_result.reason,
+                mounted_result.request_comment_id,
+            )
+            assert mounted_result.quality_obligation == obligation
+            if clear:
+                assert mounted_result.fresh_marker_source == source_receipt
+                assert h not in observed[quality_before_clear_observation:]
+                assert git.git("show", f"{t}:{git.path}") == unchecked.rstrip()
+
+        with_ready = not missing_live
         mounted_ready = bridge.qualify_application_completion(
             git.repository,
             TOKEN,
@@ -1396,7 +1530,15 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             current_dispatch_request_comment_id=801,
             current_dispatch_issue_number=802,
             phase_a_request_comment_id=804,
+            _require_current_marker=cross_role,
         )
+        if cross_role:
+            assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+            if missing_live:
+                assert mounted_ready.state == "INVALID", mounted_ready
+                assert mounted_ready.reason == "application-completion-phase-a-source-invalid"
+                assert mounted_ready.qualified_delivery_evidence is None
+                return
         if clear:
             assert mounted_ready.state == "INVALID", mounted_ready
             assert mounted_ready.qualified_delivery_evidence is None
@@ -1489,6 +1631,11 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             return
         assert mounted_ready.state == "COMPLETE", mounted_ready
         assert bridge.development_predecessor_evidence(mounted_ready, d) == evidence
+        if cross_role:
+            assert mounted_ready.fresh_marker_source == source_receipt
+            assert mounted_ready.quality_observation is not None
+            assert mounted_ready.quality_observation.attempts == (green_t,)
+            return
         if revised_spec:
             assert mounted_ready.fresh_marker_source == source_receipt
             with_ready = False
