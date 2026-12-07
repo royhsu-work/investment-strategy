@@ -15674,7 +15674,11 @@ def _bound_review_no_call_frontier(
     ordinal: int,
 ) -> RecoveryProofResult | None:
     """Consume Application's positive typed no-call evidence for one effect."""
-    if (record.role, record.action) != ("reviewer", "review-openspec"):
+    if (record.role, record.action) != ("reviewer", "review-openspec") and not (
+        (record.role, record.action, record.result_kind)
+        == ("executor", "implement-change", "spec-blocker")
+        and (obligation, ordinal) == ("FORMAL_RESULT", 0)
+    ):
         return None
     frontier = proof.pending_frontier_proof
     witness = None if frontier is None else frontier.witness
@@ -15740,7 +15744,12 @@ def _review_occurrence_is_stale(
     require_current_source: bool = True,
 ) -> bool:
     """Observe the exact old review inputs and actual current source route."""
-    if (record.role, record.action) != ("reviewer", "review-openspec"):
+    executor_handoff = (record.role, record.action, record.result_kind) == (
+        "executor",
+        "implement-change",
+        "spec-blocker",
+    )
+    if (record.role, record.action) != ("reviewer", "review-openspec") and not executor_handoff:
         return False
     source = WorkerRequest(record.issue_number, record.role, record.action)
     worker = _application_worker_for_record(record, source)
@@ -15752,6 +15761,7 @@ def _review_occurrence_is_stale(
     if (
         reviewed_head is None
         or reviewed_default not in (None, record.authorization_revision)
+        or (executor_handoff and (reviewed_default is None or worker.requested_effects))
         or (reviewed_integration_tree(content) is not None and reviewed_default is None)
     ):
         return False
@@ -16777,7 +16787,8 @@ def qualify_application_completion(
         artifact = completion.recovery_artifact
         digest = completion.accepted_decision_sha256
         if (
-            source == WorkerRequest(review.issue_number, "reviewer", "review-openspec")
+            (review.issue_number, review.role, review.action)
+            == (source.issue_number, source.role, source.action)
             and completion.accepted_record == review
             and proof is not None
             and isinstance(artifact, ApplicationRecoveryArtifact)
@@ -17491,7 +17502,11 @@ def qualify_application_completion(
         settled_prefix[1]
         if settled_prefix is not None
         else observe_accepted_review(record)
-        if (source.role, source.action) == ("reviewer", "review-openspec")
+        if (
+            (source.role, source.action) == ("reviewer", "review-openspec")
+            or (source.role, source.action, record.result_kind)
+            == ("executor", "implement-change", "spec-blocker")
+        )
         else accepted_state(record, source)
     )
     accepted_digest = _accepted_decision_sha256(record, issue_comments)

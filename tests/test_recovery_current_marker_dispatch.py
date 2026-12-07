@@ -398,7 +398,7 @@ def test_preparation_only_asks_about_the_exact_current_slice(
         change=CHANGE,
         current_revision=D,
         read=read,
-        **({"current_dispatch_identity": (500, 22)} if case == "current-marker-owner" else {}),
+        current_dispatch_identity=(500, 22) if case == "current-marker-owner" else None,
     )
     assert result is (
         retained

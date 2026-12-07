@@ -24,7 +24,7 @@ SOURCE = runtime.WorkerRequest(529, "executor", "implement-change")
     [
         ("spec-blocker", "same", "formal-then-route"),
         ("spec-blocker", "moved-before-formal", "refused-at-effect"),
-        ("spec-blocker", "moved-before-route", "formal-only"),
+        ("spec-blocker", "moved-before-route", "formal-then-route"),
         ("spec-blocker", "wrong-head", "blocked"),
         ("spec-blocker", "wrong-default", "blocked"),
         ("spec-blocker", "missing-default-claim", "blocked"),

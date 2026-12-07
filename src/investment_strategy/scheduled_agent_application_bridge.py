@@ -1854,6 +1854,59 @@ def _machine_result_revision(
     return qualification.head_sha
 
 
+def _observe_accepted_executor_review_target(
+    *,
+    repository: str,
+    token: str,
+    source: WorkerRequest,
+    change: str,
+    head: str,
+    default_branch: str,
+    default_revision: str,
+) -> bool:
+    """Resolve the immutable no-file claim only before an unobserved formal write."""
+    from investment_strategy.scheduled_agent_application_carrier import _claimed_open_carriers
+
+    try:
+        rows = _claimed_open_carriers(
+            repository,
+            token,
+            issue_number=source.issue_number,
+            change=change,
+            default_branch=default_branch,
+            read=_github_json,
+        )
+        number = _positive_int(rows[0].get("number")) if len(rows) == 1 else None
+        if number is None:
+            return False
+        carrier = qualify_change_carrier(
+            repository=repository,
+            token=token,
+            source=source,
+            change=change,
+            pr_number=number,
+            current_revision=default_revision,
+            read=_github_json,
+        )
+        if (
+            not carrier.recognized
+            or carrier.branch is None
+            or carrier.head_sha != head
+            or carrier.default_branch != default_branch
+            or carrier.default_revision != default_revision
+        ):
+            return False
+        return openspec_review_projection_is_current(
+            OpenSpecReviewTarget(
+                repository, number, change, carrier.branch, head, default_branch, default_revision
+            ),
+            token=token,
+            issue_number=source.issue_number,
+        )
+    except (OSError, TypeError, ValueError, RuntimeError, LookupError):
+        return False
+
+
 def _machine_carrier_head(
     *,
     repository: str,
@@ -10680,6 +10733,23 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             )
             if receipt is None:
                 raise ValueError("review handoff lacks current native dispatch authority")
+    accepted_review_claim: tuple[str, str | None] | None = None
+    if (
+        accepted_intent is not None
+        and (plan.source.role, plan.source.action) == ("executor", "implement-change")
+        and worker_result.typed_result.result.kind.value == "spec-blocker"
+    ):
+        origin = parse_worker_result(
+            accepted_intent.raw_worker_result, plan.source, authorized_change=effective_change
+        )
+        claim_default = reviewed_default_revision(_semantic_evidence(origin.result_content))
+        if claim_default is not None:
+            accepted_review_claim = (
+                claim_default,
+                _carrier_review_revision(repository, origin.typed_result.result.evidence_ref)
+                if not origin.requested_effects
+                else None,
+            )
     settled_reconciliation_base = None
     fresh_marker_admission: FreshMarkerAdmission | None = None
     if physical_only and accepted_intent is None:
@@ -10806,15 +10876,36 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             pre_apply_guard: PreApplyGuard
 
         options: _ApplyOptions = {}
-        if review_projections:
-            (projection,) = review_projections
-            issue_number = plan.source.issue_number
+        if review_projections or accepted_review_claim is not None:
+            projection = review_projections[0] if review_projections else None
+            review_source = plan.source
+            issue_number = review_source.issue_number
+            executor_handoff = (review_source.role, review_source.action) == (
+                "executor",
+                "implement-change",
+            )
 
             def review_effect_is_current(effect: StagedEffect) -> bool:
-                # Readback of a durable result bypasses this write-entry guard.
-                return not (
-                    effect.kind == "issue-comment" or effect.derived
-                ) or openspec_review_projection_is_current(
+                # Once a no-file blocker is durably observed, its route only
+                # sends the current work to Lead for fresh validation. It
+                # does not attest H or grant any file write. Normal routing
+                # and default authority guards still apply.
+                if effect.kind != "issue-comment" and (not effect.derived or executor_handoff):
+                    return True
+                if accepted_review_claim is not None:
+                    claim_default, claim_head = accepted_review_claim
+                    if claim_head is None or claim_default != args.revision:
+                        return False
+                    return _observe_accepted_executor_review_target(
+                        repository=repository,
+                        token=token,
+                        source=review_source,
+                        change=effective_change,
+                        head=claim_head,
+                        default_branch=args.default_branch,
+                        default_revision=claim_default,
+                    )
+                return projection is not None and openspec_review_projection_is_current(
                     projection, token=token, issue_number=issue_number
                 )
 
