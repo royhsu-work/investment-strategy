@@ -967,6 +967,8 @@ Implementation, implementation-correction, and final Archive PRs MUST NOT establ
 
 After Archive merge, Lead `finalize-archive` SHALL reconstruct the exact reviewed and merged Archive revision, canonical default-branch/archive state, required tracker state, cleanup/retention evidence, and applicable Human-input freshness. When those terminal conditions are satisfied, Lead SHALL persist `LIFECYCLE_COMPLETE`, then close the coordination Issue, re-observe `closed`, and only then treat the workflow as terminal.
 
+Until the matching terminal journal is durable, the existing Lead finalization SHALL establish the current Archive result from the exact merge, unique intact snapshot of that Change, absence of a revived active Change, and the current approved canonical contributions of that Archive. Preserve the existing approved source snapshot, tracker, cleanup, retention, closure and independent review obligations. Later unrelated Git work, another Change's archive with a similar name, or unrelated edits within the same canonical spec do not invalidate that result. Missing or unreadable affected evidence, a removed or changed snapshot or Archive-owned requirements, and a revived active source do not establish current completion. After the trusted terminal journal, observed closure and applicable routing retirement settle the occurrence, subsequent authorized work does not retroactively reopen it; later Dispatch uses the unchanged closed-and-no-routing dependency selector. Mere Issue closure or ancestor containment is not the terminal journal.
+
 If `LIFECYCLE_COMPLETE` is durable but the Issue close mutation or re-observation is missing, a later Lead run SHALL reconstruct the same terminal evidence and idempotently complete/re-observe the close. If the Issue is observed closed before valid `LIFECYCLE_COMPLETE` and terminal conditions, the lifecycle SHALL fail closed as premature completion and MAY use only the bounded shared premature-close recovery contract when its predicates prove one unambiguous unfinished candidate.
 
 A closed Issue with valid `LIFECYCLE_COMPLETE` and observed close is terminal history and SHALL NOT consume normal formal-workflow cardinality.
@@ -1939,6 +1941,10 @@ Before `Executor / implement-change` hands an implementation PR to `Reviewer / r
 Executor owns the Draft-to-Ready transition as part of completing implementation presentation state. If the transition cannot be performed because the mutation is denied, unsupported, stale, or otherwise fails, the action MUST process that failure through the existing catchable-exception/finalization contract and MUST NOT claim implementation readiness.
 
 Reviewer implementation PASS and Lead merge authorization MUST NOT be used to paper over a Draft implementation PR that never completed the required Ready transition.
+
+For an otherwise entitled current implementation PR, READY and independent Implementation Review SHALL distinguish exact live carrier identity, current native integration, and authority to write. If integration is needed, the existing native Git proof SHALL bind the exact PR, live head H, actual default D, unique verified best merge base and complete conflict-free tree. Clean same-filename overlap alone SHALL NOT require a normalization write or reject the handoff. Actual conflict, incomplete or contradictory current evidence, changed protected inputs, and a different, stale or Draft carrier SHALL NOT qualify. An ordinary ancestry/disjoint path remains available without a new projection.
+
+The existing current-scope receipt, applicable independent review and required native checks SHALL be observed from their exact sources. A causal bound for a current exact-source observation SHALL use immutable transport and effect evidence, not a historical fingerprint of policy prose; observe the applicable open tail and any contradictory, competing or unknown effect. Mechanical Quality and strict evidence identify their actual checkout; independent review of a diverged carrier separately identifies exact H/D, complete integrated tree and applicable Archive projection. Neither READY, a clean tree nor that review confers a write or merge permission.
 
 #### Scenario: Executor completes implementation readiness
 
@@ -3710,6 +3716,8 @@ Repository application SHALL fresh-reauthorize the exact source Action and verif
 
 review-implementation and review-archive SHALL remain independent exact-revision/exact-head gates. A passing implementation review SHALL derive merge-implementation-pr; a passing Archive review SHALL derive merge-archive-pr. Executor SHALL not infer merge phase from a generic Action or reuse an implementation PASS for Archive. Merge recovery SHALL be idempotent and exact-head bound, and Lead lifecycle/archive authority SHALL remain separate.
 
+For an open implementation PR whose legal normal Git merge needs the exact integration projection, the existing Application SHALL compare the complete actual H/D projection with the applicable independent review immediately before handing its existing Carrier the plan. Bind PR, exact H, actual D, merge strategy and expected integrated tree; do not substitute squash or rebase for the reviewed two-parent merge; current native checks, Issue linkage, non-closing presentation, relevant Human input, fresh authority and affected competing-effect checks remain applicable. GitHub's expected-head field does not establish a base compare-and-set. Use the existing applicable controls; observe the actual merge commit, ordered parents [D, H] and complete tree after the operation. A mismatch SHALL NOT produce a conforming MERGED result, unrelated cleanup or a retry of the old plan. Archive uses its distinct existing merge action and independent authority.
+
 #### Scenario: Review PASS selects its explicit phase
 
 - GIVEN Reviewer passes the exact implementation or Archive revision
@@ -3719,9 +3727,29 @@ review-implementation and review-archive SHALL remain independent exact-revision
 
 ### Requirement: Already-merged carriers use exact read-only reconciliation
 
-For any explicit merge Action, a closed and merged implementation or Archive carrier MAY be reconciled only when fresh repository application evidence establishes the exact expected historical PR head, repository/base/head/ref identity, immutable merge commit and merged-at metadata, current default-branch revision, and current default-branch ancestry containing that merge commit. The independent PASS used for the Action MUST bind both the historical PR head and the current default-branch revision. All common Issue/Change linkage, required-check, Human-freshness, contradiction, and no-rewind guards remain mandatory.
+For a fresh explicit merge Action, without a bound accepted occurrence to settle, a closed and merged implementation or Archive carrier MAY be reconciled only when fresh repository application evidence establishes the exact expected historical PR head, repository/base/head/ref identity, immutable merge commit and merged-at metadata, current default-branch revision, and current default-branch ancestry containing that merge commit. The independent PASS used for the Action MUST bind both the historical PR head and the current default-branch revision. All common Issue/Change linkage, required-check, Human-freshness, contradiction, and no-rewind guards remain mandatory.
 
 The legal merged-carrier path is idempotent and read-only at the carrier boundary: it MUST NOT reopen or rewrite the PR, move or force any ref, substitute an open or different PR, send a duplicate merge write, create a duplicate branch/Change/PR, or infer lifecycle meaning from historical prose. Application MUST fresh-observe the existing merged postcondition and metadata before deriving the successor.
+
+For an original, exactly bound and already-ACCEPTED implementation merge occurrence only, Application SHALL reconcile the already attempted effect, not authorize a new merge. The existing immutable acceptance, original independent H/D/tree review, exact carrier identity and merge metadata, native ordered parents [D, H] and full tree, and fresh ancestry on actual default may prove that the specific accepted effect occurred despite later default movement. Only the existing correlated formal publication may advance the settled accepted occurrence; native object equality alone does not publish a result. The readback retires a duplicate filename census of that settled effect; an old PASS never authorizes a fresh Action. Historical evidence lacking that exact projection is not upgraded to an exact effect. Preserve applicable existing read-only N−1 evidence and reject contradictions; no legacy observation may replace a current action's PASS or permission.
+
+For an already-accepted Archive merge or a legacy implementation merge without a prior reviewed integration Tree, preserve the existing applicable read-only N−1 contract for the original occurrence. Confirm the original authorized Action, applicable independent review, immutable PR and Carrier identities, exact head, native merge metadata and actual default-branch ancestry. An authenticated, unchanged positive completion receipt bound to its original Grant and observed exact matching native effect may settle that occurrence. If that receipt is missing, use the existing read-only native Git integration proof on exact original D/H and compare the actual normal merge commit, ordered parents and full Tree; parent geometry alone is insufficient. An observed effect neither identifies who performed it nor supplies a fresh review, checks or merge authority. Do not require missing legacy projection metadata or replay the merge.
+
+If the exact original native Application proves a pre-call refusal, or its split Carrier's unique trusted terminal outcome proves no call for the exact accepted/plan/artifact/Grant lineage, and current facts no longer qualify the old plan, Application MAY record the existing administrative correction to ordinary revalidation and independent review. Preserve the original ACCEPT and history; the no-call correction is not a successful MERGED result. Do not replace the accepted intent, create a second plan from its authority or replay its effect. The historical outcome belongs to the original Grant; fresh default-ref and PR identity belong to the current correction, not to cached base metadata or the current Runtime shard. An open PR, local retry, missing report, missing artifact or incomplete transport is not no-call evidence. An actual but nonmatching merge remains an observed physical occurrence, not successful delivery or permission to retry; resolve affected writes through existing current correction. Unknown effects remain read-only at their existing affected boundary.
+
+#### Scenario: Settled accepted effect and fresh merge have separate review authority
+
+- GIVEN an accepted implementation merge with exact original reviewed H/D/tree and a later default revision
+- WHEN the exact original effect is found on current default, including its immutable merge metadata, ordered parents and full tree
+- THEN only the accepted occurrence's missing consequence is reconciled without another merge
+- AND a fresh explicit merge Action still requires its own current independent PASS and fresh authority
+
+#### Scenario: A definitively uncalled accepted plan returns to normal review
+
+- GIVEN the affected original application proves no call or its already-granted split Carrier emits one authenticated terminal no-call
+- WHEN fresh repository facts prove that plan is stale, even after further main movement or Runtime rollover
+- THEN the original ACCEPT is kept, no accepted merge is replayed, and the existing current revalidation/review route may resume
+- AND an absent, conflicting, unknown or mismatched outcome cannot imply no call or successful delivery
 
 #### Scenario: Already-merged implementation carrier is reconciled
 

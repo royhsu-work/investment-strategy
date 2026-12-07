@@ -1091,33 +1091,13 @@ def resolve_validation_resource_target(
         )
     ):
         raise RuntimeError("validation resource source dispatch is stale")
-    if plan.source.role == "reviewer" and plan.source.action == "review-implementation":
-        decision = _implementation_carrier_decision(
-            plan.source,
-            repository=repository,
-            token=token,
-            default_branch=default_branch,
-            expected_change=plan.expected_change,
-            pr_number=plan.pr_number,
-        )
-        if (
-            decision.disposition not in {"QUALIFIED", "HISTORICAL_MERGED"}
-            or decision.head_sha is None
-        ):
-            raise RuntimeError(
-                "validation resource implementation carrier is not qualified for consumption"
-            )
-        return ValidationResourceTarget(
-            repository=repository,
-            revision=decision.head_sha,
-            correlation=f"effect-request-{plan.source.issue_number}",
-            pr_number=plan.pr_number,
-            change=plan.expected_change,
-            branch=decision.branch,
-        )
-
-    if plan.source.role == "reviewer" and plan.source.action == "review-openspec":
-        decision = _change_carrier_decision(
+    if plan.source.role == "reviewer" and plan.source.action in {
+        "review-implementation",
+        "review-openspec",
+    }:
+        implementation = plan.source.action == "review-implementation"
+        qualify = _implementation_carrier_decision if implementation else _change_carrier_decision
+        decision = qualify(
             plan.source,
             repository=repository,
             token=token,
@@ -1126,7 +1106,9 @@ def resolve_validation_resource_target(
             pr_number=plan.pr_number,
         )
         projection = None
-        if decision.disposition != "QUALIFIED" or openspec_review_needs_integration(decision):
+        if not (implementation and decision.disposition == "HISTORICAL_MERGED") and (
+            decision.disposition != "QUALIFIED" or openspec_review_needs_integration(decision)
+        ):
             projection = _prove_clean_diverged_openspec_target(
                 decision,
                 repository=repository,

@@ -1634,6 +1634,7 @@ def test_review_findings_can_return_to_executor_without_qualifying_stale_head_fo
         calls.append(cast(int, kwargs["pr_number"]))
         return SimpleNamespace(
             disposition=carrier_disposition,
+            reason="qualified-direct-ancestry" if carrier_disposition == "QUALIFIED" else "reason",
             default_branch="main",
             head_sha=head,
         )
@@ -1666,7 +1667,7 @@ def test_review_findings_can_return_to_executor_without_qualifying_stale_head_fo
     if permitted:
         assert revision() == head
     else:
-        with pytest.raises(RuntimeError, match="accepted implementation carrier"):
+        with pytest.raises(RuntimeError, match="implementation carrier|review evidence"):
             revision()
     assert calls == [398]  # The earlier accepted PR identity is mandatory.
 
@@ -6381,12 +6382,27 @@ def test_nonprogressing_merge_rejection_authorizes_recovery_only_continuation(
 
 
 @pytest.mark.parametrize(
-    ("mutation_status", "mergeable", "carrier_disposition", "expect_handoff"),
+    (
+        "mutation_status",
+        "mergeable",
+        "carrier_disposition",
+        "moved",
+        "no_call",
+        "open_pr",
+        "original_no_call",
+        "expect_handoff",
+    ),
     [
-        ("not-complete", False, "RECONCILIATION_REQUIRED", True),
-        ("not-complete", None, "INDETERMINATE", False),
-        ("not-complete", True, "QUALIFIED", False),
-        ("unknown", False, "RECONCILIATION_REQUIRED", False),
+        ("not-complete", False, "RECONCILIATION_REQUIRED", False, None, True, False, True),
+        ("not-complete", True, "RECONCILIATION_REQUIRED", True, False, True, True, True),
+        ("not-complete", None, "INDETERMINATE", True, False, True, True, False),
+        ("not-complete", True, "QUALIFIED", False, False, True, True, False),
+        ("not-complete", True, "QUALIFIED", True, False, True, True, True),
+        ("not-complete", True, "QUALIFIED", True, False, True, False, False),
+        ("not-complete", True, "QUALIFIED", True, None, True, False, False),
+        ("not-complete", True, "QUALIFIED", True, False, False, True, False),
+        ("unknown", False, "RECONCILIATION_REQUIRED", False, None, True, False, False),
+        ("unknown", True, "QUALIFIED", True, True, True, False, False),
     ],
 )
 def test_accepted_merge_recovery_routes_only_fresh_proven_zero_write_failure(
@@ -6394,6 +6410,10 @@ def test_accepted_merge_recovery_routes_only_fresh_proven_zero_write_failure(
     mutation_status: str,
     mergeable: bool | None,
     carrier_disposition: str,
+    moved: bool,
+    no_call: bool | None,
+    open_pr: bool,
+    original_no_call: bool,
     expect_handoff: bool,
 ) -> None:
     """Original ACCEPTED MERGED stays immutable; only application recovery routes."""
@@ -6404,7 +6424,7 @@ def test_accepted_merge_recovery_routes_only_fresh_proven_zero_write_failure(
         "issue_number": 138,
         "number": 418,
         "expected_head_sha": _REVISION,
-        "merge_method": "squash",
+        "merge_method": "merge",
     }
     effect = StagedEffect("github-mutation", json.dumps(merge_payload, sort_keys=True))
     worker = _worker_result(action=source.action, role=source.role, result_kind="merged")
@@ -6433,14 +6453,16 @@ def test_accepted_merge_recovery_routes_only_fresh_proven_zero_write_failure(
         mutation_status=mutation_status,
         unfinished_boundary="effect-precondition",
         rejection=rejection,
+        operation_stage="BEFORE-WRITE" if no_call is False else None,
+        write_call_entered=no_call,
     )
     result = bridge.ApplyResult(False, "effect precondition rejected", recovery_evidence=evidence)
     labels = ["human:approved", "action:merge-implementation-pr"]
     issue = {"number": 138, "state": "open", "body": f"Change: {_CHANGE}", "labels": []}
     pr = {
         "number": 418,
-        "state": "open",
-        "merged": False,
+        "state": "open" if open_pr else "closed",
+        "merged": not open_pr,
         "mergeable": mergeable,
         "head": {"sha": _REVISION},
         "base": {"ref": "main"},
@@ -6495,7 +6517,23 @@ def test_accepted_merge_recovery_routes_only_fresh_proven_zero_write_failure(
         lambda **_kwargs: SimpleNamespace(
             disposition=carrier_disposition,
             head_sha=_REVISION,
-            reason="carrier-confirmed-git-merge-conflict",
+            default_branch="main",
+            default_revision=_REVISION,
+            reason=(
+                "carrier-confirmed-git-merge-conflict"
+                if mergeable is False
+                else "continuation-carrier-requires-default-reconciliation"
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "current_reviewed_implementation_head",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            head_sha=_REVISION,
+            merged_sha=None,
+            integration_tree="e" * 40,
+            default_revision="f" * 40 if moved else _REVISION,
         ),
     )
     monkeypatch.setattr(bridge, "acquire_current_github_preflight", lambda *_args: object())
@@ -6526,6 +6564,7 @@ def test_accepted_merge_recovery_routes_only_fresh_proven_zero_write_failure(
             current_revision=_REVISION,
             default_branch="main",
             request_comment_id=record.request_comment_id,
+            original_no_call=original_no_call,
         )
         is expect_handoff
     )
@@ -8634,3 +8673,591 @@ def test_development_phase_a_requalifies_native_source_and_shared_frontier(
         assert seen == (
             ["native-source"] if case == "missing-source" else ["native-source", "shared-frontier"]
         )
+
+
+@pytest.mark.parametrize("ready_pr", [None, 398], ids=["no-file-ready", "materialized-ready"])
+@pytest.mark.parametrize("claim", ["exact", "absent", "stale-default", "wrong-tree"])
+def test_current_implementation_pass_binds_the_ready_target_and_native_tree(
+    monkeypatch: pytest.MonkeyPatch, ready_pr: int | None, claim: str
+) -> None:
+    """Read-only projection can support PASS, but HEAD alone is not its evidence."""
+    issue, number, branch = 322, 398, "agent/restore-no-work-idle-discovery"
+    change = branch.removeprefix("agent/")
+    source = WorkerRequest(issue, "reviewer", "review-implementation")
+    head, tree = "e" * 40, "5" * 40
+    decision = SimpleNamespace(
+        disposition="RECONCILIATION_REQUIRED",
+        default_branch="main",
+        default_revision=_REVISION,
+        branch=branch,
+        head_sha=head,
+        recognized=True,
+        pr_number=number,
+    )
+    monkeypatch.setattr(bridge, "_review_predecessor_carrier", lambda *_: (ready_pr, head))
+    monkeypatch.setattr(bridge, "_paged_github_list", lambda *_, **__: [{"number": number}])
+    monkeypatch.setattr(bridge, "qualify_implementation_carrier", lambda **_: decision)
+    monkeypatch.setattr(bridge, "qualify_change_carrier", lambda **_: decision)
+    calls = []
+
+    def project(selected: object, **kwargs: object) -> SimpleNamespace:
+        assert selected is decision
+        assert kwargs["expected_head"] == head
+        assert kwargs["expected_default"] == _REVISION
+        calls.append(number)
+        return SimpleNamespace(integrated_tree=tree)
+
+    monkeypatch.setattr(bridge, "_prove_clean_diverged_openspec_target", project)
+    evidence = "independent review"
+    if claim != "absent":
+        default = _REVISION if claim != "stale-default" else "3" * 40
+        claimed_tree = tree if claim != "wrong-tree" else "4" * 40
+        evidence += f" Default-Branch-Revision: {default} Integration-Tree: {claimed_tree}"
+    raw = json.dumps(
+        dict(
+            issue_number=issue,
+            role=source.role,
+            action=source.action,
+            change=change,
+            result_kind="pass",
+            evidence_ref=f"https://github.com/{_REPOSITORY}/commit/{head}",
+            result_content=evidence,
+            requested_effects=[],
+        )
+    )
+    observed: list[object] = []
+
+    def revision() -> str:
+        return bridge._machine_result_revision(
+            raw,
+            source,
+            change=change,
+            repository=_REPOSITORY,
+            token=_REPOSITORY,
+            current_revision=_REVISION,
+            default_branch="main",
+            on_review_projection=observed.append,
+        )
+
+    if claim == "exact":
+        assert revision() == head
+        assert calls == [number]
+        assert len(observed) == 1
+    else:
+        with pytest.raises(RuntimeError):
+            revision()
+        assert not observed
+
+
+def test_merge_planning_leaves_clean_carrier_geometry_to_mutation_acceptance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Planning identifies one exact reviewed PR; it is not the writer's gate."""
+    change = "restore-no-work-idle-discovery"
+    head = "3" * 40
+    candidate = {
+        "number": 353,
+        "state": "open",
+        "merged": False,
+        "body": "Refs #322",
+        "head": {"sha": head, "ref": f"agent/{change}", "repo": {"full_name": _REPOSITORY}},
+        "base": {"ref": "main", "repo": {"full_name": _REPOSITORY}},
+    }
+    monkeypatch.setattr(
+        bridge,
+        "current_reviewed_implementation_head",
+        lambda *_args, **_kwargs: SimpleNamespace(head_sha=head, merged_sha=None),
+    )
+    monkeypatch.setattr(bridge, "_paged_github_list", lambda *_args: (candidate,))
+    monkeypatch.setattr(bridge, "_github_json", lambda *_args: candidate)
+    monkeypatch.setattr(
+        bridge,
+        "qualify_implementation_carrier",
+        lambda **_kwargs: SimpleNamespace(
+            recognized=True,
+            disposition="RECONCILIATION_REQUIRED",
+        ),
+    )
+    staged = bridge._fresh_merge_consequence_effect(
+        repository=_REPOSITORY,
+        token=_REPOSITORY,
+        source=WorkerRequest(322, "executor", "merge-implementation-pr"),
+        change=change,
+        current_revision=_REVISION,
+        default_branch="main",
+    )
+    assert staged is not None
+    assert json.loads(staged["payload_json"])["expected_head_sha"] == head
+
+
+@pytest.mark.parametrize("case", ["durable", "missing", "wrong-pointer", "wrong-merge"])
+def test_second_split_merge_continuation_reuses_exact_formal_readback(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A later lost MERGE_RESULT response does not cause merge or formal replay."""
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy import scheduled_agent_effects as effects
+
+    source = WorkerRequest(138, "executor", "merge-implementation-pr")
+    original = _worker_result(action=source.action, role=source.role, result_kind="merged")
+    original["change"] = _CHANGE
+    raw = json.dumps(original, sort_keys=True)
+    record = _accepted_record(
+        raw, _effect_request(original), source=source, change=_CHANGE, result_kind="merged"
+    )
+    raw_before = record.raw_worker_result
+    head, merge, tree = "a" * 40, "b" * 40, "c" * 40
+    plan = make_carrier_plan(
+        repository=_REPOSITORY,
+        issue_number=source.issue_number,
+        change=_CHANGE,
+        action=source.action,
+        authorization_revision=_REVISION,
+        operation="pull-request-merge",
+        target={"pull_request_number": 167},
+        expected={},
+        requested={"expected_head_sha": head, "merge_method": "merge"},
+        expected_postcondition={},
+    )
+    qualified = carrier.QualifiedCarrierPlan(
+        record.request_comment_id, 900, 1, 902, "sha256:" + "a" * 64, plan
+    )
+    settled = carrier.SettledMergeCarrier(qualified, merge, tree)
+    formal = "\n".join(
+        (
+            "MERGE_RESULT",
+            "Workflow: #138",
+            f"Change: {_CHANGE}",
+            "Role: executor",
+            "Action: merge-implementation-pr",
+            "Result: MERGED",
+            f"Revision: {merge}",
+            f"Default-Branch-Revision: {merge}",
+            "Application-Correlation: "
+            + formal_application_correlation(
+                source,
+                change=_CHANGE,
+                result_kind="merged",
+                current_revision=merge,
+                request_comment_id=record.request_comment_id,
+            ),
+            "Repository-derived successor: Lead / finalize-change",
+        )
+    )
+    documents = [
+        {
+            "kind": "github-mutation",
+            "payload_json": json.dumps(
+                {
+                    "issue_number": 138,
+                    "operation": "pull-request-merge",
+                    "number": 167,
+                    "expected_head_sha": head,
+                    "merge_method": "merge",
+                    "readback_only": True,
+                }
+            ),
+            "derived": False,
+        },
+        {
+            "kind": "issue-comment",
+            "payload_json": json.dumps({"issue_number": 138, "body": formal}),
+            "derived": False,
+        },
+    ]
+    attempted_projection = dict(
+        original,
+        requested_effects=[
+            {"kind": document["kind"], "payload_json": document["payload_json"]}
+            for document in documents
+        ],
+    )
+    attempted_batch = effects.parse_effect_batch(
+        json.dumps(attempted_projection), source, authorized_change=_CHANGE
+    )
+    attempted_writes: list[StagedEffect] = []
+
+    def lose_formal_response(effect: StagedEffect) -> None:
+        assert effect.kind == "issue-comment"
+        attempted_writes.append(effect)
+        raise OSError("fixture HTTP response lost after formal write was entered")
+
+    interrupted = effects.apply_effect_batch(
+        attempted_batch,
+        fresh_preflight=lambda: _preflight(action=source.action, change=_CHANGE),
+        effect_guard=lambda _e: True,
+        apply_effect=lose_formal_response,
+        observe_postcondition=lambda effect: effect.kind == "github-mutation",
+        current_revision=merge,
+        accepted_intent=True,
+        allow_pending_continuation=True,
+    )
+    assert not interrupted.applied and len(attempted_writes) == 1
+    assert interrupted.recovery_evidence is not None
+    checkpoint = bridge._attempted_effect_checkpoint(attempted_batch, interrupted.recovery_evidence)
+    assert checkpoint == documents
+    failure = {
+        **bridge._recovery_failure_document(interrupted),
+        "attempted_effects": checkpoint,
+        "attempt_revision": merge,
+    }
+    initial_failure = {
+        "unfinished_boundary": "carrier-required",
+        "reason": "carrier_required",
+        "mutation_status": "not-complete",
+        "carrier_plan_id": plan.plan_id,
+        "completed_effect_indexes": [],
+        "completed_effect_sha256": [],
+    }
+    initial = bridge.ApplicationRecoveryArtifact(
+        run_id=900,
+        run_attempt=1,
+        job_id=901,
+        artifact_id=903,
+        artifact_digest="sha256:" + "b" * 64,
+        request_comment_id=record.request_comment_id,
+        accepted_decision_sha256="d" * 64,
+        failure_evidence_sha256=bridge._canonical_sha256(initial_failure),
+        recovery_episode_sha256="e" * 64,
+        recovery_attempt=1,
+        continuation_eligible=True,
+        document={
+            "failure_evidence": initial_failure,
+            "prior_failure_evidence_sha256": [],
+            "predecessor": None,
+            "trigger_comment_id": record.request_comment_id,
+        },
+    )
+    trigger = record.request_comment_id + 1
+    trigger_body = render_application_continuation_request(
+        repository=_REPOSITORY,
+        issue_number=source.issue_number,
+        original_request_comment_id=record.request_comment_id,
+        accepted_decision_sha256=initial.accepted_decision_sha256,
+        predecessor_run_id=initial.run_id,
+        predecessor_run_attempt=initial.run_attempt,
+        predecessor_job_id=initial.job_id,
+        predecessor_artifact_id=initial.artifact_id,
+        predecessor_artifact_digest=initial.artifact_digest,
+        failure_evidence_sha256=initial.failure_evidence_sha256,
+        recovery_episode_sha256=initial.recovery_episode_sha256,
+    )
+    trace = replace(
+        initial,
+        run_id=910,
+        job_id=911,
+        artifact_id=912,
+        recovery_attempt=2,
+        failure_evidence_sha256=bridge._canonical_sha256(failure),
+        document={
+            "failure_evidence": failure,
+            "trigger_comment_id": trigger,
+            "prior_failure_evidence_sha256": [initial.failure_evidence_sha256],
+            "predecessor": {
+                "run_id": initial.run_id,
+                "run_attempt": initial.run_attempt,
+                "job_id": initial.job_id,
+                "artifact_id": initial.artifact_id if case != "wrong-pointer" else 999,
+                "artifact_digest": initial.artifact_digest,
+                "failure_evidence_sha256": initial.failure_evidence_sha256,
+                "recovery_attempt": 1,
+            },
+        },
+    )
+    reads: list[str] = []
+    shard = 199
+    trigger_comment = {
+        "id": trigger,
+        "body": trigger_body,
+        "created_at": "2026-12-07T01:00:01Z",
+        "updated_at": "2026-12-07T01:00:01Z",
+        "issue_url": f"https://api.github.com/repos/{_REPOSITORY}/issues/{shard}",
+    }
+
+    def native_read(_repository: str, _token: str, path: str, **kwargs: object) -> object:
+        assert kwargs.get("method", "GET") == "GET"
+        reads.append(path)
+        if path == "":
+            return {"default_branch": "main"}
+        if path == f"issues/comments/{trigger}":
+            return trigger_comment
+        if path == f"issues/{shard}":
+            return {"number": shard}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(bridge, "_github_json", native_read)
+    monkeypatch.setattr(bridge, "_trusted_connector_comment", lambda *_: True)
+    monkeypatch.setattr(bridge, "is_runtime_checkin_issue", lambda issue: issue["number"] == shard)
+    monkeypatch.setattr(bridge, "_paged_github_list", lambda *_: (trigger_comment,))
+    monkeypatch.setattr(bridge, "_verified_zero_original_accepted_effects", lambda **_: True)
+    artifact_reads = []
+
+    def artifact_read(*_args: object, **kwargs: object) -> object:
+        artifact_reads.append(kwargs["run_id"])
+        assert kwargs["run_id"] == initial.run_id
+        return initial
+
+    monkeypatch.setattr(bridge, "read_application_recovery_artifact", artifact_read)
+
+    def merge_complete(*_a: object, **kwargs: object) -> bool:
+        assert kwargs["current_comment_id"] == trigger
+        assert kwargs["recovery"] == initial
+        if case == "wrong-merge":
+            return False
+        kwargs["on_complete"](settled)  # type: ignore[operator]
+        return True
+
+    monkeypatch.setattr(dispatch, "qualify_merge_carrier_continuation", merge_complete)
+    bindings = []
+
+    class ObserveRealFormal(effects.GitHubEffectAdapter):
+        def bind_settled_merge(self, settled_merge: carrier.SettledMergeCarrier) -> None:
+            super().bind_settled_merge(settled_merge)
+            bindings.append(settled_merge)
+
+        def observe_postcondition(self, effect: StagedEffect) -> bool:
+            assert effect.kind == "github-mutation"
+            assert self._settled_merge == settled
+            return True
+
+        def observe_issue_comment_source_ref(self, effect: StagedEffect) -> str | None:
+            assert json.loads(effect.payload_json)["body"] == formal
+            return "issues/comments/993" if case == "durable" else None
+
+    monkeypatch.setattr(bridge, "GitHubEffectAdapter", ObserveRealFormal)
+    proof = bridge.classify_accepted_read_only_effects(
+        record=record,
+        source=source,
+        recovery_evidence=failure,
+        repository=_REPOSITORY,
+        token="",
+        current_revision=merge,
+        default_branch="main",
+        recovery_artifact=trace,
+    )
+    assert (proof.continuation == "CONTINUE") is (case == "durable"), proof
+    assert record.raw_worker_result == raw_before
+    if case == "durable":
+        assert bindings == [settled]
+        assert artifact_reads == [initial.run_id]
+        assert proof.settled_merge == settled
+        assert proof.pending_frontier_proof is not None
+        assert proof.pending_frontier_proof.remaining_obligation == "SUCCESSOR"
+
+    # Check the real outer Dispatch reducer on the terminal second invocation;
+    # only its GitHub run/attempt artifact transport is substituted here.
+    app_run = {
+        "id": trace.run_id,
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": merge,
+    }
+    monkeypatch.setattr(dispatch, "_application_runs", lambda *_a, **_kw: (app_run,))
+    job = carrier.QualifiedApplicationJob(trace.job_id, "completed", "failure", None)
+    monkeypatch.setattr(
+        dispatch,
+        "github_complete_run_jobs",
+        lambda *_a, **_kw: carrier.QualifiedApplicationJobs(1, (job,)),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "read_application_recovery_artifact",
+        lambda *_a, **_kw: trace,
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_qualified_carrier_for_application_run",
+        lambda *_a, **_kw: None,
+    )
+    completion = dispatch._application_job(
+        _REPOSITORY,
+        "",
+        record.request_comment_id,
+        read=native_read,
+        record=record,
+        transport_comment_ids=(trigger,),
+        accepted_decision_sha256=trace.accepted_decision_sha256,
+        current_revision=merge,
+    )
+    assert (completion.reason == "application-completion-continuation-required") is (
+        case == "durable"
+    ), completion
+    assert completion.qualified_carrier is None
+    first_run = {
+        "id": initial.run_id,
+        "run_attempt": 1,
+        "display_title": dispatch.render_application_run_name(record.request_comment_id),
+    }
+    app_run["display_title"] = dispatch.render_application_run_name(trigger)
+    assert dispatch._continuation_leaf_comment_ids(
+        request_comment_id=record.request_comment_id,
+        continuation_predecessors={trigger: (initial.run_id, 1)},
+        workflow_runs=(first_run, app_run),
+    ) == (trigger,)
+    rival = trigger + 1
+    fork = dispatch._continuation_leaf_comment_ids(
+        request_comment_id=record.request_comment_id,
+        continuation_predecessors={trigger: (initial.run_id, 1), rival: (initial.run_id, 1)},
+        workflow_runs=(
+            first_run,
+            app_run,
+            {
+                "id": 921,
+                "run_attempt": 1,
+                "display_title": dispatch.render_application_run_name(rival),
+            },
+        ),
+    )
+    assert fork == (trigger, rival)  # the outer reducer rejects multiple leaves
+
+    if case != "durable":
+        return
+
+    # On admission, the exact original MERGE_RESULT remains the read-only
+    # boundary even if the subsequent fresh projection has different text.
+    # Exercise the real Effect engine twice, with and without that formal
+    # comment still visible at the final reobservation.
+    fresh_projection = dict(
+        original,
+        requested_effects=[
+            {
+                "kind": "issue-comment",
+                "payload_json": json.dumps({"issue_number": 138, "body": "MERGE_RESULT\nnew"}),
+            }
+        ],
+    )
+    restored = bridge._retain_completed_accepted_formal_effect(
+        json.dumps(fresh_projection),
+        failure=failure,
+        source=source,
+        change=_CHANGE,
+        result_kind="merged",
+        request_comment_id=record.request_comment_id,
+        settled_merge=settled,
+    )
+    assert restored is not None
+    app_batch = effects.parse_effect_batch(restored[0], source, authorized_change=_CHANGE)
+    assert app_batch.effects[1].payload_json == documents[1]["payload_json"]
+    for visible, already_routed in ((True, False), (True, True), (False, False)):
+        writes: list[StagedEffect] = []
+
+        def postcondition(
+            effect: StagedEffect,
+            visible: bool = visible,
+            already_routed: bool = already_routed,
+            writes: list[StagedEffect] = writes,
+        ) -> bool:
+            if effect.kind == "issue-comment":
+                return visible
+            if effect.kind == "github-mutation":
+                return True
+            return already_routed or effect in writes
+
+        result = effects.apply_effect_batch(
+            app_batch,
+            fresh_preflight=lambda: _preflight(action=source.action, change=_CHANGE),
+            effect_guard=lambda _e: True,
+            apply_effect=writes.append,
+            observe_postcondition=postcondition,
+            current_revision=merge,
+            accepted_intent=True,
+            allow_pending_continuation=True,
+            reconcile_only=True,
+            uncertain_effect_index=1,
+        )
+        assert result.applied is visible, result
+        assert [effect.kind for effect in writes] == (
+            ["routing-transition"] if visible and not already_routed else []
+        )
+
+
+def test_semantic_merge_projects_one_carrier_before_effect_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same observed merge supplies result revision and read-only effect."""
+    source = WorkerRequest(138, "executor", "merge-archive-pr")
+    raw = _worker_result(action=source.action, role=source.role, result_kind="merged")
+    raw.update(
+        issue_number=source.issue_number,
+        change=_CHANGE,
+        requested_effects=[],
+        _semantic_intent_version=2,
+    )
+    merge = "a" * 40
+    head = "b" * 40
+    reads: list[object] = []
+
+    def observe(**kwargs: object) -> dict[str, object]:
+        reads.append(kwargs["current_revision"])
+        return {
+            "number": 198,
+            "state": "closed",
+            "merged": True,
+            "merged_at": "2026-11-24T08:00:00Z",
+            "merge_commit_sha": merge,
+            "head": {"sha": head, "ref": f"agent/archive-{_CHANGE}"},
+        }
+
+    monkeypatch.setattr(bridge, "_fresh_merge_carrier", observe)
+    monkeypatch.setattr(bridge, "_fresh_branch_head", lambda *_: None)
+    projected = bridge._fresh_application_worker_result(
+        json.dumps(raw),
+        source=source,
+        change=_CHANGE,
+        repository=_REPOSITORY,
+        token=_REPOSITORY,
+        current_revision=_REVISION,
+        default_branch="main",
+        request_comment_id=123,
+    )
+    effects = json.loads(projected)["requested_effects"]
+    payloads = [json.loads(effect["payload_json"]) for effect in effects]
+    assert payloads[0]["readback_only"] is True
+    assert payloads[0]["expected_head_sha"] == head
+    assert f"Revision: {merge}" in payloads[1]["body"]
+    assert reads == [_REVISION]
+
+
+@pytest.mark.parametrize("first_failure", ["unavailable", "missing-merge-time"])
+def test_semantic_merge_does_not_project_formal_from_incomplete_carrier(
+    monkeypatch: pytest.MonkeyPatch, first_failure: str
+) -> None:
+    """A later GitHub observation cannot authorize a draft bound to fallback D."""
+    source = WorkerRequest(138, "executor", "merge-archive-pr")
+    raw = _worker_result(action=source.action, role=source.role, result_kind="merged")
+    raw.update(
+        issue_number=source.issue_number,
+        change=_CHANGE,
+        requested_effects=[],
+        _semantic_intent_version=2,
+    )
+    reads: list[object] = []
+
+    def observe(**kwargs: object) -> dict[str, object]:
+        reads.append(kwargs["current_revision"])
+        if len(reads) == 1 and first_failure == "unavailable":
+            raise RuntimeError("fresh carrier observation unavailable")
+        return {
+            "number": 198,
+            "state": "closed",
+            "merged": True,
+            "merged_at": None if len(reads) == 1 else "2026-11-24T08:00:00Z",
+            "merge_commit_sha": "a" * 40,
+            "head": {"sha": "b" * 40, "ref": f"agent/archive-{_CHANGE}"},
+        }
+
+    monkeypatch.setattr(bridge, "_fresh_merge_carrier", observe)
+    monkeypatch.setattr(bridge, "_fresh_branch_head", lambda *_: None)
+    with pytest.raises(RuntimeError, match="carrier observation"):
+        bridge._fresh_application_worker_result(
+            json.dumps(raw),
+            source=source,
+            change=_CHANGE,
+            repository=_REPOSITORY,
+            token=_REPOSITORY,
+            current_revision=_REVISION,
+            default_branch="main",
+            request_comment_id=123,
+        )
+    assert reads == [_REVISION]

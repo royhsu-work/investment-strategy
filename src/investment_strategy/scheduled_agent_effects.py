@@ -51,13 +51,18 @@ from investment_strategy.scheduled_agent_application_materialization import (
     prove_materialization,
 )
 from investment_strategy.scheduled_agent_archive_freshness import (
+    archive_canonical_changes_after_merge,
+    archive_owned_requirements_still_present,
+    archive_tree_blobs,
     archive_tree_evidence_complete,
     archive_tree_matches_change,
 )
 from investment_strategy.scheduled_agent_carrier import (
     CarrierPlan,
     CarrierRequired,
+    SettledMergeCarrier,
     carrier_pr_identity,
+    exact_merge_commit_matches,
     github_paginated_mappings,
     github_read_bytes_with_retry,
     github_write_bytes,
@@ -82,7 +87,9 @@ from investment_strategy.scheduled_agent_runtime import (
     normalize_github_issue,
 )
 from investment_strategy.scheduled_agent_validation_resource import (
+    OpenSpecReviewProjection,
     ValidationResourceTarget,
+    _blob_text,
     _content_sha_at,
     work_product_path_allowed,
 )
@@ -1285,6 +1292,7 @@ def _github_mutation_structurally_valid(
             not _valid_sha(payload.get("expected_head_sha"))
             or not isinstance(method, str)
             or method not in _ALLOWED_MERGE_METHODS
+            or ("readback_only" in payload and payload["readback_only"] is not True)
         ):
             return False
         presentation_keys = {"commit_title", "commit_message"} & set(payload)
@@ -2068,7 +2076,29 @@ class GitHubEffectAdapter:
         self._terminal_transitions: set[StagedEffect] = set()
         self._idempotent_merges: set[StagedEffect] = set()
         self._merge_metadata: dict[str, tuple[str, str]] = {}
+        self._merge_projections: dict[int, OpenSpecReviewProjection] = {}
+        self._settled_merge: SettledMergeCarrier | None = None
         self._materialization_targets: dict[StagedEffect, ValidationResourceTarget] = {}
+
+    def bind_settled_merge(self, settled: SettledMergeCarrier) -> None:
+        """Pin adapter reconciliation to the already-qualified immutable native object."""
+        binding = settled.qualified
+        plan = binding.plan
+        if (
+            self._settled_merge is not None
+            or not self.accepted_intent
+            or self.request_comment_id != binding.request_comment_id
+            or (plan.repository, plan.issue_number, plan.change, plan.action, plan.operation)
+            != (
+                self.repository,
+                self.source.issue_number,
+                self.authorized_change,
+                self.source.action,
+                "pull-request-merge",
+            )
+        ):
+            raise RuntimeError("settled merge is not the adapter's original accepted effect")
+        self._settled_merge = settled
 
     def bind_fresh_marker_admission(
         self,
@@ -2145,18 +2175,40 @@ class GitHubEffectAdapter:
             pr_number=pr_number,
             read=_github_json,
         )
-        return (
-            carrier.disposition == "QUALIFIED"
-            and carrier.branch == branch
-            and carrier.head_sha == revision
-            and _content_sha_at(
+        if (
+            carrier.branch != branch
+            or carrier.head_sha != revision
+            or _content_sha_at(
                 self.repository,
                 self.token,
                 path=f"openspec/changes/{self.authorized_change}/tasks.md",
                 revision=revision,
             )
-            == current_task_blob
+            != current_task_blob
+        ):
+            return False
+        if carrier.disposition == "QUALIFIED":
+            return True
+        # Formal delivery observes the exact live carrier; it does not write
+        # its ref. Apply the existing read-only projection for true divergence.
+        from investment_strategy.scheduled_agent_validation_resource import (
+            _prove_clean_diverged_openspec_target,
         )
+
+        try:
+            return (
+                _prove_clean_diverged_openspec_target(
+                    carrier,
+                    repository=self.repository,
+                    token=self.token,
+                    default_branch=self._default_branch() or "",
+                    expected_head=revision,
+                    expected_default=current_revision,
+                )
+                is not None
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
 
     def _delivery_gates_are_current(self) -> bool:
         """Re-observe the same qualified native gates before a new formal write."""
@@ -2264,6 +2316,7 @@ class GitHubEffectAdapter:
                 run_attempt=run_attempt,
                 read=_github_json,
                 observe_only=True,
+                bounded_current_marker=True,
             )
             return observation.outcome == "PASS" and bool(
                 _native_strict_marker_evidence(
@@ -2596,7 +2649,15 @@ class GitHubEffectAdapter:
         default_branch: str,
         *,
         allow_reconciliation: bool = False,
+        require_settled_review: bool = False,
     ) -> bool:
+        if self._settled_merge is not None and (
+            self._settled_merge.qualified.plan.target.get("pull_request_number") != number
+            or self._settled_merge.merge_commit_sha != payload.get("merge_commit_sha")
+            or payload.get("state") != "closed"
+            or payload.get("merged") is not True
+        ):
+            return False
         head = payload.get("head")
         base = payload.get("base")
         if not isinstance(head, Mapping) or not isinstance(base, Mapping):
@@ -2614,9 +2675,94 @@ class GitHubEffectAdapter:
                 current_revision=latest_default,
                 read=_github_json,
             )
+            projected = False
+            if self.source.action == "merge-implementation-pr":
+                from investment_strategy.scheduled_agent_validation_resource import (
+                    _prove_clean_diverged_openspec_target,
+                    openspec_review_needs_integration,
+                )
+
+                open_diverged = payload.get(
+                    "state"
+                ) == "open" and openspec_review_needs_integration(decision)
+                settled = (
+                    decision.disposition == "HISTORICAL_MERGED"
+                    and payload.get("state") == "closed"
+                    and payload.get("merged") is True
+                )
+                # Carrier discovery can find a closed PR without qualifying the
+                # merge consequence. Only the effect path consumes the review
+                # predecessor before accepting that occurrence as readback.
+                if open_diverged or (settled and require_settled_review):
+                    reviewed = current_reviewed_implementation_head(
+                        self.repository,
+                        self.token,
+                        source=self.source,
+                        change=observation.change,
+                        current_revision=latest_default,
+                        read=_github_json,
+                    )
+                    if reviewed is not None and reviewed.integration_tree is not None:
+                        if reviewed.head_sha != decision.head_sha:
+                            return False
+                        if settled:
+                            # Rebuild from the formal predecessor even after
+                            # split Carrier or a lost response, not from the
+                            # open PR proof kept in a previous process.
+                            merged_sha = payload.get("merge_commit_sha")
+                            if not _valid_sha(merged_sha) or (
+                                reviewed.merged_sha is not None
+                                and reviewed.merged_sha != merged_sha
+                            ):
+                                return False
+                            commit = _github_json(
+                                self.repository, self.token, f"git/commits/{merged_sha}"
+                            )
+                            if not exact_merge_commit_matches(
+                                commit,
+                                revision=merged_sha,
+                                default=reviewed.default_revision,
+                                head=reviewed.head_sha,
+                                tree=reviewed.integration_tree,
+                            ):
+                                return False
+                        else:
+                            if (
+                                reviewed.merged_sha is not None
+                                or reviewed.default_revision != latest_default
+                                or payload.get("draft") is not False
+                            ):
+                                return False
+                            proof = self._merge_projections.get(number)
+                            if proof is None or (
+                                proof.head_sha,
+                                proof.default_revision,
+                                proof.integrated_tree,
+                            ) != (reviewed.head_sha, latest_default, reviewed.integration_tree):
+                                try:
+                                    proof = _prove_clean_diverged_openspec_target(
+                                        decision,
+                                        repository=self.repository,
+                                        token=self.token,
+                                        default_branch=default_branch,
+                                        expected_head=reviewed.head_sha,
+                                        expected_default=latest_default,
+                                        expected_pr_identity=carrier_pr_identity(payload),
+                                    )
+                                except (OSError, RuntimeError, ValueError):
+                                    return False
+                            if proof is None or proof.integrated_tree != reviewed.integration_tree:
+                                return False
+                            self._merge_projections[number] = proof
+                            projected = True
+                    elif decision.disposition == "RECONCILIATION_REQUIRED" or (
+                        settled and reviewed is None
+                    ):
+                        return False
             return bool(
                 (
                     decision.qualified
+                    or projected
                     or (
                         self.source.action == "merge-implementation-pr"
                         and decision.disposition == "HISTORICAL_MERGED"
@@ -2826,6 +2972,7 @@ class GitHubEffectAdapter:
         *,
         require_open: bool,
         allow_reconciliation: bool = False,
+        require_settled_review: bool = False,
     ) -> Mapping[str, object] | None:
         observation = self._authorized_issue_observation()
         default_branch = self._default_branch()
@@ -2838,6 +2985,7 @@ class GitHubEffectAdapter:
             observation,
             default_branch,
             allow_reconciliation=allow_reconciliation,
+            require_settled_review=require_settled_review,
         ):
             return None
         if require_open and (payload.get("state") != "open" or payload.get("merged") is True):
@@ -3131,6 +3279,7 @@ class GitHubEffectAdapter:
             else self._source_pull_request(
                 number,
                 require_open=operation != "pull-request-merge",
+                require_settled_review=operation == "pull-request-merge",
                 allow_reconciliation=operation == "pull-request-update",
             )
         )
@@ -3189,6 +3338,12 @@ class GitHubEffectAdapter:
                 "merged": True,
                 "head_sha": payload.get("expected_head_sha"),
             }
+            if projection := self._merge_projections.get(number):
+                expected_postcondition["merged_tree_sha"] = projection.integrated_tree
+                expected_postcondition["merged_parents"] = [
+                    projection.default_revision,
+                    projection.head_sha,
+                ]
             if effective_message is not None:
                 expected_postcondition["merge_commit_message"] = effective_message
         else:
@@ -3208,6 +3363,10 @@ class GitHubEffectAdapter:
         if payload is None:
             return None
         operation = payload.get("operation")
+        if operation == "pull-request-merge" and (
+            payload.get("readback_only") is True or self._settled_merge is not None
+        ):
+            return None
         if operation not in {
             "pull-request-create",
             "pull-request-update",
@@ -3237,6 +3396,7 @@ class GitHubEffectAdapter:
             else self._source_pull_request(
                 number,
                 require_open=operation != "pull-request-merge",
+                require_settled_review=operation == "pull-request-merge",
                 allow_reconciliation=operation == "pull-request-update",
             )
         )
@@ -3590,7 +3750,9 @@ class GitHubEffectAdapter:
         if operation == "pull-request-merge":
             number = cast(int, payload["number"])
             expected_head_sha = cast(str, payload["expected_head_sha"])
-            pr_state = self._source_pull_request(number, require_open=False)
+            pr_state = self._source_pull_request(
+                number, require_open=False, require_settled_review=True
+            )
             if pr_state is None or _pull_request_head_sha(pr_state) != expected_head_sha:
                 return False
             if self._historical_merged_pr(pr_state, expected_head_sha):
@@ -3604,7 +3766,12 @@ class GitHubEffectAdapter:
                     return False
                 self._merge_metadata[key] = metadata
                 return True
-            return pr_state.get("state") == "open" and pr_state.get("merged") is not True
+            return (
+                payload.get("readback_only") is not True
+                and self._settled_merge is None
+                and pr_state.get("state") == "open"
+                and pr_state.get("merged") is not True
+            )
         if operation in {"pull-request-update", "pull-request-ready"}:
             number = cast(int, payload["number"])
             fields = payload.get("fields")
@@ -4111,7 +4278,9 @@ class GitHubEffectAdapter:
         if operation == "pull-request-merge":
             number = cast(int, payload["number"])
             expected_head_sha = cast(str, payload["expected_head_sha"])
-            current = self._source_pull_request(number, require_open=False)
+            current = self._source_pull_request(
+                number, require_open=False, require_settled_review=True
+            )
             if current is None or _pull_request_head_sha(current) != expected_head_sha:
                 raise RuntimeError("pull request merge source became stale")
             if self._historical_merged_pr(current, expected_head_sha):
@@ -4122,6 +4291,8 @@ class GitHubEffectAdapter:
                 )
                 self._idempotent_merges.add(effect)
                 return
+            if payload.get("readback_only") is True or self._settled_merge is not None:
+                raise RuntimeError("merged pull request readback is no longer observed")
             if current.get("state") != "open" or current.get("merged") is True:
                 raise RuntimeError("pull request merge source is not open")
             raise CarrierRequired(self._carrier_plan_for_github_mutation(payload))
@@ -4590,7 +4761,9 @@ class GitHubEffectAdapter:
                 and _pull_request_head_sha(current) == payload.get("expected_head_sha")
             )
         if operation == "pull-request-merge":
-            current = self._source_pull_request(cast(int, payload["number"]), require_open=False)
+            current = self._source_pull_request(
+                cast(int, payload["number"]), require_open=False, require_settled_review=True
+            )
             if current is None or not self._historical_merged_pr(
                 current,
                 cast(str, payload["expected_head_sha"]),
@@ -4892,13 +5065,63 @@ def merged_pr_readiness_complete(
         f"compare/{cast(str, pull_request['merge_commit_sha'])}...{current_revision}",
     )
     base_commit = comparison.get("base_commit") if isinstance(comparison, Mapping) else None
-    return bool(
+    if not (
         isinstance(comparison, Mapping)
         and comparison.get("status") in {"ahead", "identical"}
         and comparison.get("behind_by") == 0
         and isinstance(base_commit, Mapping)
         and base_commit.get("sha") == pull_request.get("merge_commit_sha")
-    )
+    ):
+        return False
+    if action != "finalize-archive":
+        return True
+
+    # An observed merge is permanent evidence even when reverted. Completion
+    # consumes the still-present archive, not only that historical occurrence.
+    def tree_at(commit: object) -> object:
+        tree = commit.get("tree") if isinstance(commit, Mapping) else None
+        tree_sha = tree.get("sha") if isinstance(tree, Mapping) else None
+        if not _valid_sha(tree_sha):
+            return None
+        return _github_json(repository, token, f"git/trees/{tree_sha}?recursive=1")
+
+    merged_revision = cast(str, pull_request["merge_commit_sha"])
+    try:
+        merge_commit = _github_json(repository, token, f"git/commits/{merged_revision}")
+        merged_tree = tree_at(merge_commit)
+        current_tree = (
+            merged_tree
+            if current_revision == merged_revision
+            else tree_at(_github_json(repository, token, f"git/commits/{current_revision}"))
+        )
+        affected = archive_canonical_changes_after_merge(merged_tree, current_tree, change)
+        if affected is None:
+            return False
+        if not affected:
+            return True
+        parents = merge_commit.get("parents") if isinstance(merge_commit, Mapping) else None
+        if not isinstance(parents, list) or not parents or not isinstance(parents[0], Mapping):
+            return False
+        parent = parents[0].get("sha")
+        if not _valid_sha(parent):
+            return False
+        parent_tree = archive_tree_blobs(
+            tree_at(_github_json(repository, token, f"git/commits/{parent}"))
+        )
+        if parent_tree is None:
+            return False
+
+        def text_at(blob: str | None) -> str | None:
+            return None if blob is None else _blob_text(repository, token, blob)
+
+        return all(
+            archive_owned_requirements_still_present(
+                text_at(parent_tree.get(path)), text_at(archived), text_at(live)
+            )
+            for path, (archived, live) in affected.items()
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _fresh_materialization_target(

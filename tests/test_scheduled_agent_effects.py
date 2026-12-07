@@ -28,7 +28,12 @@ from investment_strategy.scheduled_agent_action_model import (
     role_for,
 )
 from investment_strategy.scheduled_agent_application_materialization import MaterializationProof
-from investment_strategy.scheduled_agent_carrier import CarrierRequired, make_carrier_plan
+from investment_strategy.scheduled_agent_carrier import (
+    CarrierRequired,
+    QualifiedCarrierPlan,
+    SettledMergeCarrier,
+    make_carrier_plan,
+)
 from investment_strategy.scheduled_agent_effect_contract import (
     allowed_github_mutation_operations,
 )
@@ -160,6 +165,7 @@ def test_merged_readiness_survives_formal_post_and_successor_route(
             result_kind="pass",
             successor=("executor", "merge-implementation-pr"),
             revision=head_sha,
+            integration_tree=None,
             default_branch_revision=_REVISION,
         ),
         SimpleNamespace(
@@ -171,6 +177,7 @@ def test_merged_readiness_survives_formal_post_and_successor_route(
             result_kind="merged",
             successor=("lead", "finalize-change"),
             revision=merge_sha,
+            integration_tree=None,
             default_branch_revision=_REVISION,
         ),
     )
@@ -2775,8 +2782,10 @@ def test_worker_cannot_mutate_reserved_authority_labels(label: str) -> None:
     assert not supported_effect_guard(source, effect)
 
 
+@pytest.mark.parametrize("readback_only", [False, True])
 def test_merged_carrier_merge_is_idempotent_without_put(
     monkeypatch: pytest.MonkeyPatch,
+    readback_only: bool,
 ) -> None:
     change = "prevent-native-closing-bypass"
     source = WorkerRequest(159, "executor", "merge-implementation-pr")
@@ -2876,7 +2885,7 @@ def test_merged_carrier_merge_is_idempotent_without_put(
     monkeypatch.setattr(
         adapter,
         "_source_pull_request",
-        lambda _number, require_open: pr,
+        lambda _number, *, require_open, require_settled_review: pr,
     )
     effect = StagedEffect(
         kind="github-mutation",
@@ -2887,6 +2896,7 @@ def test_merged_carrier_merge_is_idempotent_without_put(
                 "number": 167,
                 "expected_head_sha": expected_head,
                 "merge_method": "merge",
+                **({"readback_only": True} if readback_only else {}),
             }
         ),
     )
@@ -6656,3 +6666,266 @@ def test_legacy_322_untrusted_forward_mapping_cannot_release_original_effects() 
         accepted_intent=True,
         forward_correction_satisfaction=correction_mapping,
     )
+
+
+@pytest.mark.parametrize("case", ["exact", "wrong-tree", "stale-default", "no-proof"])
+def test_open_overlap_merge_consumes_exact_independent_review_projection(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from investment_strategy import scheduled_agent_validation_resource as validation
+
+    repository, issue, number = "royhsu-work/investment-strategy", 138, 353
+    change = _CHANGE
+    head = "a" * 40
+    tree = "b" * 40
+    source = WorkerRequest(issue, "executor", "merge-implementation-pr")
+    adapter = GitHubEffectAdapter(
+        repository, "", source, authorized_change=change, current_revision=_REVISION
+    )
+    pr = {
+        "number": number,
+        "state": "open",
+        "merged": False,
+        "body": f"Refs #{issue}",
+        "draft": False,
+        "head": {"sha": head, "ref": f"agent/{change}", "repo": {"full_name": repository}},
+        "base": {"ref": "main", "sha": _REVISION, "repo": {"full_name": repository}},
+    }
+    decision = SimpleNamespace(
+        disposition="RECONCILIATION_REQUIRED",
+        qualified=False,
+        head_sha=head,
+        reason="initial-carrier-requires-default-reconciliation",
+        branch=f"agent/{change}",
+        default_branch="main",
+        default_revision=_REVISION,
+    )
+    monkeypatch.setattr(adapter, "_default_branch_revision", lambda *_: _REVISION)
+    monkeypatch.setattr(effects, "qualify_implementation_carrier", lambda **_: decision)
+    monkeypatch.setattr(
+        effects,
+        "current_reviewed_implementation_head",
+        lambda *_, **__: (
+            SimpleNamespace(
+                head_sha=head,
+                merged_sha=None,
+                default_revision=_REVISION if case != "stale-default" else "f" * 40,
+                integration_tree=tree if case != "wrong-tree" else "f" * 40,
+            )
+            if case != "no-proof"
+            else None
+        ),
+    )
+
+    def projection(candidate: object, **kwargs: object) -> object:
+        assert candidate is decision
+        assert kwargs["expected_head"] == head
+        assert kwargs["expected_default"] == _REVISION
+        return validation.OpenSpecReviewProjection(
+            repository,
+            number,
+            change,
+            f"agent/{change}",
+            head,
+            "main",
+            _REVISION,
+            "c" * 40,
+            tree,
+        )
+
+    monkeypatch.setattr(validation, "_prove_clean_diverged_openspec_target", projection)
+    observation = SimpleNamespace(change=change, routing=("executor", "merge-implementation-pr"))
+    assert adapter._pull_request_matches_source(
+        pr, number, cast(GitHubIssueObservation, observation), "main"
+    ) is (case == "exact")
+
+
+@pytest.mark.parametrize("wrong", [None, "parent", "tree", "absent-review"])
+def test_fresh_effect_adapter_reads_back_projected_merge_without_old_process(
+    monkeypatch: pytest.MonkeyPatch, wrong: str | None
+) -> None:
+    repository = "royhsu-work/investment-strategy"
+    head, tree, merged = "a" * 40, "b" * 40, "c" * 40
+    source = WorkerRequest(138, "executor", "merge-implementation-pr")
+    adapter = GitHubEffectAdapter(
+        repository,
+        "",
+        source,
+        authorized_change=_CHANGE,
+        current_revision=merged,
+        accepted_intent=True,
+    )
+    branch = f"agent/{_CHANGE}"
+    pr = {
+        "number": 353,
+        "state": "closed",
+        "merged": True,
+        "draft": False,
+        "merged_at": "2026-12-07T13:15:00Z",
+        "merge_commit_sha": merged,
+        "head": {"sha": head, "ref": branch, "repo": {"full_name": repository}},
+        "base": {"ref": "main", "repo": {"full_name": repository}},
+    }
+    point = SimpleNamespace(change=_CHANGE, routing=(source.role, source.action))
+    monkeypatch.setattr(adapter, "_authorized_issue_observation", lambda *_: point)
+    monkeypatch.setattr(adapter, "_default_branch", lambda: "main")
+    monkeypatch.setattr(adapter, "_default_branch_revision", lambda *_: merged)
+    monkeypatch.setattr(
+        effects,
+        "qualify_implementation_carrier",
+        lambda **_: SimpleNamespace(
+            disposition="HISTORICAL_MERGED",
+            qualified=False,
+            head_sha=head,
+            branch=branch,
+        ),
+    )
+    monkeypatch.setattr(
+        effects,
+        "current_reviewed_implementation_head",
+        lambda *_, **__: (
+            None
+            if wrong == "absent-review"
+            else SimpleNamespace(
+                head_sha=head,
+                merged_sha=None,
+                default_revision=_REVISION,
+                integration_tree=tree,
+            )
+        ),
+    )
+    reads = []
+
+    def read(_repo: str, _token: str, path: str, **kwargs: object) -> object:
+        assert kwargs.get("method", "GET") == "GET"
+        reads.append(path)
+        if path == "pulls/353":
+            return pr
+        if path == f"git/commits/{merged}":
+            return {
+                "sha": merged,
+                "tree": {"sha": tree if wrong != "tree" else "f" * 40},
+                "parents": [{"sha": _REVISION if wrong != "parent" else "f" * 40}, {"sha": head}],
+            }
+        pytest.fail(f"unexpected read {path}")
+
+    monkeypatch.setattr(effects, "_github_json", read)
+    payload = {"operation": "pull-request-merge", "number": 353, "expected_head_sha": head}
+    staged = StagedEffect("github-mutation", json.dumps(payload))
+    assert not adapter._merge_projections
+    assert adapter._observe_github_mutation(staged, payload) is (wrong is None)
+    assert reads == ["pulls/353"] + ([] if wrong == "absent-review" else [f"git/commits/{merged}"])
+
+
+def test_closed_merge_readback_cannot_offer_carrier_if_reobservation_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = WorkerRequest(159, "executor", "merge-implementation-pr")
+    head = "b" * 40
+    adapter = GitHubEffectAdapter(
+        "owner/repo",
+        "",
+        source,
+        authorized_change="prevent-native-closing-bypass",
+        current_revision=_REVISION,
+    )
+    payload = {
+        "issue_number": 159,
+        "operation": "pull-request-merge",
+        "number": 167,
+        "expected_head_sha": head,
+        "merge_method": "merge",
+        "readback_only": True,
+    }
+    effect = StagedEffect("github-mutation", json.dumps(payload))
+    monkeypatch.setattr(
+        adapter,
+        "_authorized_issue_observation",
+        lambda: SimpleNamespace(change="prevent-native-closing-bypass"),
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_source_pull_request",
+        lambda *_a, **_kw: {"state": "open", "merged": False, "head": {"sha": head}},
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_carrier_plan_for_github_mutation",
+        lambda *_: pytest.fail("readback tried to authorize a Carrier"),
+    )
+    monkeypatch.setattr(
+        effects,
+        "_github_json",
+        lambda *_a, **_kw: pytest.fail("unexpected GitHub operation"),
+    )
+    assert not adapter._guard_github_mutation(payload)
+    assert adapter.carrier_plan_if_required(effect) is None
+    assert not adapter._observe_github_mutation(effect, payload)
+    with pytest.raises(RuntimeError, match="merge.*readback"):
+        adapter._apply_github_mutation(effect, payload)
+
+
+def test_closed_merge_adapter_keeps_early_accepted_native_object_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = "owner/repo"
+    change = "prevent-native-closing-bypass"
+    source = WorkerRequest(159, "executor", "merge-archive-pr")
+    branch = f"agent/archive-{change}"
+    head = "b" * 40
+    settled = "c" * 40
+    competing = "d" * 40
+    plan = make_carrier_plan(
+        repository=repo,
+        issue_number=159,
+        change=change,
+        action=source.action,
+        authorization_revision=_REVISION,
+        operation="pull-request-merge",
+        target={"pull_request_number": 167},
+        expected={},
+        requested={"expected_head_sha": head, "merge_method": "merge"},
+        expected_postcondition={},
+    )
+    adapter = GitHubEffectAdapter(
+        repo,
+        "",
+        source,
+        authorized_change=change,
+        current_revision=competing,
+        request_comment_id=900,
+        accepted_intent=True,
+    )
+    adapter.bind_settled_merge(
+        SettledMergeCarrier(
+            QualifiedCarrierPlan(900, 901, 1, 902, "0" * 64, plan), settled, "e" * 40
+        )
+    )
+    observation = SimpleNamespace(change=change)
+    pr = {
+        "number": 167,
+        "state": "closed",
+        "merged": True,
+        "body": "Refs #159",
+        "merge_commit_sha": settled,
+        "merged_at": "2026-08-27T06:00:00Z",
+        "head": {"ref": branch, "sha": head, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "repo": {"full_name": repo}},
+    }
+    monkeypatch.setattr(adapter, "_authorized_issue_observation", lambda: observation)
+    monkeypatch.setattr(adapter, "_default_branch", lambda: "main")
+    monkeypatch.setattr(effects, "_github_json", lambda *_a, **_kw: pr)
+    payload = {
+        "issue_number": 159,
+        "operation": "pull-request-merge",
+        "number": 167,
+        "expected_head_sha": head,
+        "merge_method": "merge",
+    }
+    effect = StagedEffect("github-mutation", json.dumps(payload))
+    assert adapter._observe_github_mutation(effect, payload)
+    pr["merge_commit_sha"] = competing
+    assert not adapter._observe_github_mutation(effect, payload)
+    assert adapter.carrier_plan_if_required(effect) is None
+    with pytest.raises(RuntimeError, match="merge source became stale"):
+        adapter._apply_github_mutation(effect, payload)

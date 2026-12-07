@@ -31,6 +31,8 @@ from investment_strategy.scheduled_agent_action_model import (
 )
 from investment_strategy.scheduled_agent_application_materialization import MaterializationProof
 from investment_strategy.scheduled_agent_carrier import (
+    SettledMergeCarrier,
+    exact_merge_commit_matches,
     github_paginated_mappings,
     github_read_bytes_with_retry,
 )
@@ -87,6 +89,7 @@ class MergeAcceptanceSnapshot:
     human_input_fresh: bool
     complete: bool
     historical_merged_carrier_allowed: bool = False
+    exact_accepted_merge_observed: bool = False
 
 
 def _failed_merge_predicates(snapshot: MergeAcceptanceSnapshot) -> tuple[str, ...]:
@@ -95,14 +98,9 @@ def _failed_merge_predicates(snapshot: MergeAcceptanceSnapshot) -> tuple[str, ..
         "current_carrier": snapshot.pr_open or snapshot.historical_merged_carrier_allowed,
         "exact_head": snapshot.current_head_sha == snapshot.expected_head_sha,
         "exact_review": snapshot.reviewer_pass_head_sha == snapshot.expected_head_sha,
-        # A proven historical carrier has already produced the exact merge
-        # consequence.  Later check runs belong to a later workflow boundary
-        # (for example archive evaluation) and cannot invalidate this
-        # idempotent recovery path.  Open carriers still require current
-        # checks before mutation.
-        "required_checks": (
-            snapshot.required_checks_pass or snapshot.historical_merged_carrier_allowed
-        ),
+        # Merely observing a closed PR does not waive the fresh Action's
+        # checks. Only readback of its exact previously accepted effect does.
+        "required_checks": snapshot.required_checks_pass or snapshot.exact_accepted_merge_observed,
         "non_closing_linkage": snapshot.non_closing_linkage,
         "native_closing_preflight": snapshot.native_closing_preflight_allowed,
         "no_contradiction": not snapshot.contradictory_evidence,
@@ -184,8 +182,8 @@ def _latest_matching_pass(
     required_review_action: str,
     issue_number: int,
     change: str,
-) -> tuple[str | None, str | None, datetime | None, bool, bool, str | None]:
-    records: list[tuple[datetime, int, str, str, str, str | None]] = []
+) -> tuple[str | None, str | None, datetime | None, bool, bool, str | None, str | None]:
+    records: list[tuple[datetime, int, str, str, str, str | None, str | None]] = []
     complete = True
     for comment in comments:
         body = comment.get("body")
@@ -215,6 +213,13 @@ def _latest_matching_pass(
         ):
             complete = False
             continue
+        tree = event.integration_tree
+        if tree is None and any(
+            re.search(r"(?<!\S)Integration-Tree:", evidence)
+            for evidence in _field_values(body, "Evidence")
+        ):
+            complete = False
+            continue
         records.append(
             (
                 created_at,
@@ -223,6 +228,7 @@ def _latest_matching_pass(
                 event.result_kind.upper().replace("-", "_"),
                 event.revision,
                 event.default_branch_revision,
+                tree,
             )
         )
 
@@ -231,7 +237,7 @@ def _latest_matching_pass(
         record for record in matching if record[3] == "PASS" and record[2] == required_review_action
     ]
     if not passes:
-        return None, None, None, False, complete, None
+        return None, None, None, False, complete, None, None
 
     latest_pass = max(passes, key=lambda item: (item[0], item[1]))
     later_contradiction = any(
@@ -247,6 +253,7 @@ def _latest_matching_pass(
         later_contradiction,
         complete,
         latest_pass[5],
+        latest_pass[6],
     )
 
 
@@ -504,6 +511,9 @@ def _historical_merged_carrier_allowed(
     current_revision: str | None,
     expected_branch: str | None,
     reviewer_pass_default_branch_revision: str | None = None,
+    reviewer_pass_integration_tree: str | None = None,
+    expected_accepted_merge_commit: str | None = None,
+    accepted_merge_message: str | None = None,
 ) -> bool:
     if (
         not _is_historical_merged_carrier(payload)
@@ -533,15 +543,39 @@ def _historical_merged_carrier_allowed(
     ):
         return False
     merge_commit_sha = payload.get("merge_commit_sha")
-    if not _valid_sha(merge_commit_sha) or not _default_branch_contains_commit(
-        repository,
-        token,
-        merge_commit_sha=cast(str, merge_commit_sha),
-        default_branch=default_branch,
+    if (
+        not _valid_sha(merge_commit_sha)
+        or (
+            expected_accepted_merge_commit is not None
+            and merge_commit_sha != expected_accepted_merge_commit
+        )
+        or not _default_branch_contains_commit(
+            repository,
+            token,
+            merge_commit_sha=cast(str, merge_commit_sha),
+            default_branch=default_branch,
+        )
     ):
         return False
-    if not _valid_sha(merge_commit_sha):
-        return False
+    if reviewer_pass_integration_tree is not None:
+        # Read the occurrence's immutable Git objects. This is evidence of
+        # the settled effect, not authority to reuse PASS for a new merge.
+        if not _valid_sha(reviewer_pass_default_branch_revision):
+            return False
+        try:
+            commit = _github_json(repository, token, f"git/commits/{merge_commit_sha}")
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return exact_merge_commit_matches(
+            commit,
+            revision=merge_commit_sha,
+            default=reviewer_pass_default_branch_revision,
+            head=expected_head_sha,
+            tree=reviewer_pass_integration_tree,
+        ) and (
+            accepted_merge_message is None
+            or (isinstance(commit, Mapping) and commit.get("message") == accepted_merge_message)
+        )
     return _historical_review_baseline_is_compatible(
         payload,
         repository=repository,
@@ -573,6 +607,7 @@ def acquire_merge_acceptance_snapshot(
     expected_branch: str | None = None,
     commit_title: str | None = None,
     commit_message: str | None = None,
+    settled_accepted_merge: SettledMergeCarrier | None = None,
 ) -> MergeAcceptanceSnapshot:
     """Acquire current GitHub evidence for one staged merge immediately before application."""
 
@@ -598,6 +633,7 @@ def acquire_merge_acceptance_snapshot(
         contradiction,
         review_complete,
         reviewer_pass_default_branch_revision,
+        reviewer_pass_integration_tree,
     ) = _latest_matching_pass(
         comments,
         expected_head_sha,
@@ -623,22 +659,99 @@ def acquire_merge_acceptance_snapshot(
     )
     native_complete = native_result.disposition is not NativeClosingDisposition.FAIL_CLOSED
     historical_merged_carrier_allowed = False
+    accepted_projection_matches = False
     if pr.get("state") != "open":
-        historical_merged_carrier_allowed = _historical_merged_carrier_allowed(
-            pr,
-            repository=repository,
-            token=token,
-            expected_head_sha=expected_head_sha,
-            current_revision=current_revision,
-            expected_branch=expected_branch,
-            reviewer_pass_default_branch_revision=reviewer_pass_default_branch_revision,
+        plan = None if settled_accepted_merge is None else settled_accepted_merge.qualified.plan
+        accepted_pr = None if plan is None else plan.expected.get("pull_request")
+        accepted_head = accepted_pr.get("head") if isinstance(accepted_pr, Mapping) else None
+        accepted_branch = accepted_head.get("ref") if isinstance(accepted_head, Mapping) else None
+        accepted_post = None if plan is None else plan.expected_postcondition
+        required_action = next(
+            (
+                action
+                for action, reviewer in _MERGE_REVIEW_ACTION.items()
+                if reviewer == required_review_action
+            ),
+            None,
         )
+        accepted_projection_matches = (
+            plan is not None
+            and settled_accepted_merge is not None
+            and _valid_sha(settled_accepted_merge.merge_commit_sha)
+            and _valid_sha(settled_accepted_merge.merge_tree_sha)
+            and required_action is not None
+            and (plan.repository, plan.issue_number, plan.change, plan.action, plan.operation)
+            == (repository, issue_number, change, required_action, "pull-request-merge")
+            and merge_strategy is MergeStrategy.MERGE
+            and plan.target.get("pull_request_number") == pr_number == pr.get("number")
+            and isinstance(accepted_branch, str)
+            and (expected_branch is None or accepted_branch == expected_branch)
+            and plan.requested.get("expected_head_sha") == expected_head_sha
+            and plan.requested.get("merge_method") == "merge"
+            and plan.authorization_revision == reviewer_pass_default_branch_revision
+            and accepted_post is not None
+            and (
+                (
+                    required_action == "merge-implementation-pr"
+                    and _valid_sha(reviewer_pass_integration_tree)
+                    and accepted_post.get("merged_tree_sha")
+                    == reviewer_pass_integration_tree
+                    == settled_accepted_merge.merge_tree_sha
+                    and accepted_post.get("merged_parents")
+                    == [reviewer_pass_default_branch_revision, expected_head_sha]
+                )
+                or (
+                    reviewer_pass_integration_tree is None
+                    and "merged_tree_sha" not in accepted_post
+                    and "merged_parents" not in accepted_post
+                    and accepted_post.get("pr") == pr_number
+                    and accepted_post.get("head_sha") == expected_head_sha
+                    and accepted_post.get("state") == "closed"
+                    and accepted_post.get("merged") is True
+                )
+            )
+        )
+        if accepted_projection_matches or reviewer_pass_default_branch_revision == current_revision:
+            historical_merged_carrier_allowed = _historical_merged_carrier_allowed(
+                pr,
+                repository=repository,
+                token=token,
+                expected_head_sha=expected_head_sha,
+                current_revision=current_revision,
+                expected_branch=(
+                    cast(str, accepted_branch) if accepted_projection_matches else expected_branch
+                ),
+                reviewer_pass_default_branch_revision=reviewer_pass_default_branch_revision,
+                reviewer_pass_integration_tree=(
+                    settled_accepted_merge.merge_tree_sha
+                    if accepted_projection_matches and settled_accepted_merge is not None
+                    else reviewer_pass_integration_tree
+                ),
+                expected_accepted_merge_commit=(
+                    settled_accepted_merge.merge_commit_sha
+                    if accepted_projection_matches and settled_accepted_merge is not None
+                    else None
+                ),
+                accepted_merge_message=(
+                    cast(str | None, accepted_post.get("merge_commit_message"))
+                    if accepted_projection_matches and accepted_post is not None
+                    else None
+                ),
+            )
     complete = (
         identity_complete
         and review_complete
-        and checks_complete
+        and (checks_complete or (accepted_projection_matches and historical_merged_carrier_allowed))
         and human_complete
         and native_complete
+        and (
+            reviewer_pass_integration_tree is None
+            or pr.get("state") != "open"
+            or (
+                reviewer_pass_default_branch_revision == current_revision
+                and merge_strategy is MergeStrategy.MERGE
+            )
+        )
     )
 
     return MergeAcceptanceSnapshot(
@@ -653,6 +766,9 @@ def acquire_merge_acceptance_snapshot(
         human_input_fresh=human_fresh,
         complete=complete,
         historical_merged_carrier_allowed=historical_merged_carrier_allowed,
+        exact_accepted_merge_observed=(
+            accepted_projection_matches and historical_merged_carrier_allowed
+        ),
     )
 
 
@@ -664,6 +780,7 @@ def _merge_effect_allows(
     token: str,
     current_revision: str | None = None,
     expected_change: str | None = None,
+    settled_accepted_merge: SettledMergeCarrier | None = None,
     on_rejection: Callable[[ApplicationRejection], None] | None = None,
 ) -> bool:
     """Freshly re-evaluate one merge effect at the mutation-adjacent boundary."""
@@ -717,6 +834,7 @@ def _merge_effect_allows(
         required_review_action=required_review_action,
         current_revision=current_revision,
         expected_branch=expected_branch,
+        settled_accepted_merge=settled_accepted_merge,
         commit_title=cast(str | None, payload.get("commit_title"))
         if "commit_title" in payload
         else None,
@@ -725,6 +843,10 @@ def _merge_effect_allows(
         else None,
     )
     failed = _failed_merge_predicates(snapshot)
+    if payload.get("readback_only") is True and snapshot.pr_open:
+        failed = (*failed, "closed_carrier_readback")
+    if settled_accepted_merge is not None and not snapshot.exact_accepted_merge_observed:
+        failed = (*failed, "exact_accepted_merge_readback")
     if failed and on_rejection is not None:
         on_rejection(
             ApplicationRejection(
@@ -774,6 +896,7 @@ def run_effect_application(
     authorization_revision: str | None = None,
     authorized_change: str | None = None,
     accepted_intent: bool = False,
+    settled_accepted_merge: SettledMergeCarrier | None = None,
     reconcile_only: bool = False,
     uncertain_effect_index: int | None = None,
     proven_empty_original_effects: bool = False,
@@ -819,6 +942,8 @@ def run_effect_application(
         accepted_correction_observer=accepted_correction_observer,
     )
 
+    if settled_accepted_merge is not None:
+        adapter.bind_settled_merge(settled_accepted_merge)
     if fresh_marker_admission is not None:
         adapter.bind_fresh_marker_admission(
             fresh_marker_admission,
@@ -899,6 +1024,7 @@ def run_guarded_effect_application(
     authorization_revision: str | None = None,
     authorized_change: str | None = None,
     accepted_intent: bool = False,
+    settled_accepted_merge: SettledMergeCarrier | None = None,
     reconcile_only: bool = False,
     uncertain_effect_index: int | None = None,
     proven_empty_original_effects: bool = False,
@@ -917,6 +1043,12 @@ def run_guarded_effect_application(
         authorized_change=authorized_change,
     )
     expected_change = None if batch.typed_result is None else batch.typed_result.change
+    if settled_accepted_merge is not None and (
+        not accepted_intent
+        or settled_accepted_merge.qualified.request_comment_id != request_comment_id
+    ):
+        return batch, ApplyResult(False, "settled merge is not bound to the accepted request")
+
     rejections: list[ApplicationRejection] = []
     for effect in batch.effects:
         if _merge_payload(effect) is None:
@@ -929,6 +1061,7 @@ def run_guarded_effect_application(
             current_revision=current_revision,
             expected_change=expected_change,
             on_rejection=rejections.append,
+            settled_accepted_merge=settled_accepted_merge,
         ):
             return batch, ApplyResult(
                 False,
@@ -945,6 +1078,7 @@ def run_guarded_effect_application(
             current_revision=current_revision,
             expected_change=expected_change,
             on_rejection=rejections.append,
+            settled_accepted_merge=settled_accepted_merge,
         ) and (pre_apply_guard is None or pre_apply_guard(effect))
 
     marker_options: _FreshMarkerEffectOptions = {}
@@ -967,6 +1101,7 @@ def run_guarded_effect_application(
         authorization_revision=authorization_revision,
         authorized_change=authorized_change,
         accepted_intent=accepted_intent,
+        settled_accepted_merge=settled_accepted_merge,
         reconcile_only=reconcile_only,
         uncertain_effect_index=uncertain_effect_index,
         proven_empty_original_effects=proven_empty_original_effects,
@@ -977,7 +1112,19 @@ def run_guarded_effect_application(
         **marker_options,
     )
     if not result.applied and rejections:
-        result = replace(result, rejection=rejections[-1])
+        evidence = result.recovery_evidence
+        if (
+            not accepted_intent
+            and evidence is not None
+            and evidence.unfinished_boundary == "effect-precondition"
+            and evidence.write_call_entered is False
+        ):
+            # The shared engine recorded the exact before-write boundary
+            # for this original invocation. Preserve the adjacent merge
+            # rejection without upgrading an accepted retry's local non-call
+            # into a historical zero-write claim.
+            evidence = replace(evidence, rejection=rejections[-1])
+        result = replace(result, rejection=rejections[-1], recovery_evidence=evidence)
     return applied_batch, result
 
 

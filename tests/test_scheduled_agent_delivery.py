@@ -200,6 +200,7 @@ def test_historical_source_enters_read_only_reconciliation(
     upstream = _fake_github(current_pr=pr, open_prs=[], branch_ref_sha=None)
 
     def read(repository: str, token: str, path: str, **kwargs: object) -> object:
+        assert kwargs.get("method", "GET") == "GET", "carrier discovery must not write"
         value = upstream(repository, token, path, **kwargs)
         if path == "issues/229":
             return {
@@ -222,6 +223,15 @@ def test_historical_source_enters_read_only_reconciliation(
     assert observed is not None
     assert cast(dict[str, object], observed["head"])["sha"] == HEAD
     assert adapter._source_pull_request(236, require_open=True) is None
+    assert not adapter._guard_github_mutation(
+        {
+            "issue_number": 229,
+            "operation": "pull-request-merge",
+            "number": 236,
+            "expected_head_sha": HEAD,
+            "merge_method": "merge",
+        }
+    ), "recognizing a historical carrier is not proof of an accepted merge effect"
 
 
 def test_old_review_cannot_replace_historical_head_current_default_review(

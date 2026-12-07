@@ -23,6 +23,7 @@ HEAD = "2" * 40
 HISTORICAL_HEAD = "3" * 40
 MERGE = "4" * 40
 CONTINUATION_MERGE = "8" * 40
+INTEGRATION_TREE = "9" * 40
 TEST_VALUE = "opaque-test-value"
 
 
@@ -31,8 +32,9 @@ def _repo(name: str = REPOSITORY) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("result_kind", ["pass", "findings", "absent"])
+@pytest.mark.parametrize("integration_tree", [None, INTEGRATION_TREE])
 def test_merge_target_is_exact_current_review_pass_predecessor(
-    monkeypatch: pytest.MonkeyPatch, result_kind: str
+    monkeypatch: pytest.MonkeyPatch, result_kind: str, integration_tree: str | None
 ) -> None:
     monkeypatch.setattr(
         carrier,
@@ -61,6 +63,7 @@ def test_merge_target_is_exact_current_review_pass_predecessor(
                 successor=("executor", "merge-implementation-pr"),
                 revision=HISTORICAL_HEAD,
                 default_branch_revision=MAIN,
+                integration_tree=integration_tree,
             )
         ),
     )
@@ -73,7 +76,7 @@ def test_merge_target_is_exact_current_review_pass_predecessor(
         read=lambda *_args: {"number": 229},
     )
     assert head == (
-        carrier.ReviewedImplementationConsequence(HISTORICAL_HEAD, None)
+        carrier.ReviewedImplementationConsequence(HISTORICAL_HEAD, None, MAIN, integration_tree)
         if result_kind == "pass"
         else None
     )
@@ -104,6 +107,7 @@ def test_merge_blocked_self_loop_keeps_review_pass_head(
         successor=("executor", "merge-implementation-pr"),
         revision=HISTORICAL_HEAD,
         default_branch_revision=MAIN,
+        integration_tree=None,
     )
     blocked = SimpleNamespace(
         valid=True,
@@ -117,6 +121,7 @@ def test_merge_blocked_self_loop_keeps_review_pass_head(
             blocked_revision
         ],
         default_branch_revision=MAIN,
+        integration_tree=None,
     )
     monkeypatch.setattr(
         carrier,
@@ -132,7 +137,7 @@ def test_merge_blocked_self_loop_keeps_review_pass_head(
         read=lambda *_args: {"number": 229},
     )
     assert actual == (
-        carrier.ReviewedImplementationConsequence(HISTORICAL_HEAD, None)
+        carrier.ReviewedImplementationConsequence(HISTORICAL_HEAD, None, MAIN, None)
         if blocked_revision != "unrelated"
         else None
     )
@@ -165,6 +170,7 @@ def test_durable_merged_formal_keeps_exact_reviewed_head_across_routing(
         successor=("executor", "merge-implementation-pr"),
         revision=HISTORICAL_HEAD,
         default_branch_revision=MAIN,
+        integration_tree=None,
     )
     merge_event = SimpleNamespace(
         valid=True,
@@ -176,6 +182,7 @@ def test_durable_merged_formal_keeps_exact_reviewed_head_across_routing(
         successor=("lead", "finalize-change"),
         revision=CONTINUATION_MERGE,
         default_branch_revision=MAIN,
+        integration_tree=None,
     )
     monkeypatch.setattr(
         carrier,
@@ -190,7 +197,9 @@ def test_durable_merged_formal_keeps_exact_reviewed_head_across_routing(
         current_revision=MAIN,
         read=lambda *_args: {"number": 229},
     )
-    assert result == carrier.ReviewedImplementationConsequence(HISTORICAL_HEAD, CONTINUATION_MERGE)
+    assert result == carrier.ReviewedImplementationConsequence(
+        HISTORICAL_HEAD, CONTINUATION_MERGE, MAIN, None
+    )
 
 
 def _pr(

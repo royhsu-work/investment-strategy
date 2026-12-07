@@ -61,8 +61,11 @@ from investment_strategy.scheduled_agent_carrier import (
     CarrierPlan,
     CarrierRequired,
     GitHubWriteObservation,
+    QualifiedCarrierPlan,
+    SettledMergeCarrier,
     carrier_plan_document,
     carrier_pr_identity,
+    exact_merge_commit_matches,
     github_comment_has_app_provenance,
     github_complete_job_inventory,
     github_complete_run_jobs,
@@ -1695,6 +1698,7 @@ def _machine_result_revision(
     current_revision: str,
     default_branch: str,
     on_review_projection: Callable[[OpenSpecReviewTarget], None] | None = None,
+    on_merge_carrier: Callable[[Mapping[str, object]], None] | None = None,
 ) -> str:
     """Derive a work-product revision from fresh carrier evidence.
 
@@ -1767,6 +1771,7 @@ def _machine_result_revision(
                 change=change,
                 current_revision=current_revision,
                 default_branch=default_branch,
+                observe_carrier=on_merge_carrier,
             )
             return merged_revision or current_revision
         else:
@@ -1783,8 +1788,14 @@ def _machine_result_revision(
                 ),
                 review_evidence_target=(
                     _carrier_review_revision(repository, worker.typed_result.result.evidence_ref)
-                    if source.action == "review-openspec"
-                    and worker.typed_result.result.kind.value in {"pass", "findings"}
+                    if (
+                        source.action == "review-openspec"
+                        and worker.typed_result.result.kind.value in {"pass", "findings"}
+                    )
+                    or (
+                        source.action == "review-implementation"
+                        and worker.typed_result.result.kind.value == "pass"
+                    )
                     else None
                 ),
                 allow_openspec_conflict_findings=(
@@ -1935,65 +1946,56 @@ def _machine_carrier_head(
         if source.action == "review-implementation"
         else None
     )
+    heads: list[ImplementationCarrierQualification] = []
     if review_predecessor is not None and review_predecessor[0] is not None:
-        # An accepted materialization carries its own immutable PR identity.
-        # A later maintenance PR or unrelated newer Change carrier cannot
-        # silently replace the reviewed work product, even if its HEAD SHA
-        # was mistakenly copied into a delayed formal READY projection.
-        accepted_number = review_predecessor[0]
+        # Accepted materialization fixes the exact READY PR; discovery must
+        # never substitute a different carrier.
         qualification = qualify_implementation_carrier(
             repository=repository,
             token=token,
             source=source,
             change=change,
-            pr_number=accepted_number,
+            pr_number=review_predecessor[0],
             current_revision=current_revision,
         )
-        if (
-            (
-                qualification.disposition in {"QUALIFIED", "HISTORICAL_MERGED"}
-                or (
-                    allow_reconciliation_findings
-                    and qualification.disposition == "RECONCILIATION_REQUIRED"
-                    and qualification.head_sha == review_predecessor[1]
-                )
-            )
-            and qualification.default_branch == default_branch
-            and isinstance(qualification.head_sha, str)
-        ):
-            # A rejected implementation head can still be reviewed exactly
-            # after unrelated default-branch maintenance advanced.  Returning
-            # FINDINGS to Executor permits its existing carrier-reconciliation
-            # owner to fix that head.  PASS (and every merge transition) must
-            # retain strict QUALIFIED/HISTORICAL_MERGED ancestry.
+        if qualification.default_branch != default_branch or qualification.head_sha is None:
+            raise RuntimeError("application accepted implementation carrier is not qualified")
+        if qualification.disposition == "HISTORICAL_MERGED":
             return qualification.head_sha
-        raise RuntimeError("application accepted implementation carrier is not qualified")
-    candidates = _paged_github_list(
-        repository,
-        token,
-        f"pulls?{urlencode({'state': 'open', 'base': default_branch})}",
-    )
-    heads: list[ImplementationCarrierQualification] = []
-    for summary in candidates:
-        number = _positive_int(summary.get("number"))
-        if number is None:
-            continue
-        qualification = qualify_change_carrier(
-            repository=repository,
-            token=token,
-            source=source,
-            change=change,
-            pr_number=number,
-            current_revision=current_revision,
-        )
-        if (
-            not qualification.recognized
-            or qualification.default_branch != default_branch
-            or not isinstance(qualification.head_sha, str)
+        if qualification.disposition == "QUALIFIED" or (
+            qualification.disposition == "RECONCILIATION_REQUIRED"
+            and qualification.head_sha == review_predecessor[1]
+            and (allow_reconciliation_findings or review_evidence_target is not None)
         ):
-            continue
-        if review_predecessor is None or qualification.head_sha == review_predecessor[1]:
             heads.append(qualification)
+        else:
+            raise RuntimeError("application accepted implementation carrier is not qualified")
+    else:
+        candidates = _paged_github_list(
+            repository,
+            token,
+            f"pulls?{urlencode({'state': 'open', 'base': default_branch})}",
+        )
+        for summary in candidates:
+            number = _positive_int(summary.get("number"))
+            if number is None:
+                continue
+            qualification = qualify_change_carrier(
+                repository=repository,
+                token=token,
+                source=source,
+                change=change,
+                pr_number=number,
+                current_revision=current_revision,
+            )
+            if (
+                not qualification.recognized
+                or qualification.default_branch != default_branch
+                or not isinstance(qualification.head_sha, str)
+            ):
+                continue
+            if review_predecessor is None or qualification.head_sha == review_predecessor[1]:
+                heads.append(qualification)
     if len(heads) > 1:
         raise RuntimeError("application carrier head is ambiguous")
     if heads:
@@ -2040,8 +2042,10 @@ def _machine_carrier_head(
         ):
             raise RuntimeError("review projection no longer matches the carrier")
         if review_evidence_target is not None and needs_integration:
-            if reviewed_default != current_revision:
-                raise RuntimeError("review evidence does not identify the current default")
+            if selected.head_sha != review_evidence_target or reviewed_default != current_revision:
+                raise RuntimeError(
+                    "review evidence does not identify the exact current head and default"
+                )
             projection = _prove_clean_diverged_openspec_target(
                 selected,
                 repository=repository,
@@ -2054,7 +2058,7 @@ def _machine_carrier_head(
                 raise RuntimeError("review evidence does not identify the exact integration tree")
             if on_review_projection is not None:
                 on_review_projection(projection)
-        else:
+        elif source.action == "review-openspec":
             remember_current_target()
         return cast(str, selected.head_sha)
 
@@ -2591,7 +2595,7 @@ def _fresh_merge_carrier(
             token,
             "pulls?state=all&base=" + quote(default_branch, safe=""),
         )
-        qualified_open: list[Mapping[str, object]] = []
+        recognized_open: list[Mapping[str, object]] = []
         qualified_merged: list[Mapping[str, object]] = []
         carrier_source = WorkerRequest(source.issue_number, "executor", source.action)
         for summary in summaries:
@@ -2631,13 +2635,15 @@ def _fresh_merge_carrier(
                 read=_github_json,
             )
             if detail.get("state") == "open" and detail.get("merged") is not True:
-                if decision.disposition == "QUALIFIED":
-                    qualified_open.append(detail)
+                if decision.disposition in {"QUALIFIED", "RECONCILIATION_REQUIRED"}:
+                    # PR identity is not a merge decision. The existing
+                    # effect boundary owns current integration and authority.
+                    recognized_open.append(detail)
             elif decision.disposition == "HISTORICAL_MERGED":
                 qualified_merged.append(detail)
-        if len(qualified_open) > 1 or (qualified_open and qualified_merged):
+        if len(recognized_open) > 1 or (recognized_open and qualified_merged):
             raise RuntimeError("fresh implementation merge carrier is ambiguous")
-        candidates = tuple(qualified_open or qualified_merged)
+        candidates = tuple(recognized_open or qualified_merged)
     else:
         candidates = _fresh_pull_requests(
             repository,
@@ -2654,6 +2660,23 @@ def _fresh_merge_carrier(
         and current.get("merge_commit_sha") != reviewed.merged_sha
     ):
         raise RuntimeError("fresh MERGED result is not bound to reviewed carrier merge commit")
+    if (
+        reviewed is not None
+        and current.get("state") == "closed"
+        and getattr(reviewed, "integration_tree", None) is not None
+    ):
+        merged_sha = current.get("merge_commit_sha")
+        if not isinstance(merged_sha, str) or _SHA.fullmatch(merged_sha) is None:
+            raise RuntimeError("fresh merged carrier commit is unavailable")
+        commit = _github_json(repository, token, f"git/commits/{merged_sha}")
+        if not exact_merge_commit_matches(
+            commit,
+            revision=merged_sha,
+            default=reviewed.default_revision,
+            head=reviewed.head_sha,
+            tree=reviewed.integration_tree,
+        ):
+            raise RuntimeError("fresh merged carrier differs from the reviewed integration")
     number = current.get("number")
     head = current.get("head")
     base = current.get("base")
@@ -2716,6 +2739,7 @@ def _fresh_merged_carrier_revision(
     change: str,
     current_revision: str,
     default_branch: str,
+    observe_carrier: Callable[[Mapping[str, object]], None] | None = None,
 ) -> str | None:
     """Return the fresh merge commit when the carrier has already merged."""
 
@@ -2729,7 +2753,13 @@ def _fresh_merged_carrier_revision(
             default_branch=default_branch,
         )
     except RuntimeError:
+        if observe_carrier is not None:
+            # Do not bind the formal result to fallback D while the effect is
+            # later projected from a different observation.
+            raise
         return None
+    if observe_carrier is not None:
+        observe_carrier(current)
     if current.get("merged") is not True or current.get("state") != "closed":
         return None
     merged_at = current.get("merged_at")
@@ -2740,6 +2770,8 @@ def _fresh_merged_carrier_revision(
         or not isinstance(merge_commit, str)
         or _SHA.fullmatch(merge_commit) is None
     ):
+        if observe_carrier is not None:
+            raise RuntimeError("fresh merged carrier observation is incomplete")
         return None
     return merge_commit
 
@@ -3087,17 +3119,23 @@ def _fresh_merge_consequence_effect(
     current_revision: str,
     default_branch: str,
     requested_number: int | None = None,
+    observed_carrier: Mapping[str, object] | None = None,
+    observe_closed_merge: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, str] | None:
-    """Derive the next missing merge consequence from fresh carrier state."""
+    """Derive the next missing merge consequence and its closed-PR readback."""
 
-    current = _fresh_merge_carrier(
-        repository=repository,
-        token=token,
-        source=source,
-        change=change,
-        current_revision=current_revision,
-        default_branch=default_branch,
-        requested_number=requested_number,
+    current = (
+        observed_carrier
+        if observed_carrier is not None
+        else _fresh_merge_carrier(
+            repository=repository,
+            token=token,
+            source=source,
+            change=change,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            requested_number=requested_number,
+        )
     )
     head = current.get("head")
     expected_head_sha = head.get("sha") if isinstance(head, Mapping) else None
@@ -3123,50 +3161,30 @@ def _fresh_merge_consequence_effect(
             current_revision=current_revision,
             default_branch=default_branch,
         )
+        if fresh is not None and fresh.get("expected_head_sha") != expected_head_sha:
+            raise RuntimeError("merge carrier head changed before planning")
         return None if fresh is None else _effect_document(GITHUB_MUTATION_KIND, fresh)
 
     if current.get("state") != "closed" or current.get("merged") is not True:
         raise RuntimeError("fresh merge consequence carrier is closed without a merge")
-    merged_at = current.get("merged_at")
-    merge_commit = current.get("merge_commit_sha")
-    merged_in_default = _merged_carrier_is_in_current_default(
-        repository,
-        token,
-        current,
-        current_revision,
-    )
-    if (
-        not isinstance(merged_at, str)
-        or not merged_at.strip()
-        or not isinstance(merge_commit, str)
-        or _SHA.fullmatch(merge_commit) is None
-        or not merged_in_default
-    ):
-        if requested_number is not None:
-            # A legacy envelope may still carry the old carrier identity as
-            # migration evidence.  Let the existing merge-acceptance gate
-            # reject a stale historical proof; never turn that evidence into
-            # a formal result here.
-            candidate = _effect_document(
+    # A closed carrier must cross the same reviewed merge Effect boundary
+    # before cleanup or a formal result, even for a semantic-only worker.
+    # The adapter treats this projection as observation-only; it cannot
+    # replace an unobserved merge with a Carrier write.
+    if observe_closed_merge is not None:
+        observe_closed_merge(
+            _effect_document(
                 GITHUB_MUTATION_KIND,
                 {
                     "issue_number": source.issue_number,
                     "operation": "pull-request-merge",
                     "number": current["number"],
+                    "expected_head_sha": expected_head_sha,
                     "merge_method": "merge",
+                    "readback_only": True,
                 },
             )
-            fresh = _fresh_control_effect(
-                raw_effect=candidate,
-                source=source,
-                change=change,
-                repository=repository,
-                token=token,
-                current_revision=current_revision,
-                default_branch=default_branch,
-            )
-            return None if fresh is None else _effect_document(GITHUB_MUTATION_KIND, fresh)
-        raise RuntimeError("merged carrier is not yet in the current default branch")
+        )
 
     # A merged carrier's ref is a separate repository consequence.  Derive
     # only that cleanup when it is still present, after proving the merge
@@ -3224,6 +3242,12 @@ def _fresh_application_worker_result(
 ) -> str:
     """Reconcile fresh repository consequences from immutable semantic input."""
 
+    observed_merge: Mapping[str, object] | None = None
+
+    def observe_merge_carrier(carrier: Mapping[str, object]) -> None:
+        nonlocal observed_merge
+        observed_merge = carrier
+
     try:
         result_revision = _machine_result_revision(
             raw_worker_result,
@@ -3234,6 +3258,11 @@ def _fresh_application_worker_result(
             current_revision=current_revision,
             default_branch=default_branch,
             on_review_projection=on_review_projection,
+            on_merge_carrier=(
+                observe_merge_carrier
+                if source.action in {"merge-implementation-pr", "merge-archive-pr"}
+                else None
+            ),
         )
     except RuntimeError:
         # Materialization is an interruptible repository consequence.  Before
@@ -3369,6 +3398,7 @@ def _fresh_application_worker_result(
                 skip_operations={"pull-request-merge", "ref-delete"},
             )
         )
+        closed_merge: list[dict[str, str]] = []
         merge_effect = _fresh_merge_consequence_effect(
             source=source,
             change=change,
@@ -3376,36 +3406,17 @@ def _fresh_application_worker_result(
             token=token,
             current_revision=current_revision,
             default_branch=default_branch,
-            requested_number=cast(int | None, legacy_merge_number),
+            requested_number=legacy_merge_number,
+            # Share one observation within this projection only. Explicit
+            # legacy targets retain their own qualification; the existing
+            # effect guard still freshly rechecks before use.
+            observed_carrier=(observed_merge if legacy_merge_number is None else None),
+            observe_closed_merge=closed_merge.append,
         )
+        semantic_effects.extend(closed_merge)
         if merge_effect is not None:
             semantic_effects.append(merge_effect)
-            # During cutover, a legacy envelope may still carry the old PR
-            # number.  Keep its idempotent merge effect in the batch so the
-            # existing mutation-adjacent merge gate decides whether the
-            # historical carrier is currently acceptable.  Only after that
-            # gate can its legacy formal projection be applied.
-            if legacy_merge_number is not None:
-                legacy_carrier = _github_json(
-                    repository,
-                    token,
-                    f"pulls/{legacy_merge_number}",
-                )
-                if (
-                    isinstance(legacy_carrier, Mapping)
-                    and legacy_carrier.get("state") == "closed"
-                    and legacy_carrier.get("merged") is True
-                ):
-                    formal = _formal_body_for_worker(worker, source=source)
-                    if formal is None:
-                        raise RuntimeError("application formal result evidence is missing")
-                    semantic_effects.append(
-                        _effect_document(
-                            "issue-comment",
-                            {"issue_number": source.issue_number, "body": formal},
-                        )
-                    )
-        else:
+        if closed_merge or merge_effect is None:
             formal = _formal_body_for_worker(worker, source=source)
             if formal is None:
                 raise RuntimeError("application formal result evidence is missing")
@@ -4854,6 +4865,7 @@ def _recover_deterministic_accepted_merge_failure(
     current_revision: str,
     default_branch: str,
     request_comment_id: int,
+    original_no_call: bool = False,
 ) -> bool:
     """Dispose of a rejected accepted merge without replacing or replaying MERGED.
 
@@ -4964,9 +4976,68 @@ def _recover_deterministic_accepted_merge_failure(
                 "continuation-carrier-requires-default-reconciliation",
             }
         )
+        if (
+            not deterministic
+            and original_no_call
+            and recovery.operation_stage == "BEFORE-WRITE"
+            and recovery.write_call_entered is False
+            and payload.get("merge_method", "merge") == "merge"
+            and carrier.disposition == "QUALIFIED"
+            and carrier.head_sha == head
+            and carrier.default_branch == default_branch
+            and carrier.default_revision == current_revision
+        ):
+            # A current clean carrier does not make its prior exact integrated
+            # tree current. Retire only a still-open merge whose original
+            # pre-attempt boundary is already proven; qualification alone
+            # is not proof about a split Carrier's outstanding outcome.
+            reviewed = current_reviewed_implementation_head(
+                repository,
+                token,
+                source=source,
+                change=accepted.change,
+                current_revision=current_revision,
+                read=_github_json,
+            )
+            deterministic = (
+                reviewed is not None
+                and reviewed.head_sha == head
+                and reviewed.merged_sha is None
+                and reviewed.integration_tree is not None
+                and reviewed.default_revision != current_revision
+            )
     if not deterministic:
         return False
 
+    return _persist_accepted_merge_correction(
+        accepted=accepted,
+        decision_sha=hashlib.sha256(accepted_body.encode("utf-8")).hexdigest(),
+        failure_sha=_canonical_sha256(_recovery_failure_document(result)),
+        source=source,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        default_branch=default_branch,
+        number=number,
+        head=head,
+    )
+
+
+def _persist_accepted_merge_correction(
+    *,
+    accepted: ApplicationDecisionRecord,
+    decision_sha: str,
+    failure_sha: str,
+    source: WorkerRequest,
+    repository: str,
+    token: str,
+    current_revision: str,
+    default_branch: str,
+    number: int,
+    head: str,
+    expected_pr: Mapping[str, object] | None = None,
+) -> bool:
+    """Record and read back the model's existing recovery successor, not MERGED."""
     successor = next_action(ModelAction(source.action), TypedResult(ResultKind.LIFECYCLE_VIOLATION))
     if successor is None:
         return False
@@ -4991,8 +5062,6 @@ def _recover_deterministic_accepted_merge_failure(
     ):
         return False
 
-    decision_sha = hashlib.sha256(accepted_body.encode("utf-8")).hexdigest()
-    failure_sha = _canonical_sha256(_recovery_failure_document(result))
     body = "\n".join(
         (
             _RECOVERY_MARKER,
@@ -5002,7 +5071,7 @@ def _recover_deterministic_accepted_merge_failure(
             f"Target: {target[0].capitalize()} / {target[1]}",
             f"Default-Branch-Revision: {current_revision}",
             f"Failed-Authorization-Revision: {accepted.authorization_revision}",
-            f"Request-Comment-ID: {request_comment_id}",
+            f"Request-Comment-ID: {accepted.request_comment_id}",
             f"Accepted-Decision-SHA256: {decision_sha}",
             f"Failure-Evidence-SHA256: {failure_sha}",
             f"PR-Number: {number}",
@@ -5017,7 +5086,8 @@ def _recover_deterministic_accepted_merge_failure(
         is_github_actions_comment(comment)
         and isinstance(comment.get("body"), str)
         and cast(str, comment["body"]).startswith(_RECOVERY_MARKER + "\n")
-        and _field(cast(str, comment["body"]), "Request-Comment-ID") == str(request_comment_id)
+        and _field(cast(str, comment["body"]), "Request-Comment-ID")
+        == str(accepted.request_comment_id)
         and comment.get("body") != body
         for comment in existing_comments
     ):
@@ -5050,6 +5120,17 @@ def _recover_deterministic_accepted_merge_failure(
         or fresh_pr.get("merged") is not False
         or fresh_pr_head is None
         or fresh_pr_head.get("sha") != head
+        or (
+            expected_pr is not None
+            and (
+                (observed_pr := carrier_pr_identity(fresh_pr)).get("head")
+                != expected_pr.get("head")
+                or observed_pr.get("number") != expected_pr.get("number")
+                or not isinstance(fresh_base := observed_pr.get("base"), Mapping)
+                or fresh_base.get("repo") != repository
+                or fresh_base.get("ref") != default_branch
+            )
+        )
     ):
         raise RuntimeError("accepted merge recovery PR changed before routing")
     labels = [
@@ -5093,6 +5174,55 @@ def _recover_deterministic_accepted_merge_failure(
     ):
         raise RuntimeError("accepted merge recovery fresh dispatch not qualified")
     return True
+
+
+def _recover_refused_merge_carrier(
+    *,
+    record: ApplicationDecisionRecord,
+    recovery: ApplicationRecoveryArtifact,
+    qualified: QualifiedCarrierPlan,
+    observed_pr: Mapping[str, object],
+    repository: str,
+    token: str,
+    current_revision: str,
+    default_branch: str,
+) -> bool:
+    """A terminal no-call closes this Plan, never reopens the accepted Effect."""
+    from investment_strategy.issue_comment_bridge import _exact_implementation_merge_plan
+
+    plan = qualified.plan
+    source = WorkerRequest(record.issue_number, record.role, record.action)
+    # For semantic-only MERGED the native producer owns the physical Plan.
+    # The bound Artifact identifies it; the ACCEPT identifies the typed
+    # original intent, not an old worker-supplied mutation to replay.
+    try:
+        worker = parse_worker_result(
+            record.raw_worker_result, source, authorized_change=record.change
+        )
+    except (TypeError, ValueError, RuntimeError):
+        return False
+    number = _strict_positive_int(plan.target.get("pull_request_number"))
+    head = plan.requested.get("expected_head_sha")
+    if (
+        not _exact_implementation_merge_plan(plan)
+        or worker.typed_result.result.kind is not ResultKind.MERGED
+        or number is None
+        or not isinstance(head, str)
+    ):
+        return False
+    return _persist_accepted_merge_correction(
+        accepted=record,
+        decision_sha=recovery.accepted_decision_sha256,
+        failure_sha=recovery.failure_evidence_sha256,
+        source=source,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        default_branch=default_branch,
+        number=number,
+        head=head,
+        expected_pr=observed_pr,
+    )
 
 
 def _write_validation_outputs(target: ValidationResourceTarget | None) -> None:
@@ -5155,8 +5285,17 @@ def _rejected_merge_result_from_checkpoint(
             cast(str, rejection_doc["expected"]),
             cast(str, rejection_doc["observed"]),
         ),
+        operation_stage=(
+            "BEFORE-WRITE" if failure.get("operation_stage") == "BEFORE-WRITE" else None
+        ),
+        write_call_entered=False if failure.get("write_call_entered") is False else None,
     )
-    return ApplyResult(False, "effect precondition rejected", recovery_evidence=recovery)
+    reason = failure.get("reason")
+    return ApplyResult(
+        False,
+        reason if isinstance(reason, str) else "effect precondition rejected",
+        recovery_evidence=recovery,
+    )
 
 
 def _write_carrier_outputs(result: ApplyResult) -> None:
@@ -5828,6 +5967,9 @@ def qualify_application_continuation_predecessor(
     read: Callable[[str, str, str], object] | None = None,
     artifact_reader: Callable[[str, str, str], bytes] | None = None,
     on_lead_carrier_admission: Callable[[Mapping[str, object] | None], None] | None = None,
+    on_merge_carrier_refusal: Callable[[QualifiedCarrierPlan, Mapping[str, object]], None]
+    | None = None,
+    on_merge_carrier_complete: Callable[[SettledMergeCarrier], None] | None = None,
 ) -> ApplicationRecoveryArtifact | ApplicationExceptionArtifact | None:
     """Verify the exact prior artifact and reject duplicate continuation branches."""
 
@@ -5893,13 +6035,31 @@ def qualify_application_continuation_predecessor(
         return None
     if expected_record is not None and accepted_record != expected_record:
         return None
+    # Run, attempt jobs and Artifact inventory are one terminal producer
+    # observation across both evidence readers. Current GitHub state and
+    # Dispatch re-observations deliberately bypass this invocation-local cache.
+    run_path = f"actions/runs/{continuation.predecessor_run_id}"
+    terminal_paths = {
+        run_path,
+        f"{run_path}/attempts/{continuation.predecessor_run_attempt}/jobs",
+        f"{run_path}/artifacts?per_page=100",
+    }
+    terminal_reads: dict[str, object] = {}
+
+    def read_producer(repo: str, credential: str, path: str) -> object:
+        if path not in terminal_paths:
+            return api_read(repo, credential, path)
+        if path not in terminal_reads:
+            terminal_reads[path] = api_read(repo, credential, path)
+        return terminal_reads[path]
+
     evidence = _read_bound_continuation_predecessor(
         repository,
         token,
         continuation,
         accepted_record,
         decision_sha256,
-        read=api_read,
+        read=read_producer,
         artifact_reader=artifact_reader,
     )
     if evidence is None:
@@ -5920,9 +6080,32 @@ def qualify_application_continuation_predecessor(
             transport_issue_number=transport_issue_number,
             issue_comments=decision_comments,
             runtime_comments=transport_comments,
-            read=api_read,
+            read=read_producer,
             artifact_reader=artifact_reader,
             on_admission=on_lead_carrier_admission,
+        ):
+            return None
+    if (
+        isinstance(evidence, ApplicationRecoveryArtifact)
+        and accepted_record.role == "executor"
+        and accepted_record.action in {"merge-implementation-pr", "merge-archive-pr"}
+    ):
+        from investment_strategy.issue_comment_bridge import qualify_merge_carrier_continuation
+
+        if not qualify_merge_carrier_continuation(
+            repository,
+            token,
+            record=accepted_record,
+            recovery=evidence,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            continuation_correlation=continuation.continuation_correlation,
+            current_comment_id=current_comment_id,
+            runtime_comments=transport_comments,
+            read=read_producer,
+            artifact_reader=artifact_reader,
+            on_refusal=on_merge_carrier_refusal,
+            on_complete=on_merge_carrier_complete,
         ):
             return None
     proof = (
@@ -6054,6 +6237,8 @@ def _public_failure_diagnostics(result: ApplyResult) -> dict[str, object] | None
             {
                 "complete",
                 "current_carrier",
+                "closed_carrier_readback",
+                "exact_accepted_merge_readback",
                 "exact_head",
                 "exact_review",
                 "required_checks",
@@ -6291,6 +6476,7 @@ def _retain_completed_accepted_formal_effect(
     change: str,
     result_kind: str,
     request_comment_id: int,
+    settled_merge: SettledMergeCarrier | None = None,
 ) -> tuple[str, str] | None:
     """Reuse the *original* durable formal Effect, never synthesize a R2 copy.
 
@@ -6325,6 +6511,19 @@ def _retain_completed_accepted_formal_effect(
     decoded = json.loads(raw_projection)
     if not isinstance(decoded, dict):
         raise RuntimeError("current formal projection is unavailable")
+    if settled_merge is not None:
+        if (
+            original != attempted[-1]
+            or _field(original_body, "Revision") != settled_merge.merge_commit_sha
+        ):
+            raise RuntimeError("completed split merge formal does not match its readback")
+        # Keep this original attempted prefix read-only; do not introduce new
+        # cleanup (or replay a missing formal) from the refreshed projection.
+        decoded["requested_effects"] = [
+            {"kind": effect.kind, "payload_json": effect.payload_json} for effect in attempted
+        ]
+        decoded["result_content"] = original_body
+        return json.dumps(decoded, sort_keys=True, separators=(",", ":")), original_correlation
     requested = decoded.get("requested_effects")
     if not isinstance(requested, list):
         raise RuntimeError("current requested effects are unavailable")
@@ -6843,6 +7042,7 @@ class AcceptedPostEffectProof:
     original_effect_proof: RecoveryProofResult | None = None
     pending_frontier_proof: RecoveryProofResult | None = None
     initial_test_save: StagedEffect | None = None
+    settled_merge: SettledMergeCarrier | None = None
 
     @classmethod
     def from_evidence_error(cls, error: TypedEvidenceError) -> AcceptedPostEffectProof:
@@ -8010,6 +8210,258 @@ def _read_accepted_never_called_evidence(
         current = previous
 
 
+def _observe_bound_continuation_trigger(
+    *,
+    repository: str,
+    token: str,
+    trigger: int,
+    record: ApplicationDecisionRecord,
+    episode_sha256: str,
+    decision_sha256: str,
+) -> tuple[ApplicationContinuationRequest, int] | AcceptedPostEffectProof:
+    """Freshly bind one immutable prior trigger to its accepted Runtime shard."""
+    comment = _as_mapping(_github_json(repository, token, f"issues/comments/{trigger}"))
+    if comment is None:
+        return AcceptedPostEffectProof("INDETERMINATE", "continuation trigger unavailable")
+    created_at = comment.get("created_at")
+    updated_at = comment.get("updated_at")
+    if not isinstance(created_at, str) or not isinstance(updated_at, str):
+        return AcceptedPostEffectProof("INDETERMINATE", "continuation trigger history unavailable")
+    if created_at != updated_at:
+        return AcceptedPostEffectProof("UNSAFE", "continuation trigger was edited")
+    body = comment.get("body")
+    continuation = parse_application_continuation_request(body) if isinstance(body, str) else None
+    if (
+        comment.get("id") != trigger
+        or not _trusted_connector_comment(comment, repository.split("/", 1)[0])
+        or continuation is None
+        or continuation.recovery_episode_sha256 != episode_sha256
+        or not _continuation_matches_accepted_decision(
+            repository, continuation, record, decision_sha256
+        )
+    ):
+        return AcceptedPostEffectProof("UNSAFE", "continuation trigger identity mismatch")
+    issue_url = comment.get("issue_url")
+    match = (
+        re.fullmatch(
+            rf"https://api.github.com/repos/{re.escape(repository)}/issues/([1-9][0-9]*)",
+            issue_url,
+        )
+        if isinstance(issue_url, str)
+        else None
+    )
+    if match is None:
+        return AcceptedPostEffectProof("INDETERMINATE", "continuation shard identity unavailable")
+    issue_number = int(match.group(1))
+    shard = _as_mapping(_github_json(repository, token, f"issues/{issue_number}"))
+    if shard is None:
+        return AcceptedPostEffectProof("INDETERMINATE", "continuation shard unavailable")
+    if shard.get("number") != issue_number or not is_runtime_checkin_issue(shard):
+        return AcceptedPostEffectProof("UNSAFE", "continuation trigger is not on its runtime shard")
+    return continuation, issue_number
+
+
+def _observe_split_merge_formal_checkpoint(
+    *,
+    record: ApplicationDecisionRecord,
+    source: WorkerRequest,
+    artifact: ApplicationRecoveryArtifact,
+    attempted: tuple[StagedEffect, ...],
+    repository: str,
+    token: str,
+    current_revision: str,
+    default_branch: str,
+) -> AcceptedPostEffectProof:
+    """Read the one CARRIER edge before a split merge's interrupted Formal Result."""
+    failure = artifact.document.get("failure_evidence")
+    expected_pointer = artifact.document.get("predecessor")
+    trigger = _strict_positive_int(artifact.document.get("trigger_comment_id"))
+    unavailable = AcceptedPostEffectProof("INDETERMINATE", "exact split merge readback unavailable")
+    conflict = AcceptedPostEffectProof("UNSAFE", "split merge Formal Result lineage conflicts")
+    if (
+        artifact.recovery_attempt != 2
+        or artifact.run_attempt != 1
+        or trigger is None
+        or trigger <= record.request_comment_id
+        or not isinstance(expected_pointer, Mapping)
+        or not isinstance(failure, Mapping)
+        or failure.get("completed_effect_indexes") != list(range(len(attempted) - 1))
+        or failure.get("write_call_entered") is not True
+        or failure.get("unfinished_boundary") != "effect-postcondition"
+    ):
+        return conflict
+    observed_trigger = _observe_bound_continuation_trigger(
+        repository=repository,
+        token=token,
+        trigger=trigger,
+        record=record,
+        episode_sha256=artifact.recovery_episode_sha256,
+        decision_sha256=artifact.accepted_decision_sha256,
+    )
+    if isinstance(observed_trigger, AcceptedPostEffectProof):
+        return observed_trigger
+    continuation, shard_number = observed_trigger
+    if expected_pointer != {
+        "run_id": continuation.predecessor_run_id,
+        "run_attempt": continuation.predecessor_run_attempt,
+        "job_id": continuation.predecessor_job_id,
+        "artifact_id": continuation.predecessor_artifact_id,
+        "artifact_digest": continuation.predecessor_artifact_digest,
+        "failure_evidence_sha256": continuation.failure_evidence_sha256,
+        "recovery_attempt": 1,
+    } or artifact.document.get("prior_failure_evidence_sha256") != [
+        continuation.failure_evidence_sha256
+    ]:
+        return conflict
+    predecessor = _read_bound_continuation_predecessor(
+        repository,
+        token,
+        continuation,
+        record,
+        artifact.accepted_decision_sha256,
+        read=_github_json,
+    )
+    if predecessor is None:
+        return unavailable
+    if (
+        not isinstance(predecessor, ApplicationRecoveryArtifact)
+        or predecessor.recovery_attempt != 1
+        or predecessor.run_id == artifact.run_id
+        or predecessor.document.get("trigger_comment_id") != record.request_comment_id
+    ):
+        return conflict
+    preceding_failure = predecessor.document.get("failure_evidence")
+    if (
+        not isinstance(preceding_failure, Mapping)
+        or _accepted_recovery_boundary(preceding_failure) != "CARRIER"
+    ):
+        return conflict
+
+    from investment_strategy.issue_comment_bridge import qualify_merge_carrier_continuation
+
+    observed: list[SettledMergeCarrier] = []
+    if (
+        not qualify_merge_carrier_continuation(
+            repository,
+            token,
+            record=record,
+            recovery=predecessor,
+            current_revision=current_revision,
+            default_branch=default_branch,
+            continuation_correlation=continuation.continuation_correlation,
+            current_comment_id=trigger,
+            runtime_comments=_paged_github_list(
+                repository,
+                token,
+                f"issues/{shard_number}/comments?sort=created&direction=asc",
+            ),
+            read=_github_json,
+            artifact_reader=None,
+            on_refusal=None,
+            on_complete=observed.append,
+        )
+        or len(observed) != 1
+    ):
+        return unavailable
+    settled = observed[0]
+    plan = settled.qualified.plan
+    readback = _effect_payload(
+        {"kind": attempted[0].kind, "payload_json": attempted[0].payload_json}
+    )
+    if readback != {
+        "operation": "pull-request-merge",
+        "issue_number": source.issue_number,
+        "number": plan.target.get("pull_request_number"),
+        "expected_head_sha": plan.requested.get("expected_head_sha"),
+        "merge_method": "merge",
+        "readback_only": True,
+    }:
+        return conflict
+    if len(attempted) == 3:
+        expected_pr = plan.expected.get("pull_request")
+        expected_head = expected_pr.get("head") if isinstance(expected_pr, Mapping) else None
+        branch = expected_head.get("ref") if isinstance(expected_head, Mapping) else None
+        cleanup = _effect_payload(
+            {"kind": attempted[1].kind, "payload_json": attempted[1].payload_json}
+        )
+        if (
+            attempted[1].kind != GITHUB_MUTATION_KIND
+            or not isinstance(branch, str)
+            or cleanup
+            != {
+                "operation": "ref-delete",
+                "issue_number": source.issue_number,
+                "ref": f"refs/heads/{branch}",
+                "expected_sha": plan.requested.get("expected_head_sha"),
+            }
+        ):
+            return conflict
+    try:
+        formal_identity = _attempted_formal_identity(
+            attempted,
+            source=source,
+            change=record.change,
+            result_kind=record.result_kind,
+            request_comment_id=record.request_comment_id,
+        )
+    except (RuntimeError, TypeError, ValueError):
+        return conflict
+    if (
+        formal_identity is None
+        or formal_identity[0] != attempted[-1]
+        or formal_identity[1] != failure.get("attempt_revision")
+        or _field(formal_identity[2], "Revision") != settled.merge_commit_sha
+    ):
+        return conflict
+    adapter = GitHubEffectAdapter(
+        repository,
+        token,
+        source,
+        authorized_change=record.change,
+        current_revision=current_revision,
+        expected_result_kind=record.result_kind,
+        request_comment_id=record.request_comment_id,
+        authorization_revision=record.authorization_revision,
+        allow_pending_continuation=True,
+        accepted_intent=True,
+        pending_application_correlation=_field(formal_identity[2], "Application-Correlation"),
+    )
+    adapter.bind_settled_merge(settled)
+    proven = _observe_accepted_effect_prefix(attempted, adapter, source=source)
+    if isinstance(proven, RecoveryProofResult):
+        return AcceptedPostEffectProof(
+            "UNSAFE" if proven.disposition == "CONFLICT" else "INDETERMINATE",
+            "interrupted split merge Formal Result is not proven present",
+            pending_frontier_proof=proven,
+        )
+    # The sequential Application exited in CARRIER, then failed at Formal.
+    # This exact pair never entered the successor; it says nothing about
+    # replay permission for the merge, cleanup, or the attempted Formal.
+    history = CompleteNeverCalledWitness(
+        record.request_comment_id,
+        len(attempted),
+        artifact.accepted_decision_sha256,
+        tuple((row.run_id, row.run_attempt, row.artifact_id) for row in (artifact, predecessor)),
+    )
+    frontier = evaluate_recovery_evidence(
+        RecoveryEvidenceNode(
+            "SUCCESSOR",
+            None,
+            final_postcondition=False,
+            never_called_evidence=history,
+            depends_on=proven,
+        )
+    )
+    if frontier.disposition != "NOT_APPLIED":
+        return conflict
+    return AcceptedPostEffectProof(
+        "COMPLETE",
+        "exact split merge and original Formal Result observed",
+        pending_frontier_proof=replace(frontier, frontier_index=len(attempted)),
+        settled_merge=settled,
+    )
+
+
 def classify_accepted_read_only_effects(
     *,
     record: ApplicationDecisionRecord,
@@ -8081,6 +8533,25 @@ def classify_accepted_read_only_effects(
         )
         if isinstance(original, TypedEvidenceError):
             return AcceptedPostEffectProof.from_evidence_error(original)
+        if (
+            (source.role, record.result_kind) == ("executor", "merged")
+            and source.action in {"merge-implementation-pr", "merge-archive-pr"}
+            and not original.effects
+            and 2 <= len(attempted) <= 3
+            and attempted[0].kind == GITHUB_MUTATION_KIND
+            and attempted[-1].kind == "issue-comment"
+            and not attempted[-1].derived
+        ):
+            return _observe_split_merge_formal_checkpoint(
+                record=record,
+                source=source,
+                artifact=recovery_artifact,
+                attempted=attempted,
+                repository=repository,
+                token=token,
+                current_revision=current_revision,
+                default_branch=default_branch,
+            )
         # The qualified EffectBatch already excludes an absent typed result.
         typed_original = cast(BoundedActionResult, original.typed_result)
         # Positive postconditions cannot rehabilitate an immutable Effect
@@ -8987,52 +9458,17 @@ def classify_application_exception_recovery(
             ):
                 return AcceptedPostEffectProof("UNSAFE", "invalid continuation observation lineage")
             seen.add(run_identity)
-            comment = _as_mapping(_github_json(repository, token, f"issues/comments/{trigger}"))
-            if comment is None:
-                return AcceptedPostEffectProof("INDETERMINATE", "continuation trigger unavailable")
-            created_at = comment.get("created_at")
-            updated_at = comment.get("updated_at")
-            if not isinstance(created_at, str) or not isinstance(updated_at, str):
-                return AcceptedPostEffectProof(
-                    "INDETERMINATE", "continuation trigger history unavailable"
-                )
-            if created_at != updated_at:
-                return AcceptedPostEffectProof("UNSAFE", "continuation trigger was edited")
-            body = comment.get("body")
-            continuation = (
-                parse_application_continuation_request(body) if isinstance(body, str) else None
+            observed_trigger = _observe_bound_continuation_trigger(
+                repository=repository,
+                token=token,
+                trigger=trigger,
+                record=record,
+                episode_sha256=artifact.recovery_episode_sha256,
+                decision_sha256=artifact.accepted_decision_sha256,
             )
-            if (
-                comment.get("id") != trigger
-                or not _trusted_connector_comment(comment, repository.split("/", 1)[0])
-                or continuation is None
-                or continuation.recovery_episode_sha256 != artifact.recovery_episode_sha256
-                or not _continuation_matches_accepted_decision(
-                    repository, continuation, record, artifact.accepted_decision_sha256
-                )
-            ):
-                return AcceptedPostEffectProof("UNSAFE", "continuation trigger identity mismatch")
-            issue_url = comment.get("issue_url")
-            match = (
-                re.fullmatch(
-                    rf"https://api.github.com/repos/{re.escape(repository)}/issues/([1-9][0-9]*)",
-                    issue_url,
-                )
-                if isinstance(issue_url, str)
-                else None
-            )
-            if match is None:
-                return AcceptedPostEffectProof(
-                    "INDETERMINATE", "continuation shard identity unavailable"
-                )
-            issue_number = int(match.group(1))
-            shard = _as_mapping(_github_json(repository, token, f"issues/{issue_number}"))
-            if shard is None:
-                return AcceptedPostEffectProof("INDETERMINATE", "continuation shard unavailable")
-            if shard.get("number") != issue_number or not is_runtime_checkin_issue(shard):
-                return AcceptedPostEffectProof(
-                    "UNSAFE", "continuation trigger is not on its runtime shard"
-                )
+            if isinstance(observed_trigger, AcceptedPostEffectProof):
+                return observed_trigger
+            continuation, _shard_number = observed_trigger
             predecessor = _read_bound_continuation_predecessor(
                 repository,
                 token,
@@ -9771,6 +10207,8 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
     continuation: ApplicationContinuationRequest | None = None
     predecessor_evidence: ApplicationRecoveryArtifact | ApplicationExceptionArtifact | None = None
     lead_carrier_admission: list[Mapping[str, object] | None] = []
+    merge_carrier_refusal: list[tuple[QualifiedCarrierPlan, Mapping[str, object]]] = []
+    settled_accepted_merges: list[SettledMergeCarrier] = []
     if isinstance(body, str):
         continuation = parse_application_continuation_request(body)
         if body.startswith(APPLICATION_CONTINUATION_MARKER) and continuation is None:
@@ -9823,6 +10261,10 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             current_revision=args.revision,
             default_branch=args.default_branch,
             on_lead_carrier_admission=lead_carrier_admission.append,
+            on_merge_carrier_refusal=lambda carrier, pr: merge_carrier_refusal.append(
+                (carrier, pr)
+            ),
+            on_merge_carrier_complete=settled_accepted_merges.append,
         )
         if predecessor_evidence is None:
             raise ValueError("application continuation predecessor evidence is invalid")
@@ -9943,6 +10385,27 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                 )
             )
             return 0
+    if merge_carrier_refusal:
+        if (
+            len(merge_carrier_refusal) != 1
+            or accepted_intent is None
+            or not isinstance(predecessor_evidence, ApplicationRecoveryArtifact)
+            or not _recover_refused_merge_carrier(
+                record=accepted_intent,
+                recovery=predecessor_evidence,
+                qualified=merge_carrier_refusal[0][0],
+                observed_pr=merge_carrier_refusal[0][1],
+                repository=repository,
+                token=token,
+                current_revision=args.revision,
+                default_branch=args.default_branch,
+            )
+        ):
+            raise RuntimeError("refused merge Carrier cannot establish a safe durable handoff")
+        _write_carrier_outputs(ApplyResult(True, "accepted-merge-recovery-handoff"))
+        _write_validation_outputs(None)
+        return 0
+
     if accepted_intent is not None and accepted_intent.disposition == "REJECTED":
         _write_carrier_outputs(ApplyResult(False, "application-rejected"))
         _write_validation_outputs(None)
@@ -10581,7 +11044,14 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                     change=accepted_intent.change,
                     result_kind=accepted_intent.result_kind,
                     request_comment_id=plan.request_comment_id,
+                    settled_merge=proof.settled_merge,
                 )
+                if proof.settled_merge is not None:
+                    if restored_formal is None or type(candidate_index) is not int:
+                        raise RuntimeError("settled split merge lost its attempted Formal Result")
+                    settled_accepted_merges.append(proof.settled_merge)
+                    predecessor_disposition = "INDETERMINATE"
+                    uncertain_effect_index = candidate_index
                 if restored_formal is not None:
                     application_worker_result, retained_formal_correlation = restored_formal
                     worker_result = parse_worker_result(
@@ -10613,6 +11083,12 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             current_revision=args.revision,
             default_branch=args.default_branch,
             request_comment_id=plan.request_comment_id,
+            original_no_call=(
+                predecessor_evidence.run_attempt == 1
+                and predecessor_evidence.recovery_attempt == 1
+                and predecessor_evidence.document.get("trigger_comment_id")
+                == plan.request_comment_id
+            ),
         ):
             raise RuntimeError("accepted merge recovery cannot establish a safe durable handoff")
         _write_carrier_outputs(ApplyResult(True, "accepted-merge-recovery-handoff"))
@@ -10869,6 +11345,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
 
         class _ApplyOptions(TypedDict, total=False):
             accepted_intent: bool
+            settled_accepted_merge: SettledMergeCarrier
             reconcile_only: bool
             proven_empty_original_effects: bool
             settled_reconciliation_base: str
@@ -10914,6 +11391,10 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             options["fresh_marker_admission"] = fresh_marker_admission
         if accepted_intent is not None:
             options["accepted_intent"] = True
+        if settled_accepted_merges:
+            if len(settled_accepted_merges) != 1:
+                raise RuntimeError("accepted Carrier merge settlement is ambiguous")
+            options["settled_accepted_merge"] = settled_accepted_merges[0]
         if predecessor_disposition == "INDETERMINATE" or (
             accepted_intent is not None and marker_only
         ):
@@ -11052,6 +11533,12 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         current_revision=args.revision,
         default_branch=args.default_branch,
         request_comment_id=plan.request_comment_id,
+        original_no_call=(
+            accepted_intent is None
+            and args.run_attempt == 1
+            and continuation is None
+            and event_comment_id == plan.request_comment_id
+        ),
     ):
         _write_carrier_outputs(ApplyResult(True, "accepted-merge-recovery-handoff"))
         _write_validation_outputs(None)

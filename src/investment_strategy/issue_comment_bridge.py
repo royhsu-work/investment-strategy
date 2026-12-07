@@ -99,7 +99,9 @@ from investment_strategy.scheduled_agent_carrier import (
     CarrierPlan,
     QualifiedApplicationJob,
     QualifiedCarrierPlan,
+    SettledMergeCarrier,
     carrier_pr_identity,
+    exact_merge_commit_matches,
     github_comment_has_app_provenance,
     github_complete_job_inventory,
     github_complete_run_jobs,
@@ -2165,13 +2167,19 @@ def _carrier_precondition_shape_matches(expected: object, observed: object) -> b
 
 
 @dataclass(frozen=True)
-class _CarrierBaseRefusal:
-    """One immutable exact observation, never authority to retry the old Plan."""
+class _CarrierTerminalReceipt:
+    """An immutable report bound to the original Dispatch grant."""
 
     report: CarrierOutcomeReport
-    observed_pr: Mapping[str, object]
     created_at: datetime
     issue_url: str
+
+
+@dataclass(frozen=True)
+class _CarrierBaseRefusal(_CarrierTerminalReceipt):
+    """One immutable exact observation, never authority to retry the old Plan."""
+
+    observed_pr: Mapping[str, object]
 
 
 def _carrier_outcome_status(
@@ -2185,6 +2193,7 @@ def _carrier_outcome_status(
     recovery_artifact: ApplicationRecoveryArtifact,
     qualified_carrier: QualifiedCarrierPlan,
     on_base_refusal: Callable[[_CarrierBaseRefusal], None] | None = None,
+    on_complete: Callable[[_CarrierTerminalReceipt], None] | None = None,
 ) -> tuple[Literal["NONE", "COMPLETE", "BLOCKED", "BASE_REFUSED"], str | None]:
     """Bind trusted carrier reports to the exact accepted and artifact lineage."""
 
@@ -2305,9 +2314,19 @@ def _carrier_outcome_status(
     report, comment = matching[0]
     if (
         on_base_refusal is not None
-        and report.operation == "pull-request-head-update"
-        and (report.outcome, report.mutation_status, report.precondition, report.failure_code)
-        == ("REFUSED", "NO_WRITE", "MISMATCH", "precondition-mismatch")
+        and report.operation == "pull-request-merge"
+        and (
+            _quality_time(comment.get("created_at")) is None
+            or comment.get("updated_at") != comment.get("created_at")
+            or _positive_int(comment.get("id")) is None
+        )
+    ):
+        return "BLOCKED", "application-completion-carrier-outcome-invalid"
+    if (
+        on_base_refusal is not None
+        and report.operation in {"pull-request-head-update", "pull-request-merge"}
+        and report.outcome == "REFUSED"
+        and report.mutation_status == "NO_WRITE"
         and report.unfinished_boundary == "precondition-read"
         and report.observed_precondition_json is not None
         and (created_at := _quality_time(comment.get("created_at"))) is not None
@@ -2320,20 +2339,307 @@ def _carrier_outcome_status(
         old_pr, new_pr = expected.get("pull_request"), observed.get("pull_request")
         if isinstance(old_pr, Mapping) and isinstance(new_pr, Mapping):
             old_base, new_base = old_pr.get("base"), new_pr.get("base")
-            if (
-                isinstance(old_base, Mapping)
+            # For merge, the separately pinned integrated parent may have
+            # advanced even when GitHub's cached PR base SHA is unchanged.
+            matched_merge_refusal = (
+                report.operation == "pull-request-merge"
+                and report.postcondition == "INCOMPLETE"
+                and (report.precondition, report.failure_code) == ("MATCH", "connector-refused")
+                and observed == expected
+            )
+            base_only_mismatch = (
+                (report.precondition, report.failure_code) == ("MISMATCH", "precondition-mismatch")
+                and (
+                    report.operation != "pull-request-merge" or report.postcondition == "INCOMPLETE"
+                )
+                and isinstance(old_base, Mapping)
                 and isinstance(new_base, Mapping)
                 and isinstance(sha := new_base.get("sha"), str)
                 and _SHA.fullmatch(sha)
                 and sha != old_base.get("sha")
                 and observed
                 == {**expected, "pull_request": {**old_pr, "base": {**old_base, "sha": sha}}}
-            ):
-                on_base_refusal(_CarrierBaseRefusal(report, new_pr, created_at, issue_url))
+            )
+            if matched_merge_refusal or base_only_mismatch:
+                on_base_refusal(_CarrierBaseRefusal(report, created_at, issue_url, new_pr))
                 return "BASE_REFUSED", "application-completion-carrier-outcome-incomplete"
     if report.outcome != "COMPLETE" or report.postcondition != "COMPLETE":
+        if (
+            on_base_refusal is not None
+            and report.operation == "pull-request-merge"
+            and (report.mutation_status == "NO_WRITE")
+        ):
+            return "BLOCKED", "application-completion-carrier-outcome-no-write"
         return "BLOCKED", "application-completion-carrier-outcome-incomplete"
+    if on_complete is not None:
+        completed_at = _quality_time(comment.get("created_at"))
+        runtime_url = comment.get("issue_url")
+        if (
+            completed_at is None
+            or comment.get("updated_at") != comment.get("created_at")
+            or _positive_int(comment.get("id")) is None
+            or not isinstance(runtime_url, str)
+        ):
+            return "BLOCKED", "application-completion-carrier-outcome-invalid"
+        on_complete(_CarrierTerminalReceipt(report, completed_at, runtime_url))
     return "COMPLETE", None
+
+
+def _normal_merge_plan(plan: CarrierPlan) -> bool:
+    return (
+        plan.action in {"merge-implementation-pr", "merge-archive-pr"}
+        and plan.operation == "pull-request-merge"
+        and plan.requested.get("merge_method") == "merge"
+    )
+
+
+def _exact_implementation_merge_plan(plan: CarrierPlan) -> bool:
+    return (
+        _normal_merge_plan(plan)
+        and plan.action == "merge-implementation-pr"
+        and "merged_tree_sha" in plan.expected_postcondition
+    )
+
+
+def _observe_ordinary_merge_tree(
+    repository: str, token: str, *, default: str, head: str, read: GitHubReader
+) -> str | None:
+    """Recover exact normal Git geometry, never infer who performed the merge."""
+    comparison = read(repository, token, f"compare/{default}...{head}")
+    if not isinstance(comparison, Mapping):
+        return None
+    base = comparison.get("base_commit")
+    common = comparison.get("merge_base_commit")
+    if not isinstance(base, Mapping) or base.get("sha") != default:
+        return None
+    if (
+        comparison.get("status") == "ahead"
+        and comparison.get("behind_by") == 0
+        and isinstance(common, Mapping)
+        and common.get("sha") == default
+    ):
+        # The merged result of an ancestor and its exact descendant has the
+        # descendant's tree, even when Git records a two-parent --no-ff merge.
+        commit = read(repository, token, f"git/commits/{head}")
+        tree = (
+            commit.get("tree")
+            if isinstance(commit, Mapping) and commit.get("sha") == head
+            else None
+        )
+        sha = tree.get("sha") if isinstance(tree, Mapping) else None
+        return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
+    if comparison.get("status") == "diverged":
+        # Reuse the existing read-only exact object fetch and native merge-tree.
+        _, projection = native_openspec_integration(repository, token, head=head, default=default)
+        return projection.tree
+    return None
+
+
+def _merge_carrier_live_admission(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    recovery: ApplicationRecoveryArtifact,
+    qualified: QualifiedCarrierPlan,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str | None,
+    default_branch: object,
+    producer_completed_at: datetime | None,
+    dispatch_boundary: int | None,
+    read: GitHubReader,
+    on_complete: Callable[[SettledMergeCarrier], None] | None = None,
+) -> tuple[Literal["PENDING", "COMPLETE", "BASE_REFUSED", "BLOCKED"], _CarrierBaseRefusal | None]:
+    """Settle an exact split merge before consuming the accepted intent again."""
+    plan = qualified.plan
+    number = _positive_int(plan.target.get("pull_request_number"))
+    old_pr = plan.expected.get("pull_request")
+    old_head = old_pr.get("head") if isinstance(old_pr, Mapping) else None
+    old_base = old_pr.get("base") if isinstance(old_pr, Mapping) else None
+    head = plan.requested.get("expected_head_sha")
+    old_default = plan.authorization_revision
+    post = plan.expected_postcondition
+    reviewed_tree = post.get("merged_tree_sha")
+    exact_tree = _exact_implementation_merge_plan(plan)
+    evidence = recovery.document.get("failure_evidence")
+    if (
+        not _normal_merge_plan(plan)
+        or (record.disposition, record.role, record.action, record.result_kind)
+        != ("ACCEPTED", "executor", plan.action, "merged")
+        or (plan.repository, plan.issue_number, plan.change)
+        != (repository, record.issue_number, record.change)
+        or qualified.request_comment_id != record.request_comment_id
+        or not isinstance(evidence, Mapping)
+        or _accepted_recovery_boundary(evidence) != "CARRIER"
+        or evidence.get("carrier_plan_id") != plan.plan_id
+        or number is None
+        or not isinstance(old_pr, Mapping)
+        or old_pr.get("number") != number
+        or old_pr.get("state") != "open"
+        or old_pr.get("merged") is not False
+        or old_pr.get("draft") is not False
+        or not isinstance(old_head, Mapping)
+        or old_head.get("sha") != head
+        or old_head.get("repo") != repository
+        or not isinstance(old_base, Mapping)
+        or old_base.get("repo") != repository
+        or old_base.get("ref") != default_branch
+        or not all(
+            isinstance(value, str) and _SHA.fullmatch(value)
+            for value in (head, old_default, current_revision)
+        )
+        or not isinstance(current_revision, str)
+        or not isinstance(default_branch, str)
+        or not default_branch
+        or post.get("pr") != number
+        or post.get("state") != "closed"
+        or post.get("merged") is not True
+        or post.get("head_sha") != head
+        or (
+            exact_tree
+            and (
+                not isinstance(reviewed_tree, str)
+                or not _SHA.fullmatch(reviewed_tree)
+                or post.get("merged_parents") != [old_default, head]
+            )
+        )
+        or (not exact_tree and ("merged_tree_sha" in post or "merged_parents" in post))
+    ):
+        return "BLOCKED", None
+
+    refusals: list[_CarrierBaseRefusal] = []
+    completions: list[_CarrierTerminalReceipt] = []
+    outcome, reason = _carrier_outcome_status(
+        recent_comments=comments,
+        owner=repository.split("/", 1)[0],
+        repository=repository,
+        source=WorkerRequest(record.issue_number, record.role, record.action),
+        record=record,
+        accepted_decision_sha256=recovery.accepted_decision_sha256,
+        recovery_artifact=recovery,
+        qualified_carrier=qualified,
+        on_base_refusal=refusals.append,
+        on_complete=completions.append,
+    )
+    if outcome == "BLOCKED" and reason != "application-completion-carrier-outcome-incomplete":
+        return "BLOCKED", None
+
+    try:
+        ref = read(repository, token, f"git/ref/heads/{quote(default_branch, safe='/')}")
+        referent = ref.get("object") if isinstance(ref, Mapping) else None
+        if (
+            not isinstance(ref, Mapping)
+            or ref.get("ref") != f"refs/heads/{default_branch}"
+            or not isinstance(referent, Mapping)
+            or referent.get("type") != "commit"
+            or referent.get("sha") != current_revision
+        ):
+            return "BLOCKED", None
+        pr = read(repository, token, f"pulls/{number}")
+        if not isinstance(pr, Mapping):
+            return "BLOCKED", None
+        live = carrier_pr_identity(pr)
+        if live == old_pr and current_revision == old_default and outcome == "NONE":
+            return "PENDING", None
+        if (
+            outcome != "BASE_REFUSED"
+            and live.get("number") == number
+            and live.get("head") == old_head
+            and live.get("state") == "closed"
+            and live.get("merged") is True
+            and isinstance(live_base := live.get("base"), Mapping)
+            and live_base.get("repo") == repository
+            and live_base.get("ref") == default_branch
+            and _quality_time(pr.get("merged_at")) is not None
+            and isinstance(merged := pr.get("merge_commit_sha"), str)
+            and _SHA.fullmatch(merged)
+        ):
+            commit = read(repository, token, f"git/commits/{merged}")
+            # An older Plan has no reviewed full tree. In that case an
+            # authenticated COMPLETE or independently reconstructed native
+            # geometry proves the original consequence, not a fresh grant.
+            if exact_tree:
+                tree = reviewed_tree
+            elif outcome == "COMPLETE":
+                actual_tree = commit.get("tree") if isinstance(commit, Mapping) else None
+                tree = actual_tree.get("sha") if isinstance(actual_tree, Mapping) else None
+            else:
+                tree = _observe_ordinary_merge_tree(
+                    repository,
+                    token,
+                    default=cast(str, old_default),
+                    head=cast(str, head),
+                    read=read,
+                )
+            if (
+                exact_merge_commit_matches(
+                    commit,
+                    revision=merged,
+                    default=old_default,
+                    head=head,
+                    tree=tree,
+                )
+                and (
+                    "merge_commit_message" not in post
+                    or (
+                        isinstance(commit, Mapping)
+                        and commit.get("message") == post["merge_commit_message"]
+                    )
+                )
+                and _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=merged,
+                    current_revision=current_revision,
+                    read=read,
+                )
+                is not None
+            ):
+                if (
+                    completions
+                    and _merge_terminal_handoff_reason(
+                        repository,
+                        token,
+                        recovery=recovery,
+                        qualified=qualified,
+                        receipt=completions[0],
+                        runtime_comments=comments,
+                        dispatch_boundary=dispatch_boundary,
+                        default_branch=default_branch,
+                        read=read,
+                    )
+                    is not None
+                ):
+                    return "BLOCKED", None
+                if on_complete is not None:
+                    # Preserve exact same M across the later effect guard;
+                    # no reconstructed tree or receipt becomes a wire claim.
+                    on_complete(SettledMergeCarrier(qualified, merged, cast(str, tree)))
+                return "COMPLETE", None
+            return "BLOCKED", None
+        refusal = refusals[0] if refusals else None
+        if (
+            exact_tree
+            and outcome == "BASE_REFUSED"
+            and refusal is not None
+            and producer_completed_at is not None
+            and producer_completed_at < refusal.created_at
+            and isinstance(live_base := live.get("base"), Mapping)
+            and live == {**old_pr, "base": {**old_base, "sha": live_base.get("sha")}}
+            and current_revision != old_default
+            and _authorization_ancestry(
+                repository,
+                token,
+                authorization_revision=old_default,
+                current_revision=current_revision,
+                read=read,
+            )
+            is not None
+        ):
+            return "BASE_REFUSED", refusal
+    except (OSError, RuntimeError, TypeError, ValueError, LookupError):
+        return "BLOCKED", None
+    return "BLOCKED", None
 
 
 def _dispatch_runs_for_request(
@@ -4657,7 +4963,7 @@ def _prior_dispatch_handoff_reason(
     read: GitHubReader,
     causal_history: _CarrierCausalHistory | None = None,
     superseding_accept: ApplicationRecoveryArtifact | None = None,
-    settled_grant: tuple[QualifiedCarrierPlan, _CarrierBaseRefusal] | None = None,
+    settled_grant: tuple[QualifiedCarrierPlan, _CarrierTerminalReceipt] | None = None,
     marker_grant: tuple[int, CarrierPlan, int | None, str] | None = None,
     required_marker_continuation: tuple[int, ApplicationContinuationRequest, str] | None = None,
     initial_dispatch_runs: Callable[[], tuple[Mapping[str, object], ...] | None] | None = None,
@@ -5003,7 +5309,7 @@ def _prior_dispatch_handoff_reason(
             continue
         if settled_grant is None:
             return "application-completion-carrier-outcome-missing"
-        granted, refusal = settled_grant
+        granted, receipt = settled_grant
         branch = causal_history.default_branch if causal_history is not None else None
         ended = (
             _carrier_dispatch_a1_end(run, repository=repository, branch=branch, comment=source)
@@ -5015,12 +5321,12 @@ def _prior_dispatch_handoff_reason(
             or prior_carrier != granted
             or prior_continuation is None
             or prior_continuation.continuation_correlation
-            != refusal.report.continuation_correlation
+            != receipt.report.continuation_correlation
             or prior_result.default_branch_revision != run.get("head_sha")
             or run.get("conclusion") != "success"
             or ended is None
-            or ended >= refusal.created_at
-            or source.get("issue_url") != refusal.issue_url
+            or ended >= receipt.created_at
+            or source.get("issue_url") != receipt.issue_url
         ):
             return "application-completion-carrier-grant-unproven"
         settled_run_id = run_id
@@ -5248,6 +5554,218 @@ def _supersession_history_bound(
     return matches == [record]
 
 
+def _merge_terminal_handoff_reason(
+    repository: str,
+    token: str,
+    *,
+    recovery: ApplicationRecoveryArtifact,
+    qualified: QualifiedCarrierPlan,
+    receipt: _CarrierTerminalReceipt,
+    runtime_comments: tuple[Mapping[str, object], ...],
+    dispatch_boundary: int | None,
+    default_branch: str,
+    read: GitHubReader,
+) -> str | None:
+    if dispatch_boundary is None:
+        return "application-completion-carrier-grant-unproven"
+    return _prior_dispatch_handoff_reason(
+        repository,
+        token,
+        recent_comments=tuple(
+            row for row in runtime_comments if row.get("issue_url") == receipt.issue_url
+        ),
+        owner=repository.split("/", 1)[0],
+        current_dispatch_request_comment_id=dispatch_boundary,
+        plan_id=qualified.plan.plan_id,
+        read=read,
+        causal_history=_CarrierCausalHistory(
+            default_branch, qualified.plan.authorization_revision, None
+        ),
+        superseding_accept=recovery,
+        settled_grant=(qualified, receipt),
+    )
+
+
+def _continuation_carrier_producer(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    recovery: ApplicationRecoveryArtifact,
+    expected_plan_id: object,
+    default_branch: str | None,
+    read: GitHubReader,
+    artifact_reader: Callable[[str, str, str], bytes] | None,
+) -> tuple[Mapping[str, object], QualifiedCarrierPlan] | None:
+    """Reuse one producer/source contract for scoped split Carrier continuations."""
+    run = read(repository, token, f"actions/runs/{recovery.run_id}")
+    origin = run.get("repository") if isinstance(run, Mapping) else None
+    head = run.get("head_repository") if isinstance(run, Mapping) else None
+    trigger = _positive_int(recovery.document.get("trigger_comment_id"))
+    if (
+        not isinstance(run, Mapping)
+        or run.get("id") != recovery.run_id
+        or run.get("run_attempt") != recovery.run_attempt
+        or run.get("status") != "completed"
+        or run.get("event") != "issue_comment"
+        or run.get("path") != f".github/workflows/{_APPLICATION_WORKFLOW}"
+        or run.get("head_branch") != default_branch
+        or trigger is None
+        or run.get("display_title") != render_application_run_name(trigger)
+        or not isinstance(origin, Mapping)
+        or origin.get("full_name") != repository
+        or not isinstance(head, Mapping)
+        or head.get("full_name") != repository
+    ):
+        return None
+    jobs = github_complete_run_jobs(
+        repository,
+        token,
+        run_id=recovery.run_id,
+        run_attempt=recovery.run_attempt,
+        read=read,
+    )
+    job = None if jobs is None else jobs.single_apply
+    if job is None or job.id != recovery.job_id or job.status != "completed":
+        return None
+    carrier = _qualified_carrier_for_application_run(
+        repository,
+        token,
+        record.request_comment_id,
+        run=run,
+        run_id=recovery.run_id,
+        run_attempt=recovery.run_attempt,
+        job=job,
+        record=record,
+        read=read,
+        artifact_reader=artifact_reader,
+    )
+    if carrier is None or carrier.plan.plan_id != expected_plan_id:
+        return None
+    return run, carrier
+
+
+def qualify_merge_carrier_continuation(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    recovery: ApplicationRecoveryArtifact,
+    current_revision: str | None,
+    default_branch: str | None,
+    current_comment_id: int,
+    continuation_correlation: str,
+    runtime_comments: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+    artifact_reader: Callable[[str, str, str], bytes] | None,
+    on_refusal: Callable[[QualifiedCarrierPlan, Mapping[str, object]], None] | None,
+    on_complete: Callable[[SettledMergeCarrier], None] | None = None,
+) -> bool:
+    """Re-read the exact producer and terminal result at Application ingress."""
+    evidence = recovery.document.get("failure_evidence")
+    if not isinstance(evidence, Mapping) or _accepted_recovery_boundary(evidence) != "CARRIER":
+        return True
+    try:
+        producer = _continuation_carrier_producer(
+            repository,
+            token,
+            record=record,
+            recovery=recovery,
+            expected_plan_id=evidence.get("carrier_plan_id"),
+            default_branch=default_branch,
+            read=read,
+            artifact_reader=artifact_reader,
+        )
+        if producer is None:
+            return False
+        run, qualified = producer
+        if not _normal_merge_plan(qualified.plan):
+            # Other historical presentations get no settled-merge waiver.
+            return True
+
+        # The outcome must already be present on this continuation's shard;
+        # a later report cannot retroactively authorize an earlier ingress.
+        earlier = tuple(
+            row
+            for row in runtime_comments
+            if (row_id := _positive_int(row.get("id"))) is not None and row_id < current_comment_id
+        )
+
+        def observe(
+            rows: tuple[Mapping[str, object], ...],
+        ) -> tuple[
+            Literal["PENDING", "COMPLETE", "BASE_REFUSED", "BLOCKED"], _CarrierBaseRefusal | None
+        ]:
+            return _merge_carrier_live_admission(
+                repository,
+                token,
+                record=record,
+                recovery=recovery,
+                qualified=qualified,
+                comments=rows,
+                current_revision=current_revision,
+                default_branch=default_branch,
+                producer_completed_at=_quality_time(run.get("updated_at")),
+                dispatch_boundary=current_comment_id,
+                read=read,
+                on_complete=on_complete,
+            )
+
+        if (
+            not any(
+                isinstance(body := row.get("body"), str)
+                and _carrier_outcome_field(body, "Continuation-Correlation")
+                == continuation_correlation
+                for row in earlier
+            )
+            and (created := _quality_time(run.get("created_at"))) is not None
+        ):
+            # A current Runtime shard need not be the original Grant shard.
+            # Recover the exact report along the producer horizon only when
+            # it was not present locally. Its issue_url must match its Grant
+            # below, never the new continuation's transport Issue.
+            since = created.isoformat(timespec="seconds").replace("+00:00", "Z")
+            query = urlencode({"sort": "created", "direction": "asc", "since": since})
+            observed = _paged_list(
+                repository,
+                token,
+                f"issues/comments?{query}",
+                read=read,
+            )
+            earlier = tuple(
+                row
+                for row in observed
+                if (row_id := _positive_int(row.get("id"))) is not None
+                and row_id < current_comment_id
+            )
+        state, refusal = observe(earlier)
+        if state == "COMPLETE":
+            return True
+        if (
+            state != "BASE_REFUSED"
+            or refusal is None
+            or default_branch is None
+            or on_refusal is None
+            or _merge_terminal_handoff_reason(
+                repository,
+                token,
+                recovery=recovery,
+                qualified=qualified,
+                receipt=refusal,
+                runtime_comments=earlier,
+                dispatch_boundary=current_comment_id,
+                default_branch=default_branch,
+                read=read,
+            )
+            is not None
+        ):
+            return False
+        on_refusal(qualified, refusal.observed_pr)
+        return True
+    except (OSError, RuntimeError, TypeError, ValueError, LookupError):
+        return False
+
+
 def qualify_lead_carrier_continuation(
     repository: str,
     token: str,
@@ -5273,50 +5791,19 @@ def qualify_lead_carrier_continuation(
     if current_revision is None or default_branch is None:
         return False
     try:
-        run = read(repository, token, f"actions/runs/{recovery.run_id}")
-        origin = run.get("repository") if isinstance(run, Mapping) else None
-        head = run.get("head_repository") if isinstance(run, Mapping) else None
-        trigger = _positive_int(recovery.document.get("trigger_comment_id"))
-        if (
-            not isinstance(run, Mapping)
-            or run.get("id") != recovery.run_id
-            or run.get("run_attempt") != recovery.run_attempt
-            or run.get("status") != "completed"
-            or run.get("event") != "issue_comment"
-            or run.get("path") != f".github/workflows/{_APPLICATION_WORKFLOW}"
-            or run.get("head_branch") != default_branch
-            or trigger is None
-            or run.get("display_title") != render_application_run_name(trigger)
-            or not isinstance(origin, Mapping)
-            or origin.get("full_name") != repository
-            or not isinstance(head, Mapping)
-            or head.get("full_name") != repository
-        ):
-            return False
-        jobs = github_complete_run_jobs(
+        producer = _continuation_carrier_producer(
             repository,
             token,
-            run_id=recovery.run_id,
-            run_attempt=recovery.run_attempt,
-            read=read,
-        )
-        job = None if jobs is None else jobs.single_apply
-        if job is None or job.id != recovery.job_id or job.status != "completed":
-            return False
-        carrier = _qualified_carrier_for_application_run(
-            repository,
-            token,
-            record.request_comment_id,
-            run=run,
-            run_id=recovery.run_id,
-            run_attempt=recovery.run_attempt,
-            job=job,
             record=record,
+            recovery=recovery,
+            expected_plan_id=evidence.get("carrier_plan_id"),
+            default_branch=default_branch,
             read=read,
             artifact_reader=artifact_reader,
         )
-        if carrier is None or carrier.plan.plan_id != evidence.get("carrier_plan_id"):
+        if producer is None:
             return False
+        run, carrier = producer
         if carrier.plan.operation != "pull-request-head-update":
             return True
         owner = repository.split("/", 1)[0]
@@ -6958,6 +7445,57 @@ def _application_job(
                     qualified_carrier=qualified_carrier,
                     recovery_artifact=recovery_artifact,
                 )
+            if _normal_merge_plan(qualified_carrier.plan):
+                branch = run.get("head_branch")
+                merge_state, merge_refusal = _merge_carrier_live_admission(
+                    repository,
+                    token,
+                    record=record,
+                    recovery=recovery_artifact,
+                    qualified=qualified_carrier,
+                    comments=recent_comments,
+                    current_revision=current_revision,
+                    default_branch=branch,
+                    producer_completed_at=_quality_time(run.get("updated_at")),
+                    dispatch_boundary=current_dispatch_request_comment_id,
+                    read=read,
+                )
+                if merge_state == "COMPLETE":
+                    return ApplicationCompletion(
+                        "RESUMABLE",
+                        "application-completion-continuation-required",
+                        request_comment_id=request_comment_id,
+                        recovery_artifact=recovery_artifact,
+                    )
+                if (
+                    merge_state == "BASE_REFUSED"
+                    and merge_refusal is not None
+                    and isinstance(branch, str)
+                ):
+                    denial = _merge_terminal_handoff_reason(
+                        repository,
+                        token,
+                        recovery=recovery_artifact,
+                        qualified=qualified_carrier,
+                        receipt=merge_refusal,
+                        runtime_comments=recent_comments,
+                        dispatch_boundary=current_dispatch_request_comment_id,
+                        default_branch=branch,
+                        read=read,
+                    )
+                    return ApplicationCompletion(
+                        "RESUMABLE" if denial is None else "INVALID",
+                        denial or "application-completion-continuation-required",
+                        request_comment_id=request_comment_id,
+                        recovery_artifact=recovery_artifact,
+                    )
+                if merge_state != "PENDING":
+                    return ApplicationCompletion(
+                        "INVALID",
+                        "application-completion-carrier-outcome-incomplete",
+                        request_comment_id=request_comment_id,
+                        recovery_artifact=recovery_artifact,
+                    )
             outcome_source = WorkerRequest(
                 record.issue_number,
                 record.role,
@@ -7293,12 +7831,21 @@ def _application_job(
     if (
         isinstance(failure_evidence, Mapping)
         and _accepted_recovery_boundary(failure_evidence) == "READ_ONLY"
-        and failure_evidence.get("unfinished_boundary")
-        in {
-            "effect-reconciliation",
-            "effect-precondition",
-            "effect-precondition-exception",
-        }
+        and (
+            failure_evidence.get("unfinished_boundary")
+            in {
+                "effect-reconciliation",
+                "effect-precondition",
+                "effect-precondition-exception",
+            }
+            or (
+                record is not None
+                and (record.role, record.result_kind) == ("executor", "merged")
+                and record.action in {"merge-implementation-pr", "merge-archive-pr"}
+                and failure_evidence.get("unfinished_boundary") == "effect-postcondition"
+                and failure_evidence.get("failed_effect_kind") == "issue-comment"
+            )
+        )
     ):
         # The previous read-only invocation obtained no sufficient proof.
         # Re-observe the *same* immutable accepted effects in each fresh
@@ -13270,9 +13817,7 @@ def qualify_initial_implementation_delivery(
             current_revision=current_revision,
             default_branch=default_branch,
             read=read,
-            bound_to_source_time=_deployed_fresh_marker_context(
-                repository, token, current_revision
-            ),
+            bound_to_source_time=True,
         )
         ingress = read(repository, token, f"issues/comments/{request_comment_id}")
         prefix = github_repository_api_url(repository, "issues/")
@@ -16745,6 +17290,42 @@ def qualify_application_completion(
             transports = (
                 observe_continuations if fresh_marker is not None else observe_continuations()
             )
+        carrier_comments = runtime_comments
+        if _accepted_marker_request(accepted_record) is not None:
+            carrier_comments = recent
+        elif (accepted_source.role, accepted_source.action) == (
+            "executor",
+            "merge-implementation-pr",
+        ):
+            digest = _accepted_decision_sha256(accepted_record, issue_comments)
+            # Reuse this occurrence's global read; add only the shard(s)
+            # that carry an exact report for the immutable ACCEPT. The
+            # handoff below checks its exact Plan and original Grant.
+            report_shards = {
+                row.get("issue_url")
+                for row in recent
+                if _trusted_connector_comment(row, owner)
+                and (report := parse_carrier_outcome_report(row.get("body"))) is not None
+                and (
+                    report.repository,
+                    report.issue_number,
+                    report.request_comment_id,
+                    report.accepted_decision_sha256,
+                )
+                == (
+                    repository,
+                    accepted_record.issue_number,
+                    accepted_record.request_comment_id,
+                    digest,
+                )
+                and isinstance(row.get("issue_url"), str)
+            }
+            if report_shards:
+                carrier_comments = tuple(
+                    row
+                    for row in recent
+                    if isinstance(url := row.get("issue_url"), str) and url in report_shards
+                )
         return _accepted_application_state(
             repository=repository,
             token=token,
@@ -16755,9 +17336,7 @@ def qualify_application_completion(
             current_issue=cast(Mapping[str, object], issue),
             current_revision=current_revision,
             read=read,
-            recent_comments=recent
-            if _accepted_marker_request(accepted_record) is not None
-            else runtime_comments,
+            recent_comments=carrier_comments,
             current_dispatch_request_comment_id=current_dispatch_request_comment_id,
             historical_correction=historical_correction,
             continuation_transport_comment_ids=transports,

@@ -121,6 +121,8 @@ class ReviewedImplementationConsequence:
 
     head_sha: str
     merged_sha: str | None
+    default_revision: str | None = None
+    integration_tree: str | None = None
 
 
 def canonical_implementation_branch(change: str) -> str | None:
@@ -269,7 +271,12 @@ def current_reviewed_implementation_head(
         read=read,
     ):
         return None
-    return ReviewedImplementationConsequence(cast(str, reviewed.revision), merged_revision)
+    return ReviewedImplementationConsequence(
+        cast(str, reviewed.revision),
+        merged_revision,
+        reviewed.default_branch_revision,
+        reviewed.integration_tree,
+    )
 
 
 def _valid_sha(value: object) -> bool:
