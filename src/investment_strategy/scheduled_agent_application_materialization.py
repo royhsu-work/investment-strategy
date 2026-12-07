@@ -12,7 +12,7 @@ import base64
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import quote, urlencode
@@ -143,6 +143,7 @@ class MaterializationWitness:
     revisions: MaterializationRevisions
     observed_carrier_revision: str | None = None
     native_marker_normalized: bool = False
+    current_marker_integration_tree: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1846,7 +1847,7 @@ def _prove_current_normalized_marker_projection(
     token: str,
     revision: str,
     current_revision: str,
-) -> None:
+) -> str | None:
     """Read only: an already authored T is not a preimage for another write."""
     common, default_paths, carrier_paths = _divergence_inputs(
         repository, token, current_revision=current_revision, carrier_revision=revision
@@ -1874,6 +1875,9 @@ def _prove_current_normalized_marker_projection(
         entry = native.carrier.get(file.path)
         if entry is None or entry[2] != file.blob_sha or native.normalized.get(file.path) != entry:
             raise RuntimeError("materialization projection changes the settled manifest")
+    # Only an exact divergent T/D projection stands in for the native
+    # OpenSpec integration check; direct or ancestral shapes don't qualify.
+    return native.tree if common not in {revision, current_revision} else None
 
 
 def _prepare_native_implementation_parent(
@@ -4200,12 +4204,15 @@ def prove_materialization(
                 and revision == witness_revision
             ):
                 if marker_basis != effect_default:
-                    _prove_current_normalized_marker_projection(
-                        request,
-                        repository=repository,
-                        token=token,
-                        revision=revision,
-                        current_revision=effect_default,
+                    immutable_witness = replace(
+                        immutable_witness,
+                        current_marker_integration_tree=_prove_current_normalized_marker_projection(
+                            request,
+                            repository=repository,
+                            token=token,
+                            revision=revision,
+                            current_revision=effect_default,
+                        ),
                     )
             elif (
                 not committed_formal_result
