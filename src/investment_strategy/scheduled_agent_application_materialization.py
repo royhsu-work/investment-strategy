@@ -33,6 +33,7 @@ from investment_strategy.scheduled_agent_carrier import (
     create_exact_git_tree,
     make_carrier_plan,
 )
+from investment_strategy.scheduled_agent_formal_qualification import _PROTECTED_AUTHORITY_PATHS
 from investment_strategy.scheduled_agent_runtime import WorkerRequest, normalize_github_issue
 from investment_strategy.scheduled_agent_validation_resource import (
     IncompleteGitHubObservation as _IncompleteGitHubObservation,
@@ -1836,6 +1837,43 @@ def _native_implementation_save(
         for file in request.files
     )
     return _NativeImplementationSave(native, authored, default, marker_only=marker_only)
+
+
+def _prove_current_normalized_marker_projection(
+    request: MaterializationRequest,
+    *,
+    repository: str,
+    token: str,
+    revision: str,
+    current_revision: str,
+) -> None:
+    """Read only: an already authored T is not a preimage for another write."""
+    common, default_paths, carrier_paths = _divergence_inputs(
+        repository, token, current_revision=current_revision, carrier_revision=revision
+    )
+    if default_paths.intersection(file.path for file in request.files):
+        raise RuntimeError("materialization carrier overlaps requested default paths")
+    native = _native_clean_integration_tree(
+        repository,
+        token,
+        carrier=revision,
+        default=current_revision,
+        common=common,
+        files=(),
+    )
+    # Keep the existing differing-overlap restriction for protected paths.
+    # Unlike a new write, readback imports nothing and needs no authoring guard.
+    for path in default_paths & carrier_paths:
+        if path in _PROTECTED_AUTHORITY_PATHS or path.startswith(
+            (".github/", "agents/", "openspec/")
+        ):
+            before, deployed = native.carrier.get(path), native.default.get(path)
+            if (before and before[2]) != (deployed and deployed[2]):
+                raise RuntimeError("materialization carrier overlaps protected default paths")
+    for file in request.files:
+        entry = native.carrier.get(file.path)
+        if entry is None or entry[2] != file.blob_sha or native.normalized.get(file.path) != entry:
+            raise RuntimeError("materialization projection changes the settled manifest")
 
 
 def _prepare_native_implementation_parent(
@@ -4156,6 +4194,20 @@ def prove_materialization(
             ):
                 _proof_ancestry(repository, token, witness_revision, current_revision)
             if (
+                immutable_witness.native_marker_normalized
+                and native_scope
+                and not merged
+                and revision == witness_revision
+            ):
+                if marker_basis != effect_default:
+                    _prove_current_normalized_marker_projection(
+                        request,
+                        repository=repository,
+                        token=token,
+                        revision=revision,
+                        current_revision=effect_default,
+                    )
+            elif (
                 not committed_formal_result
                 and not content_only_witness
                 and not (authored_parent is not None and accepted_revision == effect_default)
