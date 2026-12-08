@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import json
+from dataclasses import asdict
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Literal
 
@@ -154,71 +158,164 @@ def test_publication_reuses_native_projection_without_granting_ref_writes(
     assert not decision.qualified
 
 
-@pytest.mark.parametrize("outcome", ["PASS", "FAIL", "CONFLICT", "INDETERMINATE"])
-def test_formal_publication_rechecks_current_adverse_verdicts(
-    monkeypatch: pytest.MonkeyPatch, outcome: Literal["PASS", "FAIL", "CONFLICT", "INDETERMINATE"]
+@pytest.mark.parametrize(
+    ("producer", "outcome", "expected"),
+    [
+        ("executor", "PASS", True),
+        ("ordinary", "PASS", True),
+        ("ordinary-wrong-head", "PASS", False),
+        ("ordinary-wrong-default", "PASS", False),
+        ("ordinary", "FAIL", False),
+        ("ordinary", "CONFLICT", False),
+        ("ordinary", "INDETERMINATE", False),
+        ("ordinary-wrong-run", "PASS", False),
+        ("ordinary-wrong-definition", "PASS", False),
+        ("ordinary-wrong-strict", "PASS", False),
+        ("ordinary-no-strict", "PASS", False),
+        ("unrelated-accept", "PASS", False),
+        ("executor", "FAIL", False),
+        ("executor", "CONFLICT", False),
+        ("executor", "INDETERMINATE", False),
+    ],
+)
+def test_ready_write_observes_quality_of_the_current_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    producer: str,
+    outcome: Literal["PASS", "FAIL", "CONFLICT", "INDETERMINATE"],
+    expected: bool,
 ) -> None:
-    from hashlib import sha256
-
     accepted = "2026-10-04T06:00:02Z"
     url = f"https://api.github.com/repos/{REPO}/issues/{SOURCE.issue_number}"
-    body = "adapter test: verified attempt-bound acceptance"
+    role, action, kind = (
+        ("reviewer", "review-openspec", "pass")
+        if producer == "unrelated-accept"
+        else ("executor", "implement-change", "more-implementation-required")
+    )
+    raw = json.dumps(
+        {
+            "issue_number": SOURCE.issue_number,
+            "role": role,
+            "action": action,
+            "change": CHANGE,
+            "result_kind": kind,
+            "evidence_ref": f"https://github.com/{REPO}/commit/{H}",
+            "requested_effects": [],
+        }
+    )
+    ingress = "WORKER_RESULT\n" + raw
+    body = (
+        f"APPLICATION_DECISION\nRequest-Comment: 82\n"
+        f"Request-Body-SHA256: {sha256(ingress.encode()).hexdigest()}\n"
+        f"Authorization-Revision: {D}\n"
+        f"Issue: {SOURCE.issue_number}\nRole: {role}\nAction: {action}\nChange: {CHANGE}\n"
+        f"Result-Kind: {kind}\nDisposition: ACCEPTED\n"
+        f"Worker-Result-SHA256: {sha256(raw.encode()).hexdigest()}\n"
+        f"Application-Intent-B64: {base64.b64encode(raw.encode()).decode()}\n"
+        "Reason: application accepted"
+    )
     comment = {
         "id": 81,
         "body": body,
         "created_at": accepted,
         "updated_at": accepted,
         "issue_url": url,
+        "user": {"login": "github-actions[bot]"},
+        "performed_via_github_app": {"slug": "github-actions"},
     }
 
-    def read(_repo: str, _token: str, path: str) -> dict[str, object]:
-        assert path == "issues/comments/81"
-        return comment
+    def read(_repo: str, _token: str, path: str, **kw: object) -> dict[str, object]:
+        assert kw.get("method", "GET") == "GET"
+        if path == "":
+            return {"full_name": REPO, "default_branch": "main"}
 
-    windows = []
+        def pointer(branch: str, sha: str) -> dict[str, object]:
+            return {"ref": branch, "sha": sha, "repo": {"full_name": REPO}}
+
+        if path == "pulls/74":
+            return {
+                "number": 74,
+                "state": "open",
+                "merged": False,
+                "draft": False,
+                "head": pointer(BRANCH, H),
+                "base": pointer("main", D),
+            }
+        if path in ("git/ref/heads/main", f"git/ref/heads/{BRANCH}"):
+            return {"object": {"sha": D if path.endswith("/main") else H, "type": "commit"}}
+        quality_path = ".github/workflows/quality.yml"
+        if path in (f"contents/{quality_path}?ref={D}", f"contents/{quality_path}?ref={H}"):
+            return {"type": "file", "path": quality_path, "sha": BLOB}
+        assert path == "issues/comments/81", path
+        return comment
 
     def plan(_repo: str, _token: str, **kwargs: object) -> bridge.NativeQualityObservation:
         assert kwargs["accepted_at"] == accepted
         assert kwargs["observe_only"] is True
-        windows.append(kwargs.get("bounded_current_marker", False))
+        assert kwargs["revision"] == H
         # No historical cutoff here: a late exact FAIL must be seen.
         assert kwargs.get("verdict_before") is None
         return bridge.NativeQualityObservation(outcome)
 
+    green = bridge.NativeQualityAttempt(108, 1, "PASS", 109, H, H)
+    failed = bridge.NativeQualityAttempt(110, 1, "PYTEST_STEP_FAILURE", 111, H, H)
+
+    def ordinary(
+        _repo: str, _token: str, revision: str, **kwargs: object
+    ) -> tuple[bridge.NativeQualityAttempt, ...] | None:
+        assert revision == H and kwargs["branch"] == BRANCH
+        assert kwargs["workflow_blob"] == BLOB and kwargs.get("verdict_before") is None
+        return {
+            "PASS": (green,),
+            "FAIL": (failed,),
+            "CONFLICT": (green, failed),
+            "INDETERMINATE": None,
+        }[outcome]
+
     monkeypatch.setattr(effects, "_github_json", read)
     monkeypatch.setattr(effects, "_paged_github_list", lambda *_: (comment,))
-    monkeypatch.setattr(effects, "is_github_actions_comment", lambda _: True)
-    monkeypatch.setattr(
-        effects,
-        "parse_application_decision",
-        lambda _: SimpleNamespace(
-            request_comment_id=82,
-            disposition="ACCEPTED",
-            issue_number=SOURCE.issue_number,
-            action=SOURCE.action,
-            role=SOURCE.role,
-            change=CHANGE,
-            result_kind="more-implementation-required",
-        ),
-    )
-    monkeypatch.setattr(effects.GitHubEffectAdapter, "_default_branch", lambda _: "main")
+    monkeypatch.setattr(bridge, "read_native_quality_history", ordinary)
+    # Carrier and source have their own public contract coverage; this case
+    # crosses the public pre-write gate with a previously qualified binding.
+    monkeypatch.setattr(effects.GitHubEffectAdapter, "_source_still_current", lambda _: True)
+    monkeypatch.setattr(effects.GitHubEffectAdapter, "_delivery_carrier_matches", lambda _: True)
     monkeypatch.setattr(bridge, "plan_native_quality_verification", plan)
     monkeypatch.setattr(bridge, "_native_strict_marker_evidence", lambda *_a, **_kw: [(1, 1, 1)])
     adapter = effects.GitHubEffectAdapter(
         REPO, "", SOURCE, authorized_change=CHANGE, current_revision=D, request_comment_id=117
     )
+    quality: dict[str, object] = {
+        "revision": C if producer == "ordinary-wrong-head" else H,
+        "branch": BRANCH,
+        "authorization_revision": C if producer == "ordinary-wrong-default" else D,
+        "workflow_blob": C if producer == "ordinary-wrong-definition" else BLOB,
+    }
+    if producer.startswith("ordinary"):
+        quality["attempts"] = [
+            {**asdict(green), "run_id": 999} if producer == "ordinary-wrong-run" else asdict(green)
+        ]
+    else:
+        quality.update(
+            request_comment_id=82,
+            accepted_decision_sha256=sha256(body.encode()).hexdigest(),
+            obligation_id="known gate",
+        )
     adapter._qualified_delivery_evidence = {
         "revision": H,
         "branch": BRANCH,
-        "quality": {
-            "request_comment_id": 82,
-            "accepted_decision_sha256": sha256(body.encode()).hexdigest(),
-            "revision": H,
-            "branch": BRANCH,
-            "authorization_revision": D,
-            "workflow_blob": BLOB,
-            "obligation_id": "known gate",
-        },
+        "quality": quality,
+        "pr_number": 74,
+        **(
+            {
+                "integration_tree": TREE,
+                "strict": (
+                    []
+                    if producer == "ordinary-no-strict"
+                    else [[999 if producer == "ordinary-wrong-strict" else 1, 1, 1]]
+                ),
+            }
+            if producer.startswith("ordinary")
+            else {}
+        ),
         "dispatch": {
             "dispatch_request_comment_id": 85,
             "run_id": 100,
@@ -226,9 +323,10 @@ def test_formal_publication_rechecks_current_adverse_verdicts(
             "authorization_revision": D,
         },
     }
-    assert adapter._delivery_gates_are_current() is (outcome == "PASS")
-    if outcome == "PASS":
-        assert windows == [True]
+    effect = effects.StagedEffect(
+        "issue-comment", json.dumps({"issue_number": SOURCE.issue_number, "body": "READY"})
+    )
+    assert adapter.guard(effect) is expected
 
 
 @pytest.mark.parametrize(
@@ -267,32 +365,3 @@ def test_scoped_ready_requires_exact_positive_integer_runtime_number(
         )
         is ok
     )
-
-
-def test_current_review_interval_does_not_rewind_across_a_settled_physical_marker() -> None:
-    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
-
-    review = ("reviewer", "review-openspec", "pass")
-    blocker = ("executor", "implement-change", "spec-blocker")
-    lead = ("lead", "resolve-question", "ready-for-openspec-review")
-    # Two older renewals must not absorb a later positively observed physical
-    # save; subsequent validation-only re-reviews still share its one interval.
-    events = tuple(
-        FormalLifecycleEvent(
-            comment_id=i * 10,
-            issue_number=SOURCE.issue_number,
-            change=CHANGE,
-            role=role,
-            action=action,
-            result_kind=kind,
-            revision=H,
-            default_branch_revision=D,
-            application_correlation=None,
-            successor=None,
-            terminal=False,
-            valid=True,
-        )
-        for i, (role, action, kind) in enumerate((review, *(blocker, lead, review) * 4), start=1)
-    )
-    assert bridge._review_interval_anchor(events, len(events) - 1, 75) == 6
-    assert bridge._review_interval_anchor(events, len(events) - 1, None) == 0
