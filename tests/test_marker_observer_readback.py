@@ -49,7 +49,15 @@ def _stamp(seconds: int) -> str:
 
 
 @pytest.mark.parametrize(
-    "case", ["settled-same-plan", "bad-terminal-digest", "competing-leaf", "retained-successor"]
+    "case",
+    [
+        "settled-same-plan",
+        "bad-terminal-digest",
+        "competing-leaf",
+        "retained-successor",
+        "moved-head-and-default",
+        "moved-head-without-witness",
+    ],
 )
 def test_exact_marker_readback_after_same_plan_observer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -72,7 +80,7 @@ def _assert_observer_boundary(
     h: str,
     d: str,
     t: str,
-    _overlap: str,
+    overlap: str,
     **_: str,
 ) -> None:
     source = git.source
@@ -398,6 +406,70 @@ def _assert_observer_boundary(
     baseline = original[0].quality_obligation
     assert baseline is not None, original[0]
     assert baseline.marker_effect_revision == t
+
+    if case.startswith("moved-head-"):
+        old_text = git.git("show", f"{d}:{overlap}")
+        change = old_text.replace("return None", "return 17") + "\n"
+        newer_default = git.commit({overlap: change}, "Advance default again", (d,))
+        git.git("update-ref", "refs/heads/main", newer_default, d)
+        git.main = newer_default
+        old_bytes = git.git("show", f"{t}:{git.path}") + "\n"
+        corrected = git.commit(
+            {overlap: change, git.path: old_bytes},
+            "Apply the currently reviewed correction",
+            ((d if case.endswith("without-witness") else t),),
+        )
+        git.git("update-ref", ref, corrected, t)
+        git.head = corrected
+        cast(dict[str, object], git.prs[0]["head"])["sha"] = corrected
+        assert git.entries(corrected)[git.path] == git.entries(t)[git.path]
+        if case == "moved-head-and-default":
+            assert git.git("merge-base", t, newer_default) == d
+            with pytest.raises((OSError, RuntimeError, ValueError)):
+                bridge.native_openspec_integration(
+                    repo, fixture.TOKEN, head=t, default=newer_default
+                )
+            _projection_base, projection = bridge.native_openspec_integration(
+                repo, fixture.TOKEN, head=corrected, default=newer_default
+            )
+            assert projection.tree == git.git("rev-parse", f"{corrected}^{{tree}}")
+
+        def no_w_with_today_default(repo_: str, token: str, route: str) -> object:
+            assert f"compare/{t}...{newer_default}" not in route
+            return read(repo_, token, route)
+
+        # Exercise original run/attempt/job/plan attribution via the existing
+        # readback entry point. This observer owns no verdict about current H.
+        retained = bridge._observe_bound_marker_application(
+            repo,
+            fixture.TOKEN,
+            source=source,
+            record=record,
+            issue_comments=issue_comments,
+            current_revision=newer_default,
+            default_branch="main",
+            basis=basis,
+            read=no_w_with_today_default,
+            read_recent=lambda _: (ingress,),
+            prefer_observed_original=True,
+        )
+        assert git.git("rev-parse", ref) == corrected and tuple(git.mutations) == writes
+        assert retained is not None
+        result = retained[0]
+        assert result.qualified_carrier is None and result.quality_observation is None
+        assert result.accepted_proof is None and result.recovery_artifact is None
+        if case.endswith("without-witness"):
+            assert result.quality_obligation is None
+        else:
+            assert retained[1] == ()
+            observed = result.quality_obligation
+            assert observed is not None
+            assert (
+                observed.marker_effect_revision,
+                observed.revision,
+                observed.carrier_revision,
+            ) == (t, t, corrected)
+        return
 
     if case == "retained-successor":
         successor = ("reviewer", "review-implementation")

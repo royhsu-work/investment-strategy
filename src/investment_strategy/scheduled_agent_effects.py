@@ -2196,6 +2196,17 @@ class GitHubEffectAdapter:
         )
 
         try:
+            if (
+                carrier.disposition == "RECONCILIATION_REQUIRED"
+                and carrier.reason
+                in {
+                    "initial-carrier-requires-default-reconciliation",
+                    "continuation-carrier-requires-default-reconciliation",
+                    "carrier-pr-base-is-stale",
+                }
+                and carrier.default_is_ancestor
+            ):
+                return self._default_branch_still_current()
             return (
                 _prove_clean_diverged_openspec_target(
                     carrier,
@@ -2214,6 +2225,7 @@ class GitHubEffectAdapter:
         """Re-observe the same qualified native gates before a new formal write."""
         from investment_strategy.issue_comment_bridge import (
             _native_strict_marker_evidence,
+            _ordinary_delivery_quality,
             plan_native_quality_verification,
         )
 
@@ -2243,17 +2255,65 @@ class GitHubEffectAdapter:
         workflow_blob = quality.get("workflow_blob")
         obligation_id = quality.get("obligation_id")
         if (
-            request_id is None
-            or dispatch_id is None
+            dispatch_id is None
             or run_id is None
             or run_attempt is None
             or not isinstance(workflow_blob, str)
-            or not isinstance(obligation_id, str)
         ):
             return False
         try:
             default_branch = self._default_branch()
             if default_branch is None:
+                return False
+            if request_id is None and "request_comment_id" not in quality:
+                pr_number = _positive_comment_id(evidence.get("pr_number"))
+                attempts, strict = quality.get("attempts"), evidence.get("strict")
+                if (
+                    pr_number is None
+                    or not isinstance(attempts, list)
+                    or not attempts
+                    or not isinstance(strict, list)
+                    or not strict
+                    or any(
+                        not isinstance(item, list)
+                        or len(item) != 3
+                        or any(_positive_comment_id(value) is None for value in item)
+                        for item in strict
+                    )
+                    or "obligation_id" in quality
+                    or "accepted_decision_sha256" in quality
+                ):
+                    return False
+                current_quality = _ordinary_delivery_quality(
+                    self.repository,
+                    self.token,
+                    revision=revision,
+                    branch=branch,
+                    pr_number=pr_number,
+                    issue_number=self.source.issue_number,
+                    change=self.authorized_change,
+                    authorization_revision=current_revision,
+                    default_branch=default_branch,
+                    read=_github_json,
+                    citation=quality,
+                )
+                cited = frozenset((item[0], item[1], item[2]) for item in strict)
+                return (
+                    current_quality == quality
+                    and len(cited) == len(strict)
+                    and cited.issubset(
+                        _native_strict_marker_evidence(
+                            self.repository,
+                            self.token,
+                            revision=revision,
+                            branch=branch,
+                            current_revision=current_revision,
+                            read=_github_json,
+                            verify_pinned_toolchain=True,
+                        )
+                    )
+                )
+            if request_id is None or not isinstance(obligation_id, str):
                 return False
             comments = _paged_github_list(
                 self.repository,

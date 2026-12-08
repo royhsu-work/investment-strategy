@@ -85,6 +85,7 @@ class ImplementationCarrierQualification:
     default_branch: str | None = None
     default_revision: str | None = None
     historical_pr_number: int | None = None
+    default_is_ancestor: bool = False
 
     @property
     def qualified(self) -> bool:
@@ -1937,6 +1938,7 @@ def qualify_change_carrier(
         default_branch=default_branch,
         default_revision=default_revision,
         historical_pr_number=historical_pr_number,
+        default_is_ancestor=default_is_ancestor,
     )
 
 

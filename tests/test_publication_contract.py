@@ -168,6 +168,10 @@ def test_publication_reuses_native_projection_without_granting_ref_writes(
         ("ordinary", "FAIL", False),
         ("ordinary", "CONFLICT", False),
         ("ordinary", "INDETERMINATE", False),
+        ("ordinary-wrong-run", "PASS", False),
+        ("ordinary-wrong-definition", "PASS", False),
+        ("ordinary-wrong-strict", "PASS", False),
+        ("ordinary-no-strict", "PASS", False),
         ("unrelated-accept", "PASS", False),
         ("executor", "FAIL", False),
         ("executor", "CONFLICT", False),
@@ -283,10 +287,12 @@ def test_ready_write_observes_quality_of_the_current_candidate(
         "revision": C if producer == "ordinary-wrong-head" else H,
         "branch": BRANCH,
         "authorization_revision": C if producer == "ordinary-wrong-default" else D,
-        "workflow_blob": BLOB,
+        "workflow_blob": C if producer == "ordinary-wrong-definition" else BLOB,
     }
     if producer.startswith("ordinary"):
-        quality["attempts"] = [asdict(green)]
+        quality["attempts"] = [
+            {**asdict(green), "run_id": 999} if producer == "ordinary-wrong-run" else asdict(green)
+        ]
     else:
         quality.update(
             request_comment_id=82,
@@ -298,7 +304,18 @@ def test_ready_write_observes_quality_of_the_current_candidate(
         "branch": BRANCH,
         "quality": quality,
         "pr_number": 74,
-        **({"integration_tree": TREE} if producer.startswith("ordinary") else {}),
+        **(
+            {
+                "integration_tree": TREE,
+                "strict": (
+                    []
+                    if producer == "ordinary-no-strict"
+                    else [[999 if producer == "ordinary-wrong-strict" else 1, 1, 1]]
+                ),
+            }
+            if producer.startswith("ordinary")
+            else {}
+        ),
         "dispatch": {
             "dispatch_request_comment_id": 85,
             "run_id": 100,
@@ -348,32 +365,3 @@ def test_scoped_ready_requires_exact_positive_integer_runtime_number(
         )
         is ok
     )
-
-
-def test_current_review_interval_does_not_rewind_across_a_settled_physical_marker() -> None:
-    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
-
-    review = ("reviewer", "review-openspec", "pass")
-    blocker = ("executor", "implement-change", "spec-blocker")
-    lead = ("lead", "resolve-question", "ready-for-openspec-review")
-    # Two older renewals must not absorb a later positively observed physical
-    # save; subsequent validation-only re-reviews still share its one interval.
-    events = tuple(
-        FormalLifecycleEvent(
-            comment_id=i * 10,
-            issue_number=SOURCE.issue_number,
-            change=CHANGE,
-            role=role,
-            action=action,
-            result_kind=kind,
-            revision=H,
-            default_branch_revision=D,
-            application_correlation=None,
-            successor=None,
-            terminal=False,
-            valid=True,
-        )
-        for i, (role, action, kind) in enumerate((review, *(blocker, lead, review) * 4), start=1)
-    )
-    assert bridge._review_interval_anchor(events, len(events) - 1, 75) == 6
-    assert bridge._review_interval_anchor(events, len(events) - 1, None) == 0

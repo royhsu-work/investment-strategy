@@ -96,6 +96,12 @@ STRICT_STEPS = (
         "fresh-current-spec-revised",
         "fresh-ready-after-findings",
         "fresh-ready-after-lead-save",
+        "fresh-ready-after-lead-save-multiple-commits",
+        "fresh-ready-after-lead-save-wrong-protected",
+        "fresh-ready-after-lead-save-wrong-validator-pin",
+        "fresh-ready-after-lead-save-wrong-validator-compatibility",
+        "fresh-ready-after-lead-save-wrong-validator-archive-helper",
+        "fresh-ready-after-lead-save-wrong-task-scope",
         "fresh-ready-after-lead-save-wrong-review-head",
         "fresh-ready-after-lead-save-wrong-review-default",
         "fresh-ready-after-lead-save-wrong-review-tree",
@@ -180,6 +186,9 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 else {}
             ),
             ".github/workflows/openspec-validate.yml": "name: OpenSpec\n",
+            ".github/openspec-version": "1.9.0\n",
+            ".github/scripts/openspec_compatibility.py": "# Checked compatibility\n",
+            ".github/scripts/openspec_archive.py": "# Checked archive helper\n",
         },
         "Common review base",
         (git.base,),
@@ -1403,14 +1412,35 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         correction_ingress: dict[str, object] | None = None
         if findings_after_marker:
             if lead_save:
+                correction_base = t
+                if case.endswith("-multiple-commits"):
+                    correction_base = git.commit(
+                        {}, "Existing authorized no-tree-change checkpoint", (t,)
+                    )
+                scoped_changes = {}
+                if case.endswith("-wrong-task-scope"):
+                    scoped_changes[git.path] = checked.replace(
+                        "Preserve the caller value", "Do not preserve caller value"
+                    )
+                if case.endswith("-wrong-protected"):
+                    scoped_changes["AGENTS.md"] = "Unauthorized authority input."
+                if case.endswith("-wrong-validator-pin"):
+                    scoped_changes[".github/openspec-version"] = "1.8.0"
+                if case.endswith("-wrong-validator-compatibility"):
+                    scoped_changes[".github/scripts/openspec_compatibility.py"] = (
+                        "# Skip compatibility"
+                    )
+                if case.endswith("-wrong-validator-archive-helper"):
+                    scoped_changes[".github/scripts/openspec_archive.py"] = "# Skip archive proof"
                 actual_head = git.commit(
                     {
                         proposal_path: "# Proposal\n\nPreserve caller behavior; omit duplicate.\n",
                         design_path: "Approved change; preserve implementation and tasks.\n",
                         delta_path: retained_delta,
+                        **scoped_changes,
                     },
                     "Lead saves the authorized OpenSpec correction",
-                    (t,),
+                    (correction_base,),
                 )
                 correction_runs[704] = git.git(
                     "commit-tree",
@@ -1423,16 +1453,17 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 )
                 native[704] = (actual_head, actual_head)
                 strict_runs[703] = {**official_run, "head_sha": actual_head}
-                assert git.entries(actual_head)[git.path] == git.entries(t)[git.path]
+                if not case.endswith("-wrong-task-scope"):
+                    assert git.entries(actual_head)[git.path] == git.entries(t)[git.path]
                 assert git.entries(actual_head)[overlap] == git.entries(t)[overlap]
                 correction_manifest = {
                     **marker,
-                    "base_sha": t,
+                    "base_sha": correction_base,
                     "message": "Lead saves the authorized OpenSpec correction",
                     "files": [
                         {
                             "path": path,
-                            "expected_sha": git.entries(t)[path]["sha"],
+                            "expected_sha": git.entries(correction_base)[path]["sha"],
                             "blob_sha": git.entries(actual_head)[path]["sha"],
                         }
                         for path in (proposal_path, design_path, delta_path)
@@ -1440,7 +1471,11 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 }
                 correction_raw = json.dumps(
                     {
-                        **value,
+                        **{
+                            key: item
+                            for key, item in value.items()
+                            if key != "_native_development_dispatch"
+                        },
                         "role": "lead",
                         "action": "resolve-question",
                         "result_kind": "ready-for-openspec-review",

@@ -4006,18 +4006,21 @@ def prove_materialization(
                     witness_carriers.append(historical_number)
             if not witness_carriers:
                 raise RuntimeError("materialization witness has no qualified same-Change carrier")
-        # The witness remains immutable. Ordinary readback qualifies any
-        # descendants too. The Binder's original-only view retains the
-        # source-qualified W→live ancestry established by _proof_witness
-        # but needs the later owner to prove the meaning of any descendants.
-        if original_development_witness:
+        # The exact original marker has already been located in the live ancestry.
+        # Do not qualify today's unrelated authored history as part of W. Return
+        # only W and the observed live tip separately; the current delivery
+        # owner must qualify that tip. Never take this shortcut for a mutation.
+        original_effect_only = original_development_witness or settled_marker_readback
+        if original_effect_only:
             revision = witness_revision
         else:
             _proof_ancestry(repository, token, witness_revision, revision)
         # A reconciliation after the accepted mutation must preserve the exact
         # application overlay, even when its final desired blobs were later changed.
-        _lineage, descendants, _paths = _proof_comparison(
-            repository, token, witness_revision, revision
+        _lineage, descendants, _paths = (
+            ({}, (), frozenset())
+            if original_effect_only
+            else _proof_comparison(repository, token, witness_revision, revision)
         )
         default_members: frozenset[str] = frozenset()
         default_parents: dict[str, tuple[str, ...]] = {}
@@ -4171,7 +4174,7 @@ def prove_materialization(
             witness_revision,
             tuple((file.path, file.blob_sha) for file in request.files),
             revisions,
-            observed_carrier_revision=observed_revision if original_development_witness else None,
+            observed_carrier_revision=observed_revision if original_effect_only else None,
             native_marker_normalized=physical_marker_save and authored_parent is not None,
             marker_projection=marker_projection,
             apply_definition_unchanged=(
@@ -4294,7 +4297,7 @@ def prove_materialization(
             return MaterializationProof(
                 "CONTRADICTORY", reason=str(error), historical_witness=immutable_witness
             )
-        if (authored_parent is not None or original_development_witness) and not merged:
+        if (authored_parent is not None or original_effect_only) and not merged:
             recheck_native_carrier()
         if not source_current:
             # The Git witness is independent of route selection. An inactive
