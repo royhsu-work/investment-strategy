@@ -87,14 +87,14 @@ def archive_reviewed_tree_claim(
     """Check Archive PASS's optional tree and any explicitly asserted baseline."""
     evidence = _field_values(body, "Evidence") if formal_receipt else (body,)
     claims = re.findall(r"(?<!\S)(Integration-Tree|Default-Branch-Revision):", "\n".join(evidence))
-    tree_count = claims.count("Integration-Tree")
-    if not tree_count:
+    if not claims:
         return True, None
-    tree = reviewed_integration_tree(body, formal_receipt=formal_receipt)
+    tree_count = claims.count("Integration-Tree")
+    tree = reviewed_integration_tree(body, formal_receipt=formal_receipt) if tree_count else None
     default_count = claims.count("Default-Branch-Revision")
     valid = (
-        len(evidence) == tree_count == 1
-        and tree is not None
+        len(evidence) == 1
+        and (not tree_count or (tree_count == 1 and tree is not None))
         and (
             not default_count
             or (
