@@ -18200,6 +18200,7 @@ def test_bridge_recovers_the_same_accepted_lead_save_when_its_plan_becomes_stale
         ("legacy-archive-missing-outcome", "COMPLETE"),
         ("legacy-archive-ancestor-missing-outcome", "COMPLETE"),
         ("legacy-archive-different-tree-missing-outcome", "BLOCKED"),
+        ("legacy-archive-unknown-held", "BLOCKED"),
         ("legacy-archive-unavailable-tree-missing-outcome", "BLOCKED"),
         ("wrong-effect", "BLOCKED"),
     ],
@@ -18368,7 +18369,7 @@ def test_split_merge_carrier_uses_exact_refusal_or_git_effect(
             failure_code="none",
             failure_summary="none",
         )
-    if variant == "unknown":
+    if variant in {"unknown", "legacy-archive-unknown-held"}:
         report = replace(
             report,
             outcome="UNKNOWN",
@@ -18404,8 +18405,8 @@ def test_split_merge_carrier_uses_exact_refusal_or_git_effect(
     elif variant == "ambiguous":
         rows += ({**row, "id": 93},)
 
-    settled = variant in {"effect", "wrong-effect", "effect-after-no-write"} or variant.startswith(
-        "legacy-"
+    settled = variant in {"effect", "wrong-effect", "effect-after-no-write"} or (
+        variant.startswith("legacy-") and variant != "legacy-archive-unknown-held"
     )
     revision = (
         merged
@@ -18604,6 +18605,11 @@ def test_split_merge_carrier_uses_exact_refusal_or_git_effect(
         )
 
     monkeypatch.setattr(bridge, "native_openspec_integration", native_projection)
+    monkeypatch.setattr(
+        "investment_strategy.scheduled_agent_merge_acceptance.native_openspec_integration",
+        native_projection,
+        raising=False,
+    )
     monkeypatch.setattr(bridge, "read_application_recovery_artifact", lambda *_a, **_kw: recovery)
     monkeypatch.setattr(bridge, "read_github_artifact_bytes", artifact_read)
     runtime_comments = (

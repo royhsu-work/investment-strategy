@@ -163,7 +163,10 @@ from investment_strategy.scheduled_agent_formal_result import (
 from investment_strategy.scheduled_agent_forward_correction_human import (
     HistoricalCorrectionObservation,
 )
-from investment_strategy.scheduled_agent_merge_acceptance import run_guarded_effect_application
+from investment_strategy.scheduled_agent_merge_acceptance import (
+    observe_ordinary_merge_tree,
+    run_guarded_effect_application,
+)
 from investment_strategy.scheduled_agent_runtime import (
     WorkerRequest,
     acquire_current_github_preflight,
@@ -2422,40 +2425,6 @@ def _exact_implementation_merge_plan(plan: CarrierPlan) -> bool:
     )
 
 
-def _observe_ordinary_merge_tree(
-    repository: str, token: str, *, default: str, head: str, read: GitHubReader
-) -> str | None:
-    """Recover exact normal Git geometry, never infer who performed the merge."""
-    comparison = read(repository, token, f"compare/{default}...{head}")
-    if not isinstance(comparison, Mapping):
-        return None
-    base = comparison.get("base_commit")
-    common = comparison.get("merge_base_commit")
-    if not isinstance(base, Mapping) or base.get("sha") != default:
-        return None
-    if (
-        comparison.get("status") == "ahead"
-        and comparison.get("behind_by") == 0
-        and isinstance(common, Mapping)
-        and common.get("sha") == default
-    ):
-        # The merged result of an ancestor and its exact descendant has the
-        # descendant's tree, even when Git records a two-parent --no-ff merge.
-        commit = read(repository, token, f"git/commits/{head}")
-        tree = (
-            commit.get("tree")
-            if isinstance(commit, Mapping) and commit.get("sha") == head
-            else None
-        )
-        sha = tree.get("sha") if isinstance(tree, Mapping) else None
-        return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
-    if comparison.get("status") == "diverged":
-        # Reuse the existing read-only exact object fetch and native merge-tree.
-        _, projection = native_openspec_integration(repository, token, head=head, default=default)
-        return projection.tree
-    return None
-
-
 def _merge_carrier_live_admission(
     repository: str,
     token: str,
@@ -2585,7 +2554,7 @@ def _merge_carrier_live_admission(
                 actual_tree = commit.get("tree") if isinstance(commit, Mapping) else None
                 tree = actual_tree.get("sha") if isinstance(actual_tree, Mapping) else None
             else:
-                tree = _observe_ordinary_merge_tree(
+                tree = observe_ordinary_merge_tree(
                     repository,
                     token,
                     default=cast(str, old_default),

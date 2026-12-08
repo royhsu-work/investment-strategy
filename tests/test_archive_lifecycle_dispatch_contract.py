@@ -3,6 +3,7 @@
 import base64
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -13,10 +14,20 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from urllib.request import Request
 
+import pytest
+
 from investment_strategy import issue_comment_bridge as bridge
+from investment_strategy import native_closing_merge_application as closing
 from investment_strategy import scheduled_agent_application_bridge as app
 from investment_strategy import scheduled_agent_effects as effects
+from investment_strategy import scheduled_agent_merge_acceptance as acceptance
 from investment_strategy import scheduled_agent_runtime as runtime
+from investment_strategy.scheduled_agent_carrier import (
+    QualifiedCarrierPlan,
+    SettledMergeCarrier,
+    carrier_pr_identity,
+    make_carrier_plan,
+)
 from investment_strategy.scheduled_agent_checkin import checkin_title
 from investment_strategy.workflow_dispatch import Routing, WorkflowDependencies, classify_dispatch
 
@@ -136,9 +147,29 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
         git("add", "-A")
         git("commit", "-qm", "archive Change")
         archive = git("rev-parse", "HEAD")
+        original_archive = archive
+        git("switch", "-q", "main")
+        # A lawful conformance release advances main; ordinary native Archive
+        # re-integration preserves the previous archive commit on the same PR.
+        (Path(tmp) / "runtime.txt").write_text("updated application\n")
+        git("add", "runtime.txt")
+        git("commit", "-qm", "release application conformance")
+        stale_default = git("rev-parse", "HEAD")
+        git("commit", "-qm", "main advances without changing the tree", "--allow-empty")
+        current = git("rev-parse", "HEAD")
+        git("switch", "-q", ARCHIVE_BRANCH)
+        git("merge", "-q", "--no-ff", current, "-m", "reconcile existing archive")
+        archive = git("rev-parse", "HEAD")
+        assert git("rev-parse", archive + "^1") == original_archive
+        tree = git("merge-tree", "--write-tree", current, archive)
+        assert current != stale_default and tree == git(
+            "merge-tree", "--write-tree", stale_default, archive
+        )
         git("switch", "-q", "main")
         git("merge", "-q", "--no-ff", ARCHIVE_BRANCH, "-m", "merge archive")
         merged = git("rev-parse", "HEAD")
+        assert git("show", "-s", "--format=%P", merged).split() == [current, archive]
+        assert git("rev-parse", merged + "^{tree}") == tree
         canonical.write_text(canonical_text("Old behavior."))
         git("add", str(canonical))
         git("commit", "-qm", "revert archive applied canonical contract only")
@@ -178,7 +209,9 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
             "title": f"Archive OpenSpec change {CHILD}",
             "body": "Refs #529",
             "head": {"sha": archive, "ref": ARCHIVE_BRANCH, "repo": {"full_name": REPO}},
-            "base": {"ref": "main", "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "sha": current, "repo": {"full_name": REPO}},
+            "commits": 2,
+            "draft": False,
         }
 
         def compare(a: str, b: str) -> dict[str, object]:
@@ -194,16 +227,39 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
                 if n1 and not n2
                 else "diverged",
                 "base_commit": {"sha": a},
+                "merge_base_commit": {"sha": git("merge-base", a, b)},
             }
 
-        def planner_read(repo: str, token: str, path: str, **kwargs: object) -> object:
+        open_carrier = {**carrier, "state": "open", "merged": False, "merged_at": None}
+        observed: dict[str, object] = {
+            "": {
+                "default_branch": "main",
+                "allow_merge_commit": True,
+                "merge_commit_title": "PR_TITLE",
+                "merge_commit_message": "PR_BODY",
+            },
+            "git/ref/heads/main": {"object": {"sha": current}},
+            f"git/ref/heads/{ARCHIVE_BRANCH}": {"object": {"sha": archive}},
+            "pulls/551": open_carrier,
+            "issues/529": issue(529, CHILD, "open", ["action:merge-archive-pr"]),
+            f"commits/{archive}/check-runs?per_page=100": {
+                "total_count": 1,
+                "check_runs": [{"status": "completed", "conclusion": "success"}],
+            },
+            "pulls/551/commits": [
+                {"commit": {"message": "archive Change"}},
+                {"commit": {"message": "reconcile existing archive"}},
+            ],
+        }
+
+        def planner_read(repo: str, token: str, path: str = "", **kwargs: object) -> object:
             assert repo == REPO and kwargs.get("method", "GET") == "GET"
+            if path in observed:
+                return observed[path]
+            if "?per_page=100&page=1" in path:
+                return observed[path.split("?")[0]]
             if path.startswith("pulls?"):
                 return [{"number": 551}]
-            if path == "pulls/551":
-                return carrier
-            if path == "":
-                return {"default_branch": "main"}
             if path.startswith("compare/"):
                 return compare(*path[8:].split("..."))
             if path.startswith("git/blobs/"):
@@ -234,6 +290,236 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
                     ],
                 }
             raise AssertionError(f"Planner unexpected read: {path}")
+
+        def plan_result(
+            source: runtime.WorkerRequest, kind: str, claim: str, now: str = current
+        ) -> list[dict[str, str]]:
+            raw = json.dumps(
+                {
+                    "issue_number": 529,
+                    "role": source.role,
+                    "action": source.action,
+                    "change": CHILD,
+                    "result_kind": kind,
+                    "evidence_ref": f"https://github.com/{REPO}/commit/{archive}",
+                    "result_content": claim,
+                    "requested_effects": [],
+                    "_semantic_intent_version": 2,
+                }
+            )
+            with patch.object(app, "_github_json", planner_read):
+                planned = json.loads(
+                    app._fresh_application_worker_result(
+                        raw,
+                        source=source,
+                        change=CHILD,
+                        repository=REPO,
+                        token=OFFLINE,
+                        current_revision=now,
+                        default_branch="main",
+                        request_comment_id=5510,
+                    )
+                )
+            return planned["requested_effects"]
+
+        def plan_review(claim: str) -> str:
+            source = runtime.WorkerRequest(529, "reviewer", "review-archive")
+            (effect,) = plan_result(source, "pass", claim)
+            return json.loads(effect["payload_json"])["body"]
+
+        def acquire(
+            rows: Sequence[dict[str, object]], settled: SettledMergeCarrier | None = None
+        ) -> acceptance.MergeAcceptanceSnapshot:
+            observed["issues/529/comments"] = list(rows)
+            with (
+                patch.object(acceptance, "_github_json", planner_read),
+                patch.object(closing, "_github_json", planner_read),
+            ):
+                return acceptance.acquire_merge_acceptance_snapshot(
+                    repository=REPO,
+                    token=OFFLINE,
+                    issue_number=529,
+                    pr_number=551,
+                    expected_head_sha=archive,
+                    merge_strategy=acceptance.MergeStrategy.MERGE,
+                    required_review_action="review-archive",
+                    current_revision=current if settled is None else merged,
+                    expected_branch=ARCHIVE_BRANCH,
+                    settled_accepted_merge=settled,
+                )
+
+        claim = f"Default-Branch-Revision: {current} Integration-Tree: {tree}"
+        review = plan_review(f"{claim} independent review")
+        valid = journal(5512, review, 2)
+        assert "Repository-derived successor: Executor / merge-archive-pr" in review
+        assert f"Revision: {archive}" in review
+        malformed = review.replace(f"Integration-Tree: {tree} ", f"Integration-Tree: {tree}. ")
+        earlier = malformed.replace("application:5510:", "application:5508:")
+        old_head = journal(
+            5511, earlier.replace(f"Revision: {archive}", f"Revision: {original_archive}"), 1
+        )
+        old_same_head = journal(5511, earlier, 1)
+        old_default = journal(5511, earlier.replace(current, stale_default), 1)
+        duplicate_occurrence = journal(5511, malformed, 1)
+        duplicate_prior_base = journal(5511, malformed.replace(current, stale_default), 1)
+        duplicate_other_head = journal(
+            5511, malformed.replace(f"Revision: {archive}", f"Revision: {original_archive}"), 1
+        )
+        default_only = f"Default-Branch-Revision: {current} independently reviewed"
+        prose_only = f"Previous default was {stale_default}; current archive independently reviewed"
+        for no_tree_claim in (default_only, prose_only):
+            no_tree_review = journal(5512, plan_review(no_tree_claim), 2)
+            assert acceptance.merge_acceptance_allows(acquire([no_tree_review]))
+        stale_default_only = f"Default-Branch-Revision: {stale_default}"
+        for asserted in (
+            stale_default_only,
+            "Default-Branch-Revision:",
+            f"{default_only} Default-Branch-Revision: {current}",
+        ):
+            mislabeled = journal(5512, review.replace(claim, asserted), 2)
+            assert not acceptance.merge_acceptance_allows(acquire([mislabeled]))
+            assert not acceptance.merge_acceptance_allows(acquire([old_same_head, mislabeled]))
+            with pytest.raises(RuntimeError, match="review evidence"):
+                plan_review(f"{asserted} independently reviewed")
+        assert not acceptance.merge_acceptance_allows(acquire([old_head]))
+        assert not acceptance.merge_acceptance_allows(acquire([old_same_head]))
+        assert acceptance.merge_acceptance_allows(acquire([old_head, valid]))
+        assert acceptance.merge_acceptance_allows(acquire([old_same_head, valid]))
+        assert not acceptance.merge_acceptance_allows(acquire([duplicate_occurrence, valid]))
+        assert not acceptance.merge_acceptance_allows(acquire([duplicate_prior_base, valid]))
+        assert not acceptance.merge_acceptance_allows(acquire([duplicate_other_head, valid]))
+        assert acceptance.merge_acceptance_allows(acquire([old_default, valid]))
+        stale_claim = claim.replace(current, stale_default)
+        assert not acceptance.merge_acceptance_allows(
+            acquire([journal(5514, review.replace(claim, stale_claim), 3)])
+        )
+        with pytest.raises(RuntimeError, match="review evidence"):
+            plan_review(f"{stale_claim} explicitly stale independent review")
+        reviewer = runtime.WorkerRequest(529, "reviewer", "review-archive")
+        (findings,) = plan_result(reviewer, "findings", f"{stale_claim}. requires revalidation")
+        findings_body = json.loads(findings["payload_json"])["body"]
+        assert "Result: FINDINGS" in findings_body
+        # A non-PASS contains no offered merge proof. A distinct new PASS may
+        # resolve older findings, but newer findings or the same source cannot.
+        earlier_findings = journal(
+            5511, findings_body.replace("application:5510:", "application:5507:"), 1
+        )
+        assert acceptance.merge_acceptance_allows(acquire([earlier_findings, valid]))
+        later_findings = {
+            **earlier_findings,
+            "id": 5513,
+            "created_at": TIMES[3],
+            "updated_at": TIMES[3],
+        }
+        blocked = acquire([valid, later_findings])
+        assert blocked.contradictory_evidence and not acceptance.merge_acceptance_allows(blocked)
+        assert not acceptance.merge_acceptance_allows(
+            acquire([journal(5511, findings_body, 1), valid])
+        )
+        assert not acceptance.merge_acceptance_allows(
+            acquire([{**earlier_findings, "updated_at": TIMES[2]}, valid])
+        )
+        # The exact Git match is sufficient if the independent reviewer elected not to state D.
+        tree_only = f"Integration-Tree: {tree} independently reviewed"
+        assert acceptance.merge_acceptance_allows(
+            acquire([journal(5512, plan_review(tree_only), 2)])
+        )
+        # A missing or stale GitHub preview cannot erase independently
+        # reconstructable current Git ancestry and the exact descendant tree.
+        for preview in (None, original_archive):
+            observed["pulls/551"] = {**open_carrier, "merge_commit_sha": preview}
+            assert acceptance.merge_acceptance_allows(acquire([old_same_head, valid]))
+            assert f"Integration-Tree: {tree}" in plan_review(f"{claim} independent review")
+        observed["pulls/551"] = open_carrier
+        assert not acceptance.merge_acceptance_allows(acquire([valid, journal(5513, malformed, 3)]))
+        assert not acceptance.merge_acceptance_allows(acquire([journal(5513, review, 3, False)]))
+        assert not acceptance.merge_acceptance_allows(
+            acquire([{**old_same_head, "updated_at": TIMES[2]}, valid])
+        )
+        false_claim = claim.replace(tree, "0" * 40)
+        assert not acceptance.merge_acceptance_allows(
+            acquire([valid, journal(5513, review.replace(claim, false_claim), 3)])
+        )
+        for unusable in (
+            f"{claim}.",
+            false_claim,
+            f"{claim} Integration-Tree:",
+            f"{claim} Default-Branch-Revision: {current}",
+        ):
+            with pytest.raises(RuntimeError, match="review evidence"):
+                plan_review(f"{unusable} independent review")
+
+        merge_source = runtime.WorkerRequest(529, "executor", "merge-archive-pr")
+        (proposed,) = plan_result(merge_source, "merged", "Request the normal reviewed merge.")
+        merge_payload = json.loads(proposed["payload_json"])
+        assert merge_payload == {
+            "issue_number": 529,
+            "operation": "pull-request-merge",
+            "number": 551,
+            "expected_head_sha": archive,
+            "merge_method": "merge",
+        }
+
+        def allow_effect(
+            effect: dict[str, str], now: str, proof: SettledMergeCarrier | None
+        ) -> bool:
+            with (
+                patch.object(acceptance, "_github_json", planner_read),
+                patch.object(closing, "_github_json", planner_read),
+            ):
+                return acceptance._merge_effect_allows(
+                    effects.StagedEffect(kind=effect["kind"], payload_json=effect["payload_json"]),
+                    source=merge_source,
+                    repository=REPO,
+                    token=OFFLINE,
+                    current_revision=now,
+                    expected_change=CHILD,
+                    settled_accepted_merge=proof,
+                )
+
+        observed["issues/529/comments"] = [old_same_head, valid]
+        assert allow_effect(proposed, current, None)
+        plan = make_carrier_plan(
+            repository=REPO,
+            issue_number=529,
+            change=CHILD,
+            action="merge-archive-pr",
+            authorization_revision=current,
+            operation="pull-request-merge",
+            target={"pull_request_number": 551},
+            expected={"pull_request": carrier_pr_identity(open_carrier)},
+            requested={"expected_head_sha": archive, "merge_method": "merge"},
+            expected_postcondition={
+                "pr": 551,
+                "head_sha": archive,
+                "state": "closed",
+                "merged": True,
+            },
+        )
+        settled = SettledMergeCarrier(
+            QualifiedCarrierPlan(10, 11, 1, 12, "0" * 64, plan), merged, tree
+        )
+        assert plan.force is False and observed["issues/529"] == issue(
+            529, CHILD, "open", ["action:merge-archive-pr"]
+        )
+        no_tree = journal(5512, plan_review("Independent exact-head review"), 2)
+        observed["pulls/551"] = carrier
+        observed["git/ref/heads/main"] = {"object": {"sha": merged}}
+        assert acquire([old_same_head, valid], settled).exact_accepted_merge_observed
+        observed[f"git/ref/heads/{ARCHIVE_BRANCH}"] = {}
+        readback, formal = plan_result(merge_source, "merged", "Observed normal merge.", merged)
+        assert json.loads(readback["payload_json"]) == {**merge_payload, "readback_only": True}
+        assert not allow_effect(readback, merged, None)
+        assert allow_effect(readback, merged, settled)
+        merge_body = json.loads(formal["payload_json"])["body"]
+        assert f"Revision: {merged}" in merge_body
+        assert "Repository-derived successor: Lead / finalize-archive" in merge_body
+        assert observed["issues/529"] == issue(529, CHILD, "open", ["action:merge-archive-pr"])
+        # Applicable legacy no-tree plans retain the existing complete Git proof.
+        assert acquire([no_tree], settled).exact_accepted_merge_observed
+        assert not acquire(
+            [valid], replace(settled, merge_tree_sha="0" * 40)
+        ).exact_accepted_merge_observed
 
         def plan_terminal(now: str, claim: str) -> str:
             source = runtime.WorkerRequest(529, "lead", "finalize-archive")
@@ -350,14 +636,14 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
         remove = event(5292, "unlabeled", 6, "action:finalize-archive")
         close = event(5293, "closed", 7)
         real = [event(5291, "commented", 5), remove, close]
-        blocked = ("NO_WORK", None, None, ((525, (529,)),))
+        dependency_blocked = ("NO_WORK", None, None, ((525, (529,)),))
         released: tuple[str, int, Routing, WorkflowDependencies] = (
             "AUTHORIZE",
             525,
             ("executor", "implement-change"),
             (),
         )
-        measure("closed + no terminal journal", merged, [], [remove, close], blocked)
+        measure("closed + no terminal journal", merged, [], [remove, close], dependency_blocked)
         good = plan_terminal(
             merged, "Archive content, tracker, cleanup and Human freshness checked in this fixture."
         )
@@ -379,15 +665,21 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
             reverted,
             [],
             [remove, close],
-            blocked,
+            dependency_blocked,
         )
-        measure("unauthoritative journal", merged, [journal(5291, good, 5, False)], real, blocked)
+        measure(
+            "unauthoritative journal",
+            merged,
+            [journal(5291, good, 5, False)],
+            real,
+            dependency_blocked,
+        )
         measure(
             "competing duplicate close",
             merged,
             [journal(5291, good, 5)],
             real + [event(5294, "closed", 7)],
-            blocked,
+            dependency_blocked,
         )
 
         try:
@@ -404,7 +696,7 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
             partial,
             [],
             [remove, close],
-            blocked,
+            dependency_blocked,
         )
         good_at_unrelated = plan_terminal(
             unrelated, "Current scope revalidated, same-file unrelated requirement differs."
@@ -431,5 +723,5 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
             successor,
             [],
             [remove, close],
-            blocked,
+            dependency_blocked,
         )

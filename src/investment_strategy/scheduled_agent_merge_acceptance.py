@@ -49,8 +49,10 @@ from investment_strategy.scheduled_agent_effects import (
     parse_effect_batch,
 )
 from investment_strategy.scheduled_agent_formal_result import (
+    _CORRELATION,
     _field_values,
     _normalize_action,
+    archive_reviewed_tree_claim,
     parse_formal_result,
 )
 from investment_strategy.scheduled_agent_runtime import (
@@ -58,6 +60,7 @@ from investment_strategy.scheduled_agent_runtime import (
     _change_from_body,
     acquire_current_github_preflight,
 )
+from investment_strategy.scheduled_agent_validation_resource import native_openspec_integration
 
 _MERGE_REVIEW_ACTION = {
     "merge-implementation-pr": "review-implementation",
@@ -182,8 +185,12 @@ def _latest_matching_pass(
     required_review_action: str,
     issue_number: int,
     change: str,
+    archive_default: str | None = None,
 ) -> tuple[str | None, str | None, datetime | None, bool, bool, str | None, str | None]:
     records: list[tuple[datetime, int, str, str, str, str | None, str | None]] = []
+    malformed_archive_passes: list[tuple[datetime, int]] = []
+    archive_occurrences: dict[str, list[bool]] = {}
+    archive = required_review_action == "review-archive"
     complete = True
     for comment in comments:
         body = comment.get("body")
@@ -194,9 +201,23 @@ def _latest_matching_pass(
         # not an acquisition failure, but an invalid applicable candidate is.
         actions = {_normalize_action(value)[1] for value in _field_values(body, "Action")}
         revisions = _field_values(body, "Revision")
-        if required_review_action not in actions or expected_head_sha not in revisions:
+        applies = expected_head_sha in revisions
+        if required_review_action not in actions or (not applies and not archive):
             continue
         event = parse_formal_result(comment, current_revision=None)
+        if (
+            archive
+            and event is not None
+            and event.valid
+            and (event.issue_number, event.change, event.action)
+            == (issue_number, change, required_review_action)
+            and (correlation := _CORRELATION.fullmatch(event.application_correlation or ""))
+        ):
+            # The source request ID, not the correlation's default/result
+            # suffix or the publication row ID, identifies the occurrence.
+            archive_occurrences.setdefault(correlation[1], []).append(applies)
+        if not applies:
+            continue
         created_at = _timestamp(comment.get("created_at"))
         updated_at = _timestamp(comment.get("updated_at", comment.get("created_at")))
         if (
@@ -213,10 +234,25 @@ def _latest_matching_pass(
         ):
             complete = False
             continue
-        tree = event.integration_tree
-        if tree is None and any(
-            re.search(r"(?<!\S)Integration-Tree:", evidence)
-            for evidence in _field_values(body, "Evidence")
+        # Archive non-PASS results are chronological findings, not tree proofs.
+        tree = None if archive else event.integration_tree
+        if archive and event.result_kind == "pass":
+            valid_claim, tree = archive_reviewed_tree_claim(
+                body, default=event.default_branch_revision, formal_receipt=True
+            )
+            if not valid_claim:
+                if comment.get("updated_at") == comment.get("created_at"):
+                    malformed_archive_passes.append((created_at, event.comment_id))
+                else:
+                    complete = False
+                continue
+        elif (
+            not archive
+            and tree is None
+            and any(
+                re.search(r"(?<!\S)Integration-Tree:", evidence)
+                for evidence in _field_values(body, "Evidence")
+            )
         ):
             complete = False
             continue
@@ -232,14 +268,29 @@ def _latest_matching_pass(
             )
         )
 
+    complete = complete and not any(
+        len(rows) > 1 and any(rows) for rows in archive_occurrences.values()
+    )
     matching = [record for record in records if record[4] == expected_head_sha]
     passes = [
         record for record in matching if record[3] == "PASS" and record[2] == required_review_action
     ]
     if not passes:
-        return None, None, None, False, complete, None, None
+        return None, None, None, False, complete and not malformed_archive_passes, None, None
 
     latest_pass = max(passes, key=lambda item: (item[0], item[1]))
+    # Only a distinct later exact PASS in the authoritative default scope
+    # can supersede an attributable, unusable PASS; its old baseline may differ.
+    complete = complete and (
+        not malformed_archive_passes
+        or (
+            latest_pass[5] == archive_default
+            and all(
+                (at, comment_id) < latest_pass[:2] and comment_id != latest_pass[1]
+                for at, comment_id in malformed_archive_passes
+            )
+        )
+    )
     later_contradiction = any(
         (record[0], record[1]) > (latest_pass[0], latest_pass[1])
         and record[2] == latest_pass[2]
@@ -586,6 +637,76 @@ def _historical_merged_carrier_allowed(
     )
 
 
+def observe_ordinary_merge_tree(
+    repository: str, token: str, *, default: str, head: str, read: Callable[[str, str, str], object]
+) -> str | None:
+    """Recover exact normal Git geometry, never infer who performed the merge."""
+    comparison = read(repository, token, f"compare/{default}...{head}")
+    if not isinstance(comparison, Mapping):
+        return None
+    base = comparison.get("base_commit")
+    common = comparison.get("merge_base_commit")
+    if not isinstance(base, Mapping) or base.get("sha") != default:
+        return None
+    if (
+        comparison.get("status") == "ahead"
+        and comparison.get("behind_by") == 0
+        and isinstance(common, Mapping)
+        and common.get("sha") == default
+    ):
+        # The merged result of an ancestor and its exact descendant has the
+        # descendant's tree, even when Git records a two-parent --no-ff merge.
+        commit = read(repository, token, f"git/commits/{head}")
+        tree = (
+            commit.get("tree")
+            if isinstance(commit, Mapping) and commit.get("sha") == head
+            else None
+        )
+        sha = tree.get("sha") if isinstance(tree, Mapping) else None
+        return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
+    if comparison.get("status") == "diverged":
+        # Reuse the existing read-only exact object fetch and native merge-tree.
+        _, projection = native_openspec_integration(repository, token, head=head, default=default)
+        return projection.tree
+    return None
+
+
+def archive_review_tree_matches(
+    pr: Mapping[str, object],
+    *,
+    repository: str,
+    token: str,
+    default: str | None,
+    head: str,
+    tree: str,
+    read: Callable[[str, str, str], object],
+) -> bool:
+    """Verify a supplied claim against canonical current native Git evidence."""
+    if not _valid_sha(default):
+        return False
+    preview_sha = pr.get("merge_commit_sha")
+    if _valid_sha(preview_sha):
+        try:
+            commit = read(repository, token, f"git/commits/{preview_sha}")
+        except (OSError, RuntimeError, ValueError):
+            commit = None
+        observed = commit.get("tree") if isinstance(commit, Mapping) else None
+        observed_tree = observed.get("sha") if isinstance(observed, Mapping) else None
+        if exact_merge_commit_matches(
+            commit, revision=preview_sha, default=default, head=head, tree=observed_tree
+        ):
+            return observed_tree == tree
+    try:
+        return (
+            observe_ordinary_merge_tree(
+                repository, token, default=cast(str, default), head=head, read=read
+            )
+            == tree
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _lifecycle_context(review_action: str | None) -> str:
     if review_action == "review-implementation":
         return "implementation"
@@ -640,6 +761,11 @@ def acquire_merge_acceptance_snapshot(
         required_review_action=required_review_action,
         issue_number=issue_number,
         change=change,
+        archive_default=(
+            current_revision
+            if settled_accepted_merge is None
+            else settled_accepted_merge.qualified.plan.authorization_revision
+        ),
     )
     try:
         checks_pass, checks_complete = _required_checks_pass(repository, token, expected_head_sha)
@@ -701,7 +827,14 @@ def acquire_merge_acceptance_snapshot(
                     == [reviewer_pass_default_branch_revision, expected_head_sha]
                 )
                 or (
-                    reviewer_pass_integration_tree is None
+                    (
+                        reviewer_pass_integration_tree is None
+                        or (
+                            required_action == "merge-archive-pr"
+                            and reviewer_pass_integration_tree
+                            == settled_accepted_merge.merge_tree_sha
+                        )
+                    )
                     and "merged_tree_sha" not in accepted_post
                     and "merged_parents" not in accepted_post
                     and accepted_post.get("pr") == pr_number
@@ -750,6 +883,18 @@ def acquire_merge_acceptance_snapshot(
             or (
                 reviewer_pass_default_branch_revision == current_revision
                 and merge_strategy is MergeStrategy.MERGE
+                and (
+                    required_review_action != "review-archive"
+                    or archive_review_tree_matches(
+                        pr,
+                        repository=repository,
+                        token=token,
+                        default=current_revision,
+                        head=expected_head_sha,
+                        tree=reviewer_pass_integration_tree,
+                        read=_github_json,
+                    )
+                )
             )
         )
     )

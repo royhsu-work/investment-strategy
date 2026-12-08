@@ -81,6 +81,32 @@ def reviewed_default_revision(body: str, *, formal_receipt: bool = False) -> str
     return _reviewed_evidence_sha(body, "Default-Branch-Revision", formal_receipt=formal_receipt)
 
 
+def archive_reviewed_tree_claim(
+    body: str, *, default: str | None, formal_receipt: bool = False
+) -> tuple[bool, str | None]:
+    """Check Archive PASS's optional tree and any explicitly asserted baseline."""
+    evidence = _field_values(body, "Evidence") if formal_receipt else (body,)
+    claims = re.findall(r"(?<!\S)(Integration-Tree|Default-Branch-Revision):", "\n".join(evidence))
+    if not claims:
+        return True, None
+    tree_count = claims.count("Integration-Tree")
+    tree = reviewed_integration_tree(body, formal_receipt=formal_receipt) if tree_count else None
+    default_count = claims.count("Default-Branch-Revision")
+    valid = (
+        len(evidence) == 1
+        and (not tree_count or (tree_count == 1 and tree is not None))
+        and (
+            not default_count
+            or (
+                default_count == 1
+                and default is not None
+                and reviewed_default_revision(body, formal_receipt=formal_receipt) == default
+            )
+        )
+    )
+    return valid, tree if valid else None
+
+
 def _marker(body: str) -> str | None:
     first = body.splitlines()[:1]
     if not first:
