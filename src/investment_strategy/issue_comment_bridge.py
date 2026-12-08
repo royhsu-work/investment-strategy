@@ -10949,6 +10949,23 @@ _SCOPE_REVIEW_HANDOFF = (
 )
 
 
+def _review_interval_anchor(
+    events: tuple[FormalLifecycleEvent, ...], progress: int | None, settled_request_id: int | None
+) -> int:
+    """Do not rewind a current renewal across its attributed physical save."""
+    index = progress if progress is not None else -1
+    while (
+        index >= 3
+        and (settled_request_id is None or (events[index].comment_id or 0) > settled_request_id)
+        and tuple(
+            (item.role, item.action, item.result_kind) for item in events[index - 2 : index + 1]
+        )
+        == _SCOPE_REVIEW_HANDOFF
+    ):
+        index -= 3
+    return index
+
+
 def _scope_review_origin(
     repository: str,
     token: str,
@@ -17865,15 +17882,11 @@ def qualify_application_completion(
         )
         events = qualification.events
         progress = _last_scope_progress_index(events)
-        index = progress if progress is not None else -1
-        while (
-            index >= 3
-            and tuple(
-                (item.role, item.action, item.result_kind) for item in events[index - 2 : index + 1]
-            )
-            == _SCOPE_REVIEW_HANDOFF
-        ):
-            index -= 3
+        index = _review_interval_anchor(
+            events,
+            progress,
+            None if fresh_marker is None else fresh_marker.record.request_comment_id,
+        )
         if progress is not None and 0 <= index < progress and events[-1] == frontier.event:
             anchor = events[index]
             latest = events[progress]

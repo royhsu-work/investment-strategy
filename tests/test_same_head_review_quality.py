@@ -102,6 +102,9 @@ TASK_PATH = f"openspec/changes/{CHANGE}/tasks.md"
         ("lead-native-ref-write", False),
         ("review-native-unknown", False),
         ("fresh-ready-at-t", True),
+        ("fresh-ready-at-t-after-earlier-round", True),
+        ("fresh-ready-at-t-after-earlier-round-unknown", False),
+        ("fresh-ready-at-t-after-earlier-round-unrelated", False),
         ("accepted-ready-at-t", True),
         ("accepted-ready-with-later-strict-success", True),
         ("accepted-ready-with-later-uncited-strict-cancelled", True),
@@ -129,6 +132,29 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     """Use native ledger bytes; substitute external proof reads at their I/O boundary."""
     fixture = Path(__file__).with_name("fixtures") / "same_head_review_quality.json"
     raw = {int(key): value for key, value in json.loads(fixture.read_text()).items()}
+    earlier_round = mode.startswith("fresh-ready-at-t-after-earlier-round")
+    if earlier_round:
+        # Synthetic earlier completed coordination of the same Action shapes.
+        # It is not an owner of the later physical marker.
+        for offset, (source_id, minute) in enumerate(
+            ((OLD_REVIEW, 10), (7443106210, 15), (7443287229, 20)), start=1
+        ):
+            identity = OLD_REVIEW - 100 + offset * 10
+            item = raw[source_id]
+            lines = item["body"].splitlines()
+            correlation = next(
+                line for line in lines if line.startswith("Application-Correlation:")
+            )
+            prefix, _, route = correlation.partition("application:")
+            raw[identity] = {
+                **item,
+                "id": identity,
+                "body": item["body"].replace(
+                    correlation, f"{prefix}application:{identity - 1}:{route.partition(':')[2]}"
+                ),
+                "created_at": f"2026-12-05T15:{minute}:00Z",
+                "updated_at": f"2026-12-05T15:{minute}:00Z",
+            }
     additive = mode.startswith("additive-rule-")
     after_marker = mode.startswith("additive-rule-after-t-")
     failed_t = mode.startswith("additive-rule-after-t-fail-")
@@ -175,6 +201,13 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
     dual_save = mode in ("fresh-ready-after-exact-h-then-t", "fresh-ready-after-failed-h-then-t")
     prior_failed = mode == "fresh-ready-after-failed-h-then-t"
     review = raw[OLD_REVIEW if old else NEW_REVIEW]
+    if earlier_round:
+        current_tree = "8" * 40
+        formal, _, _prior_evidence = review["body"].partition("\nEvidence:")
+        review["body"] = (
+            f"{formal}\nEvidence: Default-Branch-Revision: {DEFAULT} "
+            f"Integration-Tree: {current_tree}"
+        )
     comment = bridge.parse_formal_result(review, current_revision=DEFAULT)
     assert comment is not None and comment.valid
     frontier = bridge.CurrentFrontier(
@@ -586,7 +619,8 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         live_revision if after_marker else HEAD,
         PRE_MARKER_REVISION if dual_save else "ba2e59c2137aae0120704f218cc7e551bf20124b",
         marker_effect_revision=HEAD if ready else None,
-        marker_normalized=dual_save,
+        marker_normalized=dual_save or earlier_round,
+        marker_projection=(DEFAULT, "9" * 40, "8" * 40) if earlier_round else None,
     )
     historical_obligation = replace(
         obligation,
@@ -1282,6 +1316,31 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
         return frontier, True
 
     monkeypatch.setattr(bridge, "_derive_frontier", derive)
+    if earlier_round:
+
+        def settle_original(*_a: object, **_kw: Any) -> bridge._FreshMarkerSettlement | None:
+            if mode.endswith("unknown"):
+                return None
+            record = (
+                replace(accepted, change="another-approved-change")
+                if mode.endswith("unrelated")
+                else accepted
+            )
+            return bridge._FreshMarkerSettlement(
+                record,
+                source(request_comment_id=ORIGINAL),
+                bridge.ApplicationCompletion(
+                    "RESUMABLE",
+                    "verification-obligation-pending",
+                    ORIGINAL,
+                    quality_obligation=obligation,
+                ),
+                raw[ORIGINAL]["created_at"],
+                bridge._TaskMarkerDelta(("1.1",), ()),
+            )
+
+        monkeypatch.setattr(bridge, "_fresh_marker_settlement", settle_original)
+
     monkeypatch.setattr(bridge, "_accepted_application_state", observe)
     monkeypatch.setattr(bridge, "_current_development_completion", settle)
     monkeypatch.setattr(bridge, "_continuation_transport_comment_ids", lambda **kw: ())

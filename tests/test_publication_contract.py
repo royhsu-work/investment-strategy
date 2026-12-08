@@ -245,3 +245,32 @@ def test_scoped_ready_requires_complete_distinct_runtime_ingress_ids(
 ) -> None:
     runtime_issue = {"number": 500, "state": "open", "comments": count}
     assert bridge._issue_comment_census_matches(runtime_issue, rows) is expected
+
+
+def test_current_review_interval_does_not_rewind_across_a_settled_physical_marker() -> None:
+    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+
+    review = ("reviewer", "review-openspec", "pass")
+    blocker = ("executor", "implement-change", "spec-blocker")
+    lead = ("lead", "resolve-question", "ready-for-openspec-review")
+    # Two older renewals must not absorb a later positively observed physical
+    # save; subsequent validation-only re-reviews still share its one interval.
+    events = tuple(
+        FormalLifecycleEvent(
+            comment_id=i * 10,
+            issue_number=SOURCE.issue_number,
+            change=CHANGE,
+            role=role,
+            action=action,
+            result_kind=kind,
+            revision=H,
+            default_branch_revision=D,
+            application_correlation=None,
+            successor=None,
+            terminal=False,
+            valid=True,
+        )
+        for i, (role, action, kind) in enumerate((review, *(blocker, lead, review) * 4), start=1)
+    )
+    assert bridge._review_interval_anchor(events, len(events) - 1, 75) == 6
+    assert bridge._review_interval_anchor(events, len(events) - 1, None) == 0
