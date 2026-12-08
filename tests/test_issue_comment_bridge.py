@@ -14239,6 +14239,9 @@ def _assert_saved_development_frontier(
             return {"status": "ahead", "base_commit": {"sha": prior_saved}}
         if (stale or changed_producer) and path == f"compare/{REVISION}...{current_main}":
             return {"status": "ahead", "base_commit": {"sha": REVISION}}
+        if path.startswith("actions/workflows/scheduled-agent-application.yml/runs?"):
+            # No separate producer is mounted by this legacy reducer fixture.
+            return {"total_count": 0, "workflow_runs": []}
         if path.startswith("contents/"):
             ref = parse_qs(urlsplit(path).query)["ref"][0]
             blob = current_producer if ref == current_main else producer

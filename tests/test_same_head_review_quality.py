@@ -985,6 +985,11 @@ def test_same_head_review_does_not_discard_exact_quality_or_transfer_ownership(
             return raw[int(url.rsplit("/", 1)[-1])]
         if url.startswith(f"contents/{strict_path}?"):
             return {"type": "file", "path": strict_path, "sha": "f" * 40}
+        if url.startswith("actions/workflows/scheduled-agent-application.yml/runs?"):
+            # This legacy ledger fixture supplies accepted effects via observe(),
+            # not via a distinct bounded producer readback. The latter's absence
+            # cannot replace or manufacture the former fixture's evidence.
+            return {"total_count": 0, "workflow_runs": []}
         if url.startswith("actions/runs/"):
             run_id = int(url.split("/")[2])
             if run_id in (original_strict_run, later_strict_run):

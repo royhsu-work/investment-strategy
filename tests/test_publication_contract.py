@@ -31,7 +31,10 @@ def test_current_worker_receipt_census_is_independent_of_policy_text(
         seen.append(kw["bound_to_source_time"])
         return None  # Trusted native receipt still required; no publication.
 
-    monkeypatch.setattr(bridge, "_deployed_fresh_marker_context", lambda *_: False)
+    def read(_repo: str, _token: str, path: str) -> dict[str, object]:
+        assert not path.startswith("contents/openspec/"), path
+        return {}
+
     monkeypatch.setattr(bridge, "qualify_development_dispatch_source", observe)
     assert (
         bridge.qualify_initial_implementation_delivery(
@@ -44,7 +47,7 @@ def test_current_worker_receipt_census_is_independent_of_policy_text(
             request_comment_id=117,
             current_revision=D,
             default_branch="main",
-            read=lambda *_: {},
+            read=read,
         )
         is None
     )
@@ -226,3 +229,19 @@ def test_formal_publication_rechecks_current_adverse_verdicts(
     assert adapter._delivery_gates_are_current() is (outcome == "PASS")
     if outcome == "PASS":
         assert windows == [True]
+
+
+@pytest.mark.parametrize(
+    ("count", "rows", "expected"),
+    [
+        (2, ({"id": 70}, {"id": 71}), True),
+        (3, ({"id": 70}, {"id": 71}), False),
+        (2, ({"id": 70}, {"id": 70}), False),
+        (1, ({"id": 0},), False),
+    ],
+)
+def test_scoped_ready_requires_complete_distinct_runtime_ingress_ids(
+    count: int, rows: tuple[dict[str, object], ...], expected: bool
+) -> None:
+    runtime_issue = {"number": 500, "state": "open", "comments": count}
+    assert bridge._issue_comment_census_matches(runtime_issue, rows) is expected

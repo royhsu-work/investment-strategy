@@ -1441,9 +1441,11 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 raise AssertionError("older UNKNOWN transport must not be read")
             if endpoint == "actions/workflows/scheduled-agent-application.yml/runs":
                 at = parse_qs(parts.query).get("created")
-                assert at in ([">=2026-10-04T06:00:27Z"], [">=2026-10-04T06:00:55Z"])
-                rows = [observed_app_run] if at == [">=2026-10-04T06:00:27Z"] else []
-                if repair_ingress:
+                original = "2026-10-04T06:00:27Z"
+                bounded = f"{original}..2026-10-04T06:00:28Z"
+                assert at in ([f">={original}"], [">=2026-10-04T06:00:55Z"], [bounded])
+                rows = [observed_app_run] if at in ([f">={original}"], [bounded]) else []
+                if repair_ingress and at != [bounded]:
                     rows.append(
                         {
                             **observed_app_run,
@@ -1718,6 +1720,11 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 assert observed_at_advanced_default.state == "RESUMABLE"
                 assert observed_at_advanced_default.fresh_marker_source == source_receipt
                 assert observed_at_advanced_default.quality_obligation == obligation
+                assert observed_at_advanced_default.qualified_carrier is None
+                assert observed_at_advanced_default.accepted_proof is None
+                assert observed_at_advanced_default.recovery_artifact is None
+                assert observed_at_advanced_default.marker_continuation_body is None
+                assert observed_at_advanced_default.qualified_delivery_evidence is None
                 assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
                 assert git.git("show", "-s", "--format=%P", f"{t}^") == f"{h} {d}"
                 git.git("update-ref", "refs/heads/main", d, advanced)
@@ -3170,7 +3177,6 @@ def _assert_accepted_marker_base_recovery(
             ),
         )
         monkeypatch.setattr(bridge, "_derive_frontier", lambda **_: (frontier, True))
-        monkeypatch.setattr(bridge, "_deployed_fresh_marker_context", lambda *_: True)
         monkeypatch.setattr(bridge, "_marker_governed_paths_preserved", lambda *_, **__: True)
         monkeypatch.setattr(
             bridge,

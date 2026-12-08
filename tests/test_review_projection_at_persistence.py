@@ -511,6 +511,7 @@ def test_ordinary_preparation_consumes_current_applicable_projected_review(
         monkeypatch.setattr(dispatch, "_executor_formal_slot_clear", lambda *a, **k: True)
         monkeypatch.setattr(dispatch, "openspec_review_projection_is_current", lambda *a, **k: True)
         if scope_changed:
+            _assert_dispatch_authorizes_exact_no_file_owner(monkeypatch, tmp_path, read=read)
             _assert_application_accepts_exact_no_file_handoff(
                 monkeypatch, tmp_path, read=read, live_head=live_head
             )
@@ -535,6 +536,91 @@ def test_ordinary_preparation_consumes_current_applicable_projected_review(
     assert dispatch.qualify_fresh_marker_preparation(
         REPO, REPO, source=source, change=CHANGE, current_revision=DEFAULT, read=read
     ) is (not scope_changed)
+
+
+def _assert_dispatch_authorizes_exact_no_file_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, read: Any
+) -> None:
+    from datetime import date
+
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy.scheduled_agent_checkin import checkin_title
+    from investment_strategy.scheduled_agent_runtime import (
+        GitHubIssueObservation,
+        acquire_dispatch_preflight,
+    )
+    from investment_strategy.workflow_dispatch import ObservationProvenance
+
+    event_path, result_path = tmp_path / "dispatch-event.json", tmp_path / "dispatch-result.json"
+    event_path.write_text(
+        json.dumps(
+            {
+                "action": "created",
+                "issue": {
+                    "number": 500,
+                    "title": checkin_title(date(2026, 12, 6)),
+                    "labels": [{"name": "runtime:checkin"}],
+                },
+                "comment": {
+                    "id": 22,
+                    "body": "DISPATCH_REQUEST\nRequested-At: 2026-12-06T03:45:00Z",
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bridge",
+            "--event-path",
+            str(event_path),
+            "--revision",
+            DEFAULT,
+            "--github-output",
+            str(tmp_path / "dispatch-output"),
+            "--result-payload",
+            str(result_path),
+        ],
+    )
+    for key, value in {
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_TOKEN": "local",
+        "GITHUB_EVENT_NAME": "issue_comment",
+        "GITHUB_WORKFLOW_SHA": DEFAULT,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(dispatch, "_github_json", read)
+    monkeypatch.setattr(
+        dispatch,
+        "acquire_current_github_preflight",
+        lambda *_: acquire_dispatch_preflight(
+            observations=(
+                GitHubIssueObservation(
+                    issue_number=529,
+                    change=CHANGE,
+                    routing=("executor", "implement-change"),
+                    state="open",
+                    created_order=1,
+                    authoritative=True,
+                    current_state_provenance=ObservationProvenance.QUALIFIED,
+                ),
+            ),
+            source_total_count=1,
+            incomplete_results=False,
+            exhausted=True,
+        ),
+    )
+
+    def no_historical_replay(*_: object, **__: object) -> None:
+        pytest.fail("exact current no-file authorization must not need old transport history")
+
+    monkeypatch.setattr(dispatch, "qualify_application_completion", no_historical_replay)
+    assert dispatch.main() == 0
+    wire = json.loads(result_path.read_text())
+    assert wire["disposition"] == "AUTHORIZE"
+    assert wire["issue_number"] == 529 and wire["action"] == "implement-change"
+    assert wire["default_branch_revision"] == DEFAULT
 
 
 def _assert_application_accepts_exact_no_file_handoff(
@@ -621,4 +707,35 @@ def _assert_application_accepts_exact_no_file_handoff(
 
     monkeypatch.setattr(application, "run_guarded_effect_application", simulate_guarded_effects)
     assert application.main() == 1  # End at the isolated last-owner test seam.
-    assert observations == [(530, live_head, DEFAULT), (530, live_head, DEFAULT)]
+    assert observations == [(530, live_head, DEFAULT)]
+
+
+def test_historical_review_cannot_borrow_the_exact_current_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy.scheduled_agent_application_materialization import (
+        NativeMarkerNormalization,
+    )
+
+    prior_head, prior_default, live_tree = "d" * 40, "e" * 40, "f" * 40
+    visits = []
+
+    def historical(*_: object, head: str, default: str) -> tuple[str, SimpleNamespace]:
+        visits.append((head, default))
+        return "1" * 40, SimpleNamespace(tree=TREE, normalized={})
+
+    monkeypatch.setattr(dispatch, "native_openspec_integration", historical)
+    assert not dispatch._same_projected_review_scope(
+        REPO,
+        "local",
+        change=CHANGE,
+        head=HEAD,
+        reviewed_head=prior_head,
+        reviewed_default=prior_default,
+        reviewed_tree=live_tree,
+        current=NativeMarkerNormalization(HEAD, DEFAULT, live_tree, {}, {}),
+    )
+    assert visits == [(prior_head, prior_default)]
