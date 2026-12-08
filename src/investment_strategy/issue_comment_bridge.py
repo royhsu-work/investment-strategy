@@ -18197,8 +18197,10 @@ def qualify_application_completion(
         )
 
     # A successor wake observes the frontier's canonical correlation, not the
-    # predecessor's old Role/Action labels.  Reconcile that exact accepted
-    # intent before allowing the successor ingress to compete.
+    # predecessor's old Role/Action labels. Reconcile that exact accepted
+    # intent before admitting a new effect. An already observed publication
+    # borrows this earlier frontier only for read-only evidence; its old
+    # owner cannot be required to be current at the actual successor route.
     frontier_owner_decisions = _frontier_application_decisions(decisions, frontier)
     if len(frontier_owner_decisions) > 1:
         return ApplicationCompletion(
@@ -18229,9 +18231,25 @@ def qualify_application_completion(
                 "application-completion-frontier-owner-invalid",
                 request_comment_id=frontier_owner.request_comment_id,
             )
-        frontier_completion = accepted_state(frontier_owner, frontier_source)
-        if frontier_completion.state != "COMPLETE":
-            return frontier_completion
+        historical_coordination = (
+            retained_successor is not None
+            and frontier is not None
+            and isinstance(frontier.event, FormalLifecycleEvent)
+            and _qualified_scope_coordination_worker(
+                repository,
+                token,
+                frontier=frontier,
+                event=frontier.event,
+                comments=publication_comments,
+                current_revision=current_revision,
+                read=read,
+            )
+            is not None
+        )
+        if not historical_coordination:
+            frontier_completion = accepted_state(frontier_owner, frontier_source)
+            if frontier_completion.state != "COMPLETE":
+                return frontier_completion
 
     # Formal effect ownership ends at the latest consequence. The evidence
     # interval for a not-yet-delivered development scope may start earlier.
@@ -18804,11 +18822,37 @@ def qualify_application_completion(
         if settled_prefix is None:
             return ApplicationCompletion("AMBIGUOUS", "application-completion-accepted-ambiguous")
         accepted = [settled_prefix[0]]
+    ordinary_slot_free = not accepted
+    if (
+        ordinary_marker is not None
+        and not live_request_ids
+        and _ordinary_publication is not None
+        and accepted
+        and tuple(accepted) == frontier_owner_decisions
+        and phase_a_request_comment_id is not None
+        and _belongs_to_current_frontier(phase_a_request_comment_id, frontier)
+    ):
+        # A new ingress alone does not supersede the COMPLETE predecessor:
+        # its exact native planner must have observed a later causal interval.
+        frontier_id = _frontier_comment_id(frontier)
+        frontier_rows = [row for row in issue_comments if row.get("id") == frontier_id]
+        frontier_at = (
+            _quality_time(_comment_time(frontier_rows[0]))
+            if len(frontier_rows) == 1
+            and frontier_rows[0].get("updated_at") == frontier_rows[0].get("created_at")
+            else None
+        )
+        bound = _development_planning_boundary(
+            repository, token, receipt=_ordinary_publication[2], read=read
+        )
+        if frontier_at is None or bound is None or frontier_at >= bound:
+            return ApplicationCompletion("INVALID", "development-publication-owner-unqualified")
+        ordinary_slot_free = True
     if (
         ordinary_marker is not None
         and not live_request_ids
         and (
-            (_ordinary_publication is not None and not accepted)
+            (_ordinary_publication is not None and ordinary_slot_free)
             or (_publication_probe is not None and accepted == [_publication_probe])
         )
     ):
