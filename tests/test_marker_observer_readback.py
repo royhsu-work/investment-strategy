@@ -13,7 +13,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -48,7 +48,9 @@ def _stamp(seconds: int) -> str:
     return f"2026-12-06T09:10:{seconds:02d}Z"
 
 
-@pytest.mark.parametrize("case", ["settled-same-plan", "bad-terminal-digest", "competing-leaf"])
+@pytest.mark.parametrize(
+    "case", ["settled-same-plan", "bad-terminal-digest", "competing-leaf", "retained-successor"]
+)
 def test_exact_marker_readback_after_same_plan_observer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -321,7 +323,17 @@ def _assert_observer_boundary(
     git_read = materialization._github_json
 
     def read(repository: str, token: str, route: str) -> object:
-        path = urlsplit(route).path
+        parsed = urlsplit(route)
+        path = parsed.path
+        if path == "actions/workflows/scheduled-agent-application.yml/runs":
+            (created,) = parse_qs(parsed.query).get("created", [""])
+            if ".." in created:
+                lower, upper = created.split("..", 1)
+                assert (lower, upper) == (_stamp(0), _stamp(3))
+                return inventory(
+                    [row for row in rows if lower <= cast(str, row["created_at"]) <= upper],
+                    "workflow_runs",
+                )
         if path in fixture_reads:
             return fixture_reads[path]
         return git_read(repository, token, route)
@@ -386,6 +398,39 @@ def _assert_observer_boundary(
     baseline = original[0].quality_obligation
     assert baseline is not None, original[0]
     assert baseline.marker_effect_revision == t
+
+    if case == "retained-successor":
+        successor = ("reviewer", "review-implementation")
+        git.routing = successor[1]
+        monkeypatch.setattr(
+            materialization,
+            "_current_authorized_request",
+            lambda *_: bridge.WorkerRequest(source.issue_number, *successor),
+        )
+
+        def no_old_transport_inventory(_boundary: str) -> tuple[dict[str, object], ...]:
+            pytest.fail("retained exact producer must not need continuation history")
+
+        retained = bridge._observe_bound_marker_application(
+            repo,
+            fixture.TOKEN,
+            source=source,
+            record=record,
+            issue_comments=issue_comments,
+            current_revision=d,
+            default_branch="main",
+            basis=basis,
+            read=read,
+            read_recent=no_old_transport_inventory,
+            prefer_observed_original=True,
+            observed_successor=successor,
+        )
+        assert retained is not None and retained[1] == ()
+        assert retained[0].quality_obligation == baseline
+        assert retained[0].qualified_carrier is None
+        assert retained[0].accepted_proof is None and retained[0].recovery_artifact is None
+        assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
+        return
 
     observation = observe(lambda _: tuple(recent))
     assert tuple(git.mutations) == writes

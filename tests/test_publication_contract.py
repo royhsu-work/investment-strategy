@@ -31,7 +31,10 @@ def test_current_worker_receipt_census_is_independent_of_policy_text(
         seen.append(kw["bound_to_source_time"])
         return None  # Trusted native receipt still required; no publication.
 
-    monkeypatch.setattr(bridge, "_deployed_fresh_marker_context", lambda *_: False)
+    def read(_repo: str, _token: str, path: str) -> dict[str, object]:
+        assert not path.startswith("contents/openspec/"), path
+        return {}
+
     monkeypatch.setattr(bridge, "qualify_development_dispatch_source", observe)
     assert (
         bridge.qualify_initial_implementation_delivery(
@@ -44,7 +47,7 @@ def test_current_worker_receipt_census_is_independent_of_policy_text(
             request_comment_id=117,
             current_revision=D,
             default_branch="main",
-            read=lambda *_: {},
+            read=read,
         )
         is None
     )
@@ -226,3 +229,70 @@ def test_formal_publication_rechecks_current_adverse_verdicts(
     assert adapter._delivery_gates_are_current() is (outcome == "PASS")
     if outcome == "PASS":
         assert windows == [True]
+
+
+@pytest.mark.parametrize(
+    ("count", "rows", "expected"),
+    [
+        (0, (), True),
+        (2, ({"id": 70}, {"id": 71}), True),
+        (3, ({"id": 70}, {"id": 71}), False),
+        (-1, (), False),
+        (False, (), False),
+        (True, ({"id": 70},), False),
+        (2.0, ({"id": 70}, {"id": 71}), False),
+        (2, ({"id": 70}, {"id": 70}), False),
+        (1, ({"id": 0},), False),
+        (1, ({"id": True},), False),
+        (1, ({"id": 70.0},), False),
+    ],
+)
+def test_scoped_ready_requires_complete_distinct_runtime_ingress_ids(
+    count: object, rows: tuple[dict[str, object], ...], expected: bool
+) -> None:
+    runtime_issue = {"number": 500, "state": "open", "comments": count}
+    assert bridge._issue_comment_census_matches(runtime_issue, rows) is expected
+
+
+@pytest.mark.parametrize(
+    ("number", "expected_number", "ok"),
+    [(500, 500, True), (500.0, 500, False), (True, 1, False), (501, 500, False)],
+)
+def test_scoped_ready_requires_exact_positive_integer_runtime_number(
+    number: object, expected_number: int, ok: bool
+) -> None:
+    assert (
+        bridge._issue_comment_census_matches(
+            {"number": number, "comments": 0}, (), expected_number=expected_number
+        )
+        is ok
+    )
+
+
+def test_current_review_interval_does_not_rewind_across_a_settled_physical_marker() -> None:
+    from investment_strategy.scheduled_agent_formal_result import FormalLifecycleEvent
+
+    review = ("reviewer", "review-openspec", "pass")
+    blocker = ("executor", "implement-change", "spec-blocker")
+    lead = ("lead", "resolve-question", "ready-for-openspec-review")
+    # Two older renewals must not absorb a later positively observed physical
+    # save; subsequent validation-only re-reviews still share its one interval.
+    events = tuple(
+        FormalLifecycleEvent(
+            comment_id=i * 10,
+            issue_number=SOURCE.issue_number,
+            change=CHANGE,
+            role=role,
+            action=action,
+            result_kind=kind,
+            revision=H,
+            default_branch_revision=D,
+            application_correlation=None,
+            successor=None,
+            terminal=False,
+            valid=True,
+        )
+        for i, (role, action, kind) in enumerate((review, *(blocker, lead, review) * 4), start=1)
+    )
+    assert bridge._review_interval_anchor(events, len(events) - 1, 75) == 6
+    assert bridge._review_interval_anchor(events, len(events) - 1, None) == 0
