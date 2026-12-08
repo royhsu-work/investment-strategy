@@ -8,7 +8,7 @@ The same structural limit obstructs ordinary implementation on an existing carri
 
 - Qualify one exact complete nonempty manifest of changed existing allowed test files for the existing prospective Forward Correction path.
 - For that same prospective path, permit overlapping paths outside the manifest only when the exact reviewed clean Git integration can be reproduced and verified as a complete tree. Keep the prospective path’s independent authority and narrower workflow-import restrictions.
-- For an otherwise eligible ordinary implementation save on its unique existing PR, reuse the same exact native Git proof instead of rejecting safe overlap by path alone. Validate native normalization separately from the exact authorized Manifest; keep the ordinary disjoint fast path, existing Test First test-only save and historical authority unchanged.
+- **Existing ordinary contract (no delta):** retain and use the deployed requirement `Ordinary implementation saves qualify exact native Git integration` as an integration prerequisite and verification reference, not a new requirement of this Change. The exact Manifest, ordinary disjoint fast path, existing Test First test-only save and historical authority remain independent of prospective authority.
 - Keep existing authority, independent review, one non-force preimage-bound ref update, exact effect readback and Quality. Retain historical single-file bytes, digests and evidence eligibility.
 - Do not create a new writer, recovery workflow, state, gate, add/delete capability, or special case for a particular number of files. Do not change the ordinary Dispatch selector, add a routine review gate, modify #526 directly, or remove downstream obligations.
 
@@ -16,7 +16,7 @@ The same structural limit obstructs ordinary implementation on an existing carri
 
 ### Modified Capabilities
 
-- `scheduled-agent-workflow`: qualify and recognize the same complete authorized test-only correction through exact carrier integration, materialization, Quality and history; enable separately authorized ordinary saves to consume the same complete Git facts.
+- `scheduled-agent-workflow`: qualify and recognize the same complete authorized test-only correction through exact carrier integration, materialization, Quality and history. Separately authorized ordinary saves consume the same Git facts under the existing canonical requirement, not under this delta.
 
 ## Impact
 

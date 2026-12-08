@@ -21,7 +21,7 @@ Authorize and recognize precisely one independently authorized complete test-fil
 
 **Exact preimage counterexample:** the earlier W-relative Materialization blob `62b3f748b8294c51c4300e83042969f3732248f1` differs from the exact Git-normalized blob `01230906eef0c3671344527e1208fa60ba40426a`. Recompute and qualify a fresh exact payload; a clean tree does not substitute for authorized blob triples.
 
-**Traceability:** Decision 4 / Task 1.3 joins RTM T02/T03 and A01/V01/V02/C01/R01. Retain actual #530, D5, D6, #493/#478/#473 and #496 acceptance as separate evidence.
+**Traceability:** Decision 4 / Task 1.3 joins RTM T02/T03 and A01/V01/V02/C01/R01 and traces to the deployed canonical requirement `Ordinary implementation saves qualify exact native Git integration`, not to an ADDED requirement in this Change. Preserve Task 1.3 and its settled evidence: it qualifies the distinct ordinary P-relative versus fresh N-relative boundary, and grants no prospective authority. `Application consequence completion is reconstructable across interruption` and `Development materialization and verified slice completion are distinct consequences` also remain in the deployed canonical spec unchanged. The delta adds only `Prospective Forward Correction qualifies one complete test-only manifest`; Tasks 1.1–1.2 retain the prospective behavior and exact evidence described above. Retain actual #530, D5, D6, #493/#478/#473 and #496 acceptance as separate evidence.
 
 ## Risks / Trade-offs
 
