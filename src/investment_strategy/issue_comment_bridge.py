@@ -1939,11 +1939,20 @@ def _paged_list(
 
 
 def _issue_comment_census_matches(
-    issue: Mapping[str, object], comments: tuple[Mapping[str, object], ...]
+    issue: Mapping[str, object],
+    comments: tuple[Mapping[str, object], ...],
+    *,
+    expected_number: int | None = None,
 ) -> bool:
     """Match the authoritative Issue's exact complete comment identity census."""
+    count = issue.get("comments")
     ids = {_positive_int(comment.get("id")) for comment in comments}
-    return issue.get("comments") == len(comments) == len(ids) and None not in ids
+    return (
+        type(count) is int
+        and count == len(comments) == len(ids)
+        and None not in ids
+        and (expected_number is None or _positive_int(issue.get("number")) == expected_number)
+    )
 
 
 def _runtime_shard_comments(
@@ -17222,10 +17231,8 @@ def qualify_application_completion(
             if current_dispatch_issue_number == source.issue_number
             else read(repository, token, f"issues/{current_dispatch_issue_number}")
         )
-        if (
-            not isinstance(runtime_issue, Mapping)
-            or runtime_issue.get("number") != current_dispatch_issue_number
-            or not _issue_comment_census_matches(runtime_issue, runtime_comments)
+        if not isinstance(runtime_issue, Mapping) or not _issue_comment_census_matches(
+            runtime_issue, runtime_comments, expected_number=current_dispatch_issue_number
         ):
             return ApplicationCompletion(
                 "INVALID", "application-completion-carrier-history-incomplete"

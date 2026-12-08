@@ -234,17 +234,39 @@ def test_formal_publication_rechecks_current_adverse_verdicts(
 @pytest.mark.parametrize(
     ("count", "rows", "expected"),
     [
+        (0, (), True),
         (2, ({"id": 70}, {"id": 71}), True),
         (3, ({"id": 70}, {"id": 71}), False),
+        (-1, (), False),
+        (False, (), False),
+        (True, ({"id": 70},), False),
+        (2.0, ({"id": 70}, {"id": 71}), False),
         (2, ({"id": 70}, {"id": 70}), False),
         (1, ({"id": 0},), False),
+        (1, ({"id": True},), False),
+        (1, ({"id": 70.0},), False),
     ],
 )
 def test_scoped_ready_requires_complete_distinct_runtime_ingress_ids(
-    count: int, rows: tuple[dict[str, object], ...], expected: bool
+    count: object, rows: tuple[dict[str, object], ...], expected: bool
 ) -> None:
     runtime_issue = {"number": 500, "state": "open", "comments": count}
     assert bridge._issue_comment_census_matches(runtime_issue, rows) is expected
+
+
+@pytest.mark.parametrize(
+    ("number", "expected_number", "ok"),
+    [(500, 500, True), (500.0, 500, False), (True, 1, False), (501, 500, False)],
+)
+def test_scoped_ready_requires_exact_positive_integer_runtime_number(
+    number: object, expected_number: int, ok: bool
+) -> None:
+    assert (
+        bridge._issue_comment_census_matches(
+            {"number": number, "comments": 0}, (), expected_number=expected_number
+        )
+        is ok
+    )
 
 
 def test_current_review_interval_does_not_rewind_across_a_settled_physical_marker() -> None:
