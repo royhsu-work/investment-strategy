@@ -19131,8 +19131,8 @@ def qualify_fresh_marker_preparation(
                     repository, token, change=change, original=reviewed, renewed=head
                 ):
                     return False
-                _, now = native_openspec_integration(
-                    repository, token, head=head, default=current_revision
+                current_projection = _current_semantic_projection(
+                    repository, token, head=head, default=current_revision, read=read
                 )
                 try:
                     applies = _same_projected_review_scope(
@@ -19143,9 +19143,7 @@ def qualify_fresh_marker_preparation(
                         reviewed_head=reviewed,
                         reviewed_default=historical,
                         reviewed_tree=reviewed_tree,
-                        current=NativeMarkerNormalization(
-                            head, current_revision, now.tree, now.normalized, now.generated
-                        ),
+                        current=current_projection,
                     )
                 except (OSError, RuntimeError, TypeError, ValueError):
                     # An unavailable historical projection cannot qualify an old

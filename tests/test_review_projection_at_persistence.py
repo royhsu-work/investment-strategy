@@ -400,6 +400,8 @@ def test_ordinary_preparation_consumes_current_applicable_projected_review(
     def read(_repo: str, _token: str, path: str) -> object:
         if path == "":
             return {"full_name": REPO, "default_branch": "main"}
+        if path == f"compare/{DEFAULT}...{live_head}":
+            return {"status": "diverged", "base_commit": {"sha": DEFAULT}}
         assert path == "issues/529", path
         return observed
 
@@ -739,3 +741,148 @@ def test_historical_review_cannot_borrow_the_exact_current_tree(
         current=NativeMarkerNormalization(HEAD, DEFAULT, live_tree, {}, {}),
     )
     assert visits == [(prior_head, prior_default)]
+
+
+@pytest.mark.parametrize(
+    "mode", ["governed-drift", "applicable", "moved", "conflict", "current-tree-incomplete"]
+)
+def test_projected_review_preparation_uses_exact_live_tree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    import subprocess
+    from collections.abc import Mapping
+
+    from investment_strategy import issue_comment_bridge as dispatch
+    from investment_strategy import scheduled_agent_application_materialization as materialization
+    from investment_strategy import scheduled_agent_validation_resource as resource
+    from investment_strategy.scheduled_agent_formal_qualification import (
+        CurrentFrontier,
+        ObservationProvenance,
+        QualificationDecision,
+    )
+    from tests.test_scheduled_agent_application_materialization import _ProofGitRepository
+
+    git = _ProofGitRepository(tmp_path / "review-git")
+    source = WorkerRequest(322, "executor", "implement-change")
+    git.source, git.routing = source, source.action
+    change = git.issue_change
+    task_path = f"openspec/changes/{change}/tasks.md"
+    tasks = "## 1. Implementation\n\n- [ ] 1.1 Preserve the caller value\n"
+    canonical = (
+        "# Scheduled workflow\n\n## Purpose\n\nRuntime.\n\n## Requirements\n\n"
+        "### Requirement: Current\n\nPreserve scope.\n"
+    )
+    common = git.commit(
+        {task_path: tasks, dispatch._MARKER_SPEC_PATH: canonical, "src/shared.py": "value = 0\n"},
+        "Approved scope",
+        (git.base,),
+    )
+    old_default = git.commit({"docs/old.md": "Old default\n"}, "Old default", (common,))
+    reviewed = git.commit({"src/shared.py": "value = 1\n"}, "Reviewed head", (common,))
+    reviewed_tree = git.git("merge-tree", "--write-tree", old_default, reviewed)
+    updates = {"docs/new.md": "Current default\n"}
+    if mode == "conflict":
+        updates["src/shared.py"] = "value = 2\n"
+    elif mode != "applicable":
+        updates[dispatch._MARKER_SPEC_PATH] = canonical.replace(
+            "Preserve scope.", "Preserve scope and archive."
+        )
+    current_default = git.commit(updates, "Current default", (old_default,))
+    if mode == "conflict":
+        live_head = git.commit({task_path: tasks.replace("[ ]", "[x]")}, "Marker", (reviewed,))
+    else:
+        current_tree = git.git("merge-tree", "--write-tree", current_default, reviewed)
+        normalization = git.git(
+            "commit-tree", current_tree, "-p", reviewed, "-p", current_default, stdin="Normalize"
+        )
+        live_head = git.commit({task_path: tasks.replace("[ ]", "[x]")}, "Marker", (normalization,))
+        assert git.git("merge-base", current_default, live_head) == current_default
+    git.main = current_default
+    git.git("update-ref", "refs/heads/main", current_default)
+    git.prs.clear()
+    git.install_pr(324, git.branch, live_head)
+    git.prs[0].update(draft=False, mergeable=mode != "conflict")
+    stamp = "2026-12-07T05:00:00Z"
+    receipt = {
+        "id": 17,
+        "body": (
+            f"REVIEW_RESULT\nWorkflow: #322\nChange: {change}\n"
+            "Role: reviewer\nAction: review-openspec\nResult: PASS\n"
+            f"Revision: {reviewed}\nDefault-Branch-Revision: {old_default}\n"
+            f"Application-Correlation: application:16:322:{change}:"
+            f"reviewer:review-openspec:pass:{old_default}\n"
+            "Repository-derived successor: Executor / implement-change\n"
+            f"Evidence: Default-Branch-Revision: {old_default} Integration-Tree: {reviewed_tree}"
+        ),
+        "user": {"login": "github-actions[bot]"},
+        "performed_via_github_app": {"slug": "github-actions"},
+        "created_at": stamp,
+        "updated_at": stamp,
+    }
+    event = dispatch.parse_formal_result(receipt, current_revision=current_default)
+    assert event is not None and event.valid
+    frontier = CurrentFrontier(
+        322,
+        change,
+        ("executor", "implement-change"),
+        event,
+        QualificationDecision(ObservationProvenance.QUALIFIED, "exact attributed fixture", event),
+    )
+    targets: list[OpenSpecReviewTarget] = []
+    live_tree = git.git("rev-parse", f"{live_head}^{{tree}}")
+
+    def read(repository: str, token: str, endpoint: str, **kw: object) -> object:
+        if endpoint == "":
+            return {"full_name": git.repository, "default_branch": "main"}
+        if endpoint == "issues/322":
+            assert isinstance(issue := git.api(repository, token, endpoint, **kw), dict)
+            return {**issue, "comments": 1}
+        if endpoint.startswith("issues/322/comments"):
+            return [receipt]
+        if endpoint.startswith("issues/322/timeline"):
+            return []
+        if mode == "moved" and targets and endpoint == f"git/ref/heads/{git.branch}":
+            return {"object": {"sha": reviewed}}
+        if mode == "current-tree-incomplete" and endpoint.startswith(f"git/trees/{live_tree}?"):
+            return {"sha": live_tree, "truncated": True, "tree": []}
+        return git.api(repository, token, endpoint, **kw)
+
+    for module in (dispatch, materialization, resource):
+        monkeypatch.setattr(module, "_github_json", read)
+    monkeypatch.setattr(dispatch, "_derive_frontier", lambda **_: (frontier, True))
+
+    original_run = resource._run_candidate_command
+
+    def local_fetch(
+        command: tuple[str, ...], *, cwd: Path, environment: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str] | None:
+        hosted = f"https://github.com/{git.repository}.git"
+        return original_run(
+            tuple(git.directory.as_uri() if arg == hosted else arg for arg in command),
+            cwd=cwd,
+            environment=environment,
+        )
+
+    monkeypatch.setattr(resource, "_run_candidate_command", local_fetch)
+    arguments: dict[str, Any] = {
+        "source": source,
+        "change": change,
+        "current_revision": current_default,
+        "read": read,
+    }
+    assert dispatch.qualify_fresh_marker_preparation(
+        git.repository,
+        "local",
+        review_gap_only=True,
+        observe_review_gap=targets.append,
+        **arguments,
+    ) is (mode == "governed-drift")
+    expected = OpenSpecReviewTarget(
+        git.repository, 324, change, git.branch, live_head, "main", current_default
+    )
+    assert targets == ([expected] if mode in {"governed-drift", "moved"} else [])
+    if mode == "applicable":
+        assert (
+            dispatch.qualify_fresh_marker_preparation(git.repository, "local", **arguments) is True
+        )
+    assert not git.mutations
