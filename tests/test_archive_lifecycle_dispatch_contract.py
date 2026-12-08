@@ -620,14 +620,14 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
         remove = event(5292, "unlabeled", 6, "action:finalize-archive")
         close = event(5293, "closed", 7)
         real = [event(5291, "commented", 5), remove, close]
-        blocked = ("NO_WORK", None, None, ((525, (529,)),))
+        dependency_blocked = ("NO_WORK", None, None, ((525, (529,)),))
         released: tuple[str, int, Routing, WorkflowDependencies] = (
             "AUTHORIZE",
             525,
             ("executor", "implement-change"),
             (),
         )
-        measure("closed + no terminal journal", merged, [], [remove, close], blocked)
+        measure("closed + no terminal journal", merged, [], [remove, close], dependency_blocked)
         good = plan_terminal(
             merged, "Archive content, tracker, cleanup and Human freshness checked in this fixture."
         )
@@ -649,15 +649,21 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
             reverted,
             [],
             [remove, close],
-            blocked,
+            dependency_blocked,
         )
-        measure("unauthoritative journal", merged, [journal(5291, good, 5, False)], real, blocked)
+        measure(
+            "unauthoritative journal",
+            merged,
+            [journal(5291, good, 5, False)],
+            real,
+            dependency_blocked,
+        )
         measure(
             "competing duplicate close",
             merged,
             [journal(5291, good, 5)],
             real + [event(5294, "closed", 7)],
-            blocked,
+            dependency_blocked,
         )
 
         try:
@@ -674,7 +680,7 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
             partial,
             [],
             [remove, close],
-            blocked,
+            dependency_blocked,
         )
         good_at_unrelated = plan_terminal(
             unrelated, "Current scope revalidated, same-file unrelated requirement differs."
@@ -701,5 +707,5 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
             successor,
             [],
             [remove, close],
-            blocked,
+            dependency_blocked,
         )
