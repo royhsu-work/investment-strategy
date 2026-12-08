@@ -1057,6 +1057,52 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 fresh_marker_correction=True,
             )
             assert later_binding == (binding if reusable else None), subject
+            if subject == "Change governed config":
+                _, current_projection = bridge.native_openspec_integration(
+                    git.repository, TOKEN, head=t, default=advanced
+                )
+                current_review = {
+                    **review,
+                    "body": cast(str, review["body"])
+                    .replace(h, t)
+                    .replace(d, advanced)
+                    .split("Integration-Tree:")[0]
+                    + f"Integration-Tree: {current_projection.tree}",
+                }
+                current_event = bridge.parse_formal_result(
+                    current_review, current_revision=advanced
+                )
+                assert current_event is not None and current_event.valid
+                for wrong_tree in (False, True):
+                    receipt = (
+                        {
+                            **current_review,
+                            "body": cast(str, current_review["body"]).replace(
+                                current_projection.tree, "0" * 40
+                            ),
+                        }
+                        if wrong_tree
+                        else current_review
+                    )
+                    renewed = bridge._ordinary_marker_publication_binding(
+                        git.repository,
+                        TOKEN,
+                        source=git.source,
+                        frontier=replace(frontier, event=current_event),
+                        record=decision,
+                        obligation=settled,
+                        comments=(old_review, *handoff, accept, receipt),
+                        lifecycle=(),
+                        current_revision=advanced,
+                        scope_renewal=None,
+                        read=publication_read,
+                        result_kind=result,
+                        fresh_marker_correction=True,
+                    )
+                    assert (renewed is not None) == (not wrong_tree)
+                    if renewed is not None:
+                        assert renewed["reviewed_revision"] == t
+                        assert renewed["marker_revision"] == t
             assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
             git.git("update-ref", "refs/heads/main", d, advanced)
             git.main = d
@@ -1667,13 +1713,11 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                     read=mounted_read,
                     _require_current_marker=True,
                 )
-                if reusable:
-                    assert observed_at_advanced_default.state == "RESUMABLE"
-                    assert observed_at_advanced_default.fresh_marker_source == source_receipt
-                    assert observed_at_advanced_default.quality_obligation == obligation
-                else:
-                    assert observed_at_advanced_default.state == "INVALID"
-                    assert observed_at_advanced_default.quality_obligation is None
+                # Current governed changes, or even a separate current
+                # integration conflict, do not unwrite the original exact T.
+                assert observed_at_advanced_default.state == "RESUMABLE"
+                assert observed_at_advanced_default.fresh_marker_source == source_receipt
+                assert observed_at_advanced_default.quality_obligation == obligation
                 assert git.git("rev-parse", ref) == t and tuple(git.mutations) == writes
                 assert git.git("show", "-s", "--format=%P", f"{t}^") == f"{h} {d}"
                 git.git("update-ref", "refs/heads/main", d, advanced)
