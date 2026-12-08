@@ -107,6 +107,7 @@ SCOPE = human.ProspectiveApprovalSubject(
         "executor",
         "implement-change",
         "test: old save",
+        files=MANIFEST.files,
     ),
     IndependentManifestReview(25, P, MANIFEST, "2026-12-01T01:01:00Z"),
     "2" * 40,

@@ -1623,9 +1623,14 @@ def _import_only_implementation_overlay(
     carrier_head: str,
     current_revision: str,
     qualified_prospective_workflow_import: bool = False,
+    path_evidence: tuple[frozenset[str], frozenset[str]] | None = None,
 ) -> tuple[str, list[dict[str, object]]]:
-    default_paths, carrier_paths = _divergent_path_evidence(
-        repository, token, current_revision=current_revision, carrier_revision=carrier_head
+    default_paths, carrier_paths = (
+        _divergent_path_evidence(
+            repository, token, current_revision=current_revision, carrier_revision=carrier_head
+        )
+        if path_evidence is None
+        else path_evidence
     )
     manifest_paths = {file.path for file in request.files}
     workflow_paths = frozenset(
@@ -4336,6 +4341,7 @@ def _proof_forward_correction_objects(
     authored_revision: str,
     reviewed_trees: tuple[str, str] | None = None,
     prospective_approval: ReservedProspectiveApproval | None = None,
+    require_native_overlap: bool = False,
 ) -> None:
     """Prove immutable detached N and T; this neither inspects nor updates any ref."""
     normalization, parents = _proof_commit(repository, token, normalization_revision)
@@ -4370,27 +4376,10 @@ def _proof_forward_correction_objects(
             and reviewed_trees == (manifest.import_tree, manifest.target_tree)
             and request.expected_change == request.change
             and request.message == manifest.message
-            and request.files
-            == (WorkProductFile(manifest.path, manifest.postimage, manifest.preimage),)
-            and bool(re.fullmatch(r"tests/test_[a-zA-Z0-9_]+[.]py", manifest.path))
+            and request.files == manifest.files
         )
         if not workflow_import:
             raise RuntimeError("forward correction workflow-import source scope contradicts")
-    _base_tree, overlay = _import_only_implementation_overlay(
-        request,
-        repository=repository,
-        token=token,
-        carrier_head=request.base_sha,
-        current_revision=current_revision,
-        qualified_prospective_workflow_import=workflow_import,
-    )
-    _proof_tree_overlay(
-        repository,
-        token,
-        parent=request.base_sha,
-        revision=normalization_revision,
-        elements=overlay,
-    )
     authored, parents = _proof_commit(repository, token, authored_revision)
     if parents != (normalization_revision,) or authored.get("message") != request.message:
         raise RuntimeError("forward correction authored identity contradicts")
@@ -4402,6 +4391,76 @@ def _proof_forward_correction_objects(
         or (normal_tree.get("sha"), authored_tree.get("sha")) != reviewed_trees
     ):
         raise RuntimeError("forward correction reviewed tree identity contradicts")
+    path_evidence: tuple[frozenset[str], frozenset[str]] | None = None
+    if workflow_import:
+        common, default_paths, carrier_paths = _divergence_inputs(
+            repository, token, current_revision=current_revision, carrier_revision=request.base_sha
+        )
+        path_evidence = default_paths, carrier_paths
+        overlap = default_paths & carrier_paths
+        if overlap:
+            if default_paths.intersection(file.path for file in request.files) or any(
+                path.startswith(".github/workflows/") for path in overlap
+            ):
+                raise RuntimeError(
+                    "forward correction integration overlaps a manifest or protected workflow"
+                )
+            native = _native_clean_integration_tree(
+                repository,
+                token,
+                carrier=request.base_sha,
+                default=current_revision,
+                common=common,
+                files=request.files,
+            )
+            if (
+                normal_tree is None
+                or authored_tree is None
+                or (native.tree, native.authored_tree)
+                != (normal_tree.get("sha"), authored_tree.get("sha"))
+            ):
+                raise RuntimeError(
+                    "forward correction native integration differs from reviewed N/T"
+                )
+            if any(
+                native.normalized[file.path] != native.carrier.get(file.path)
+                for file in request.files
+            ):
+                raise RuntimeError(
+                    "forward correction native integration changed a manifest preimage"
+                )
+            workflows = frozenset(
+                path for path in default_paths if path.startswith(".github/workflows/")
+            )
+            if workflows:
+                _, normalized = _revision_tree_snapshot(repository, token, normalization_revision)
+                _prove_default_owned_workflow_import(
+                    repository,
+                    token,
+                    parent=request.base_sha,
+                    default=current_revision,
+                    paths=workflows,
+                    overlay=[dict(normalized[path]) for path in workflows if path in normalized],
+                )
+            return
+    if require_native_overlap:
+        raise RuntimeError("forward correction lacks qualified native overlap")
+    _base_tree, overlay = _import_only_implementation_overlay(
+        request,
+        repository=repository,
+        token=token,
+        carrier_head=request.base_sha,
+        current_revision=current_revision,
+        qualified_prospective_workflow_import=workflow_import,
+        path_evidence=path_evidence,
+    )
+    _proof_tree_overlay(
+        repository,
+        token,
+        parent=request.base_sha,
+        revision=normalization_revision,
+        elements=overlay,
+    )
     _tree, entries = _revision_tree_snapshot(repository, token, normalization_revision)
     elements: list[dict[str, object]] = []
     for file in request.files:
@@ -4425,6 +4484,45 @@ def _proof_forward_correction_objects(
         parent=normalization_revision,
         revision=authored_revision,
         elements=elements,
+    )
+
+
+def prove_reviewed_forward_correction_objects(
+    approval: ReservedProspectiveApproval,
+    *,
+    token: str,
+) -> None:
+    """Use the same physical proof for a qualified prospective source before admission."""
+    subject = approval.subject
+    manifest = subject.review.manifest
+    source = WorkerRequest(manifest.issue, "executor", _IMPLEMENTATION_ACTION)
+    request = parse_materialization_payload(
+        {
+            "operation": _MATERIALIZATION_OPERATION,
+            "issue_number": manifest.issue,
+            "change": manifest.change,
+            "expected_change": manifest.change,
+            "pr_number": manifest.pull_request,
+            "branch": manifest.ref.removeprefix("refs/heads/"),
+            "base_sha": manifest.parent,
+            "message": manifest.message,
+            "files": [
+                {"path": item.path, "blob_sha": item.blob_sha, "expected_sha": item.expected_sha}
+                for item in manifest.files
+            ],
+        },
+        source,
+    )
+    _proof_forward_correction_objects(
+        request,
+        repository=manifest.repository,
+        token=token,
+        current_revision=manifest.default_revision,
+        normalization_revision=subject.normalization_sha,
+        authored_revision=subject.target_sha,
+        reviewed_trees=(manifest.import_tree, manifest.target_tree),
+        prospective_approval=approval,
+        require_native_overlap=True,
     )
 
 
