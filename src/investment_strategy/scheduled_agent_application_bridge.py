@@ -119,6 +119,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
 )
 from investment_strategy.scheduled_agent_formal_result import (
     FormalLifecycleEvent,
+    archive_reviewed_tree_claim,
     parse_formal_result,
     reviewed_default_revision,
     reviewed_integration_tree,
@@ -134,6 +135,7 @@ from investment_strategy.scheduled_agent_forward_correction_source import (
 )
 from investment_strategy.scheduled_agent_merge_acceptance import (
     PreApplyGuard,
+    archive_review_tree_matches,
     run_guarded_effect_application,
 )
 from investment_strategy.scheduled_agent_runtime import (
@@ -1761,6 +1763,25 @@ def _machine_result_revision(
                     default_branch=default_branch,
                 ):
                     raise RuntimeError("review target archive PR identity is unqualified")
+                if worker.typed_result.result.kind is ResultKind.PASS:
+                    valid_claim, reviewed_tree = archive_reviewed_tree_claim(
+                        _semantic_evidence(worker.result_content), default=current_revision
+                    )
+                    if not valid_claim or (
+                        reviewed_tree is not None
+                        and not archive_review_tree_matches(
+                            candidates[0],
+                            repository=repository,
+                            token=token,
+                            default=current_revision,
+                            head=branch_revision,
+                            tree=reviewed_tree,
+                            read=_github_json,
+                        )
+                    ):
+                        raise RuntimeError(
+                            "archive review evidence does not identify the exact integration tree"
+                        )
             # Archive creation can precede the existence of its branch. This
             # provisional value is not a reviewed work-product revision.
             target_revision = branch_revision or current_revision
