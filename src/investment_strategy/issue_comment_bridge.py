@@ -13917,12 +13917,7 @@ def _ordinary_marker_publication_binding(
         return None
 
     current_projection: NativeMarkerNormalization | None = None
-    exact_materialized = (
-        marker_witness.marker_projection if marker_effect_revision == revision else None
-    )
-    if ordinary_candidate is not None and (
-        exact_materialized is None or exact_materialized[0] != current_revision
-    ):
+    if ordinary_candidate is not None:
         current_projection = _current_semantic_projection(
             repository,
             token,
@@ -13961,7 +13956,9 @@ def _ordinary_marker_publication_binding(
                 # The original Native Git witness already read and verified
                 # the entire normalized V and authored T trees. Their only
                 # difference is the exact entitled checkbox overlay.
-                return tree == exact_checked[1 if review.revision == marker.base_sha else 2]
+                return (
+                    current_projection is None or current_projection.tree == exact_checked[2]
+                ) and (tree == exact_checked[1 if review.revision == marker.base_sha else 2])
             if not _review_change_scope_preserved(
                 repository,
                 token,

@@ -95,6 +95,8 @@ STRICT_STEPS = (
         "fresh-independent-successor",
         "fresh-current-spec-revised",
         "fresh-ready-after-findings",
+        "fresh-ready-after-findings-wrong-premark-root-protected",
+        "fresh-ready-after-findings-wrong-premark-role-protected",
         "fresh-ready-after-lead-save",
         "fresh-ready-after-lead-save-multiple-commits",
         "fresh-ready-after-lead-save-wrong-protected",
@@ -189,6 +191,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             ".github/openspec-version": "1.9.0\n",
             ".github/scripts/openspec_compatibility.py": "# Checked compatibility\n",
             ".github/scripts/openspec_archive.py": "# Checked archive helper\n",
+            "AGENTS.md": "# Published authority\n",
+            "agents/roles/executor.md": "# Published role\n",
         },
         "Common review base",
         (git.base,),
@@ -196,6 +200,16 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     prior = git.commit(
         {
             design_path: "Approved change\n",
+            **(
+                {"AGENTS.md": "# Unrelated change to authority\n"}
+                if case.endswith("-premark-root-protected")
+                else {}
+            ),
+            **(
+                {"agents/roles/executor.md": "# Unrelated change to role\n"}
+                if case.endswith("-premark-role-protected")
+                else {}
+            ),
             **(
                 {
                     proposal_path: "# Proposal\n\nPreserve caller behavior.\n",
