@@ -365,6 +365,22 @@ def test_final_archive_completion_is_the_authoritative_dependency_boundary() -> 
         duplicate_other_head = journal(
             5511, malformed.replace(f"Revision: {archive}", f"Revision: {original_archive}"), 1
         )
+        default_only = f"Default-Branch-Revision: {current} independently reviewed"
+        prose_only = f"Previous default was {stale_default}; current archive independently reviewed"
+        for no_tree_claim in (default_only, prose_only):
+            no_tree_review = journal(5512, plan_review(no_tree_claim), 2)
+            assert acceptance.merge_acceptance_allows(acquire([no_tree_review]))
+        stale_default_only = f"Default-Branch-Revision: {stale_default}"
+        for asserted in (
+            stale_default_only,
+            "Default-Branch-Revision:",
+            f"{default_only} Default-Branch-Revision: {current}",
+        ):
+            mislabeled = journal(5512, review.replace(claim, asserted), 2)
+            assert not acceptance.merge_acceptance_allows(acquire([mislabeled]))
+            assert not acceptance.merge_acceptance_allows(acquire([old_same_head, mislabeled]))
+            with pytest.raises(RuntimeError, match="review evidence"):
+                plan_review(f"{asserted} independently reviewed")
         assert not acceptance.merge_acceptance_allows(acquire([old_head]))
         assert not acceptance.merge_acceptance_allows(acquire([old_same_head]))
         assert acceptance.merge_acceptance_allows(acquire([old_head, valid]))
