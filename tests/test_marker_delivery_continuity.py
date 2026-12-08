@@ -23,7 +23,18 @@ import pytest
 from investment_strategy import issue_comment_bridge as bridge
 from investment_strategy import scheduled_agent_application_carrier as carrier
 from investment_strategy import scheduled_agent_application_materialization as materialization
+from investment_strategy import scheduled_agent_effects as effects
 from investment_strategy import scheduled_agent_validation_resource as resource
+from investment_strategy.scheduled_agent_action_model import (
+    Action,
+    ActionApplicationDecision,
+    ActionSource,
+    ApplicationDisposition,
+    BoundedActionResult,
+    ResultKind,
+    Role,
+    TypedResult,
+)
 from investment_strategy.scheduled_agent_carrier import (
     CarrierPlan,
     CarrierRequired,
@@ -83,6 +94,12 @@ STRICT_STEPS = (
         "wrong-projection",
         "fresh-independent-successor",
         "fresh-current-spec-revised",
+        "fresh-ready-after-findings",
+        "fresh-ready-after-lead-save",
+        "fresh-ready-after-lead-save-wrong-review-head",
+        "fresh-ready-after-lead-save-wrong-review-default",
+        "fresh-ready-after-lead-save-wrong-review-tree",
+        "fresh-ready-after-lead-save-unknown",
         "fresh-frontier-committed",
         "fresh-frontier-duplicate",
         "fresh-frontier-uncommitted",
@@ -114,6 +131,8 @@ STRICT_STEPS = (
 def test_exact_native_quality_follows_the_one_physical_marker_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    findings_after_marker = case.startswith("fresh-ready-after-")
+    lead_save = case.startswith("fresh-ready-after-lead-save")
     fresh = case.startswith("fresh-")
     clear = case.startswith("fresh-clear-")
     direct = case == "fresh-direct-successor"
@@ -141,6 +160,14 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         "#### Scenario: Saved result\n\n"
         "- THEN the workflow records the target.\n"
     )
+    delta_path = f"openspec/changes/{git.issue_change}/specs/fixture-workflow/spec.md"
+    proposal_path = f"openspec/changes/{git.issue_change}/proposal.md"
+    design_path = f"openspec/changes/{git.issue_change}/design.md"
+    duplicate = old_governed[old_governed.index("### Requirement:") :]
+    distinct = duplicate.replace("Observed target", "Reviewed target").replace(
+        "qualify the target", "preserve the observed target"
+    )
+    retained_delta = "## ADDED Requirements\n\n" + distinct
     fork = git.commit(
         {
             overlap: before + old_label,
@@ -158,7 +185,17 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         (git.base,),
     )
     prior = git.commit(
-        {f"openspec/changes/{git.issue_change}/design.md": "Approved change\n"},
+        {
+            design_path: "Approved change\n",
+            **(
+                {
+                    proposal_path: "# Proposal\n\nPreserve caller behavior.\n",
+                    delta_path: retained_delta + "\n" + duplicate,
+                }
+                if findings_after_marker
+                else {}
+            ),
+        },
         "Approved OpenSpec",
         (fork,),
     )
@@ -205,6 +242,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     # Actual local blob is recognized through native fixture run/job/log reads.
     native: dict[int, tuple[str, str]] = {701: (h, h)}
     failing_native: set[int] = set()
+    correction_runs: dict[int, str] = {}
     observed: list[str] = []
 
     def read(repo: str, token: str, route: str, **kw: object) -> object:
@@ -237,12 +275,16 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                             "name": "quality",
                             "status": "completed",
                             "conclusion": "failure" if run in failing_native else "success",
-                            "started_at": "2026-10-04T06:00:59Z"
+                            "started_at": "2026-10-04T06:00:42Z"
+                            if run in correction_runs
+                            else "2026-10-04T06:00:59Z"
                             if run == 705
                             else "2026-10-04T06:00:32Z"
                             if fresh and run == 702
                             else "2026-10-04T06:00:18Z",
-                            "completed_at": "2026-10-04T06:01:00Z"
+                            "completed_at": "2026-10-04T06:00:46Z"
+                            if run in correction_runs
+                            else "2026-10-04T06:01:00Z"
                             if run == 705
                             else "2026-10-04T06:00:36Z"
                             if fresh and run == 702
@@ -266,19 +308,23 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 "id": run,
                 "run_attempt": 1,
                 "path": QUALITY,
-                "event": "push",
+                "event": "pull_request" if run in correction_runs else "push",
                 "repository": {"full_name": repo},
                 "head_repository": {"full_name": repo},
                 "head_branch": git.branch,
                 "head_sha": target,
                 "status": "completed",
                 "conclusion": "failure" if run in failing_native else "success",
-                "created_at": "2026-10-04T06:00:59Z"
+                "created_at": "2026-10-04T06:00:41Z"
+                if run in correction_runs
+                else "2026-10-04T06:00:59Z"
                 if run == 705
                 else "2026-10-04T06:00:17Z"
                 if run == 701
                 else "2026-10-04T06:00:31Z",
-                "updated_at": "2026-10-04T06:01:01Z"
+                "updated_at": "2026-10-04T06:00:47Z"
+                if run in correction_runs
+                else "2026-10-04T06:01:01Z"
                 if run == 705
                 else "2026-10-04T06:00:25Z"
                 if run == 701
@@ -325,7 +371,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 f"quality_repository={repo}",
                 f"quality_target_sha={target}",
                 f"quality_checkout_sha={checkout}",
-                f"quality_definition_sha={target}",
+                f"quality_definition_sha={correction_runs.get(run, target)}",
                 f"quality_run_id={run}",
                 f"quality_run_attempt={attempt}",
                 "##[group]Run astral-sh/setup-uv@v6",
@@ -541,7 +587,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
     decision = bridge.parse_application_decision(accept["body"])
     assert decision is not None
     cross_role = case.startswith("fresh-frontier-")
-    revised_spec = case == "fresh-current-spec-revised" or cross_role
+    revised_spec = case == "fresh-current-spec-revised" or cross_role or findings_after_marker
     projected_ready = case in {"projected-ready", "wrong-projection"} or revised_spec
     review_request = 703 if cross_role else 705
     review_tree = "0" * 40
@@ -812,7 +858,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             rows = [
                 read(repo, token, f"actions/runs/{run}/attempts/1")
                 for run, (revision, _) in native.items()
-                if revision == target_sha and query["event"] == ["push"]
+                if revision == target_sha
+                and query["event"] == (["pull_request"] if run in correction_runs else ["push"])
             ]
             return {"total_count": len(rows), "workflow_runs": rows}
         if url.path == f"contents/{strict_path}":
@@ -1144,7 +1191,7 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         # Stage-A/approved-scope evidence (separate contract tests cover that
         # semantic boundary). Application, native receipts, Git and Quality
         # are read through production code below.
-        if not cross_role:
+        if not cross_role and not findings_after_marker:
             monkeypatch.setattr(bridge, "_derive_frontier", lambda **_kw: (scoped_frontier, True))
         if not revised_spec:
             monkeypatch.setattr(
@@ -1346,6 +1393,170 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
         if case == "fresh-frontier-uncommitted":
             review_timeline = review_timeline[:-2]
 
+        # Distinct from the SPEC_BLOCKER renewal fixture above: an accepted
+        # checked marker already exists before OpenSpec FINDINGS and a Lead
+        # correction. The current PASS observes the post-correction target.
+        actual_head = t
+        post_save_review: list[dict[str, object]] = []
+        post_save_timeline: list[dict[str, object]] = []
+        correction_accept: dict[str, object] | None = None
+        correction_ingress: dict[str, object] | None = None
+        if findings_after_marker:
+            if lead_save:
+                actual_head = git.commit(
+                    {
+                        proposal_path: "# Proposal\n\nPreserve caller behavior; omit duplicate.\n",
+                        design_path: "Approved change; preserve implementation and tasks.\n",
+                        delta_path: retained_delta,
+                    },
+                    "Lead saves the authorized OpenSpec correction",
+                    (t,),
+                )
+                correction_runs[704] = git.git(
+                    "commit-tree",
+                    git.git("rev-parse", f"{actual_head}^{{tree}}"),
+                    "-p",
+                    d,
+                    "-p",
+                    actual_head,
+                    stdin="Native pull_request workflow definition\n",
+                )
+                native[704] = (actual_head, actual_head)
+                strict_runs[703] = {**official_run, "head_sha": actual_head}
+                assert git.entries(actual_head)[git.path] == git.entries(t)[git.path]
+                assert git.entries(actual_head)[overlap] == git.entries(t)[overlap]
+                correction_manifest = {
+                    **marker,
+                    "base_sha": t,
+                    "message": "Lead saves the authorized OpenSpec correction",
+                    "files": [
+                        {
+                            "path": path,
+                            "expected_sha": git.entries(t)[path]["sha"],
+                            "blob_sha": git.entries(actual_head)[path]["sha"],
+                        }
+                        for path in (proposal_path, design_path, delta_path)
+                    ],
+                }
+                correction_raw = json.dumps(
+                    {
+                        **value,
+                        "role": "lead",
+                        "action": "resolve-question",
+                        "result_kind": "ready-for-openspec-review",
+                        "result_content": "Remove only the duplicated requirement.",
+                        "evidence_ref": f"https://github.com/{git.repository}/commit/{actual_head}",
+                        "requested_effects": [
+                            {
+                                "kind": "github-mutation",
+                                "payload_json": json.dumps(correction_manifest),
+                            }
+                        ],
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                correction_body = "WORKER_RESULT\n" + correction_raw
+                correction_ingress = {
+                    **admission_ingress,
+                    "id": 720,
+                    "body": correction_body,
+                    "created_at": "2026-10-04T06:00:36Z",
+                    "updated_at": "2026-10-04T06:00:36Z",
+                }
+                action = Action.RESOLVE_QUESTION
+                correction_accept = comment(
+                    721,
+                    effects.render_application_decision_body(
+                        request_comment_id=720,
+                        request_body=correction_body,
+                        authorization_revision=d,
+                        decision=ActionApplicationDecision(
+                            ApplicationDisposition.ACCEPT,
+                            ActionSource(322, git.issue_change, action, d),
+                            BoundedActionResult(
+                                322,
+                                git.issue_change,
+                                action,
+                                TypedResult(ResultKind.READY_FOR_OPENSPEC_REVIEW),
+                            ),
+                            Action.REVIEW_OPENSPEC,
+                            Role.REVIEWER,
+                        ),
+                        disposition="ACCEPTED",
+                        raw_worker_result=correction_raw,
+                        reason="application accepted",
+                    ),
+                    37,
+                )
+            reviewed_h = t if case.endswith("wrong-review-head") else actual_head
+            reviewed_d = "1" * 40 if case.endswith("wrong-review-default") else d
+            reviewed_tree = (
+                "0" * 40
+                if case.endswith("wrong-review-tree")
+                else git.git("rev-parse", reviewed_h + "^{tree}")
+            )
+            planned = (
+                (713, Action.IMPLEMENT_CHANGE, "spec-blocker", d, 31),
+                (716, Action.RESOLVE_QUESTION, "ready-for-openspec-review", t, 33),
+                (719, Action.REVIEW_OPENSPEC, "findings", t, 35),
+                (722, Action.RESOLVE_QUESTION, "ready-for-openspec-review", actual_head, 38),
+                (725, Action.REVIEW_OPENSPEC, "pass", reviewed_h, 39),
+            )
+            for identifier, action, kind, target, at in planned:
+                following = effects.next_action(action, TypedResult(ResultKind(kind)))
+                assert following is not None
+                successor_role = effects.role_for(following).value.capitalize()
+                record = _formal_frontier_comment(
+                    identifier,
+                    role=effects.role_for(action).value,
+                    action=action.value,
+                    result=kind,
+                    successor=f"{successor_role} / {following.value}",
+                    request_id=identifier - 2,
+                    issue_number=git.source.issue_number,
+                    change=git.issue_change,
+                    revision=d,
+                )
+                body = cast(str, record["body"]).replace(
+                    f"Revision: {d}\n", f"Revision: {target}\n", 1
+                )
+                if action == Action.REVIEW_OPENSPEC:
+                    body = body.replace("ACTION_RESULT", "REVIEW_RESULT", 1)
+                if correction_accept and identifier == 722:
+                    post_save_review.append(correction_accept)
+                formal_comment = comment(identifier, body, at)
+                post_save_review.append(formal_comment)
+                post_save_timeline.extend(
+                    route_move(formal_comment, action.value, following.value, at)
+                )
+            current_review = post_save_review[-1]
+            current_review["body"] = (
+                f"{current_review['body']}\nEvidence: Default-Branch-Revision: {reviewed_d} "
+                f"Integration-Tree: {reviewed_tree}"
+            )
+            current_event = bridge.parse_formal_result(current_review, current_revision=d)
+            assert current_event is not None and current_event.valid
+            # Governance/Stage A has separately qualified this formal frontier.
+            # Do not stub settlement, READY admission, or the effect guard.
+            monkeypatch.setattr(
+                bridge,
+                "_derive_frontier",
+                lambda **_kw: (replace(frontier, event=current_event), True),
+            )
+            ready_ingress["body"] = successor(actual_head)["body"]
+        unknown_ingress = (
+            {
+                **admission_ingress,
+                **comment(800, "WORKER_RESULT\n" + json.dumps({"issue_number": 322}), 52),
+                "issue_url": admission_ingress["issue_url"],
+                "user": admission_ingress["user"],
+                "performed_via_github_app": admission_ingress["performed_via_github_app"],
+            }
+            if case.endswith("-unknown")
+            else None
+        )
+
         def mounted_read(repo: str, token: str, route: str) -> object:
             parts = urlsplit(route)
             endpoint = parts.path
@@ -1409,6 +1620,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
             if cross_role and endpoint == f"issues/comments/{review_request}":
                 raise AssertionError("committed predecessor ingress is outside the live suffix")
             if endpoint == "issues/322/comments":
+                if findings_after_marker:
+                    return [old_review, accept, *post_save_review]
                 return (
                     (review_comments if cross_role else [old_review])
                     + [older, accept]
@@ -1418,16 +1631,41 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                     + ([repaired_ready_acceptance] if repaired_ready_acceptance else [])
                 )
             if endpoint == "issues/322/timeline":
+                if findings_after_marker:
+                    return post_save_timeline
                 return review_timeline if cross_role else []
+            if correction_ingress and endpoint == "issues/comments/720":
+                return correction_ingress
+            if correction_accept and endpoint == "issues/comments/721":
+                return correction_accept
+            if findings_after_marker and endpoint in ("issues/322", "issues/802"):
+                if endpoint == "issues/322":
+                    issue_row = git.api(repo, token, endpoint)
+                    assert isinstance(issue_row, dict)
+                    return {**issue_row, "comments": 2 + len(post_save_review)}
+                shard = publication_read(repo, token, endpoint)
+                assert isinstance(shard, dict)
+                return {
+                    **shard,
+                    "comments": (
+                        3
+                        + int(with_ready)
+                        + int(unknown_ingress is not None)
+                        + int(correction_ingress is not None)
+                    ),
+                }
             if endpoint in ("issues/comments", "issues/802/comments"):
-                if endpoint == "issues/comments":
+                if endpoint == "issues/comments" and not findings_after_marker:
                     assert parse_qs(parts.query).get("since") in (
                         ["2026-10-04T06:00:27Z"],
                         ["2026-10-04T06:00:28Z"],
                         ["2026-10-04T06:00:58Z"],
                     )
                 return (
-                    [admission_comment, admission_ingress, dispatch_request]
+                    [admission_comment, admission_ingress]
+                    + ([correction_ingress] if correction_ingress else [])
+                    + ([unknown_ingress] if unknown_ingress else [])
+                    + [dispatch_request]
                     + ([ready_ingress] if with_ready else [])
                     + ([repair_ingress] if repair_ingress else [])
                     + ([followup] if repair_followup else [])
@@ -1441,6 +1679,8 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                 raise AssertionError("older UNKNOWN transport must not be read")
             if endpoint == "actions/workflows/scheduled-agent-application.yml/runs":
                 at = parse_qs(parts.query).get("created")
+                if unknown_ingress is not None and at is None:
+                    raise OSError("unobservable competing native Application")
                 original = "2026-10-04T06:00:27Z"
                 bounded = f"{original}..2026-10-04T06:00:28Z"
                 assert at in ([f">={original}"], [">=2026-10-04T06:00:55Z"], [bounded])
@@ -1513,6 +1753,47 @@ def test_exact_native_quality_follows_the_one_physical_marker_effect(
                     ],
                 }
             return publication_read(repo, token, route)
+
+        if findings_after_marker:
+            git.set_head(actual_head)
+            with_ready = True
+
+            def api(repo: str, token: str, route: str, **kw: object) -> object:
+                assert kw.get("method", "GET") == "GET", route
+                return mounted_read(repo, token, route)
+
+            monkeypatch.setattr(bridge, "_github_json", api)
+            monkeypatch.setattr(effects, "_github_json", api)
+            monkeypatch.setattr(
+                bridge,
+                "qualify_initial_implementation_delivery",
+                partial(bridge.qualify_initial_implementation_delivery, read=api),
+            )
+            adapter = effects.GitHubEffectAdapter(
+                git.repository,
+                TOKEN,
+                git.source,
+                authorized_change=git.issue_change,
+                current_revision=d,
+                request_comment_id=804,
+                expected_result_kind="ready",
+            )
+            effect = effects.StagedEffect(
+                "issue-comment",
+                json.dumps(
+                    {"issue_number": 322, "body": f"ACTION_RESULT\nRevision: {actual_head}"}
+                ),
+            )
+            accepted = adapter.validate_implementation_delivery(effect)
+            assert git.git("rev-parse", ref) == actual_head and tuple(git.mutations) == writes
+            if "-wrong-" in case or case.endswith("-unknown"):
+                assert not accepted
+            else:
+                assert accepted, (
+                    "The currently reviewed carrier has the already-settled task markers"
+                )
+                assert adapter.guard(effect)
+            return
 
         if case == "fresh-frontier-committed":
             # Sanity-check the actual persisted consequence contract in
