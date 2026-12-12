@@ -7891,6 +7891,7 @@ def test_settled_disjoint_save_imports_main_without_rewriting_prior_witness(
         "bulk-extra-member",
         "bulk-omit-parent",
         "canonical-default",
+        "main-advanced-after-carrier",
     ],
 )
 def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
@@ -7977,6 +7978,23 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
         return response
 
     monkeypatch.setattr(materialization, "_github_json", observe)
+    if case == "main-advanced-after-carrier":
+        before = _prove_git(proof_git, accepted_intent=True)
+        assert before.disposition == "COMPLETE", before
+        assert before.witness is not None and before.witness.revision == accepted
+        assert before.target is not None and before.target.revision == head
+        assert not per_member.intersection(reads)
+        reads.clear()
+        proof_git.main = proof_git.commit(
+            {"src/investment_strategy/after_import.py": "released maintenance"},
+            "Main advances after carrier imported default",
+            (default,),
+        )
+        descendants = proof_git.git("rev-list", f"{accepted}..{head}").splitlines()
+        assert default in descendants and proof_git.main not in descendants
+        assert proof_git.git("merge-base", proof_git.main, head) == default
+        per_member.remove(f"compare/{default_member}...{default}")
+        per_member.add(f"compare/{default_member}...{proof_git.main}")
     proof = _prove_git(proof_git, accepted_intent=True)
     assert not proof_git.mutations
     if case in {"bulk-drift", "bulk-extra-member", "bulk-omit-parent"}:
@@ -8004,7 +8022,8 @@ def test_open_accepted_save_proves_only_positive_default_membership_in_bulk(
     assert subsequent_carrier <= set(reads)
     if case == "canonical-default":
         assert reads.count(bulk) <= 1, reads  # D's existing overlay is sufficient.
-    elif case == "qualified":
+    elif case in {"qualified", "main-advanced-after-carrier"}:
+        assert proof.witness.revisions.current_default == proof_git.main
         assert not per_member.intersection(reads), (
             "complete bulk proof must replace both member reads"
         )
