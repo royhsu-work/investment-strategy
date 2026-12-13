@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -10,6 +13,8 @@ import investment_strategy.scheduled_agent_application_bridge as bridge
 import investment_strategy.scheduled_agent_effects as effects
 import investment_strategy.scheduled_agent_validation_resource as validation
 from investment_strategy.scheduled_agent_archive_freshness import archive_tree_matches_change
+from tests.test_scheduled_agent_application_materialization import _ProofGitRepository
+from tests.test_scheduled_agent_application_materialization import proof_git as proof_git
 
 _CHANGE = "restore-no-work-idle-discovery"
 _SOURCE = "a" * 40
@@ -110,6 +115,56 @@ def test_archive_tree_allows_only_canonicalized_change_capabilities() -> None:
         {"path": "openspec/specs/approved/spec.md", "type": "blob", "sha": "7" * 40}
     )
     assert archive_tree_matches_change(source, archive, _CHANGE)
+
+
+def test_archive_readiness_reuses_exact_carrier_after_disjoint_default_advance(
+    monkeypatch: pytest.MonkeyPatch, proof_git: _ProofGitRepository
+) -> None:
+    branch = f"agent/archive-{_CHANGE}"
+    active = f"openspec/changes/{_CHANGE}/tasks.md"
+    archived = f"openspec/changes/archive/2026-11-08-{_CHANGE}/tasks.md"
+    task = "- [x] Approved work\n"
+    proof_git.git("config", "diff.renames", "false")
+    common = proof_git.commit({active: task}, "Active change", ())
+    archive_tree_source = proof_git.commit({archived: task}, "Archive snapshot", ())
+    archive_tree = proof_git.git("rev-parse", f"{archive_tree_source}^{{tree}}")
+    archive_head = proof_git.git(
+        "commit-tree", archive_tree, "-p", common, stdin="Archive approved change"
+    )
+    proof_git.main = proof_git.commit({"README.md": "Unrelated default edit"}, "Advance", (common,))
+    proof_git.git("update-ref", "refs/heads/main", proof_git.main)
+    proof_git.install_pr(325, branch, archive_head)
+    proof_git.prs[-1].update(
+        title=f"Archive OpenSpec change {_CHANGE}", body="Refs #322", draft=False
+    )
+
+    integrated = proof_git.git("merge-tree", "--write-tree", proof_git.main, archive_head)
+    assert set(proof_git.entries(integrated)) == {"README.md", archived}
+    assert proof_git.git("show", f"{integrated}:{archived}") == task.strip()
+    assert proof_git.git("show", f"{integrated}:README.md") == "Unrelated default edit"
+
+    original_run = validation._run_candidate_command
+    fixture_url = f"https://github.com/{proof_git.repository}.git"
+
+    def local_git(
+        command: tuple[str, ...], *, cwd: Path, environment: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str] | None:
+        return original_run(
+            tuple(proof_git.directory.as_uri() if arg == fixture_url else arg for arg in command),
+            cwd=cwd,
+            environment=environment,
+        )
+
+    monkeypatch.setattr(effects, "_github_json", proof_git.api)
+    monkeypatch.setattr(validation, "_run_candidate_command", local_git)
+    assert effects.archive_pr_readiness_complete(
+        repository=proof_git.repository,
+        token="fixture",  # noqa: S106
+        issue_number=322,
+        change=_CHANGE,
+        current_revision=proof_git.main,
+    )
+    assert proof_git.mutations == []
 
 
 @pytest.mark.parametrize(
