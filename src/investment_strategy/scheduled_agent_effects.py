@@ -1211,7 +1211,7 @@ def _archive_pr_readiness_after_default_advance(
     pr_number: int,
     pull_request: Mapping[str, object],
 ) -> bool:
-    """Qualify only a complete retained-Archive integration on the exact PR head."""
+    """Qualify an unchanged retained Archive head against the current default."""
 
     try:
         default_comparison = _github_json(
@@ -1257,21 +1257,63 @@ def _archive_pr_readiness_after_default_advance(
             or not all(isinstance(parent, Mapping) for parent in parents)
         ):
             return False
-        base_parent = parents[0].get("sha")
+        integrated_default_parent = parents[0].get("sha")
         archive_parent = parents[1].get("sha")
-        if base_parent != default_sha or not _valid_sha(archive_parent):
+        if not _valid_sha(integrated_default_parent) or not _valid_sha(archive_parent):
             return False
 
-        common_revision, integration = native_openspec_integration(
+        original_common_revision, original_integration = native_openspec_integration(
             repository,
             token,
             head=cast(str, archive_parent),
-            default=default_sha,
+            default=cast(str, integrated_default_parent),
         )
         base = pull_request.get("base")
         base_sha = base.get("sha") if isinstance(base, Mapping) else None
-        if base_sha != common_revision:
+        if base_sha != original_common_revision or tree_ref.get("sha") != original_integration.tree:
             return False
+
+        if integrated_default_parent == default_sha:
+            common_revision = original_common_revision
+            integration = original_integration
+        else:
+            retained_default_comparison = _github_json(
+                repository,
+                token,
+                f"compare/{integrated_default_parent}...{default_sha}",
+            )
+            retained_base = (
+                retained_default_comparison.get("base_commit")
+                if isinstance(retained_default_comparison, Mapping)
+                else None
+            )
+            retained_merge_base = (
+                retained_default_comparison.get("merge_base_commit")
+                if isinstance(retained_default_comparison, Mapping)
+                else None
+            )
+            if not (
+                isinstance(retained_default_comparison, Mapping)
+                and retained_default_comparison.get("status") == "ahead"
+                and type(retained_default_comparison.get("ahead_by")) is int
+                and cast(int, retained_default_comparison["ahead_by"]) > 0
+                and type(retained_default_comparison.get("behind_by")) is int
+                and retained_default_comparison.get("behind_by") == 0
+                and isinstance(retained_base, Mapping)
+                and retained_base.get("sha") == integrated_default_parent
+                and isinstance(retained_merge_base, Mapping)
+                and retained_merge_base.get("sha") == integrated_default_parent
+                and retained_default_comparison.get("too_large") is not True
+            ):
+                return False
+            common_revision, integration = native_openspec_integration(
+                repository,
+                token,
+                head=cast(str, archive_parent),
+                default=default_sha,
+            )
+            if common_revision != original_common_revision:
+                return False
 
         source_comparison = _github_json(
             repository,
@@ -1324,8 +1366,6 @@ def _archive_pr_readiness_after_default_advance(
             )
             != "FRESH"
         ):
-            return False
-        if tree_ref.get("sha") != integration.tree:
             return False
 
         def tree_at(revision: str) -> Mapping[str, object] | None:
