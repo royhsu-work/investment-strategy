@@ -40,6 +40,29 @@ def archive_tree_evidence_complete(payload: object) -> bool:
     return archive_tree_blobs(payload) is not None
 
 
+def archive_active_change_matches(source_tree: object, current_tree: object, change: str) -> bool:
+    """Require the active Change bytes to remain exact after the Archive base."""
+
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]*", change) is None:
+        return False
+    source_files = archive_tree_blobs(source_tree)
+    current_files = archive_tree_blobs(current_tree)
+    if source_files is None or current_files is None:
+        return False
+    prefix = f"openspec/changes/{change}/"
+    source_change = {
+        path.removeprefix(prefix): sha
+        for path, sha in source_files.items()
+        if path.startswith(prefix)
+    }
+    current_change = {
+        path.removeprefix(prefix): sha
+        for path, sha in current_files.items()
+        if path.startswith(prefix)
+    }
+    return bool(source_change) and "tasks.md" in source_change and source_change == current_change
+
+
 def archive_tree_matches_change(source_tree: object, archive_tree: object, change: str) -> bool:
     """Require a complete, byte-identical archived copy of the source Change.
 

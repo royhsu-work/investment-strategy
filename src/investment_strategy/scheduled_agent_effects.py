@@ -51,6 +51,7 @@ from investment_strategy.scheduled_agent_application_materialization import (
     prove_materialization,
 )
 from investment_strategy.scheduled_agent_archive_freshness import (
+    archive_active_change_matches,
     archive_canonical_changes_after_merge,
     archive_owned_requirements_still_present,
     archive_tree_blobs,
@@ -91,6 +92,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     ValidationResourceTarget,
     _blob_text,
     _content_sha_at,
+    native_openspec_integration,
     work_product_path_allowed,
 )
 from investment_strategy.scheduled_agent_wire import (
@@ -972,6 +974,16 @@ def _references_issue(body: object, issue_number: int) -> bool:
     )
 
 
+def _references_issue_nonclosing(body: object, issue_number: int) -> bool:
+    if not isinstance(body, str) or not _references_issue(body, issue_number):
+        return False
+    closing_reference = re.compile(
+        rf"(?mi)(?<![\w-])(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)(?:\s+issues?)?"
+        rf"(?:\s*:\s*|\s+)(?:[\w.-]+/[\w.-]+)?#{issue_number}\b"
+    )
+    return closing_reference.search(body) is None
+
+
 def archive_branch_source_status(
     *, repository: str, token: str, change: str, source_sha: str, branch_sha: str
 ) -> Literal["FRESH", "STALE", "INDETERMINATE"]:
@@ -1068,15 +1080,12 @@ def archive_pr_readiness_complete(
     change: str,
     current_revision: str,
 ) -> bool:
-    """Prove the complete repository consequence for archive-ready.
+    """Prove an exact Archive carrier and, after default advance, its integration.
 
-    Archive workflow success and branch existence are necessary inputs, not
-    the predecessor commit.  The commit predicate includes one exact open,
-    non-Draft, non-closing Archive PR with the current branch head and the
-    current default-branch base identity. The base ref's observed SHA is
-    captured and guarded at each mutation boundary; it need not equal the
-    authorization revision because a main-branch repair may land while the
-    already-created archive carrier remains the same exact, mergeable PR.
+    ``current_revision`` is the source revision bound to the accepted action.
+    A later default advance is admissible only when the exact current PR head
+    is a complete, conflict-free merge of that source's Archive head and the
+    observed default, preserving the Archive operation and non-closing link.
     """
 
     if (
@@ -1088,7 +1097,10 @@ def archive_pr_readiness_complete(
         or issue_number <= 0
     ):
         return False
-    repository_payload = _github_json(repository, token, "")
+    try:
+        repository_payload = _github_json(repository, token, "")
+    except (HTTPError, OSError, ValueError, json.JSONDecodeError):
+        return False
     default_branch = (
         repository_payload.get("default_branch")
         if isinstance(repository_payload, Mapping)
@@ -1096,26 +1108,34 @@ def archive_pr_readiness_complete(
     )
     if not _valid_branch(default_branch):
         return False
+    try:
+        default_ref = _github_json(
+            repository,
+            token,
+            _ref_api_path(f"refs/heads/{default_branch}"),
+            allow_not_found=True,
+        )
+    except (HTTPError, OSError, ValueError, json.JSONDecodeError):
+        return False
+    default_object = default_ref.get("object") if isinstance(default_ref, Mapping) else None
+    default_sha = default_object.get("sha") if isinstance(default_object, Mapping) else None
+    if not _valid_sha(default_sha):
+        return False
     branch = _archive_branch(change)
     if branch is None:
         return False
-    branch_ref = _github_json(
-        repository,
-        token,
-        _ref_api_path(f"refs/heads/{branch}"),
-        allow_not_found=True,
-    )
+    try:
+        branch_ref = _github_json(
+            repository,
+            token,
+            _ref_api_path(f"refs/heads/{branch}"),
+            allow_not_found=True,
+        )
+    except (HTTPError, OSError, ValueError, json.JSONDecodeError):
+        return False
     branch_object = branch_ref.get("object") if isinstance(branch_ref, Mapping) else None
     branch_sha = branch_object.get("sha") if isinstance(branch_object, Mapping) else None
     if not _valid_sha(branch_sha):
-        return False
-    if not archive_branch_matches_current_source(
-        repository=repository,
-        token=token,
-        change=change,
-        source_sha=current_revision,
-        branch_sha=cast(str, branch_sha),
-    ):
         return False
     owner = repository.split("/", 1)[0] if "/" in repository else ""
     query = (
@@ -1134,12 +1154,16 @@ def archive_pr_readiness_complete(
     number = summary.get("number")
     if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
         return False
-    pull_request = _github_json(repository, token, f"pulls/{number}")
-    return (
-        isinstance(pull_request, Mapping)
-        and pull_request.get("number") == number
-        and pull_request.get("draft") is False
-        and archive_pr_identity_matches(
+    try:
+        pull_request = _github_json(repository, token, f"pulls/{number}")
+    except (HTTPError, OSError, ValueError, json.JSONDecodeError):
+        return False
+    if (
+        not isinstance(pull_request, Mapping)
+        or pull_request.get("number") != number
+        or pull_request.get("draft") is not False
+        or pull_request.get("merged") is not False
+        or not archive_pr_identity_matches(
             pull_request,
             repository=repository,
             issue_number=issue_number,
@@ -1148,7 +1172,281 @@ def archive_pr_readiness_complete(
             branch_sha=cast(str, branch_sha),
             default_branch=cast(str, default_branch),
         )
+    ):
+        return False
+    if cast(str, default_sha) == current_revision:
+        return archive_branch_matches_current_source(
+            repository=repository,
+            token=token,
+            change=change,
+            source_sha=current_revision,
+            branch_sha=cast(str, branch_sha),
+        )
+    return _archive_pr_readiness_after_default_advance(
+        repository=repository,
+        token=token,
+        issue_number=issue_number,
+        change=change,
+        current_revision=current_revision,
+        default_branch=cast(str, default_branch),
+        default_sha=cast(str, default_sha),
+        branch=branch,
+        branch_sha=cast(str, branch_sha),
+        pr_number=number,
+        pull_request=pull_request,
     )
+
+
+def _archive_pr_readiness_after_default_advance(
+    *,
+    repository: str,
+    token: str,
+    issue_number: int,
+    change: str,
+    current_revision: str,
+    default_branch: str,
+    default_sha: str,
+    branch: str,
+    branch_sha: str,
+    pr_number: int,
+    pull_request: Mapping[str, object],
+) -> bool:
+    """Qualify only a complete retained-Archive integration on the exact PR head."""
+
+    try:
+        default_comparison = _github_json(
+            repository,
+            token,
+            f"compare/{current_revision}...{default_sha}",
+        )
+        default_base = (
+            default_comparison.get("base_commit")
+            if isinstance(default_comparison, Mapping)
+            else None
+        )
+        default_merge_base = (
+            default_comparison.get("merge_base_commit")
+            if isinstance(default_comparison, Mapping)
+            else None
+        )
+        if not (
+            isinstance(default_comparison, Mapping)
+            and default_comparison.get("status") == "ahead"
+            and type(default_comparison.get("ahead_by")) is int
+            and cast(int, default_comparison["ahead_by"]) > 0
+            and type(default_comparison.get("behind_by")) is int
+            and default_comparison.get("behind_by") == 0
+            and isinstance(default_base, Mapping)
+            and default_base.get("sha") == current_revision
+            and isinstance(default_merge_base, Mapping)
+            and default_merge_base.get("sha") == current_revision
+            and default_comparison.get("too_large") is not True
+        ):
+            return False
+
+        head_commit = _github_json(repository, token, f"git/commits/{branch_sha}")
+        tree_ref = head_commit.get("tree") if isinstance(head_commit, Mapping) else None
+        parents = head_commit.get("parents") if isinstance(head_commit, Mapping) else None
+        if (
+            not isinstance(head_commit, Mapping)
+            or head_commit.get("sha") != branch_sha
+            or not isinstance(tree_ref, Mapping)
+            or not _valid_sha(tree_ref.get("sha"))
+            or not isinstance(parents, list)
+            or len(parents) != 2
+            or not all(isinstance(parent, Mapping) for parent in parents)
+        ):
+            return False
+        base_parent = parents[0].get("sha")
+        archive_parent = parents[1].get("sha")
+        if base_parent != default_sha or not _valid_sha(archive_parent):
+            return False
+
+        common_revision, integration = native_openspec_integration(
+            repository,
+            token,
+            head=cast(str, archive_parent),
+            default=default_sha,
+        )
+        base = pull_request.get("base")
+        base_sha = base.get("sha") if isinstance(base, Mapping) else None
+        if base_sha != common_revision:
+            return False
+
+        source_comparison = _github_json(
+            repository,
+            token,
+            f"compare/{common_revision}...{current_revision}",
+        )
+        source_base = (
+            source_comparison.get("base_commit") if isinstance(source_comparison, Mapping) else None
+        )
+        source_merge_base = (
+            source_comparison.get("merge_base_commit")
+            if isinstance(source_comparison, Mapping)
+            else None
+        )
+        source_status = (
+            source_comparison.get("status") if isinstance(source_comparison, Mapping) else None
+        )
+        source_ahead_by = (
+            source_comparison.get("ahead_by") if isinstance(source_comparison, Mapping) else None
+        )
+        source_progress = (
+            source_status == "ahead"
+            and type(source_ahead_by) is int
+            and cast(int, source_ahead_by) > 0
+        ) or (
+            source_status == "identical"
+            and type(source_ahead_by) is int
+            and cast(int, source_ahead_by) == 0
+        )
+        if not (
+            isinstance(source_comparison, Mapping)
+            and source_progress
+            and type(source_comparison.get("behind_by")) is int
+            and source_comparison.get("behind_by") == 0
+            and isinstance(source_base, Mapping)
+            and source_base.get("sha") == common_revision
+            and isinstance(source_merge_base, Mapping)
+            and source_merge_base.get("sha") == common_revision
+            and source_comparison.get("too_large") is not True
+        ):
+            return False
+
+        if (
+            archive_branch_source_status(
+                repository=repository,
+                token=token,
+                change=change,
+                source_sha=common_revision,
+                branch_sha=cast(str, archive_parent),
+            )
+            != "FRESH"
+        ):
+            return False
+        if tree_ref.get("sha") != integration.tree:
+            return False
+
+        def tree_at(revision: str) -> Mapping[str, object] | None:
+            commit = _github_json(repository, token, f"git/commits/{revision}")
+            tree = commit.get("tree") if isinstance(commit, Mapping) else None
+            tree_sha = tree.get("sha") if isinstance(tree, Mapping) else None
+            if (
+                not isinstance(commit, Mapping)
+                or commit.get("sha") != revision
+                or not _valid_sha(tree_sha)
+            ):
+                return None
+            payload = _github_json(repository, token, f"git/trees/{tree_sha}?recursive=1")
+            return (
+                payload
+                if isinstance(payload, Mapping) and archive_tree_evidence_complete(payload)
+                else None
+            )
+
+        source_tree = tree_at(common_revision)
+        current_source_tree = tree_at(current_revision)
+        archive_tree = tree_at(cast(str, archive_parent))
+        integration_tree: dict[str, object] = {
+            "truncated": False,
+            "tree": [
+                {"path": path, "type": kind, "sha": sha}
+                for path, (_mode, kind, sha) in integration.normalized.items()
+                if kind == "blob"
+            ],
+        }
+        if (
+            source_tree is None
+            or current_source_tree is None
+            or archive_tree is None
+            or not archive_tree_matches_change(source_tree, archive_tree, change)
+            or not archive_active_change_matches(source_tree, current_source_tree, change)
+        ):
+            return False
+        affected = archive_canonical_changes_after_merge(archive_tree, integration_tree, change)
+        if affected is None:
+            return False
+        if affected:
+            source_files = archive_tree_blobs(source_tree)
+            archive_files = archive_tree_blobs(archive_tree)
+            integration_files = archive_tree_blobs(integration_tree)
+            if source_files is None or archive_files is None or integration_files is None:
+                return False
+
+            def text_at(blob_sha: str | None) -> str | None:
+                return None if blob_sha is None else _blob_text(repository, token, blob_sha)
+
+            if not all(
+                archive_owned_requirements_still_present(
+                    text_at(source_files.get(path)),
+                    text_at(archived_blob),
+                    text_at(integration_files.get(path)),
+                )
+                for path, (archived_blob, _live_blob) in affected.items()
+            ):
+                return False
+
+        # The proof is useful only while the observed refs and PR identity stay exact.
+        latest_repository = _github_json(repository, token, "")
+        latest_default_ref = _github_json(
+            repository,
+            token,
+            _ref_api_path(f"refs/heads/{default_branch}"),
+            allow_not_found=True,
+        )
+        latest_branch_ref = _github_json(
+            repository,
+            token,
+            _ref_api_path(f"refs/heads/{branch}"),
+            allow_not_found=True,
+        )
+        latest_candidates = _github_json(
+            repository,
+            token,
+            "pulls?state=all&head="
+            + quote(f"{repository.split('/', 1)[0]}:{branch}", safe="")
+            + "&base="
+            + quote(default_branch, safe="")
+            + "&per_page=100",
+        )
+        latest_pr = _github_json(repository, token, f"pulls/{pr_number}")
+        latest_default_object = (
+            latest_default_ref.get("object") if isinstance(latest_default_ref, Mapping) else None
+        )
+        latest_branch_object = (
+            latest_branch_ref.get("object") if isinstance(latest_branch_ref, Mapping) else None
+        )
+        latest_base = latest_pr.get("base") if isinstance(latest_pr, Mapping) else None
+        latest_base_sha = latest_base.get("sha") if isinstance(latest_base, Mapping) else None
+        return (
+            isinstance(latest_repository, Mapping)
+            and latest_repository.get("default_branch") == default_branch
+            and isinstance(latest_default_object, Mapping)
+            and latest_default_object.get("sha") == default_sha
+            and isinstance(latest_branch_object, Mapping)
+            and latest_branch_object.get("sha") == branch_sha
+            and isinstance(latest_candidates, list)
+            and len(latest_candidates) == 1
+            and isinstance(latest_candidates[0], Mapping)
+            and latest_candidates[0].get("number") == pr_number
+            and isinstance(latest_pr, Mapping)
+            and latest_pr.get("number") == pr_number
+            and latest_pr.get("draft") is False
+            and latest_pr.get("merged") is False
+            and latest_base_sha == base_sha
+            and archive_pr_identity_matches(
+                latest_pr,
+                repository=repository,
+                issue_number=issue_number,
+                change=change,
+                branch=branch,
+                branch_sha=branch_sha,
+                default_branch=default_branch,
+            )
+        )
+    except (HTTPError, OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError):
+        return False
 
 
 def archive_pr_identity_matches(
@@ -1171,7 +1469,7 @@ def archive_pr_identity_matches(
         pull_request.get("state") == "open"
         and pull_request.get("merged") is not True
         and pull_request.get("title") == f"Archive OpenSpec change {change}"
-        and _references_issue(pull_request.get("body"), issue_number)
+        and _references_issue_nonclosing(pull_request.get("body"), issue_number)
         and head.get("ref") == branch
         and head.get("sha") == branch_sha
         and base.get("ref") == default_branch

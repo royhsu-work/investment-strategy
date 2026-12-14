@@ -268,6 +268,8 @@ def test_archive_snapshot_derives_only_missing_archive_pr(
     ) -> object:
         if path == "":
             return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": _MAIN}}
         if path == f"git/ref/heads/{branch}":
             return {"object": {"sha": _ARCHIVE_HEAD}}
         if path.startswith("pulls?state=all"):
@@ -335,6 +337,8 @@ def test_recovered_semantic_intent_rebuilds_formal_after_pr_carrier(
     ) -> object:
         if path == "":
             return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": _MAIN}}
         if path == f"git/ref/heads/{branch}":
             return {"object": {"sha": _ARCHIVE_HEAD}}
         if path.startswith("pulls?state=all"):
@@ -409,6 +413,8 @@ def test_archive_ready_requires_current_non_draft_exact_pr(
     ) -> object:
         if path == "":
             return {"default_branch": "main"}
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": _MAIN}}
         if path == f"git/ref/heads/{branch}":
             return {"object": {"sha": _ARCHIVE_HEAD}}
         if path.startswith("pulls?state=all"):

@@ -121,7 +121,8 @@ def _prepare_retained_archive_case(
     proof_git: _ProofGitRepository,
     *,
     integrated: bool,
-) -> tuple[str, str, str, str]:
+    invocation_after_base: bool = False,
+) -> tuple[str, str, str, str, str]:
     branch = f"agent/archive-{_CHANGE}"
     active = f"openspec/changes/{_CHANGE}/tasks.md"
     archived = f"openspec/changes/archive/2026-11-08-{_CHANGE}/tasks.md"
@@ -135,10 +136,22 @@ def _prepare_retained_archive_case(
     archive_head = proof_git.git(
         "commit-tree", archive_tree, "-p", source, stdin="Archive approved change"
     )
+    invocation_revision = source
+    if invocation_after_base:
+        maintenance = proof_git.commit(
+            {"src/maintenance.py": "approved maintenance\n"},
+            "Independent Maintenance",
+            (source,),
+        )
+        invocation_revision = proof_git.commit(
+            {"src/maintenance.py": "approved maintenance\n"},
+            "Current invocation revision",
+            (source, maintenance),
+        )
     current_default = proof_git.commit(
         {"docs/unrelated-default.md": "unrelated default advance"},
         "Advance default independently",
-        (source,),
+        (invocation_revision,),
     )
     proof_git.main = current_default
     proof_git.git("update-ref", "refs/heads/main", current_default)
@@ -161,7 +174,7 @@ def _prepare_retained_archive_case(
         title=f"Archive OpenSpec change {_CHANGE}", body="Refs #322", draft=False
     )
     cast(dict[str, object], proof_git.prs[-1]["base"])["sha"] = source
-    return source, current_default, archive_head, head
+    return source, invocation_revision, current_default, archive_head, head
 
 
 def _use_local_proof_git(
@@ -187,6 +200,76 @@ def _use_local_proof_git(
     return commands
 
 
+@pytest.mark.parametrize(
+    ("integrated", "expected"),
+    [(False, False), (True, True)],
+)
+def test_archive_readiness_accepts_exact_stale_base_integration_after_invocation_revision(
+    monkeypatch: pytest.MonkeyPatch,
+    proof_git: _ProofGitRepository,
+    integrated: bool,
+    expected: bool,
+) -> None:
+    pr_base, invocation_revision, current_default, archive_head, head = (
+        _prepare_retained_archive_case(proof_git, integrated=integrated, invocation_after_base=True)
+    )
+    commands = _use_local_proof_git(monkeypatch, proof_git)
+
+    assert invocation_revision != pr_base
+    assert current_default != invocation_revision
+    assert proof_git.git("merge-base", invocation_revision, current_default) == invocation_revision
+    assert proof_git.git("merge-base", archive_head, current_default) == pr_base
+    assert proof_git.git("show", "-s", "--format=%P", archive_head).split() == [pr_base]
+    assert proof_git.git("show", "-s", "--format=%P", head).split() == (
+        [current_default, archive_head] if integrated else [pr_base]
+    )
+    assert cast(dict[str, object], proof_git.prs[-1]["base"])["sha"] == pr_base
+
+    assert (
+        effects.archive_pr_readiness_complete(
+            repository=proof_git.repository,
+            token="fixture",  # noqa: S106
+            issue_number=322,
+            change=_CHANGE,
+            current_revision=invocation_revision,
+        )
+        is expected
+    )
+    if integrated:
+        assert any(command[:3] == ("git", "fetch", "--quiet") for command in commands)
+    assert proof_git.mutations == []
+
+
+def test_archive_pr_identity_rejects_closing_reference_to_coordination_issue() -> None:
+    branch = f"agent/archive-{_CHANGE}"
+    payload: dict[str, object] = {
+        "state": "open",
+        "merged": False,
+        "title": f"Archive OpenSpec change {_CHANGE}",
+        "body": "Refs #322\nCloses #322",
+        "head": {
+            "ref": branch,
+            "sha": _BRANCH,
+            "repo": {"full_name": "owner/repo"},
+        },
+        "base": {
+            "ref": "main",
+            "sha": _SOURCE,
+            "repo": {"full_name": "owner/repo"},
+        },
+    }
+
+    assert not effects.archive_pr_identity_matches(
+        payload,
+        repository="owner/repo",
+        issue_number=322,
+        change=_CHANGE,
+        branch=branch,
+        branch_sha=_BRANCH,
+        default_branch="main",
+    )
+
+
 @pytest.mark.parametrize(("integrated", "expected"), [(False, False), (True, True)])
 def test_archive_readiness_requires_exact_default_integration_for_stale_base(
     monkeypatch: pytest.MonkeyPatch,
@@ -194,8 +277,8 @@ def test_archive_readiness_requires_exact_default_integration_for_stale_base(
     integrated: bool,
     expected: bool,
 ) -> None:
-    source, current_default, archive_head, head = _prepare_retained_archive_case(
-        proof_git, integrated=integrated
+    source, invocation_revision, current_default, archive_head, head = (
+        _prepare_retained_archive_case(proof_git, integrated=integrated)
     )
     commands = _use_local_proof_git(monkeypatch, proof_git)
 
@@ -212,7 +295,7 @@ def test_archive_readiness_requires_exact_default_integration_for_stale_base(
             token="fixture",  # noqa: S106
             issue_number=322,
             change=_CHANGE,
-            current_revision=source,
+            current_revision=invocation_revision,
         )
         is expected
     )
