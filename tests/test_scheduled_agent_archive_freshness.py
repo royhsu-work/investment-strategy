@@ -117,38 +117,64 @@ def test_archive_tree_allows_only_canonicalized_change_capabilities() -> None:
     assert archive_tree_matches_change(source, archive, _CHANGE)
 
 
-def test_archive_readiness_reuses_exact_carrier_after_disjoint_default_advance(
-    monkeypatch: pytest.MonkeyPatch, proof_git: _ProofGitRepository
-) -> None:
+def _prepare_retained_archive_case(
+    proof_git: _ProofGitRepository,
+    *,
+    integrated: bool,
+) -> tuple[str, str, str, str]:
     branch = f"agent/archive-{_CHANGE}"
     active = f"openspec/changes/{_CHANGE}/tasks.md"
     archived = f"openspec/changes/archive/2026-11-08-{_CHANGE}/tasks.md"
     task = "- [x] Approved work\n"
     proof_git.git("config", "diff.renames", "false")
-    common = proof_git.commit({active: task}, "Active change", ())
-    archive_tree_source = proof_git.commit({archived: task}, "Archive snapshot", ())
+    source = proof_git.commit({active: task, "README.md": "source snapshot"}, "Accepted source", ())
+    archive_tree_source = proof_git.commit(
+        {archived: task, "README.md": "source snapshot"}, "Archive snapshot", ()
+    )
     archive_tree = proof_git.git("rev-parse", f"{archive_tree_source}^{{tree}}")
     archive_head = proof_git.git(
-        "commit-tree", archive_tree, "-p", common, stdin="Archive approved change"
+        "commit-tree", archive_tree, "-p", source, stdin="Archive approved change"
     )
-    proof_git.main = proof_git.commit({"README.md": "Unrelated default edit"}, "Advance", (common,))
-    proof_git.git("update-ref", "refs/heads/main", proof_git.main)
-    proof_git.install_pr(325, branch, archive_head)
+    current_default = proof_git.commit(
+        {"docs/unrelated-default.md": "unrelated default advance"},
+        "Advance default independently",
+        (source,),
+    )
+    proof_git.main = current_default
+    proof_git.git("update-ref", "refs/heads/main", current_default)
+    head = archive_head
+    if integrated:
+        integration_tree = proof_git.git(
+            "merge-tree", "--write-tree", current_default, archive_head
+        )
+        head = proof_git.git(
+            "commit-tree",
+            integration_tree,
+            "-p",
+            current_default,
+            "-p",
+            archive_head,
+            stdin="Integrate retained Archive with current default",
+        )
+    proof_git.install_pr(325, branch, head)
     proof_git.prs[-1].update(
         title=f"Archive OpenSpec change {_CHANGE}", body="Refs #322", draft=False
     )
+    cast(dict[str, object], proof_git.prs[-1]["base"])["sha"] = source
+    return source, current_default, archive_head, head
 
-    integrated = proof_git.git("merge-tree", "--write-tree", proof_git.main, archive_head)
-    assert set(proof_git.entries(integrated)) == {"README.md", archived}
-    assert proof_git.git("show", f"{integrated}:{archived}") == task.strip()
-    assert proof_git.git("show", f"{integrated}:README.md") == "Unrelated default edit"
 
+def _use_local_proof_git(
+    monkeypatch: pytest.MonkeyPatch, proof_git: _ProofGitRepository
+) -> list[tuple[str, ...]]:
     original_run = validation._run_candidate_command
     fixture_url = f"https://github.com/{proof_git.repository}.git"
+    commands: list[tuple[str, ...]] = []
 
     def local_git(
         command: tuple[str, ...], *, cwd: Path, environment: Mapping[str, str]
     ) -> subprocess.CompletedProcess[str] | None:
+        commands.append(command)
         return original_run(
             tuple(proof_git.directory.as_uri() if arg == fixture_url else arg for arg in command),
             cwd=cwd,
@@ -156,14 +182,42 @@ def test_archive_readiness_reuses_exact_carrier_after_disjoint_default_advance(
         )
 
     monkeypatch.setattr(effects, "_github_json", proof_git.api)
+    monkeypatch.setattr(validation, "_github_json", proof_git.api)
     monkeypatch.setattr(validation, "_run_candidate_command", local_git)
-    assert effects.archive_pr_readiness_complete(
-        repository=proof_git.repository,
-        token="fixture",  # noqa: S106
-        issue_number=322,
-        change=_CHANGE,
-        current_revision=proof_git.main,
+    return commands
+
+
+@pytest.mark.parametrize(("integrated", "expected"), [(False, False), (True, True)])
+def test_archive_readiness_requires_exact_default_integration_for_stale_base(
+    monkeypatch: pytest.MonkeyPatch,
+    proof_git: _ProofGitRepository,
+    integrated: bool,
+    expected: bool,
+) -> None:
+    source, current_default, archive_head, head = _prepare_retained_archive_case(
+        proof_git, integrated=integrated
     )
+    commands = _use_local_proof_git(monkeypatch, proof_git)
+
+    parents = proof_git.git("show", "-s", "--format=%P", head).split()
+    assert parents == ([current_default, archive_head] if integrated else [source])
+    if integrated:
+        assert proof_git.git("rev-parse", f"{head}^{{tree}}") == proof_git.git(
+            "merge-tree", "--write-tree", current_default, archive_head
+        )
+
+    assert (
+        effects.archive_pr_readiness_complete(
+            repository=proof_git.repository,
+            token="fixture",  # noqa: S106
+            issue_number=322,
+            change=_CHANGE,
+            current_revision=source,
+        )
+        is expected
+    )
+    if integrated:
+        assert any(command[:3] == ("git", "fetch", "--quiet") for command in commands)
     assert proof_git.mutations == []
 
 
