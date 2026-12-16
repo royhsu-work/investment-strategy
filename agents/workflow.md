@@ -1,7 +1,5 @@
 # Scheduled-Agent Workflow
 
-Scheduled-Dispatch-Mode: workflow-dynamic
-
 This file is the Human-readable projection of the repository-owned executable Action model. Runtime
 code does not parse this Markdown as topology or effect authority. The current default branch is
 read at every wake.

@@ -1,5 +1,7 @@
 # Scheduled Agent Governance
 
+Scheduled-Dispatch-Mode: workflow-dynamic
+
 This file is the shared default-branch contract for Scheduled-Agent execution. It owns common
 invariants and ownership boundaries; it does not replace the semantic Role documents, mapped Skills,
 OpenSpec artifacts, or GitHub product configuration.
