@@ -1,18 +1,26 @@
 """Current linked Work integration: native reader/writer over actual local Git objects."""
 
+import base64
+import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
-from investment_strategy.scheduled_agent_effects import NativeWorkWriter
+import pytest
+
+from investment_strategy.native_lead_work import LeadWork
+from investment_strategy.scheduled_agent_effects import NativeFileEdit, NativeWorkWriter
 from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
 from investment_strategy.workflow_dispatch import CurrentEvidence, Native
 from tests.test_native_current_work import REPO, native_pr
 from tests.test_native_review_current import Host
 
 
-def test_current_linked_archive_integrates_actual_default_without_force(tmp_path: Path) -> None:
+@pytest.mark.parametrize("materialize", [False, True], ids=["save", "lead-materialize"])
+def test_current_linked_archive_integrates_actual_default_without_force(
+    tmp_path: Path, materialize: bool
+) -> None:
     executable = shutil.which("git")
     assert executable
     env = dict(
@@ -43,18 +51,38 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
     archive = "openspec/changes/archive/2026-01-01-candidate/proposal.md"
     canonical = "openspec/specs/sample/spec.md"
     branch = "agent/archive-candidate"
+    fixture = json.loads((Path(__file__).parent / "fixtures/native_review_git.json").read_text())
+    source_files = {
+        path: fixture["blobs"][blob] for path, blob in fixture["commits"]["base"]["files"].items()
+    }
+    authored = {
+        path: fixture["blobs"][blob]
+        for path, blob in fixture["commits"]["head"]["files"].items()
+        if path.startswith("openspec/changes/candidate/")
+    }
+    authored[active] = "Original proposal\n"
+    archived = {
+        path.replace(
+            "openspec/changes/candidate/", "openspec/changes/archive/2026-01-01-candidate/"
+        ): value
+        for path, value in authored.items()
+    }
+    corrected = dict(authored, **{active: "Corrected proposal\n"})
     initial_files = {
-        active: "Original proposal\n",
+        **source_files,
+        **authored,
         canonical: "Old first\nUnchanged middle\nOld last\n",
     }
     initial = git("commit-tree", tree(initial_files), "-m", "Original base")
     head_files = {
-        archive: "Original proposal\n",
+        **source_files,
+        **archived,
         canonical: "Branch first\nUnchanged middle\nOld last\n",
     }
     head = git("commit-tree", tree(head_files), "-p", initial, "-m", "Unmerged archive")
     base_files = {
-        active: "Original proposal\n",
+        **source_files,
+        **authored,
         canonical: "Old first\nUnchanged middle\nDeployed last\n",
     }
     base = git("commit-tree", tree(base_files), "-p", initial, "-m", "Advance deployed main")
@@ -69,12 +97,12 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
     assert git("show", f"{integration}:{canonical}") == integrated_content
     # Exact native merge-preview object, not a claimed caller-supplied result.
     preview = git("commit-tree", integration, "-p", base, "-p", head, "-m", "Git integration")
-    expected = tree({active: "Corrected proposal\n", canonical: integrated_content + "\n"})
+    expected = tree({**source_files, **corrected, canonical: integrated_content + "\n"})
     commit = git("commit-tree", expected, "-p", head, "-p", base, "-m", "Integrate current work")
     # Two parents and correct Change scope do not authorize discarding a
     # non-authored deployed path.
     wrong_tree = tree(
-        {active: "Corrected proposal\n", canonical: "Branch first\nUnchanged middle\nOld last\n"}
+        {**source_files, **corrected, canonical: "Branch first\nUnchanged middle\nOld last\n"}
     )
     wrong = git("commit-tree", wrong_tree, "-p", head, "-p", base, "-m", "Discard deployed change")
 
@@ -97,7 +125,22 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
                 proposal_complete=False,
             )
 
+        def get(self, url: str) -> Native:
+            if url.startswith(self.src):
+                revision, path = url.removeprefix(self.src).split("/", 1)
+                if path in source_files or path in authored or path == canonical:
+                    value = git("show", f"{revision}:{path}")
+                    return {"isError": False, "structuredContent": {"url": url, "content": value}}
+            return super().get(url)
+
         def read_native(self, path: str) -> object:
+            if path.startswith("/git/blobs/"):
+                assert executable is not None
+                sha = path.split("/")[-1]
+                raw = subprocess.check_output(  # noqa: S603 - fixed local Git fixture
+                    [executable, "-C", str(tmp_path), "cat-file", "blob", sha], env=env
+                )
+                return {"sha": sha, "encoding": "base64", "content": base64.b64encode(raw).decode()}
             if path == "/pulls/503":
                 data = dict(native_pr(503, 1, "candidate"))
                 data["head"] = {
@@ -145,6 +188,14 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
             return super().read_native(path)
 
         def execute(self, operation: str, args: dict[str, object]) -> Native:
+            if operation == "create_commit":
+                assert args["parent_sha"] == head and args["additional_parent_shas"] == [base]
+                assert args["tree_sha"] == expected
+                candidate = git(
+                    "commit-tree", expected, "-p", head, "-p", base, "-m", str(args["message"])
+                )
+                self.calls.append((operation, args))
+                return {"isError": False, "structuredContent": {"sha": candidate}}
             assert operation == "update_ref"
             assert args["branch_name"] == branch and args["force"] is False
             assert args["expected_sha"] == git("rev-parse", f"refs/heads/{branch}")
@@ -173,15 +224,37 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
         "observed"
     )
     assert not host.calls
-    saved = writer.save_candidate(selected, parent=head, tree=expected, commit=commit)
+    if materialize:
+        edits = tuple(
+            [NativeFileEdit(path, None, data) for path, data in corrected.items()]
+            + [
+                NativeFileEdit(path, git("rev-parse", f"{integration}:{path}"), None)
+                for path in archived
+            ]
+        )
+        lead = LeadWork(writer, selected)
+        saved = lead.persist_candidate(
+            parent=head,
+            tree=expected,
+            files=edits,
+            message="Integrate current work",
+            title="Same Change",
+            body="Refs #1",
+        )
+    else:
+        saved = writer.save_candidate(selected, parent=head, tree=expected, commit=commit)
     assert saved.status == "observed"
-    assert saved.identity == commit
+    assert isinstance(saved.identity, str)
+    commit = saved.identity
     assert git("rev-parse", f"refs/heads/{branch}") == commit
     assert git("rev-parse", "refs/heads/main") == base
     assert git("show", f"{commit}:{canonical}") == integrated_content
     assert git("show", f"{commit}:{active}") == "Corrected proposal"
-    assert len(host.calls) == 1
+    assert [op for op, _ in host.calls] == (
+        ["create_commit", "update_ref"] if materialize else ["update_ref"]
+    )
+    count = len(host.calls)
     assert writer.save_candidate(selected, parent=head, tree=expected, commit=commit).status == (
         "observed"
     )
-    assert len(host.calls) == 1
+    assert len(host.calls) == count
