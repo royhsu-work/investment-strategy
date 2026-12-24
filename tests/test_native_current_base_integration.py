@@ -25,7 +25,15 @@ from tests.test_native_review_current import Host
 
 
 @pytest.mark.parametrize(
-    "mode", ["save", "lead-materialize", "lead-dirty-resolution", "lead-dirty-tree-missing"]
+    "mode",
+    [
+        "save",
+        "lead-materialize",
+        "lead-dirty-resolution",
+        "lead-dirty-tree-missing",
+        "lead-current-raw-base",
+        "reject-diverged-one-parent",
+    ],
 )
 def test_current_linked_archive_integrates_actual_default_without_force(
     tmp_path: Path, mode: str
@@ -33,6 +41,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     materialize = mode != "save"
     dirty = mode.startswith("lead-dirty")
     missing = mode == "lead-dirty-tree-missing"
+    raw_base_current = mode in ("lead-current-raw-base", "reject-diverged-one-parent")
     executable = shutil.which("git")
     assert executable
     env = dict(
@@ -256,7 +265,11 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                     "repo": {"full_name": REPO},
                 }
                 # The linked native PR's raw base SHA is historical metadata.
-                data["base"] = {"ref": "main", "sha": initial, "repo": {"full_name": REPO}}
+                data["base"] = {
+                    "ref": "main",
+                    "sha": base if raw_base_current else initial,
+                    "repo": {"full_name": REPO},
+                }
                 data["mergeable"] = self.after_save or not dirty
                 data["merge_commit_sha"] = self.merge_sha or preview
                 data["commits"] = len(
@@ -406,6 +419,17 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         )
 
     writer = NativeWorkWriter(reader, host.execute, authorize, ref_update_protected=lambda *_: True)
+    if mode == "reject-diverged-one-parent":
+        # The raw PR points at current main, but actual Git history has
+        # diverged. A one-parent author-only delta still omits deployed work.
+        assert git("merge-base", head, base) == initial
+        stale_tree = tree({**head_files, active: "Corrected proposal\n"})
+        stale_commit = git("commit-tree", stale_tree, "-p", head, "-m", "Discard integration")
+        result = writer.save_candidate(selected, parent=head, tree=stale_tree, commit=stale_commit)
+        assert result.status != "observed"
+        assert not host.calls
+        assert git("rev-parse", f"refs/heads/{branch}") == head
+        return
     assert (
         writer.save_candidate(
             selected, parent=head, tree=wrong_tree, commit=wrong, integration=resolution
