@@ -139,7 +139,7 @@ def observe_current_merge(
             or pr.get("draft") is not False
             or pr.get("mergeable") is not True
             or not isinstance(actual_base, Mapping)
-            or actual_base.get("sha") != selected.base
+            or not _valid_sha(actual_base.get("sha"))
             or live != selected.base
             or selected.ref is None
             or observe_native_branch(reader, selected.ref) != selected.head

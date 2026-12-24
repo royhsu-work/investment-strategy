@@ -35,6 +35,7 @@ from investment_strategy.workflow_dispatch import (
 if TYPE_CHECKING:
     from investment_strategy.scheduled_agent_effects import (
         NativeFileEdit,
+        NativeIntegration,
         NativeResourceReader,
         NativeWorkWriter,
         NativeWriteResult,
@@ -335,6 +336,7 @@ def qualify_current_native_target(
             or native[0] != branch
             or not isinstance(base, Mapping)
             or not isinstance(base.get("sha"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", cast(str, base["sha"])) is None
             or type(pr.get("merged")) is not bool
             or (current_pr.get("state") is not None and current_pr.get("state") != pr.get("state"))
         ):
@@ -372,7 +374,10 @@ def qualify_current_native_target(
             pr_number=pr_number,
             native_pr=pr,
             head=native[1],
-            base=cast(str, base["sha"]),
+            # An open PR targets the actual current default ref. The raw
+            # metadata SHA can lag; historical merged geometry is qualified
+            # separately from the immutable native merge parents.
+            base=gov.revision if pr.get("merged") is False else cast(str, base["sha"]),
             ref=branch,
             native_ref_sha=head,
             merged=cast(bool, pr["merged"]),
@@ -576,6 +581,7 @@ class LeadWork:
         message: str,
         title: str,
         body: str,
+        integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
         """Persist authored exact artifact bytes and native linked Draft.
 
@@ -599,6 +605,7 @@ class LeadWork:
             tree=tree,
             files=files,
             message=message,
+            integration=integration,
         )
         if saved.status != "observed" or not isinstance(saved.identity, str):
             return saved
