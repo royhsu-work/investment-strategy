@@ -21,6 +21,7 @@ from investment_strategy.scheduled_agent_carrier import (
 )
 from investment_strategy.scheduled_agent_checkin import is_runtime_checkin_issue
 from investment_strategy.scheduled_agent_formal_qualification import (
+    HistoricalArchiveSettlement,
     build_qualification_input,
     qualify_current_formal_consequence,
 )
@@ -468,6 +469,7 @@ def _qualify_current_observation(
     require_completed: bool = False,
     repository: str | None = None,
     token: str | None = None,
+    historical_archive: HistoricalArchiveSettlement | None = None,
 ) -> GitHubIssueObservation:
     if observation.change == "unset":
         return (
@@ -486,6 +488,7 @@ def _qualify_current_observation(
         lifecycle_events=lifecycle_events,
         authorization_ancestry=authorization_ancestry,
     )
+    qualification_input = replace(qualification_input, historical_archive=historical_archive)
     decision = qualify_current_formal_consequence(qualification_input)
     if (
         not decision.qualified
@@ -606,6 +609,23 @@ def _qualify_current_observations(
                     and comparison.get("behind_by") == 0
                 ):
                     authorization_ancestry.append((revision, current_revision))
+        historical = None
+        if current_revision is not None and observation.change != "unset":
+            from investment_strategy.issue_comment_bridge import (
+                _github_json,
+                qualify_historical_archive_successor,
+            )
+
+            historical = qualify_historical_archive_successor(
+                repository,
+                token,
+                issue_number=observation.issue_number,
+                change=observation.change,
+                comments=comments,
+                current_revision=current_revision,
+                read=_github_json,
+                current_routing=observation.routing,
+            )
         qualified.append(
             _qualify_current_observation(
                 observation,
@@ -616,12 +636,10 @@ def _qualify_current_observations(
                 require_completed=require_completed,
                 repository=repository,
                 token=token,
+                historical_archive=historical,
             )
             if current_revision is not None
-            else replace(
-                observation,
-                current_state_provenance=ObservationProvenance.INDETERMINATE,
-            )
+            else replace(observation, current_state_provenance=ObservationProvenance.INDETERMINATE)
         )
     return tuple(qualified)
 

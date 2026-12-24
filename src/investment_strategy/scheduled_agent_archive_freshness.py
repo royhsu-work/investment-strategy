@@ -120,7 +120,9 @@ def _archive_canonical_paths(files: Mapping[str, str]) -> set[str]:
     }
 
 
-def _archive_snapshot(files: Mapping[str, str], change: str) -> dict[str, dict[str, str]] | None:
+def _archive_snapshot(
+    files: Mapping[str, str], change: str, *, allow_empty: bool = False
+) -> dict[str, dict[str, str]] | None:
     prefix = "openspec/changes/archive/"
     groups: dict[str, dict[str, str]] = {}
     exact_directory = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-" + re.escape(change))
@@ -129,9 +131,24 @@ def _archive_snapshot(files: Mapping[str, str], change: str) -> dict[str, dict[s
             directory, separator, filename = path.removeprefix(prefix).partition("/")
             if separator and exact_directory.fullmatch(directory):
                 groups.setdefault(directory, {})[filename] = sha
+    if allow_empty and not groups:
+        return {}
     if len(groups) != 1 or "tasks.md" not in next(iter(groups.values())):
         return None
     return groups
+
+
+def archive_snapshot_namespace_matches(
+    source_tree: object, current_tree: object, change: str
+) -> bool:
+    """Exact same-Change archive namespace; unrelated archived work is not a conflict."""
+    source = archive_tree_blobs(source_tree)
+    current = archive_tree_blobs(current_tree)
+    if source is None or current is None or re.fullmatch(r"[a-z0-9][a-z0-9-]*", change) is None:
+        return False
+    original = _archive_snapshot(source, change, allow_empty=True)
+    observed = _archive_snapshot(current, change, allow_empty=True)
+    return original is not None and observed == original
 
 
 def archive_canonical_changes_after_merge(

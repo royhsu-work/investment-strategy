@@ -35,7 +35,6 @@ from investment_strategy.human_authority import (
 from investment_strategy.scheduled_agent_action_model import Action as ModelAction
 from investment_strategy.scheduled_agent_action_model import next_action, role_for
 from investment_strategy.scheduled_agent_application_bridge import (
-    _INITIAL_TEST_SAVE_WORKFLOW,
     CARRIER_REVIEW_EVIDENCE_ERROR,
     AcceptedPostEffectProof,
     ApplicationContinuationRequest,
@@ -53,6 +52,7 @@ from investment_strategy.scheduled_agent_application_bridge import (
     _claimed_source,
     _continuation_matches_accepted_decision,
     _initial_test_save_attempt,
+    _initial_test_save_workflow_qualified,
     _machine_carrier_head,
     _materialization_effects,
     _qualified_accepted_original_effects,
@@ -139,6 +139,7 @@ from investment_strategy.scheduled_agent_formal_qualification import (
     _MARKER_SPEC_PATH,
     _PROTECTED_AUTHORITY_PATHS,
     CurrentFrontier,
+    HistoricalArchiveSettlement,
     MarkerContextTree,
     QualificationDecision,
     QualificationInput,
@@ -6125,9 +6126,8 @@ def _resumed_test_save_revision(
     ):
         return None
     workflow = f".github/workflows/{_APPLICATION_WORKFLOW}"
-    if (
+    if not _initial_test_save_workflow_qualified(
         _quality_content_blob(repository, token, rev, workflow, read=read)
-        != _INITIAL_TEST_SAVE_WORKFLOW
     ):
         return None
     steps = dict(job.steps)
@@ -7818,6 +7818,20 @@ def _application_job(
             recovery_artifact=recovery_artifact,
         )
     failure_evidence = recovery_artifact.document.get("failure_evidence")
+    archive_control_observation = False
+    if (
+        record is not None
+        and isinstance(failure_evidence, Mapping)
+        and failure_evidence.get("unfinished_boundary") == "effect-postcondition"
+        and failure_evidence.get("failed_effect_kind") == "github-mutation"
+    ):
+        # The existing consequence contract identifies the Archive control.
+        # Observe its immutable native outcome before issuing continuation.
+        with suppress(ValueError):
+            archive_control_observation = (
+                consequence_spec_for(record.action, record.result_kind).missing_effect
+                == "archive-pr-create-or-reuse"
+            )
     if (
         isinstance(failure_evidence, Mapping)
         and _accepted_recovery_boundary(failure_evidence) == "READ_ONLY"
@@ -7828,6 +7842,7 @@ def _application_job(
                 "effect-precondition",
                 "effect-precondition-exception",
             }
+            or archive_control_observation
             or (
                 record is not None
                 and (record.role, record.result_kind) == ("executor", "merged")
@@ -8640,6 +8655,7 @@ def _formal_consequence(
     mode: Literal["current", "pending"],
     authorization_ancestry: tuple[tuple[str, str], ...],
     original_322_recovery_qualified: bool = False,
+    historical_archive: HistoricalArchiveSettlement | None = None,
 ) -> bool:
     observation = normalize_github_issue(current_issue)
     if (
@@ -8756,6 +8772,14 @@ def _formal_consequence(
     qualification = _observe_initial_source_admission(
         qualification, issue_comments, repository=repository, token=token, read=read
     )
+    qualification = bind_historical_archive_settlement(
+        replace(qualification, historical_archive=historical_archive),
+        issue_comments,
+        repository=repository,
+        token=token,
+        read=read,
+    )
+    historical_archive = qualification.historical_archive
     decision = qualify_current_formal_consequence(qualification)
     if not decision.qualified:
         qualification = observe_unrouted_openspec_review_for_qualification(
@@ -8765,6 +8789,13 @@ def _formal_consequence(
     if not decision.qualified or decision.event is None:
         return False
     candidate = canonical_event
+    if (
+        mode == "current"
+        and historical_archive is not None
+        and canonical_event.comment_id in historical_archive.result_comment_ids
+        and canonical_event.revision == historical_archive.archive_head
+    ):
+        return True
     if (
         mode == "current"
         and not original_322_recovery_qualified
@@ -8846,6 +8877,7 @@ def _accepted_application_state(
     historical_correction: HistoricalCorrectionObservation | None = None,
     marker_continuation: tuple[int, ApplicationContinuationRequest, str] | None = None,
     own_ingress_at: datetime | None = None,
+    historical_archive: HistoricalArchiveSettlement | None = None,
 ) -> ApplicationCompletion:
     worker = _application_worker_for_record(record, source)
     if worker is None or record.disposition != "ACCEPTED":
@@ -8940,6 +8972,7 @@ def _accepted_application_state(
         read=read,
         mode="current",
         authorization_ancestry=ancestry,
+        historical_archive=historical_archive,
     ):
         return ApplicationCompletion(
             "COMPLETE",
@@ -9748,6 +9781,7 @@ def _derive_frontier(
     lifecycle_events: tuple[Mapping[str, object], ...],
     current_revision: str,
     read: GitHubReader,
+    historical_archive: HistoricalArchiveSettlement | None = None,
 ) -> tuple[CurrentFrontier | None, bool]:
     """Read the current frontier through the canonical formal qualifier."""
 
@@ -9787,6 +9821,13 @@ def _derive_frontier(
         qualification = replace(qualification, authorization_ancestry=ancestry)
     qualification = _observe_initial_source_admission(
         qualification, issue_comments, repository=repository, token=token, read=read
+    )
+    qualification = bind_historical_archive_settlement(
+        replace(qualification, historical_archive=historical_archive),
+        issue_comments,
+        repository=repository,
+        token=token,
+        read=read,
     )
     frontier = derive_current_frontier(qualification)
     if frontier is None:
@@ -17918,6 +17959,20 @@ def qualify_application_completion(
             read=read,
         )
 
+    historical_archive = None
+    historical_observation = normalize_github_issue(cast(Mapping[str, object], issue))
+    if historical_observation is not None and historical_observation.change != "unset":
+        historical_archive = qualify_historical_archive_successor(
+            repository,
+            token,
+            issue_number=source.issue_number,
+            change=historical_observation.change,
+            comments=issue_comments,
+            current_revision=current_revision,
+            read=read,
+            current_routing=historical_observation.routing,
+        )
+
     # One accepted-source proof owner for unqualified, predecessor and
     # current frontiers. Reconstruct the continuation transport from this
     # invocation's fresh sources; never memoize an earlier wake's proof.
@@ -18032,6 +18087,7 @@ def qualify_application_completion(
             recent_comments=carrier_comments,
             current_dispatch_request_comment_id=current_dispatch_request_comment_id,
             historical_correction=historical_correction,
+            historical_archive=historical_archive,
             continuation_transport_comment_ids=transports,
             marker_continuation=marker_continuation,
             own_ingress_at=ingress_at,
@@ -20027,6 +20083,813 @@ def _write_result_payload(path: Path, plan: BridgePlan) -> None:
 
 
 @dataclass(frozen=True)
+class HistoricalArchiveOwner:
+    """One exact accepted occurrence, not the equal participant's payload."""
+
+    record: ApplicationDecisionRecord
+    decision_sha256: str
+    artifact: ApplicationRecoveryArtifact
+    archive_effect: StagedEffect
+    routing_effect: StagedEffect
+
+
+@dataclass(frozen=True)
+class HistoricalArchivePair:
+    earlier: HistoricalArchiveOwner
+    later: HistoricalArchiveOwner
+
+
+def _historical_archive_owner(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    record: ApplicationDecisionRecord,
+    comments: tuple[Mapping[str, object], ...],
+    application_runs: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+) -> HistoricalArchiveOwner | None:
+    """Recover the exact legacy archive/route projection, not a new effect plan."""
+    digest = _accepted_decision_sha256(record, comments)
+    if digest is None or record.result_kind != "archive-ready":
+        return None
+    physical = _qualified_physical_original_accepted_effects(
+        record=record, source=source, repository=repository, token=token, read=read
+    )
+    if physical is None or physical.typed_result is None:
+        return None
+    runs = tuple(
+        run
+        for run in application_runs
+        if run.get("display_title") == render_application_run_name(record.request_comment_id)
+    )
+    if len(runs) != 1:
+        return None
+    run = runs[0]
+    run_id = _positive_int(run.get("id"))
+    if (
+        run_id is None
+        or run.get("run_attempt") != 1
+        or run.get("head_sha") != record.authorization_revision
+        or run.get("status") != "completed"
+        or run.get("conclusion") != "failure"
+    ):
+        return None
+    jobs = github_complete_run_jobs(repository, token, run_id=run_id, run_attempt=1, read=read)
+    job = None if jobs is None else jobs.single_apply
+    if job is None:
+        return None
+    artifact = read_application_recovery_artifact(
+        repository,
+        token,
+        run_id=run_id,
+        run_attempt=1,
+        job_id=job.id,
+        request_comment_id=record.request_comment_id,
+        accepted_decision_sha256=digest,
+        read=read,
+        artifact_reader=read_github_artifact_bytes,
+        strict_read=True,
+    )
+    if artifact is None:
+        return None
+    from investment_strategy.scheduled_agent_application_bridge import (
+        _effect_document,
+        _fresh_workflow_dispatch_payload,
+    )
+    from investment_strategy.scheduled_agent_effects import derived_transition_effect
+
+    document = artifact.document
+    failure = document.get("failure_evidence")
+    archive = _effect_document(
+        "github-mutation",
+        _fresh_workflow_dispatch_payload(
+            issue_number=source.issue_number,
+            change=record.change,
+            current_revision=record.authorization_revision,
+            default_branch="main",
+        ),
+    )
+    e0 = StagedEffect(archive["kind"], archive["payload_json"])
+    # The old raw worker proposed an archive marker and dispatch; the
+    # Application's semantic projection stripped both and derived exactly
+    # E0. Verify the original bounded proposed controls, not a fictitious
+    # physically empty worker result.
+    expected_marker = (
+        f"ARCHIVE_REQUEST\nWorkflow: #{source.issue_number}\nChange: {record.change}"
+        f"\nAction: finalize-change\nRevision: {record.authorization_revision}"
+    )
+    if (
+        len(physical.effects) != 2
+        or physical.effects[0].kind != "issue-comment"
+        or json.loads(physical.effects[0].payload_json)
+        != {"issue_number": source.issue_number, "body": expected_marker}
+        or physical.effects[1].kind != e0.kind
+        or json.loads(physical.effects[1].payload_json) != json.loads(e0.payload_json)
+    ):
+        return None
+    e1 = derived_transition_effect(
+        issue_number=source.issue_number,
+        change=record.change,
+        successor=next_action(physical.typed_result.action, physical.typed_result.result),
+    )
+    if (
+        not isinstance(failure, Mapping)
+        or artifact.recovery_attempt != 1
+        or artifact.continuation_eligible
+        or document.get("authorization_revision") != record.authorization_revision
+        or document.get("current_revision") != record.authorization_revision
+        or document.get("trigger_comment_id") != record.request_comment_id
+        or document.get("issue_number") != record.issue_number
+        or document.get("action") != record.action
+        or document.get("role") != record.role
+        or document.get("predecessor") is not None
+        or document.get("prior_failure_evidence_sha256") != []
+        or failure.get("completed_effect_indexes") != [0]
+        or failure.get("completed_effect_sha256")
+        != [hashlib.sha256(e0.payload_json.encode()).hexdigest()]
+        or type(failure.get("failed_effect_index")) is not int
+        or failure.get("failed_effect_index") != 1
+        or failure.get("failed_effect_kind") != e1.kind
+        or failure.get("failed_effect_sha256")
+        != hashlib.sha256(e1.payload_json.encode()).hexdigest()
+        or failure.get("mutation_status") != "not-complete"
+        or failure.get("operation_stage") != "BEFORE-WRITE"
+        or failure.get("unfinished_boundary") != "effect-precondition"
+        or failure.get("write_call_entered") is not False
+    ):
+        return None
+    return HistoricalArchiveOwner(record, digest, artifact, e0, e1)
+
+
+def _archive_owner_result(
+    record: ApplicationDecisionRecord,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+) -> FormalLifecycleEvent | None:
+    from investment_strategy.scheduled_agent_effects import formal_application_correlation
+
+    results = []
+    for comment in comments:
+        event = parse_formal_result(comment, current_revision=current_revision)
+        if (
+            event is not None
+            and event.valid
+            and is_github_actions_comment(comment)
+            and event.issue_number == record.issue_number
+            and event.change == record.change
+            and (event.role, event.action, event.result_kind)
+            == (record.role, record.action, record.result_kind)
+            and event.successor == ("reviewer", "review-archive")
+            and event.default_branch_revision is not None
+            and event.application_correlation
+            == formal_application_correlation(
+                WorkerRequest(record.issue_number, record.role, record.action),
+                change=record.change,
+                result_kind=record.result_kind,
+                current_revision=event.default_branch_revision,
+                request_comment_id=record.request_comment_id,
+            )
+        ):
+            results.append(event)
+    return results[0] if len(results) == 1 else None
+
+
+def _historical_archive_pair(
+    repository: str,
+    token: str,
+    *,
+    source: WorkerRequest,
+    change: str,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    application_runs: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+) -> HistoricalArchivePair | None:
+    rows = []
+    for comment in comments:
+        record = parse_application_decision(comment.get("body"))
+        if (
+            record is None
+            or record.disposition != "ACCEPTED"
+            or (record.issue_number, record.role, record.action, record.change)
+            != (source.issue_number, source.role, source.action, change)
+        ):
+            continue
+        stamp = _quality_time(_comment_time(comment))
+        if not is_github_actions_comment(comment) or stamp is None:
+            return None
+        rows.append((stamp, record))
+    if (
+        len(rows) < 2
+        or len({stamp for stamp, _ in rows}) != len(rows)
+        or len({record.request_comment_id for _, record in rows}) != len(rows)
+    ):
+        return None
+    rows.sort(key=lambda row: row[0])
+    earlier, later = rows[-2:]
+    if earlier[1].authorization_revision == later[1].authorization_revision:
+        return None
+    for stamp, before in rows[:-2]:
+        if (
+            _qualified_physical_original_accepted_effects(
+                record=before,
+                source=source,
+                repository=repository,
+                token=token,
+                read=read,
+            )
+            is None
+        ):
+            return None
+        formal = _archive_owner_result(before, comments, current_revision)
+        matching = [
+            row for row in comments if formal is not None and row.get("id") == formal.comment_id
+        ]
+        formal_time = _quality_time(_comment_time(matching[0])) if len(matching) == 1 else None
+        if (
+            formal is None
+            or formal.revision is None
+            or formal_time is None
+            or not stamp < formal_time < earlier[0]
+            or historical_archive_result_state(
+                repository,
+                token,
+                record=before,
+                comments=comments,
+                current_revision=current_revision,
+                archive_head=formal.revision,
+                read=read,
+            )
+            != "COMPLETE"
+        ):
+            return None
+        timeline = _paged_list(
+            repository, token, f"issues/{source.issue_number}/timeline", read=read
+        )
+        routes = [
+            row
+            for row in timeline
+            if row.get("event") == "labeled"
+            and isinstance(row.get("label"), Mapping)
+            and cast(Mapping[str, object], row["label"]).get("name") == "action:review-archive"
+            and (route_time := _quality_time(row.get("created_at"))) is not None
+            and formal_time < route_time < earlier[0]
+        ]
+        if len(routes) != 1:
+            return None
+        route_at = _quality_time(routes[0].get("created_at"))
+        actor = routes[0].get("actor")
+        if (
+            route_at is None
+            or not isinstance(actor, Mapping)
+            or actor.get("login") != "github-actions[bot]"
+        ):
+            return None
+        historical_comments = tuple(
+            row
+            for row in comments
+            if (t := _quality_time(_comment_time(row))) is not None and t <= route_at
+        )
+        historical_timeline = tuple(
+            row
+            for row in timeline
+            if (t := _quality_time(row.get("created_at"))) is not None and t <= route_at
+        )
+        qualification = build_qualification_input(
+            issue_number=source.issue_number,
+            change=change,
+            state="open",
+            current_routing=("reviewer", "review-archive"),
+            comments=historical_comments,
+            current_revision=before.authorization_revision,
+            lifecycle_events=historical_timeline,
+        )
+        qualified = qualify_current_formal_consequence(qualification)
+        if not qualified.qualified or qualified.event != formal:
+            return None
+    owners = [
+        _historical_archive_owner(
+            repository,
+            token,
+            source=source,
+            record=record,
+            comments=comments,
+            application_runs=application_runs,
+            read=read,
+        )
+        for _, record in (earlier, later)
+    ]
+    a, b = owners
+    if a is None or b is None:
+        return None
+    if a.archive_effect == b.archive_effect or a.routing_effect != b.routing_effect:
+        return None
+    if (
+        _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=a.record.authorization_revision,
+            current_revision=b.record.authorization_revision,
+            read=read,
+        )
+        is None
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=b.record.authorization_revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return None
+    return HistoricalArchivePair(a, b)
+
+
+def _archive_output_head(
+    repository: str, token: str, *, owner: HistoricalArchiveOwner, read: GitHubReader
+) -> str | None:
+    revision = owner.record.authorization_revision
+    source = owner.record
+    runs = _complete_workflow_runs(
+        repository,
+        token,
+        "openspec-archive.yml",
+        read=read,
+        event="workflow_dispatch",
+        head_sha=revision,
+        require_count=True,
+    )
+    expected = f"OpenSpec Archive archive-{source.issue_number}-{revision}"
+    if runs is None:
+        return None
+    matching = [run for run in runs if run.get("display_title") == expected]
+    if len(matching) != 1:
+        return None
+    run = matching[0]
+    run_id = _positive_int(run.get("id"))
+    attempt = _positive_int(run.get("run_attempt"))
+    if (
+        run_id is None
+        or attempt != 1
+        or run.get("head_branch") != "main"
+        or run.get("path") != ".github/workflows/openspec-archive.yml"
+        or run.get("event") != "workflow_dispatch"
+        or run.get("head_sha") != revision
+        or run.get("status") != "completed"
+        or run.get("conclusion") != "success"
+    ):
+        return None
+    jobs = github_complete_job_inventory(
+        repository, token, run_id=run_id, run_attempt=attempt, read=read
+    )
+    matches = [] if jobs is None else [job for job in jobs if job.get("name") == "archive"]
+    if len(matches) != 1:
+        return None
+    job = matches[0]
+    steps = job.get("steps")
+    job_id = _positive_int(job.get("id"))
+    if (
+        job_id is None
+        or job.get("status") != "completed"
+        or job.get("conclusion") != "success"
+        or not isinstance(steps, list)
+    ):
+        return None
+    required = {
+        "Verify exact archive request revision",
+        "Verify archive request source Issue",
+        "Verify change before archive",
+        "Prepare or reuse archive branch",
+        "Archive change with OpenSpec CLI",
+        "Verify archive result",
+        "Commit and push archive branch",
+        "Prepare non-closing Archive PR linkage",
+        "Emit exact Archive carrier handoff",
+    }
+    if any(
+        len(
+            [
+                step
+                for step in steps
+                if isinstance(step, Mapping)
+                and step.get("name") == name
+                and step.get("conclusion") == "success"
+            ]
+        )
+        != 1
+        for name in required
+    ):
+        return None
+    log = _github_job_log(repository, token, job_id)
+    outputs: dict[str, list[str]] = {}
+    for line in log.splitlines():
+        match = re.fullmatch(
+            r"\S+ (archive_(?:change|issue|branch|head_sha|carrier_mode))=(\S+)", line
+        )
+        if match:
+            outputs.setdefault(match[1], []).append(match[2])
+    branch = f"agent/archive-{source.change}"
+    heads = outputs.get("archive_head_sha", [])
+    if (
+        outputs.get("archive_change") != [source.change]
+        or outputs.get("archive_issue") != [str(source.issue_number)]
+        or outputs.get("archive_branch") != [branch]
+        or outputs.get("archive_carrier_mode") != ["reuse-open"]
+        or len(heads) != 1
+        or _SHA.fullmatch(heads[0]) is None
+    ):
+        return None
+    return heads[0]
+
+
+def _historical_archive_tree(
+    repository: str, token: str, revision: str, *, read: GitHubReader
+) -> Mapping[str, object] | None:
+    from investment_strategy.scheduled_agent_archive_freshness import archive_tree_evidence_complete
+
+    commit = read(repository, token, f"git/commits/{revision}")
+    tree = commit.get("tree") if isinstance(commit, Mapping) else None
+    sha = tree.get("sha") if isinstance(tree, Mapping) else None
+    if not isinstance(sha, str) or _SHA.fullmatch(sha) is None:
+        return None
+    value = read(repository, token, f"git/trees/{sha}?recursive=1")
+    return cast(Mapping[str, object], value) if archive_tree_evidence_complete(value) else None
+
+
+def historical_archive_settlement(
+    repository: str,
+    token: str,
+    *,
+    pair: HistoricalArchivePair,
+    owner: HistoricalArchiveOwner,
+    current_revision: str,
+    read: GitHubReader,
+    settled_observation: bool = False,
+) -> str | None:
+    """One original accepted postcondition proof for result and successor consumers.
+
+    Does not establish ordinary current archive readiness or merge authority.
+    """
+    from investment_strategy.scheduled_agent_archive_freshness import (
+        archive_active_change_matches,
+        archive_owned_requirements_still_present,
+        archive_snapshot_namespace_matches,
+        archive_tree_matches_change,
+    )
+
+    a, b = pair.earlier, pair.later
+    # Each original dispatch must have its own exact native output; a shared
+    # current branch or the later run can never stand in for A's effect.
+    if owner not in (a, b):
+        return None
+    b_head = _archive_output_head(repository, token, owner=b, read=read)
+    if b_head is None:
+        return None
+    original_pairs = [(b, b_head)]
+    if owner == a:
+        a_head = _archive_output_head(repository, token, owner=a, read=read)
+        if (
+            a_head is None
+            or a_head == b_head
+            or _authorization_ancestry(
+                repository, token, authorization_revision=a_head, current_revision=b_head, read=read
+            )
+            is None
+        ):
+            return None
+        original_pairs.insert(0, (a, a_head))
+    trees: dict[str, Mapping[str, object]] = {}
+    revisions = [current_revision]
+    for original_owner, head in original_pairs:
+        revisions.extend((original_owner.record.authorization_revision, head))
+    for revision in dict.fromkeys(revisions):
+        tree = _historical_archive_tree(repository, token, revision, read=read)
+        if tree is None:
+            return None
+        trees[revision] = tree
+    for original_owner, head in original_pairs:
+        original = original_owner.record.authorization_revision
+        if _authorization_ancestry(
+            repository, token, authorization_revision=original, current_revision=head, read=read
+        ) is None or not archive_tree_matches_change(
+            trees[original], trees[head], original_owner.record.change
+        ):
+            return None
+
+    def blobs(tree: Mapping[str, object]) -> dict[str, str]:
+        return {
+            cast(str, row["path"]): cast(str, row["sha"])
+            for row in cast(list[Mapping[str, object]], tree["tree"])
+            if row.get("type") == "blob"
+        }
+
+    original_blobs, archived, current = map(
+        blobs, (trees[b.record.authorization_revision], trees[b_head], trees[current_revision])
+    )
+    archive_changes = {
+        path
+        for path in original_blobs.keys() | archived.keys()
+        if original_blobs.get(path) != archived.get(path)
+    }
+    main_changes = {
+        path
+        for path in original_blobs.keys() | current.keys()
+        if original_blobs.get(path) != current.get(path)
+    }
+    # Retained historical E0 is independent of current Archive merge
+    # readiness. The active Change and Archive procedure must remain exact;
+    # unrelated OpenSpec edits are not inputs of this accepted operation.
+    if not (
+        archive_active_change_matches(
+            trees[b.record.authorization_revision], trees[current_revision], b.record.change
+        )
+        and archive_snapshot_namespace_matches(
+            trees[b.record.authorization_revision], trees[current_revision], b.record.change
+        )
+    ):
+        return None
+
+    def exact_blob_text(blob: str | None) -> str | None:
+        if blob is None:  # Only the complete Git tree proves absence.
+            return None
+        raw = _read_exact_ingress_blob(repository, token, blob)
+        _verify_git_blob_identity(blob, raw)
+        return raw.decode("utf-8")
+
+    for path in main_changes:
+        if (
+            path.startswith(".github/scripts/openspec_archive")
+            or path in {".github/workflows/openspec-archive.yml", ".github/openspec-version"}
+            or (
+                path.startswith("openspec/")
+                and not path.startswith(("openspec/changes/", "openspec/specs/"))
+            )
+        ):
+            return None
+        if path in archive_changes and re.fullmatch(r"openspec/specs/[^/]+/spec\.md", path):
+            # Compare the Archive-owned requirements' original preimage to
+            # the live spec. The same canonical owner validates postimages
+            # after ordinary merge; reversing source/archive here validates
+            # only the preimage of the changes made by the historical E0.
+            try:
+                if not archive_owned_requirements_still_present(
+                    exact_blob_text(archived.get(path)),
+                    exact_blob_text(original_blobs.get(path)),
+                    exact_blob_text(current.get(path)),
+                ):
+                    return None
+            except (HTTPError, OSError, RuntimeError, ValueError):
+                return None
+            continue
+        if any(
+            path == other or path.startswith(other + "/") or other.startswith(path + "/")
+            for other in archive_changes
+        ):
+            return None
+    # Before any missing effect, prove the actual live target. A consumed
+    # historical pair is instead bound to its immutable native original
+    # outputs and exact formal results at the settlement revision; the same
+    # live Archive can legitimately be refreshed by a later ordinary owner.
+    if not settled_observation and not _historical_archive_target_matches(
+        repository,
+        token,
+        record=b.record,
+        archive_head=b_head,
+        read=read,
+    ):
+        return None
+    return b_head
+
+
+def _historical_archive_target_matches(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    archive_head: str,
+    read: GitHubReader,
+) -> bool:
+    from investment_strategy.scheduled_agent_effects import archive_pr_identity_matches
+
+    branch = f"agent/archive-{record.change}"
+    ref = read(repository, token, f"git/ref/heads/{branch}")
+    ref_object = ref.get("object") if isinstance(ref, Mapping) else None
+    if not isinstance(ref_object, Mapping) or ref_object.get("sha") != archive_head:
+        return False
+    repo_owner = repository.split("/", 1)[0]
+    prs = _paged_list(
+        repository,
+        token,
+        f"pulls?state=all&head={quote(f'{repo_owner}:{branch}', safe='')}&base=main",
+        read=read,
+    )
+    number = _positive_int(prs[0].get("number")) if len(prs) == 1 else None
+    pr = None if number is None else read(repository, token, f"pulls/{number}")
+    return not (
+        not isinstance(pr, Mapping)
+        or pr.get("number") != number
+        or pr.get("draft") is not False
+        or not archive_pr_identity_matches(
+            pr,
+            repository=repository,
+            issue_number=record.issue_number,
+            change=record.change,
+            branch=branch,
+            branch_sha=archive_head,
+            default_branch="main",
+        )
+    )
+
+
+def _archive_repair_scope_is_deployed(
+    repository: str,
+    token: str,
+    *,
+    pr: Mapping[str, object],
+    repair_head: str,
+    current_revision: str,
+    read: GitHubReader,
+) -> bool:
+    merge = pr.get("merge_commit_sha")
+    number = _positive_int(pr.get("number"))
+    if (
+        number is None
+        or pr.get("state") != "closed"
+        or pr.get("merged") is not True
+        or pr.get("draft") is not False
+        or not isinstance(merge, str)
+        or _SHA.fullmatch(merge) is None
+        or _authorization_ancestry(
+            repository, token, authorization_revision=repair_head, current_revision=merge, read=read
+        )
+        is None
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=merge,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return False
+    files = _paged_list(repository, token, f"pulls/{number}/files", read=read)
+    required = {
+        "src/investment_strategy/issue_comment_bridge.py",
+        "src/investment_strategy/scheduled_agent_application_bridge.py",
+        "src/investment_strategy/scheduled_agent_effects.py",
+        ".github/workflows/scheduled-agent-application.yml",
+    }
+    paths = [entry.get("filename") for entry in files]
+    if (
+        not required.issubset(paths)
+        or any(not isinstance(path, str) for path in paths)
+        or len(set(paths)) != len(paths)
+        or any(
+            str(path).startswith("openspec/changes/repair-native-workflow-occurrence-continuation/")
+            for path in paths
+        )
+    ):
+        return False
+    for path in sorted(required):
+        at_repair = read(repository, token, f"contents/{path}?ref={repair_head}")
+        at_current = read(repository, token, f"contents/{path}?ref={current_revision}")
+        if (
+            not isinstance(at_repair, Mapping)
+            or not isinstance(at_current, Mapping)
+            or not isinstance(at_repair.get("sha"), str)
+            or _SHA.fullmatch(cast(str, at_repair["sha"])) is None
+            or at_repair.get("sha") != at_current.get("sha")
+        ):
+            return False
+    return True
+
+
+def _historical_marker_no_admission(
+    repository: str,
+    token: str,
+    *,
+    marker_id: int,
+    dispatch_runs: tuple[Mapping[str, object], ...],
+    application_runs: tuple[Mapping[str, object], ...],
+    read: GitHubReader,
+) -> bool:
+    """Retire only a proven native pre-effect rejection, never a missing run."""
+
+    def job_for(
+        runs: tuple[Mapping[str, object], ...],
+        *,
+        title: str,
+        name: str,
+        path: str,
+    ) -> Mapping[str, object] | None:
+        matching = [run for run in runs if run.get("display_title") == title]
+        if len(matching) != 1:
+            return None
+        run = matching[0]
+        run_id = _positive_int(run.get("id"))
+        if (
+            run_id is None
+            or run.get("run_attempt") != 1
+            or run.get("status") != "completed"
+            or run.get("event") != "issue_comment"
+            or run.get("path") != path
+            or run.get("head_branch") != "main"
+        ):
+            return None
+        jobs = github_complete_job_inventory(
+            repository, token, run_id=run_id, run_attempt=1, read=read
+        )
+        selected = [] if jobs is None else [job for job in jobs if job.get("name") == name]
+        if len(selected) != 1 or selected[0].get("status") != "completed":
+            return None
+        artifacts = github_run_artifact_inventory(
+            read(repository, token, f"actions/runs/{run_id}/artifacts?per_page=100")
+        )
+        return selected[0] if artifacts == () else None
+
+    def step_conclusions(job: Mapping[str, object]) -> dict[object, object]:
+        steps = job.get("steps")
+        return (
+            {
+                step.get("name"): step.get("conclusion")
+                for step in steps
+                if isinstance(step, Mapping)
+            }
+            if isinstance(steps, list)
+            else {}
+        )
+
+    def logged(job: Mapping[str, object], messages: set[str]) -> bool:
+        job_id = _positive_int(job.get("id"))
+        if job_id is None:
+            return False
+        return any(
+            line in messages
+            or any(
+                re.fullmatch(r"\S+ " + re.escape(message), line) is not None for message in messages
+            )
+            for line in _github_job_log(repository, token, job_id).splitlines()
+        )
+
+    application = job_for(
+        application_runs,
+        title=render_application_run_name(marker_id),
+        name="apply",
+        path=".github/workflows/scheduled-agent-application.yml",
+    )
+    if application is None:
+        return False
+    if application.get("conclusion") == "failure":
+        # The new Application itself owns the marker, so its own exact
+        # pre-effect diagnostic and skipped evidence writers are sufficient.
+        steps = step_conclusions(application)
+        return (
+            steps.get("Freshly authorize and apply repository-owned effects") == "failure"
+            and steps.get("Upload exact application recovery evidence") == "skipped"
+            and steps.get("Upload pre-ACCEPT or interrupted application exception evidence")
+            == "skipped"
+            and logged(
+                application,
+                {
+                    "NO_WRITE: runtime-repair-marker-invalid",
+                    "NO_WRITE: runtime-repair-source-unqualified",
+                    "NO_WRITE: runtime-repair-native-run-unqualified",
+                },
+            )
+        )
+    if application.get("conclusion") != "skipped":
+        return False
+    # The old Application job was skipped. Independently prove its original
+    # Bridge marker rejected intake before emitting any evidence/result.
+    bridge = job_for(
+        dispatch_runs,
+        title=render_dispatch_run_name(marker_id),
+        name="bridge",
+        path=".github/workflows/scheduled-agent-bridge.yml",
+    )
+    if bridge is None:
+        return False
+    steps = step_conclusions(bridge)
+    if (
+        steps.get("Upload qualified non-writing Runtime repair admission") != "skipped"
+        or steps.get("Upload exact run-scoped machine dispatch result") != "skipped"
+    ):
+        return False
+    if bridge.get("conclusion") == "failure":
+        return steps.get("Plan exact correlated machine dispatch decision") == "failure" and logged(
+            bridge, {"Native R9 repair intake is not source-qualified; no work emitted."}
+        )
+    return (
+        bridge.get("conclusion") == "success"
+        and steps.get("Plan exact correlated machine dispatch decision") == "success"
+        and logged(bridge, {"NO_WRITE: runtime-repair-application-owned"})
+    )
+
+
+@dataclass(frozen=True)
 class RuntimeRepairAdmission:
     """A native-Human-qualified, non-writing maintenance handoff only."""
 
@@ -20045,6 +20908,9 @@ class RuntimeRepairAdmission:
     # Existing Application-validated native Run/Job/Artifact identity; this
     # handoff cannot be upgraded from a bare status or a synthetic DAG proof.
     source_artifact: ApplicationRecoveryArtifact | ApplicationExceptionArtifact
+    historical_archive: HistoricalArchivePair | None = None
+    archive_settlement: HistoricalArchiveSettlement | None = None
+    historical_comments: tuple[Mapping[str, object], ...] = ()
 
 
 def qualify_runtime_repair_admission(
@@ -20055,6 +20921,7 @@ def qualify_runtime_repair_admission(
     current_revision: str,
     read: GitHubReader = _github_json,
     qualify: Callable[..., ApplicationCompletion] = qualify_application_completion,
+    settled_observation: bool = False,
 ) -> RuntimeRepairAdmission | None:
     """Consume a native Human issue_comment without emitting any repository Effect.
 
@@ -20115,6 +20982,7 @@ def qualify_runtime_repair_admission(
     except ValueError:
         return None
     source = WorkerRequest(issue_number, role, fields["Action"])
+    historical_archive = (source.role, source.action) == ("lead", "finalize-change")
     native = read(repository, token, f"issues/comments/{trigger_comment_id}")
     main_ref = read(repository, token, "git/ref/heads/main")
     current_issue = read(repository, token, f"issues/{issue_number}")
@@ -20143,8 +21011,7 @@ def qualify_runtime_repair_admission(
         or not isinstance(main_object, Mapping)
         or main_object.get("sha") != current_revision
         or pr.get("number") != repair_pr
-        or pr.get("state") != "open"
-        or pr.get("merged") is not False
+        or (not historical_archive and (pr.get("state") != "open" or pr.get("merged") is not False))
         or not isinstance(pr_head, Mapping)
         or pr_head.get("sha") != fields["Repair-HEAD"]
         or not isinstance(head_repo, Mapping)
@@ -20159,11 +21026,331 @@ def qualify_runtime_repair_admission(
     if (
         observation is None
         or not observation.authoritative
-        or observation.state != "open"
+        or (not settled_observation and observation.state != "open")
         or observation.change != fields["Change"]
-        or observation.routing != (source.role, source.action)
+        or (
+            observation.routing != (source.role, source.action)
+            and not (
+                historical_archive
+                and (settled_observation or observation.routing == ("reviewer", "review-archive"))
+            )
+        )
     ):
         return None
+    if historical_archive:
+        if (
+            native.get("author_association") != "OWNER"
+            or native_user.get("type") != "User"
+            or "performed_via_github_app" not in comment
+            or "performed_via_github_app" not in native
+            or native.get("created_at") != comment.get("created_at")
+            or native.get("updated_at") != comment.get("updated_at")
+            or native.get("created_at") != native.get("updated_at")
+            or _quality_time(native.get("created_at")) is None
+            or (
+                not settled_observation
+                and not _archive_repair_scope_is_deployed(
+                    repository,
+                    token,
+                    pr=pr,
+                    repair_head=fields["Repair-HEAD"],
+                    current_revision=current_revision,
+                    read=read,
+                )
+            )
+        ):
+            return None
+        comments = _paged_list(
+            repository,
+            token,
+            f"issues/{issue_number}/comments?sort=created&direction=asc",
+            read=read,
+        )
+        applications = _complete_workflow_runs(
+            repository,
+            token,
+            _APPLICATION_WORKFLOW,
+            read=read,
+            require_count=True,
+        )
+        dispatches = _complete_workflow_runs(
+            repository,
+            token,
+            _DISPATCH_WORKFLOW,
+            read=read,
+            require_count=True,
+        )
+        if applications is None or dispatches is None:
+            return None
+        marker_scope_time = _quality_time(native.get("created_at"))
+        source_comments = (
+            tuple(
+                row
+                for row in comments
+                if (t := _quality_time(_comment_time(row))) is not None
+                and marker_scope_time is not None
+                and t <= marker_scope_time
+            )
+            if settled_observation
+            else comments
+        )
+        pair = _historical_archive_pair(
+            repository,
+            token,
+            source=source,
+            change=fields["Change"],
+            comments=source_comments,
+            current_revision=current_revision,
+            application_runs=applications,
+            read=read,
+        )
+        if pair is None:
+            return None
+        owners = (pair.earlier, pair.later)
+        selected = [item for item in owners if item.record.request_comment_id == request_comment_id]
+        if len(selected) != 1 or selected[0].decision_sha256 != fields["Accepted-Decision-SHA256"]:
+            return None
+        item = selected[0]
+        marker_time = _quality_time(native.get("created_at"))
+        decision_rows = [
+            row
+            for row in comments
+            if parse_application_decision(row.get("body")) == item.record
+            and is_github_actions_comment(row)
+        ]
+        decision_time = (
+            _quality_time(_comment_time(decision_rows[0])) if len(decision_rows) == 1 else None
+        )
+        if (
+            marker_time is None
+            or decision_time is None
+            or marker_time <= decision_time
+            or len(
+                [
+                    row
+                    for row in comments
+                    if row.get("id") == trigger_comment_id
+                    and row.get("body") == native.get("body")
+                    and row.get("created_at") == native.get("created_at")
+                    and row.get("updated_at") == native.get("updated_at")
+                ]
+            )
+            != 1
+        ):
+            return None
+        later_result = _archive_owner_result(pair.later.record, comments, current_revision)
+        b_marker_time = marker_time if item == pair.later else None
+        settled_later_markers = 0
+        later_result_time = None
+        if later_result is not None:
+            result_rows = [row for row in comments if row.get("id") == later_result.comment_id]
+            later_result_time = (
+                _quality_time(_comment_time(result_rows[0])) if len(result_rows) == 1 else None
+            )
+        earlier_result = _archive_owner_result(pair.earlier.record, comments, current_revision)
+        earlier_rows = [
+            row
+            for row in comments
+            if earlier_result is not None and row.get("id") == earlier_result.comment_id
+        ]
+        earlier_result_time = (
+            _quality_time(_comment_time(earlier_rows[0])) if len(earlier_rows) == 1 else None
+        )
+        settlement_revision = current_revision
+        if settled_observation:
+            # No new authority from the marker: only prove the completed
+            # consumption under the applicable default at each actual formal
+            # publication, then establish ancestry to the fresh default.
+            if (
+                item != pair.earlier
+                or earlier_result_time is None
+                or earlier_result is None
+                or later_result is None
+                or earlier_result.default_branch_revision is None
+                or later_result.default_branch_revision is None
+                or _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=later_result.default_branch_revision,
+                    current_revision=earlier_result.default_branch_revision,
+                    read=read,
+                )
+                is None
+            ):
+                return None
+            for revision in dict.fromkeys(
+                (later_result.default_branch_revision, earlier_result.default_branch_revision)
+            ):
+                if _authorization_ancestry(
+                    repository,
+                    token,
+                    authorization_revision=revision,
+                    current_revision=current_revision,
+                    read=read,
+                ) is None or not _archive_repair_scope_is_deployed(
+                    repository,
+                    token,
+                    pr=pr,
+                    repair_head=fields["Repair-HEAD"],
+                    current_revision=revision,
+                    read=read,
+                ):
+                    return None
+            settlement_revision = earlier_result.default_branch_revision
+        if item == pair.earlier and (
+            later_result_time is None
+            or (not settled_observation and observation.routing != ("reviewer", "review-archive"))
+            or marker_time <= later_result_time
+        ):
+            return None
+        # A completed B marker has a unique native source and precedes its
+        # own exact result. An extra matching marker is not a second owner.
+        for row in comments:
+            marker_body = row.get("body")
+            marker_id = _positive_int(row.get("id"))
+            if (
+                not isinstance(marker_body, str)
+                or marker_body.splitlines()[:1] != [RUNTIME_REPAIR_REQUEST_WIRE.marker]
+                or marker_id == trigger_comment_id
+            ):
+                continue
+            old_fields = RUNTIME_REPAIR_REQUEST_WIRE.parse(marker_body)
+            stamp = _quality_time(row.get("created_at"))
+            if (
+                item == pair.earlier
+                and later_result_time is not None
+                and stamp is not None
+                and stamp < later_result_time
+                and old_fields is not None
+                and old_fields["Issue"] == str(issue_number)
+                and old_fields["Change"] == fields["Change"]
+                and old_fields["Action"] == source.action
+                and old_fields["Accepted-Request-Comment"]
+                == str(pair.later.record.request_comment_id)
+                and old_fields["Accepted-Decision-SHA256"] == pair.later.decision_sha256
+                and old_fields["Repair-PR"] == fields["Repair-PR"]
+                and old_fields["Repair-HEAD"] == fields["Repair-HEAD"]
+            ):
+                observed = read(repository, token, f"issues/comments/{marker_id}")
+                actor = observed.get("user") if isinstance(observed, Mapping) else None
+                if (
+                    not isinstance(observed, Mapping)
+                    or not isinstance(actor, Mapping)
+                    or actor.get("login") != owner
+                    or actor.get("type") != "User"
+                    or observed.get("author_association") != "OWNER"
+                    or "performed_via_github_app" not in observed
+                    or observed["performed_via_github_app"] is not None
+                    or observed.get("id") != marker_id
+                    or observed.get("issue_url")
+                    != f"https://api.github.com/repos/{repository}/issues/{issue_number}"
+                    or observed.get("body") != marker_body
+                    or observed.get("created_at") != row.get("created_at")
+                    or observed.get("updated_at") != row.get("created_at")
+                ):
+                    return None
+                settled_later_markers += 1
+                b_marker_time = stamp
+                continue
+            if marker_id is None or not _historical_marker_no_admission(
+                repository,
+                token,
+                marker_id=marker_id,
+                dispatch_runs=dispatches,
+                application_runs=applications,
+                read=read,
+            ):
+                return None
+        if b_marker_time is None or (item == pair.earlier and settled_later_markers != 1):
+            return None
+        routes = _historical_archive_route_events(
+            repository,
+            token,
+            issue_number=issue_number,
+            marker_at=b_marker_time,
+            read=read,
+            through=earlier_result_time if settled_observation else None,
+        )
+        if (
+            routes is None
+            or (settled_observation and len(routes) != 2)
+            or (
+                not settled_observation
+                and bool(routes) != (observation.routing == ("reviewer", "review-archive"))
+            )
+        ):
+            return None
+        archive_head = historical_archive_settlement(
+            repository,
+            token,
+            pair=pair,
+            owner=item,
+            current_revision=settlement_revision,
+            read=read,
+            settled_observation=settled_observation,
+        )
+        if archive_head is None:
+            return None
+        result_ids = []
+        for settled_owner in (pair.later, pair.earlier):
+            state = historical_archive_result_state(
+                repository,
+                token,
+                record=settled_owner.record,
+                comments=comments,
+                current_revision=current_revision,
+                archive_head=archive_head,
+                read=read,
+            )
+            if state == "CONFLICT" or (state == "COMPLETE" and not routes):
+                return None
+            if state == "COMPLETE":
+                formal_event = _archive_owner_result(
+                    settled_owner.record, comments, current_revision
+                )
+                if formal_event is None or formal_event.comment_id is None:
+                    return None
+                result_ids.append(formal_event.comment_id)
+            elif settled_owner == pair.later and item == pair.earlier:
+                return None
+        settlement = HistoricalArchiveSettlement(
+            issue_number,
+            fields["Change"],
+            current_revision,
+            item.record.request_comment_id,
+            item.record.authorization_revision,
+            archive_head,
+            routes,
+            tuple(result_ids),
+            b_marker_time.isoformat(),
+        )
+        # The original checkpoint holds routing before write. Return its own
+        # typed remaining obligation, not a status-derived write permission.
+        historical_frontier = RecoveryProofResult(
+            "UNKNOWN",
+            "SUCCESSOR",
+            RecoveryEvidenceNode("SUCCESSOR", item.routing_effect, None, write_call_entered=False),
+            "SUCCESSOR",
+            frontier_index=1,
+        )
+        return RuntimeRepairAdmission(
+            source,
+            item.record.change,
+            item.record.authorization_revision,
+            trigger_comment_id,
+            item.record.request_comment_id,
+            item.decision_sha256,
+            item.record.worker_result_sha256,
+            repair_pr,
+            fields["Repair-HEAD"],
+            "INVALID",
+            "historical-archive-owner-qualified",
+            historical_frontier,
+            item.artifact,
+            pair,
+            settlement,
+            comments,
+        )
     # Application owns the unique native accepted-decision inventory and SHA.
     # Bridge consumes that result; a second GET is neither atomic nor authority.
     completion = qualify(
@@ -20237,6 +21424,299 @@ def qualify_runtime_repair_admission(
         frontier_proof=repair_frontier,
         source_artifact=artifact,
     )
+
+
+def _historical_archive_route_events(
+    repository: str,
+    token: str,
+    *,
+    issue_number: int,
+    marker_at: datetime,
+    read: GitHubReader,
+    through: datetime | None = None,
+) -> tuple[int, ...] | None:
+    """Only the exact single E1 transition after the native B marker is usable."""
+    timeline = _paged_list(repository, token, f"issues/{issue_number}/timeline", read=read)
+    routes = []
+    for row in timeline:
+        kind = row.get("event")
+        label = row.get("label")
+        label_name = label.get("name") if isinstance(label, Mapping) else None
+        if kind not in {"labeled", "unlabeled", "closed", "reopened"} or (
+            kind in {"labeled", "unlabeled"}
+            and isinstance(label_name, str)
+            and not label_name.startswith("action:")
+        ):
+            continue
+        stamp = _quality_time(row.get("created_at"))
+        if stamp is None:
+            return None
+        if stamp <= marker_at or (through is not None and stamp > through):
+            continue
+        actor = row.get("actor")
+        event_id = _positive_int(row.get("id"))
+        if (
+            event_id is None
+            or not isinstance(actor, Mapping)
+            or actor.get("login") != "github-actions[bot]"
+        ):
+            return None
+        routes.append((stamp, event_id, kind, label_name))
+    if not routes:
+        return ()
+    routes.sort(key=lambda row: (row[0], row[1]))
+    if (
+        len(routes) != 2
+        or routes[0][1] == routes[1][1]
+        or tuple((row[2], row[3]) for row in routes)
+        != (("unlabeled", "action:finalize-change"), ("labeled", "action:review-archive"))
+    ):
+        return None
+    return (routes[0][1], routes[1][1])
+
+
+def refresh_historical_archive_settlement(
+    repository: str,
+    token: str,
+    *,
+    admission: RuntimeRepairAdmission,
+    read: GitHubReader,
+) -> HistoricalArchiveSettlement | None:
+    """Re-observe mutable scope; exact immutable Git/native evidence stays reusable."""
+    settlement = admission.archive_settlement
+    pair = admission.historical_archive
+    if settlement is None or pair is None or settlement.archive_head is None:
+        return None
+    marker_at = settlement.routing_marker_created_at
+    if marker_at is None:
+        return None
+    ref = read(repository, token, "git/ref/heads/main")
+    obj = ref.get("object") if isinstance(ref, Mapping) else None
+    if not isinstance(obj, Mapping) or obj.get("sha") != settlement.current_revision:
+        return None
+    issue = read(repository, token, f"issues/{settlement.issue_number}")
+    observation = normalize_github_issue(issue) if isinstance(issue, Mapping) else None
+    if (
+        observation is None
+        or not observation.authoritative
+        or observation.state != "open"
+        or observation.change != settlement.change
+        or observation.routing not in {("lead", "finalize-change"), ("reviewer", "review-archive")}
+    ):
+        return None
+    comments = _paged_list(
+        repository,
+        token,
+        f"issues/{settlement.issue_number}/comments?sort=created&direction=asc",
+        read=read,
+    )
+    # Any new/edited comment, ACCEPT or marker may change current authority.
+    # The exact original comment inventory is immutable for this boundary.
+    if comments != admission.historical_comments:
+        return None
+    routes = _historical_archive_route_events(
+        repository,
+        token,
+        issue_number=settlement.issue_number,
+        marker_at=datetime.fromisoformat(marker_at),
+        read=read,
+    )
+    if (
+        routes is None
+        or bool(routes) != (observation.routing == ("reviewer", "review-archive"))
+        or not _historical_archive_target_matches(
+            repository,
+            token,
+            record=pair.later.record,
+            archive_head=settlement.archive_head,
+            read=read,
+        )
+    ):
+        return None
+    if settlement.route_event_ids and settlement.route_event_ids != routes:
+        return None
+    return replace(settlement, route_event_ids=routes)
+
+
+def historical_archive_result_state(
+    repository: str,
+    token: str,
+    *,
+    record: ApplicationDecisionRecord,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    archive_head: str,
+    read: GitHubReader,
+) -> Literal["COMPLETE", "MISSING", "CONFLICT"]:
+    """The same formal result/postcondition reader serves recovery and fresh selection."""
+    prefix = f"Application-Correlation: application:{record.request_comment_id}:"
+    candidates = [
+        row
+        for row in comments
+        if isinstance(row.get("body"), str)
+        and any(line.startswith(prefix) for line in cast(str, row["body"]).splitlines())
+    ]
+    if not candidates:
+        return "MISSING"
+    if len(candidates) != 1:
+        return "CONFLICT"
+    event = _archive_owner_result(record, comments, current_revision)
+    if (
+        event is None
+        or event.default_branch_revision is None
+        or event.revision != archive_head
+        or _authorization_ancestry(
+            repository,
+            token,
+            authorization_revision=event.default_branch_revision,
+            current_revision=current_revision,
+            read=read,
+        )
+        is None
+    ):
+        return "CONFLICT"
+    native = read(repository, token, f"issues/comments/{event.comment_id}")
+    if (
+        not isinstance(native, Mapping)
+        or not is_github_actions_comment(native)
+        or native.get("id") != event.comment_id
+        or native.get("body") != candidates[0].get("body")
+        or native.get("issue_url")
+        != f"https://api.github.com/repos/{repository}/issues/{record.issue_number}"
+        or native.get("created_at") != native.get("updated_at")
+    ):
+        return "CONFLICT"
+    return "COMPLETE"
+
+
+def qualify_historical_archive_successor(
+    repository: str,
+    token: str,
+    *,
+    issue_number: int,
+    change: str,
+    comments: tuple[Mapping[str, object], ...],
+    current_revision: str,
+    read: GitHubReader,
+    current_routing: tuple[str, str] | None = ("reviewer", "review-archive"),
+) -> HistoricalArchiveSettlement | None:
+    """Fresh normal caller only: pending exact owners cannot be hidden by routing."""
+    source = WorkerRequest(issue_number, "lead", "finalize-change")
+    pending = HistoricalArchiveSettlement(issue_number, change, current_revision)
+    candidates = []
+    for row in comments:
+        record = parse_application_decision(row.get("body"))
+        if (
+            record is not None
+            and record.disposition == "ACCEPTED"
+            and (record.issue_number, record.change, record.role, record.action, record.result_kind)
+            == (issue_number, change, source.role, source.action, "archive-ready")
+            and is_github_actions_comment(row)
+        ):
+            stamp = _quality_time(_comment_time(row))
+            if stamp is None:
+                return pending
+            candidates.append((stamp, record))
+    if len(candidates) < 2:
+        return None
+    if len({stamp for stamp, _ in candidates}) != len(candidates):
+        return pending
+    candidates.sort(key=lambda row: row[0])
+
+    def result_time(event: FormalLifecycleEvent) -> datetime | None:
+        rows = [row for row in comments if row.get("id") == event.comment_id]
+        return _quality_time(_comment_time(rows[0])) if len(rows) == 1 else None
+
+    reversed_pairs = []
+    for (_, earlier), (_, later) in zip(candidates, candidates[1:], strict=False):
+        first = _archive_owner_result(earlier, comments, current_revision)
+        second = _archive_owner_result(later, comments, current_revision)
+        first_at = None if first is None else result_time(first)
+        second_at = None if second is None else result_time(second)
+        if first_at is not None and second_at is not None and first_at > second_at:
+            reversed_pairs.append((earlier, later))
+    if len(reversed_pairs) > 1:
+        return pending
+    if not reversed_pairs:
+        a, b = candidates[-2][1], candidates[-1][1]
+        if current_routing == ("reviewer", "review-archive") and (
+            _archive_owner_result(a, comments, current_revision) is None
+            or _archive_owner_result(b, comments, current_revision) is None
+        ):
+            return pending
+        return None
+    a, b = reversed_pairs[0]
+    # Reversed result publication is only admissible via exact original
+    # historical marker source and the same accepted-owner proof.
+    markers = []
+    for row in comments:
+        body = row.get("body")
+        fields = RUNTIME_REPAIR_REQUEST_WIRE.parse(body) if isinstance(body, str) else None
+        if (
+            fields is not None
+            and fields["Accepted-Request-Comment"] == str(a.request_comment_id)
+            and fields["Accepted-Decision-SHA256"] == _accepted_decision_sha256(a, comments)
+        ):
+            markers.append(row)
+    if len(markers) != 1:
+        return pending
+    marker = markers[0]
+    actor = marker.get("user")
+    if not isinstance(actor, Mapping):
+        return pending
+    event: dict[str, object] = {
+        "action": "created",
+        "repository": {"full_name": repository, "default_branch": "main"},
+        "issue": {"number": issue_number},
+        "sender": actor,
+        "comment": marker,
+    }
+    admission = qualify_runtime_repair_admission(
+        event,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        read=read,
+        settled_observation=True,
+    )
+    pair = None if admission is None else admission.historical_archive
+    if pair is None or pair.earlier.record != a or pair.later.record != b:
+        return pending
+    settlement = None if admission is None else admission.archive_settlement
+    if (
+        settlement is None
+        or settlement.archive_head is None
+        or len(settlement.result_comment_ids) != 2
+        or len(settlement.route_event_ids) != 2
+    ):
+        return pending
+    return settlement
+
+
+def bind_historical_archive_settlement(
+    qualification: QualificationInput,
+    comments: tuple[Mapping[str, object], ...],
+    *,
+    repository: str,
+    token: str,
+    read: GitHubReader,
+) -> QualificationInput:
+    """The existing qualification input is the sole consumer binding."""
+    if qualification.current_revision is None or qualification.change == "unset":
+        return qualification
+    if qualification.historical_archive is not None:
+        return qualification
+    proof = qualify_historical_archive_successor(
+        repository,
+        token,
+        issue_number=qualification.issue_number,
+        change=qualification.change,
+        comments=comments,
+        current_revision=qualification.current_revision,
+        read=read,
+        current_routing=qualification.current_routing,
+    )
+    return qualification if proof is None else replace(qualification, historical_archive=proof)
 
 
 def _runtime_repair_admission_document(
@@ -20427,6 +21907,15 @@ def main() -> int:
         token = os.environ.get("GITHUB_TOKEN")
         if not repository or not token or os.environ.get("GITHUB_EVENT_NAME") != "issue_comment":
             return 1
+        fields = RUNTIME_REPAIR_REQUEST_WIRE.parse(event_body)
+        if fields is not None and fields["Action"] == "finalize-change":
+            # This is only transport classification, not effect authority.
+            # The existing Application apply job owns the exact historical
+            # accepted-pair qualification and all mutation. Do not read that
+            # complete history a second time or emit a competing admission.
+            print("NO_WRITE: runtime-repair-application-owned")
+            _write_outputs(args.github_output, BridgePlan(False))
+            return 0
         try:
             admission = qualify_runtime_repair_admission(
                 event,

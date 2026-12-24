@@ -87,6 +87,8 @@ jobs:
       (startsWith(github.event.comment.body, 'EFFECT_REQUEST') ||
       startsWith(github.event.comment.body, 'WORKER_RESULT') ||
       startsWith(github.event.comment.body, 'APPLICATION_CONTINUATION') ||
+      (startsWith(github.event.comment.body, 'RUNTIME_REPAIR_REQUEST') &&
+      contains(github.event.comment.body, 'Action: finalize-change')) ||
       (github.event.issue.number == 322 &&
       (github.event.comment.body == 'RECOVERY_EXIT_REQUEST 6019133874' ||
       github.event.comment.body == 'RECOVERY_EXIT_REQUEST 6568245475') &&

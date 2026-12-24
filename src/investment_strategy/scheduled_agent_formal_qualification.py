@@ -600,6 +600,21 @@ class UnroutedOpenSpecReviewObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoricalArchiveSettlement:
+    """Invocation-local proof of the bounded accepted-owner settlement."""
+
+    issue_number: int
+    change: str
+    current_revision: str
+    owner_request_id: int | None = None
+    owner_authorization_revision: str | None = None
+    archive_head: str | None = None
+    route_event_ids: tuple[int, ...] = ()
+    result_comment_ids: tuple[int, ...] = ()
+    routing_marker_created_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class QualificationInput:
     """The complete immutable evidence set consumed by one qualification."""
 
@@ -631,6 +646,7 @@ class QualificationInput:
     _unrouted_openspec_reviews: tuple[
         tuple[FormalLifecycleEvent, UnroutedOpenSpecReviewObservation], ...
     ] = ()
+    historical_archive: HistoricalArchiveSettlement | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2406,25 +2422,97 @@ def _qualify_lifecycle_projection(
     """One current/pending/terminal projection contract for a bound chain."""
 
     latest = suffix[-1]
+    historical = qualification.historical_archive
+    historical_indexes: tuple[int, ...] = ()
+    historical_route_ids: frozenset[int] = frozenset()
+    if historical is not None:
+        if (
+            historical.issue_number != qualification.issue_number
+            or historical.change != qualification.change
+            or historical.current_revision != qualification.current_revision
+            or historical.archive_head is None
+            or len(historical.result_comment_ids) != 2
+            or len(historical.route_event_ids) != 2
+        ):
+            return _indeterminate("historical-archive-owners-unsettled", latest)
+        historical_indexes = tuple(
+            index
+            for index, event in enumerate(suffix)
+            if event.comment_id in historical.result_comment_ids
+        )
+        if len(historical_indexes) != 2 or historical_indexes[1] != historical_indexes[0] + 1:
+            return _indeterminate("historical-archive-formal-binding-invalid", latest)
+        first, second = (suffix[index] for index in historical_indexes)
+        if (
+            tuple(event.comment_id for event in (first, second)) != historical.result_comment_ids
+            or any(
+                (event.role, event.action, event.result_kind, event.successor)
+                != ("lead", "finalize-change", "archive-ready", ("reviewer", "review-archive"))
+                or event.revision != historical.archive_head
+                or event.application_correlation is None
+                for event in (first, second)
+            )
+            or _same_application_intent(first, second)
+        ):
+            return _indeterminate("historical-archive-result-identity-invalid", latest)
+        historical_route_ids = frozenset(historical.route_event_ids)
+        route_events = tuple(
+            event
+            for event in qualification.lifecycle_events
+            if event.event_id in historical_route_ids
+        )
+        first_at = _comment_order_key(first, qualification.lifecycle_events)
+        if (
+            len(route_events) != 2
+            or first_at is None
+            or tuple((event.event, event.label) for event in route_events)
+            != (("unlabeled", "action:finalize-change"), ("labeled", "action:review-archive"))
+            or any(
+                event.created_at is None or event.created_at > first_at[0] for event in route_events
+            )
+        ):
+            return _indeterminate("historical-archive-routing-unqualified", latest)
+
     for index in range(len(suffix) - 1):
         previous = suffix[index]
         current = suffix[index + 1]
         if previous.successor != (current.role, current.action) and not (
-            _same_application_intent(previous, current) and previous.successor == current.successor
+            (
+                _same_application_intent(previous, current)
+                and previous.successor == current.successor
+            )
+            or (historical_indexes == (index, index + 1))
         ):
             return _indeterminate("lifecycle-ordering-incomplete", current)
 
+    def interval_bound(index: int) -> bool:
+        lifecycle = qualification.lifecycle_events
+        if historical_indexes:
+            if index in historical_indexes:
+                interval = _event_interval(
+                    suffix[index], suffix[index + 1] if index + 1 < len(suffix) else None, lifecycle
+                )
+                return interval is not None and not any(
+                    event.event in {"closed", "labeled", "reopened", "unlabeled"}
+                    for event in interval
+                )
+            if index + 1 == historical_indexes[0]:
+                lifecycle = tuple(
+                    event for event in lifecycle if event.event_id not in historical_route_ids
+                )
+        return _formal_interval_is_bound(
+            suffix,
+            index,
+            lifecycle,
+            initial_source_bound=initial_source_bound,
+        ) or (
+            index + 1 < len(suffix)
+            and _one_time_322_handoff_interval(qualification, suffix[index], suffix[index + 1])
+        )
+
     if qualification.mode == "current":
         for index in range(len(suffix)):
-            if not _formal_interval_is_bound(
-                suffix,
-                index,
-                qualification.lifecycle_events,
-                initial_source_bound=initial_source_bound,
-            ) and not (
-                index + 1 < len(suffix)
-                and _one_time_322_handoff_interval(qualification, suffix[index], suffix[index + 1])
-            ):
+            if not interval_bound(index):
                 return _indeterminate("issue-lifecycle-binding-incomplete", suffix[index])
         if qualification.state == "open":
             if (
@@ -2495,12 +2583,7 @@ def _qualify_lifecycle_projection(
         if not duplicate_reuses_bound_successor:
             return _indeterminate("accepted-successor-lifecycle-binding-incomplete", latest)
     for index in range(len(suffix) - 1):
-        if not _formal_interval_is_bound(
-            suffix,
-            index,
-            qualification.lifecycle_events,
-            initial_source_bound=initial_source_bound,
-        ) and not _one_time_322_handoff_interval(qualification, suffix[index], suffix[index + 1]):
+        if not interval_bound(index):
             return _indeterminate("issue-lifecycle-binding-incomplete", suffix[index])
 
     if qualification.expected_terminal:

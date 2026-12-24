@@ -76,6 +76,7 @@ from investment_strategy.scheduled_agent_effect_contract import (
     consequence_spec_for,
 )
 from investment_strategy.scheduled_agent_formal_qualification import (
+    HistoricalArchiveSettlement,
     build_qualification_input,
     qualify_current_formal_consequence,
 )
@@ -2383,6 +2384,7 @@ class GitHubEffectAdapter:
         accepted_correction_observer: (
             Callable[[StagedEffect], tuple[int, MaterializationProof] | None] | None
         ) = None,
+        historical_archive_settlement: HistoricalArchiveSettlement | None = None,
     ) -> None:
         self.repository = repository
         self.token = token
@@ -2406,6 +2408,20 @@ class GitHubEffectAdapter:
         self._qualified_delivery_evidence: dict[str, object] | None = None
         self._accepted_correction_observer = (
             accepted_correction_observer if accepted_intent else None
+        )
+        self._historical_archive_settlement = (
+            historical_archive_settlement
+            if accepted_intent
+            and historical_archive_settlement is not None
+            and historical_archive_settlement.issue_number == source.issue_number
+            and historical_archive_settlement.change == authorized_change
+            and historical_archive_settlement.current_revision == current_revision
+            and historical_archive_settlement.owner_request_id == request_comment_id
+            and historical_archive_settlement.owner_authorization_revision == authorization_revision
+            and historical_archive_settlement.archive_head is not None
+            and (source.role, source.action, expected_result_kind)
+            == ("lead", "finalize-change", "archive-ready")
+            else None
         )
         self._last_rejection: ApplicationRejection | None = None
         self._comment_ids: dict[StagedEffect, int] = {}
@@ -3021,6 +3037,8 @@ class GitHubEffectAdapter:
             # compatibility while migration envelopes drain.
             return True
         if spec.completion_predicate == "archive-pr-successor-ready":
+            if self._historical_archive_settlement is not None:
+                return True
             return archive_pr_readiness_complete(
                 repository=self.repository,
                 token=self.token,
@@ -4386,6 +4404,16 @@ class GitHubEffectAdapter:
                 read=_github_json,
             )
             qualified = qualify_current_formal_consequence(qualification_input)
+        from investment_strategy.issue_comment_bridge import bind_historical_archive_settlement
+
+        qualification_input = bind_historical_archive_settlement(
+            qualification_input,
+            formal_comments,
+            repository=self.repository,
+            token=self.token,
+            read=_github_json,
+        )
+        qualified = qualify_current_formal_consequence(qualification_input)
         if not terminal_postcondition:
             return qualified.qualified
         # A closed Issue is attributable to this accepted request only when
@@ -4430,7 +4458,16 @@ class GitHubEffectAdapter:
             )
             return False
         if effect.kind in {"routing-transition", "terminal-transition"}:
-            qualified = self._formal_transition_is_qualified(effect)
+            if (
+                self._historical_archive_settlement is not None
+                and effect.kind == "routing-transition"
+                and payload is not None
+                and payload.get("action") == "review-archive"
+                and effect.derived
+            ):
+                qualified = self._formal_consequence_ready()
+            else:
+                qualified = self._formal_transition_is_qualified(effect)
             if not qualified:
                 self._last_rejection = ApplicationRejection(
                     ApplicationRejectionKind.OBSERVATION_UNQUALIFIED,
@@ -4445,6 +4482,11 @@ class GitHubEffectAdapter:
                 )
             return qualified
         if effect.kind == "issue-comment":
+            if (
+                self._historical_archive_settlement is not None
+                and len(self._historical_archive_settlement.route_event_ids) != 2
+            ):
+                return False
             qualified = self._qualified_delivery_evidence is None or (
                 self._delivery_carrier_matches() and self._delivery_gates_are_current()
             )
