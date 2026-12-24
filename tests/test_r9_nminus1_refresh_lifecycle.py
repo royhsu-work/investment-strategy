@@ -183,7 +183,7 @@ def test_original_owners_remain_settled_after_ordinary_archive_refresh(
     # Both old accepted owners must remain consumed after a new exact
     # ordinary Archive workflow changed the target head. No special recovery
     # or historical result replay is authorized.
-    proof = intake.qualify_historical_archive_successor(
+    proof = getattr(intake, "qualify_historical_archive_successor")(
         REPO,
         TOKEN,
         issue_number=529,
@@ -226,7 +226,7 @@ def test_consumed_repair_uses_settlement_revision_across_later_default_change(
     assert store.refreshed
     store.advance_default = True
     writes = list(store.writes)
-    proof = intake.qualify_historical_archive_successor(
+    proof = getattr(intake, "qualify_historical_archive_successor")(
         REPO,
         TOKEN,
         issue_number=529,
