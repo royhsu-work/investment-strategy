@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -27,6 +28,33 @@ from tests.test_r9_historical_owner_recovery import (
 NEW_ARCHIVE = "e" * 40
 NEW_TREE = "7" * 40
 FUTURE_MAIN = "c" * 40
+
+
+class _SettlementProof(Protocol):
+    archive_head: str | None
+    current_revision: str
+    result_comment_ids: tuple[int, ...]
+    route_event_ids: tuple[int, ...]
+
+
+class _HistoricalArchiveQualification(Protocol):
+    def qualify_historical_archive_successor(
+        self,
+        repository: str,
+        token: str,
+        *,
+        issue_number: int,
+        change: str,
+        comments: tuple[Mapping[str, object], ...],
+        current_revision: str,
+        read: intake.GitHubReader,
+        current_routing: tuple[str, str] | None = ("reviewer", "review-archive"),
+    ) -> _SettlementProof | None: ...
+
+
+# Describe the future interface instead of importing it from the preimage.
+# Actual production ingress/routing assertions precede each proof call.
+_qualification = cast(_HistoricalArchiveQualification, intake)
 
 
 class RefreshStore(NativeStore):
@@ -183,7 +211,7 @@ def test_original_owners_remain_settled_after_ordinary_archive_refresh(
     # Both old accepted owners must remain consumed after a new exact
     # ordinary Archive workflow changed the target head. No special recovery
     # or historical result replay is authorized.
-    proof = getattr(intake, "qualify_historical_archive_successor")(
+    proof = _qualification.qualify_historical_archive_successor(
         REPO,
         TOKEN,
         issue_number=529,
@@ -226,7 +254,7 @@ def test_consumed_repair_uses_settlement_revision_across_later_default_change(
     assert store.refreshed
     store.advance_default = True
     writes = list(store.writes)
-    proof = getattr(intake, "qualify_historical_archive_successor")(
+    proof = _qualification.qualify_historical_archive_successor(
         REPO,
         TOKEN,
         issue_number=529,
