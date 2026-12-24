@@ -24,7 +24,7 @@ def test_project_wide_proportionality_has_one_runtime_reference() -> None:
 def test_skill_maintenance_uses_progressive_disclosure_without_external_authority() -> None:
     guidance = _text(LOCAL_SKILL_GOVERNANCE)
 
-    assert "only when the current governed action materially" in guidance
+    assert "only when the current governed responsibility materially" in guidance
     assert "progressive disclosure" in guidance
     assert "demonstrated cross-Skill reuse" in guidance
     assert "External or mutable" in guidance
@@ -48,7 +48,7 @@ def test_lead_idle_advisory_can_recommend_skill_maintenance_without_mutation_aut
     lead = _text(AGENTS / "roles/lead.md")
 
     for phrase in (
-        "repeated action mistakes",
+        "Repeated procedural mistakes",
         "missing or obsolete Skill guidance",
         "unnecessary Skill complexity",
         "duplicated Skill guidance",
@@ -73,16 +73,9 @@ def test_openspec_actions_consume_singular_current_boundary_in_phase_order() -> 
     review = _text(AGENTS / "skills/openspec-review/SKILL.md")
 
     for procedure in (explore, change, review):
-        assert owner in procedure
         assert "remove -> reuse -> consolidate -> existing ownership layer" in procedure
-        assert (
-            "current requirement, concrete safety property, or demonstrated failure mode"
-            in procedure
-        )
-
-    assert explore.index("current decision boundary") < explore.index("solution candidates")
-    assert change.index("current decision boundary") < change.index("Author only")
-    assert review.index("independently reconstruct") < review.index("Review reverse-first")
-    assert "existing FINDINGS" in review
-    assert "second normative rule" in change
+    assert owner in review
+    assert "current requirement, concrete safety property, or demonstrated failure mode" in review
     assert "not a competing authority" in review
+    assert "approved scope and material decisions before authoring" in change
+    assert "exact material research gap" in explore

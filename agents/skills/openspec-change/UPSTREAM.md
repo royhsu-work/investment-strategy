@@ -6,6 +6,15 @@
 - Local Skill: `agents/skills/openspec-change/SKILL.md`
 - Relationship: semantic adaptation of upstream Propose plus repository-original specification-resolution composition.
 
+## Current local delta (approved native-outcome replacement)
+
+Current upstream semantic responsibility remains; use current admitted Issue, actual material
+research/source evidence, exact current Human provenance, complete native candidate and independent
+semantic review. No historical READY/occurrence/Action routing authority, no duplicate Change or
+writer. Optional/non-goal creates no work; required separate source-bound follow-up is deduplicated.
+
+## Historical ledger (pre-replacement, immutable comparison only)
+
 ## Relationship
 
 The local Skill carries upstream Propose responsibility for creating the proposal/spec/design/tasks artifact set, while repository governance adds formal activation and combines that authoring path with the local `Lead / resolve-question` correction action.

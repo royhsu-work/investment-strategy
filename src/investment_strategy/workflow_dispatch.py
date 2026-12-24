@@ -1,49 +1,19 @@
-"""Executable Action-only dispatch for the Scheduled-Agent control plane.
-
-This module owns the small deterministic selection boundary. Role is derived
-from Action; GitHub transport, semantic workers, and durable mutation live in
-separate modules.
-"""
+"""Deterministic current native work chooser."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+import re
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, Protocol, cast
 
-from investment_strategy.scheduled_agent_action_model import Action as ModelAction
-from investment_strategy.scheduled_agent_action_model import (
-    AuthoritativeObservations,
-    IssueObservation,
-    SelectionDecision,
-    ShadowComparison,
-    WorkflowDependencies,
-    role_for,
-    select_work,
-    shadow_compare_selection,
+from investment_strategy.native_github_facts import (
+    github_comment_has_app_provenance,
+    github_pr_identity_is_coherent,
 )
-from investment_strategy.scheduled_agent_action_model import (
-    ObservationProvenance as ModelObservationProvenance,
-)
-from investment_strategy.scheduled_agent_action_model import (
-    SelectionDisposition as ModelSelectionDisposition,
-)
-
-Role = Literal["lead", "reviewer", "executor"]
-Action = Literal[
-    "explore-change",
-    "propose-change",
-    "resolve-question",
-    "finalize-change",
-    "finalize-archive",
-    "review-openspec",
-    "review-implementation",
-    "review-archive",
-    "implement-change",
-    "merge-implementation-pr",
-    "merge-archive-pr",
-]
-Routing = tuple[Role, Action]
 
 
 class ObservationProvenance(StrEnum):
@@ -51,19 +21,6 @@ class ObservationProvenance(StrEnum):
 
     QUALIFIED = "QUALIFIED"
     INDETERMINATE = "INDETERMINATE"
-
-
-@dataclass(frozen=True)
-class RepositoryIssueSnapshot:
-    """Fresh Issue facts; routing is a derived compatibility view of Action."""
-
-    issue_number: int
-    change: str
-    routing: Routing | None
-    state: Literal["open", "closed"] = "open"
-    created_order: int = 0
-    current_state_provenance: ObservationProvenance = ObservationProvenance.QUALIFIED
-    routing_debt: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,282 +44,556 @@ class EnumerationEvidence:
         )
 
 
-@dataclass(frozen=True)
-class DispatchPreflight:
-    """Complete current-state input for one Action selection."""
+Truth = bool | None
 
-    issues: tuple[RepositoryIssueSnapshot, ...]
-    enumeration: EnumerationEvidence
-    human_authorized: bool = True
-    dependencies: WorkflowDependencies | None = ()
+
+Native = Mapping[str, object]
 
 
 @dataclass(frozen=True)
-class DispatchDecision:
-    """Machine decision; no worker, successor, or retry authority."""
+class CurrentEvidence:
+    """Domain qualification interface; None means unavailable, never absent.
 
-    completeness: Literal["COMPLETE", "INDETERMINATE"]
-    observation_provenance: ObservationProvenance
-    formal_issue_ids: tuple[int, ...]
-    preactivation_candidate_ids: tuple[int, ...]
-    selected_issue_id: int | None
-    selected_routing: Routing | None
-    disposition: Literal["AUTHORIZE", "FAIL_CLOSED", "NO_WORK"]
-    reason: str
-
-
-def _fail_closed(
-    *,
-    completeness: Literal["COMPLETE", "INDETERMINATE"],
-    provenance: ObservationProvenance,
-    formal: tuple[int, ...] = (),
-    preactivation: tuple[int, ...] = (),
-    reason: str,
-) -> DispatchDecision:
-    return DispatchDecision(
-        completeness=completeness,
-        observation_provenance=provenance,
-        formal_issue_ids=formal,
-        preactivation_candidate_ids=preactivation,
-        selected_issue_id=None,
-        selected_routing=None,
-        disposition="FAIL_CLOSED",
-        reason=reason,
-    )
-
-
-def _model_observations(preflight: DispatchPreflight) -> AuthoritativeObservations:
-    provenance = ModelObservationProvenance.QUALIFIED
-    if preflight.enumeration.observation_provenance is not ObservationProvenance.QUALIFIED or any(
-        issue.current_state_provenance is not ObservationProvenance.QUALIFIED
-        for issue in preflight.issues
-    ):
-        provenance = ModelObservationProvenance.INDETERMINATE
-
-    return AuthoritativeObservations(
-        issues=tuple(
-            IssueObservation(
-                issue_number=issue.issue_number,
-                state=issue.state,
-                change=issue.change,
-                action=None if issue.routing is None else issue.routing[1],
-                created_order=issue.created_order,
-                routing_debt=issue.routing_debt,
-            )
-            for issue in preflight.issues
-        ),
-        complete=preflight.enumeration.complete,
-        provenance=provenance,
-        human_authorized=preflight.human_authorized,
-        dependencies=preflight.dependencies,
-    )
-
-
-def _decision_metadata(
-    observations: AuthoritativeObservations,
-) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    formal = tuple(
-        sorted(
-            issue.issue_number
-            for issue in observations.issues
-            if issue.state == "open" and issue.change not in {None, "unset"}
-        )
-    )
-    preactivation = tuple(
-        sorted(
-            issue.issue_number
-            for issue in observations.issues
-            if issue.state == "open"
-            and issue.change in {None, "unset"}
-            and issue.action in {ModelAction.EXPLORE_CHANGE, ModelAction.PROPOSE_CHANGE}
-        )
-    )
-    return formal, preactivation
-
-
-def _public_provenance(
-    preflight: DispatchPreflight,
-    observations: AuthoritativeObservations,
-) -> ObservationProvenance:
-    if observations.provenance is ModelObservationProvenance.INDETERMINATE:
-        return ObservationProvenance.INDETERMINATE
-    return preflight.enumeration.observation_provenance
-
-
-def classify_dispatch(preflight: DispatchPreflight) -> DispatchDecision:
-    """Select exactly one current Action from the executable model."""
-
-    observations = _model_observations(preflight)
-    selected = select_work(observations)
-    formal, preactivation = _decision_metadata(observations)
-    completeness: Literal["COMPLETE", "INDETERMINATE"] = (
-        "COMPLETE" if preflight.enumeration.complete else "INDETERMINATE"
-    )
-    provenance = _public_provenance(preflight, observations)
-
-    if selected.disposition is ModelSelectionDisposition.AUTHORIZE:
-        if selected.issue_number is None or selected.action is None or selected.role is None:
-            return _fail_closed(
-                completeness=completeness,
-                provenance=provenance,
-                formal=formal,
-                preactivation=preactivation,
-                reason="action-model-authorize-identity-incomplete",
-            )
-        return DispatchDecision(
-            completeness=completeness,
-            observation_provenance=provenance,
-            formal_issue_ids=formal,
-            preactivation_candidate_ids=preactivation,
-            selected_issue_id=selected.issue_number,
-            selected_routing=(selected.role.value, selected.action.value),
-            disposition="AUTHORIZE",
-            reason=selected.reason,
-        )
-
-    if selected.disposition is ModelSelectionDisposition.NO_WORK:
-        return DispatchDecision(
-            completeness=completeness,
-            observation_provenance=provenance,
-            formal_issue_ids=formal,
-            preactivation_candidate_ids=preactivation,
-            selected_issue_id=None,
-            selected_routing=None,
-            disposition="NO_WORK",
-            reason=selected.reason,
-        )
-
-    return _fail_closed(
-        completeness=completeness,
-        provenance=provenance,
-        formal=formal,
-        preactivation=preactivation,
-        reason=selected.reason,
-    )
-
-
-def pending_continuation_candidate(
-    preflight: DispatchPreflight,
-) -> RepositoryIssueSnapshot | None:
-    """Identify an exact recovery candidate, never authorize a new Action.
-
-    Only the one indeterminate open source can be hypothetically qualified for
-    selection. The actual accepted-intent and continuation gates remain required.
+    Each property describes current evidence, not an Action or stored progress.
+    The authoritative reader qualifies these against actual artifacts, native
+    PR/ref, reviews, gates and canonical content; later domain owners implement
+    those qualifications behind this interface.
     """
-    decision = classify_dispatch(preflight)
-    enumeration = preflight.enumeration
-    if (
-        decision.disposition != "FAIL_CLOSED"
-        or decision.reason != "observations-unqualified"
-        or preflight.human_authorized is not True
-        or preflight.dependencies is None
-        or not enumeration.complete
-    ):
-        return None
-    pending = tuple(
-        issue
-        for issue in preflight.issues
-        if issue.current_state_provenance is not ObservationProvenance.QUALIFIED
-    )
-    if len(pending) != 1:
-        return None
-    source = pending[0]
-    if source.state != "open" or source.routing is None or source.routing_debt:
-        return None
-    hypothetical = replace(
-        preflight,
-        issues=tuple(
-            replace(issue, current_state_provenance=ObservationProvenance.QUALIFIED)
-            if issue is source
-            else issue
-            for issue in preflight.issues
-        ),
-    )
-    if action_entry_authorized(hypothetical, source.issue_number, source.routing):
-        return source
-    return None
+
+    scope_qualified: Truth
+    source: str | None
+    change: str | None
+    identity_qualified: Truth = True
+    # A connector-created Issue requires independent source qualification.
+    # For previously admitted scope the independently qualified immutable Work
+    # is issue:<number>; a new derived intake instead identifies its distinct
+    # actual source. Neither form grants current operation authority.
+    repository_source_qualified: Truth = False
+    pr_number: int | None = None
+    head: str | None = None
+    base: str | None = None
+    ref: str | None = None
+    native_pr: Native | None = None
+    native_ref_sha: str | None = None
+    research_adequate: Truth = False
+    human_decision_clear: Truth = True
+    proposal_complete: Truth = False
+    semantic_review_pass: Truth = False
+    implementation_complete: Truth = False
+    independent_review_pass: Truth = False
+    reviewed_tree: str | None = None
+    exact_checks_pass: Truth = False
+    merge_authorized: Truth = False
+    merged: Truth = False
+    canonical_complete: Truth = False
+    cleanup_clear: Truth = False
+    formal_terminal: Truth = False
+    # Current domain observation of a specific lawful remaining coordination
+    # operation (e.g. a qualified retention reason or required tracker that
+    # can actually be established). Not a persisted lifecycle marker.
+    completion_actionable: Truth = False
+    affected_resource_clear: Truth = True
+    material_revision_required: Truth = False
+    implementation_correction_required: Truth = False
+    verification_pending: Truth = False
+    archive_correction_required: Truth = False
 
 
-def action_model_shadow(preflight: DispatchPreflight) -> ShadowComparison:
-    """Compare the production decision with the same pure executable model."""
-
-    observations = _model_observations(preflight)
-    expected = select_work(observations)
-    observed = SelectionDecision(
-        disposition=expected.disposition,
-        issue_number=expected.issue_number,
-        action=expected.action,
-        role=expected.role,
-        reason=expected.reason,
-    )
-    return shadow_compare_selection(observations, observed)
+@dataclass(frozen=True)
+class CurrentGovernance:
+    repository: str
+    default_branch: str
+    revision: str
+    source_revision: str
+    # Obtained by the current default branch reader, not from work input.
+    idle_allowed: bool
 
 
-def action_entry_authorized(
-    preflight: DispatchPreflight,
-    issue_number: int,
-    routing: Routing,
-) -> bool:
-    """Return whether the exact Action entry is currently authorized."""
+class NativeReader(Protocol):
+    def governance(self) -> CurrentGovernance: ...
+    def issues(self) -> tuple[tuple[Native, ...], EnumerationEvidence]: ...
+    def issue(self, number: int) -> Native | None: ...
+    def evidence(self, issue: Native) -> CurrentEvidence: ...
+    def comments(self, number: int) -> tuple[Native, ...]: ...
+    def load_skill(self, revision: str, role: str, skill: str) -> tuple[str, str] | None: ...
 
-    decision = classify_dispatch(preflight)
-    if decision.disposition != "AUTHORIZE" or decision.selected_issue_id != issue_number:
-        return False
-    if decision.selected_routing != routing:
-        return False
+
+@dataclass(frozen=True)
+class WorkSelection:
+    repository: str
+    revision: str
+    issue_number: int | None
+    change: str | None
+    role: str
+    skill: str
+    source: str | None
+    pr_number: int | None = None
+    head: str | None = None
+    base: str | None = None
+    ref: str | None = None
+
+
+@dataclass(frozen=True)
+class WakeResult:
+    selected: WorkSelection | None
+    reason: Literal["selected", "blocked", "incomplete", "idle", "no-work"]
+    revision: str | None = None
+    skill_context: tuple[str, str] | None = None
+
+
+def _valid_timestamp(value: str) -> bool:
     try:
-        return role_for(routing[1]).value == routing[0]
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
     except ValueError:
         return False
 
 
-def activation_prewrite_authorized(
-    preflight: DispatchPreflight,
-    issue_number: int,
-) -> bool:
-    """Authorize the exact pre-activation Propose action."""
+def declared_blockers(
+    repository: str, issue_number: int, comments: tuple[Mapping[str, object], ...]
+) -> tuple[int | None, ...]:
+    """The latest qualified declaration is the entire prerequisite set."""
+    owner = repository.split("/", 1)[0]
+    commands: list[tuple[datetime, int, Mapping[str, object]]] = []
+    seen: set[int] = set()
+    for raw in comments:
+        body = raw.get("body")
+        user = raw.get("user")
+        if (
+            not isinstance(body, str)
+            or not body.strip().startswith("Blocked by:")
+            or raw.get("author_association") != "OWNER"
+            or not isinstance(user, Mapping)
+            or user.get("login") != owner
+        ):
+            continue
+        if "performed_via_github_app" not in raw:
+            raise ValueError("maintenance declaration provenance unavailable")
+        if raw["performed_via_github_app"] is not None and not github_comment_has_app_provenance(
+            raw, actor=owner, app_slug="chatgpt-codex-connector"
+        ):
+            continue
+        comment_id = raw.get("id")
+        created = raw.get("created_at")
+        if (
+            not isinstance(comment_id, int)
+            or isinstance(comment_id, bool)
+            or comment_id <= 0
+            or comment_id in seen
+            or raw.get("issue_url")
+            != f"https://api.github.com/repos/{repository}/issues/{issue_number}"
+            or not isinstance(created, str)
+            or not _valid_timestamp(created)
+        ):
+            raise ValueError("maintenance declaration identity invalid")
+        seen.add(comment_id)
+        commands.append((datetime.fromisoformat(created.replace("Z", "+00:00")), comment_id, raw))
+    if not commands:
+        return ()
+    _, _, current = max(commands, key=lambda item: (item[0], item[1]))
+    if current.get("created_at") != current.get("updated_at"):
+        raise ValueError("maintenance declaration was edited")
+    return parse_dependency_command(cast(str, current["body"]), issue_number)
 
-    return action_entry_authorized(preflight, issue_number, ("lead", "propose-change"))
+
+def parse_dependency_command(body: str, issue_number: int) -> tuple[int | None, ...]:
+    command = body.strip()
+    if command == "Blocked by: none":
+        return ()
+    item_pattern = r"(?:#[1-9][0-9]*|external)"
+    if re.fullmatch(rf"Blocked by: {item_pattern}(?:, *{item_pattern})*", command) is None:
+        raise ValueError("maintenance declaration invalid")
+    blockers = tuple(sorted({int(number) for number in re.findall(r"#([0-9]+)", command)}))
+    if issue_number in blockers:
+        raise ValueError("maintenance dependency cannot block itself")
+    # None denotes a declared external prerequisite, never a fabricated Issue.
+    return (*blockers, None) if "external" in command else blockers
 
 
-def activation_postwrite_accepted(
-    preflight: DispatchPreflight,
-    *,
-    issue_number: int,
-    expected_change: str,
-) -> bool:
-    """Accept a fresh immutable Change activation postcondition."""
+def _native_issue_matches(governance: CurrentGovernance, row: Native, number: object) -> bool:
+    """One same-repository native Issue identity for enumeration and targeted reads."""
+    return (
+        type(number) is int
+        and number > 0
+        and type(row.get("number")) is int
+        and row["number"] == number
+        and "pull_request" not in row
+        and row.get("url")
+        == f"https://api.github.com/repos/{governance.repository}/issues/{number}"
+    )
 
-    decision = classify_dispatch(preflight)
+
+def parse_issue_change(body: str) -> str | None:
+    """One canonical native Change declaration, including a known unset."""
+    declarations = [line for line in body.splitlines() if line.startswith("Change:")]
+    if len(declarations) > 1:
+        raise ValueError("ambiguous or malformed Change declaration")
+    if declarations:
+        match = re.fullmatch(r"Change: ([a-zA-Z0-9][a-zA-Z0-9._-]*)", declarations[0])
+        if match is None:
+            raise ValueError("ambiguous or malformed Change declaration")
+        declared = None if match[1] == "unset" else match[1]
+    else:
+        declared = None
+    return declared
+
+
+def _owner_issue_source(repository: str, row: Native, facts: CurrentEvidence) -> bool:
+    user = row.get("user")
+    return (
+        isinstance(user, Mapping)
+        and user.get("login") == repository.split("/", 1)[0]
+        and row.get("author_association") == "OWNER"
+        and facts.source == f"issue:{row.get('number')}"
+    )
+
+
+def _existing_repository_admission(repository: str, row: Native, facts: CurrentEvidence) -> bool:
+    """Trusted, independently qualified prior admission of this immutable Work.
+
+    The host establishes actual source/applicable scope from bounded native
+    evidence; actor, label, prior transition and the Issue ID alone do not
+    constitute that qualification. This is not current write permission.
+    """
+    app = row.get("performed_via_github_app")
+    return (
+        facts.repository_source_qualified is True
+        and _owner_issue_source(repository, row, facts)
+        and "performed_via_github_app" in row
+        and (
+            app is None
+            or github_comment_has_app_provenance(
+                row, actor=repository.split("/", 1)[0], app_slug="chatgpt-codex-connector"
+            )
+        )
+    )
+
+
+def _source_qualified(governance: CurrentGovernance, row: Native, facts: CurrentEvidence) -> bool:
     if (
-        decision.disposition != "AUTHORIZE"
-        or issue_number not in decision.formal_issue_ids
-        or decision.selected_issue_id != issue_number
-        or decision.selected_routing != ("lead", "propose-change")
+        facts.scope_qualified is not True
+        or not facts.source
+        or facts.identity_qualified is not True
     ):
         return False
-    matches = tuple(issue for issue in preflight.issues if issue.issue_number == issue_number)
-    if len(matches) != 1:
+    if not _native_issue_matches(governance, row, row.get("number")):
         return False
-    activated = matches[0]
+    body = row.get("body")
+    if not isinstance(body, str):
+        return False
+    try:
+        declared = parse_issue_change(body)
+    except ValueError:
+        return False
+    if declared != facts.change:
+        return False
+    direct = (
+        _owner_issue_source(governance.repository, row, facts)
+        and "performed_via_github_app" in row
+        and row["performed_via_github_app"] is None
+    )
     return (
-        activated.state == "open"
-        and activated.change == expected_change
-        and activated.routing == ("lead", "propose-change")
-        and activated.current_state_provenance is ObservationProvenance.QUALIFIED
+        direct
+        or _existing_repository_admission(governance.repository, row, facts)
+        or (facts.repository_source_qualified is True and facts.source != f"issue:{row['number']}")
     )
 
 
-def activation_accepted(
-    preflight: DispatchPreflight,
-    *,
-    issue_number: int,
-    expected_change: str,
+def _target_qualified(governance: CurrentGovernance, number: int, facts: CurrentEvidence) -> bool:
+    pr = facts.native_pr
+    if pr is None:
+        # Native branch creation may complete before the linked PR. The
+        # existing immutable Change remains the same work, and only the exact
+        # observed ref can be resumed. No new candidate may replace it.
+        if facts.change is not None and (
+            facts.ref == f"agent/{facts.change}"
+            or (
+                facts.repository_source_qualified is True
+                and facts.source == f"issue:{number}"
+                and isinstance(facts.ref, str)
+                and facts.ref != governance.default_branch
+            )
+        ):
+            return (
+                facts.merged is False
+                and facts.proposal_complete is False
+                and facts.pr_number is None
+                and facts.head == facts.native_ref_sha
+                and isinstance(facts.head, str)
+                and re.fullmatch(r"[0-9a-f]{40}", facts.head) is not None
+                and facts.base == governance.revision
+            )
+        return (
+            facts.merged is False
+            and facts.proposal_complete is False
+            and all(
+                value is None
+                for value in (
+                    facts.pr_number,
+                    facts.head,
+                    facts.base,
+                    facts.ref,
+                    facts.native_ref_sha,
+                )
+            )
+        )
+    if facts.change is None or type(facts.pr_number) is not int or facts.pr_number <= 0:
+        return False
+    identity = github_pr_identity_is_coherent(
+        pr,
+        repository=governance.repository,
+        issue_number=number,
+        default_branch=governance.default_branch,
+    )
+    base = pr.get("base")
+    if (
+        identity is None
+        or identity != (facts.ref, facts.head)
+        or pr.get("number") != facts.pr_number
+        or not isinstance(base, Mapping)
+        or not isinstance(facts.base, str)
+        or re.fullmatch(r"[0-9a-f]{40}", facts.base) is None
+        or not isinstance(base.get("sha"), str)
+        or re.fullmatch(r"[0-9a-f]{40}", str(base.get("sha"))) is None
+        or type(pr.get("merged")) is not bool
+        or pr.get("merged") is not facts.merged
+    ):
+        return False
+    if facts.merged is True:
+        return pr.get("state") == "closed" and facts.base == base.get("sha")
+    return (
+        pr.get("state") == "open"
+        and facts.native_ref_sha == facts.head
+        and facts.base == governance.revision
+    )
+
+
+def qualified_terminal_delivery(
+    governance: CurrentGovernance, row: Native, facts: CurrentEvidence, number: int
 ) -> bool:
-    """Compatibility name for the activation postcondition."""
-
-    return activation_postwrite_accepted(
-        preflight,
-        issue_number=issue_number,
-        expected_change=expected_change,
+    """The one source-qualified actual completion predicate, before or after close."""
+    return (
+        _source_qualified(governance, row, facts)
+        and _target_qualified(governance, number, facts)
+        and facts.change is not None
+        and facts.affected_resource_clear is True
+        and facts.formal_terminal is True
+        and facts.merged is True
+        and facts.canonical_complete is True
+        and facts.cleanup_clear is True
+        and facts.human_decision_clear is True
+        and facts.archive_correction_required is False
     )
+
+
+def qualified_dependency_completion(
+    governance: CurrentGovernance, row: Native, facts: CurrentEvidence, number: int
+) -> bool:
+    return (
+        row.get("state") == "closed"
+        and row.get("state_reason") == "completed"
+        and qualified_terminal_delivery(governance, row, facts, number)
+    )
+
+
+def _needed_skill(facts: CurrentEvidence) -> tuple[str, str] | None:
+    """Ordered current facts, not a transition table or persisted state."""
+    if facts.merged is True:
+        if facts.canonical_complete is False or facts.archive_correction_required is True:
+            # Actual missing material archive/implementation is ordinary
+            # implementation work, not a mandatory refresh or finalize stage.
+            return ("executor", "implementation")
+        if facts.canonical_complete is True and (
+            (facts.cleanup_clear is True and facts.formal_terminal is True)
+            or facts.completion_actionable is True
+        ):
+            return ("lead", "lifecycle-finalize")
+        return None
+    if facts.merged is None:
+        return None
+    if facts.research_adequate is False:
+        return ("lead", "openspec-explore")
+    if facts.research_adequate is None:
+        return None
+    if facts.proposal_complete is False or facts.material_revision_required is True:
+        return ("lead", "openspec-change")
+    if facts.proposal_complete is None or facts.material_revision_required is None:
+        return None
+    if facts.semantic_review_pass is False:
+        return ("reviewer", "openspec-review") if facts.verification_pending is False else None
+    if facts.semantic_review_pass is None or facts.verification_pending is not False:
+        return None
+    if facts.implementation_complete is False or facts.implementation_correction_required is True:
+        return ("executor", "implementation")
+    if (
+        facts.implementation_complete is None
+        or facts.implementation_correction_required is None
+        or facts.verification_pending is not False
+        or facts.exact_checks_pass is None
+    ):
+        return None
+    if facts.exact_checks_pass is False:
+        return ("executor", "implementation")
+    if facts.independent_review_pass is False:
+        return ("reviewer", "implementation-review")
+    if facts.independent_review_pass is True:
+        if facts.native_pr is not None and facts.native_pr.get("draft") is True:
+            return ("executor", "implementation")
+        if (
+            facts.merge_authorized is True
+            and facts.native_pr is not None
+            and facts.native_pr.get("draft") is False
+        ):
+            return ("executor", "merge-pr")
+    return None
+
+
+def choose_current_work(reader: NativeReader) -> WakeResult:
+    governance = reader.governance()
+    if (
+        governance.repository != "royhsu-work/investment-strategy"
+        or not governance.default_branch
+        or re.fullmatch(r"[0-9a-f]{40}", governance.revision) is None
+        or governance.revision != governance.source_revision
+    ):
+        return WakeResult(None, "incomplete")
+    rows, enumeration = reader.issues()
+    if not enumeration.complete or enumeration.observed_count != len(rows):
+        return WakeResult(None, "incomplete")
+    indexed: dict[int, Native] = {}
+    created_at: dict[int, datetime] = {}
+    for row in rows:
+        # GitHub's Issue list includes pull requests. A PR is never an Issue
+        # admission, nor may it satisfy an Issue prerequisite.
+        if "pull_request" in row:
+            continue
+        number = row.get("number")
+        created = row.get("created_at")
+        if (
+            type(number) is not int
+            or number <= 0
+            or number in indexed
+            or not isinstance(created, str)
+            or not _valid_timestamp(created)
+            or row.get("state") != "open"
+        ):
+            return WakeResult(None, "incomplete")
+        indexed[number] = row
+        created_at[number] = datetime.fromisoformat(created.replace("Z", "+00:00"))
+    open_facts: dict[int, CurrentEvidence] = {}
+    declarations: dict[int, tuple[int | None, ...] | None] = {}
+    closed_completion: dict[int, bool] = {}
+    for number, row in indexed.items():
+        if row.get("state") != "open":
+            continue
+        facts = reader.evidence(row)
+        if facts.scope_qualified is False:
+            continue
+        open_facts[number] = facts
+        if not _source_qualified(governance, row, facts):
+            continue
+        try:
+            declarations[number] = declared_blockers(
+                governance.repository, number, reader.comments(number)
+            )
+        except ValueError:
+            declarations[number] = None
+
+    # Uniqueness of the admitted native Work/Change and linked target must
+    # survive overlapping wakes. An arbitrary unqualified Issue cannot fence
+    # a separately admitted work merely by mentioning its Change.
+    admitted = {number: open_facts[number] for number in declarations}
+    changes = Counter(facts.change for facts in admitted.values() if facts.change is not None)
+    prs = Counter(facts.pr_number for facts in admitted.values() if facts.pr_number is not None)
+    refs = Counter(facts.ref for facts in admitted.values() if facts.ref is not None)
+    for number, facts in admitted.items():
+        if (
+            (facts.change is not None and changes[facts.change] > 1)
+            or (facts.pr_number is not None and prs[facts.pr_number] > 1)
+            or (facts.ref is not None and refs[facts.ref] > 1)
+        ):
+            declarations[number] = None
+
+    # Closed history is not enumerated by this normal path. Read only exact
+    # dependency targets missing from the complete open enumeration, once.
+    targets = {
+        target
+        for dependencies in declarations.values()
+        if dependencies is not None
+        for target in dependencies
+        if target is not None and target not in indexed
+    }
+    for number in sorted(targets):
+        target_row = reader.issue(number)
+        if target_row is None or not _native_issue_matches(governance, target_row, number):
+            continue
+        if target_row.get("state") == "open":
+            # Contradictory open enumeration cannot establish a winner.
+            return WakeResult(None, "incomplete")
+        if target_row.get("state") != "closed":
+            continue
+        facts = reader.evidence(target_row)
+        closed_completion[number] = qualified_dependency_completion(
+            governance, target_row, facts, number
+        )
+
+    def satisfied(number: int | None) -> bool:
+        return number is not None and closed_completion.get(number, False)
+
+    # Reachable still-admitted prerequisites of formal work take precedence
+    # over ordinary preactivation work. Traversal is finite even for cycles.
+    prerequisite_ids: set[int] = set()
+    stack = [
+        number
+        for number, facts in open_facts.items()
+        if facts.change is not None and facts.scope_qualified is True
+    ]
+    visited: set[int] = set()
+    while stack:
+        number = stack.pop()
+        if number in visited:
+            continue
+        visited.add(number)
+        for target in declarations.get(number) or ():
+            if target is not None and target in open_facts:
+                prerequisite_ids.add(target)
+                stack.append(target)
+
+    candidates: list[tuple[int, datetime, int, WorkSelection]] = []
+    for number, facts in open_facts.items():
+        dependencies = declarations.get(number)
+        if (
+            dependencies is None
+            or not all(satisfied(target) for target in dependencies)
+            or facts.human_decision_clear is not True
+            or facts.affected_resource_clear is not True
+            or facts.source is None
+            or not _target_qualified(governance, number, facts)
+        ):
+            continue
+        needed = _needed_skill(facts)
+        if needed is None:
+            continue
+        role, skill = needed
+        selected = WorkSelection(
+            governance.repository,
+            governance.revision,
+            number,
+            facts.change,
+            role,
+            skill,
+            facts.source,
+            facts.pr_number,
+            facts.head,
+            facts.base,
+            facts.ref,
+        )
+        priority = 0 if facts.change is not None else 1 if number in prerequisite_ids else 2
+        candidates.append((priority, created_at[number], number, selected))
+    if not candidates:
+        if open_facts:
+            return WakeResult(None, "blocked")
+        return WakeResult(
+            None, "idle" if governance.idle_allowed else "no-work", governance.revision
+        )
+    selected = min(candidates, key=lambda candidate: candidate[:3])[3]
+    return WakeResult(selected, "selected")

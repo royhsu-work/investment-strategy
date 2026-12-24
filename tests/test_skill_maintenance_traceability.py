@@ -127,9 +127,8 @@ def _record_skill_proposal() -> str:
 def test_openspec_authoring_owns_skill_maintenance_declaration() -> None:
     text = _skill_text("agents/skills/openspec-change/SKILL.md")
 
-    assert "Skill maintenance traceability" in text
-    assert "Lead owns" in text
-    assert "materially affected Skill" in text
+    assert "record affected responsibilities and replacements" in text
+    assert "When materially modifying Skills" in text
 
 
 def test_openspec_review_checks_declaration_completeness() -> None:
@@ -144,7 +143,7 @@ def test_implementation_review_compares_exact_head_with_declaration() -> None:
     text = _skill_text("agents/skills/implementation-review/SKILL.md")
 
     assert "Skill maintenance traceability" in text
-    assert "exact implementation head" in text
+    assert "current exact implementation candidate" in text
     assert "differently classified" in text
 
 

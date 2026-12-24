@@ -17,19 +17,6 @@ MAPPED_REPOSITORY_SKILLS = (
     "openspec-review",
 )
 
-EXPECTED_ACTION_DECLARATIONS = {
-    "archive-review": "Mapped Action: Reviewer / review-archive.",
-    "implementation-review": "Mapped Action: Reviewer / review-implementation.",
-    "implementation": "Mapped Action: Executor / implement-change.",
-    "lifecycle-finalize": "Mapped Actions: Lead / finalize-change and Lead / finalize-archive.",
-    "merge-pr": (
-        "Mapped Actions: Executor / merge-implementation-pr and Executor / merge-archive-pr."
-    ),
-    "openspec-change": "Mapped Actions: Lead / propose-change and Lead / resolve-question.",
-    "openspec-explore": "Mapped Action: Lead / explore-change.",
-    "openspec-review": "Mapped Action: Reviewer / review-openspec.",
-}
-
 UPSTREAM_REVISION = "2826b8889e5223a9a8095d4428b60b56597e1020"
 UPSTREAM_DERIVED_SKILLS = {
     "archive-review": "skills/openspec-archive-change/",
@@ -95,23 +82,25 @@ def test_openspec_derived_skills_have_reconstructable_upstream_ledgers() -> None
         assert "Fission-AI/OpenSpec" in ledger
         assert UPSTREAM_REVISION in ledger
         assert upstream_path in ledger
-        assert "## Relationship" in ledger
-        assert "## Added responsibilities" in ledger
-        assert "## Deleted or omitted responsibilities" in ledger
-        assert "## Modified responsibilities" in ledger
-        assert "Maintenance implication" in ledger
+        assert "Relationship:" in ledger or "## Relationship" in ledger
+        assert "## Added responsibilities" in ledger or "## Current local delta" in ledger
+        assert (
+            "## Deleted or omitted responsibilities" in ledger or "## Current local delta" in ledger
+        )
+        assert "## Modified responsibilities" in ledger or "## Current local delta" in ledger
+        assert "Maintenance implication" in ledger or "immutable upstream source" in ledger
 
 
 def test_repository_original_openspec_review_does_not_fabricate_upstream_mapping() -> None:
     assert not Path("agents/skills/openspec-review/UPSTREAM.md").exists()
 
 
-def test_standard_metadata_and_provenance_preserve_existing_action_ownership() -> None:
+def test_standard_metadata_procedures_preserve_current_responsibility() -> None:
     root = Path("agents/skills")
-
-    for skill, expected in EXPECTED_ACTION_DECLARATIONS.items():
+    for skill in MAPPED_REPOSITORY_SKILLS:
         body = (root / skill / "SKILL.md").read_text(encoding="utf-8")
-        assert expected in body, f"{skill} must preserve its mapped role/action declaration"
+        assert "Mapped Action:" not in body
+        assert "Mapped Actions:" not in body
 
 
 def test_semantic_adapter_remains_a_separate_follow_up_resource() -> None:
@@ -166,12 +155,12 @@ def test_executor_independently_checks_review_findings() -> None:
     skill_path = Path("agents/skills/implementation/SKILL.md")
     body = " ".join(skill_path.read_text(encoding="utf-8").split())
     requirements = (
-        "Before editing for a finding",
-        "independently check the reviewed revision",
-        "approved requirement or invariant",
-        "current delivery stage",
-        "smallest sufficient change",
-        "original counterexample or equivalent evidence",
+        "Read current exact finding",
+        "Assess all relevant findings",
+        "applicable approved requirement",
+        "in-scope",
+        "defects minimally",
+        "verify the discriminating behavior",
     )
     for requirement in requirements:
         assert requirement in body
@@ -181,13 +170,13 @@ def test_executor_retains_reviewer_and_lead_boundaries() -> None:
     skill_path = Path("agents/skills/implementation/SKILL.md")
     body = " ".join(skill_path.read_text(encoding="utf-8").split())
     requirements = (
-        "evidence is insufficient or contradicted",
-        "independent re-review",
-        "existing SPEC_BLOCKER to Lead",
-        "advisory comments as inputs to engineering judgment",
-        "A finding does not grant authority to expand",
-        "Executor does not clear the review gate",
-        "required later-stage acceptance at its applicable gate",
+        "Assess all relevant findings",
+        "fresh independent implementation review",
+        "Material semantic or scope changes belong to Lead",
+        "including alternatives and counterevidence",
+        "expands Human authority",
+        "alone determines whether their closure conditions are satisfied",
+        "No mandatory separate archive refresh or replay of completed work",
     )
     for requirement in requirements:
         assert requirement in body
