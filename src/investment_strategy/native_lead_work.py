@@ -35,6 +35,7 @@ from investment_strategy.workflow_dispatch import (
 if TYPE_CHECKING:
     from investment_strategy.scheduled_agent_effects import (
         NativeFileEdit,
+        NativeIntegration,
         NativeResourceReader,
         NativeWorkWriter,
         NativeWriteResult,
@@ -576,6 +577,7 @@ class LeadWork:
         message: str,
         title: str,
         body: str,
+        integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
         """Persist authored exact artifact bytes and native linked Draft.
 
@@ -599,6 +601,7 @@ class LeadWork:
             tree=tree,
             files=files,
             message=message,
+            integration=integration,
         )
         if saved.status != "observed" or not isinstance(saved.identity, str):
             return saved

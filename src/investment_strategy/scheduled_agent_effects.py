@@ -105,6 +105,16 @@ class NativeFileEdit:
     content: str | None
 
 
+@dataclass(frozen=True)
+class NativeIntegration:
+    """Exact trusted-host Git resolution input, subject to existing writer authority."""
+
+    base: str
+    merge_base: str
+    tree: str
+    resolution_paths: tuple[str, ...]
+
+
 class NativeResourceReader(NativeReader, Protocol):
     def read_object(self, path: str) -> Native: ...
     def read_collection(self, path: str, identity: str) -> tuple[Native, ...]: ...
@@ -711,7 +721,10 @@ class NativeWorkWriter:
         files: tuple[NativeFileEdit, ...],
         message: str,
         test_only: bool = False,
+        integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
+        if integration is not None:
+            return NativeWriteResult("held")
         branch = _candidate_branch(selected)
         if branch is None or not message.strip() or not _valid_sha(parent) or not _valid_sha(tree):
             return NativeWriteResult("held")
@@ -721,10 +734,22 @@ class NativeWorkWriter:
             gov = self.reader.governance()
             current = self._branch_head(branch)
             remaining = self._remaining_candidate(selected, parent, current, gov)
-            if not remaining and (
-                selected.head not in (None, parent) or selected.base not in (None, gov.revision)
-            ):
+            integration_base = None
+            integrated_tree = None
+            if not remaining and selected.head not in (None, parent):
                 return NativeWriteResult("held")
+            if not remaining and selected.base not in (None, gov.revision):
+                if (
+                    selected.pr_number is None
+                    or selected.head != parent
+                    or selected.revision != gov.revision
+                    or current is None
+                ):
+                    return NativeWriteResult("held")
+                integration_base = gov.revision
+                integrated_tree = self._native_integration_tree(
+                    selected, parent, integration_base, gov
+                )
             if current is None and parent != gov.revision:
                 return NativeWriteResult("held")
             prior = self.reader.read_object(f"/git/commits/{parent}")
@@ -735,13 +760,14 @@ class NativeWorkWriter:
                 or not _valid_sha(old.get("sha"))
             ):
                 return NativeWriteResult("unknown")
-            old_tree = cast(str, old["sha"])
+            old_tree = integrated_tree or cast(str, old["sha"])
             before = self._tree(old_tree)
             expected = dict(before)
             paths = tuple(edit.path for edit in files)
             if len(set(paths)) != len(paths) or any(not _valid_repo_path(path) for path in paths):
                 return NativeWriteResult("held")
-            self._candidate_path_scope(selected, paths, test_only)
+            if integrated_tree is None:
+                self._candidate_path_scope(selected, paths, test_only)
             elements: list[dict[str, object]] = []
             blobs: dict[str, str] = {}
             for edit in files:
@@ -765,14 +791,20 @@ class NativeWorkWriter:
                     blobs[sha] = edit.content
                     expected[edit.path] = ("blob", "100644", sha)
                 elements.append({"path": edit.path, "type": "blob", "mode": "100644", "sha": sha})
-            if before == expected:
-                return NativeWriteResult("held")
-            changed = self._changed_scope(selected, before, expected, test_only)
+            if integrated_tree is None:
+                if before == expected:
+                    return NativeWriteResult("held")
+                changed = self._changed_scope(selected, before, expected, test_only)
+            else:
+                deployed = self._tree(self._commit_tree(gov.revision))
+                changed = self._integrated_scope(selected, before, expected, deployed, test_only)
             if current not in (None, parent) and not remaining:
                 candidate = self.reader.read_object(f"/git/commits/{current}")
                 if (
                     candidate.get("message") != message
-                    or not self._candidate_revision_matches(candidate, current, parent, tree)
+                    or not self._candidate_revision_matches(
+                        candidate, current, parent, tree, integration_base
+                    )
                     or self._tree(tree) != expected
                 ):
                     return NativeWriteResult("unknown")
@@ -783,6 +815,8 @@ class NativeWorkWriter:
                     commit=current,
                     test_only=test_only,
                     changes=changed,
+                    integration_base=integration_base,
+                    integrated_tree=integrated_tree,
                 )
             if self.ref_update_protected is None or not self.ref_update_protected(
                 selected, branch, current
@@ -794,6 +828,8 @@ class NativeWorkWriter:
                 "tree": tree,
                 "changed_paths": paths,
                 "test_only": test_only,
+                "integration_base": integration_base,
+                "integrated_tree": integrated_tree,
             }
             # Blobs and trees are immutable content-addressed data. Rewriting
             # equivalent bytes cannot move a ref or publish an extra semantic
@@ -848,17 +884,15 @@ class NativeWorkWriter:
                 observed_tree = self._tree(tree)
             if observed_tree != expected:
                 return NativeWriteResult("unknown")
-            result = self._object_write(
-                selected,
-                "create_commit",
-                {
-                    "repository_full_name": repo,
-                    "parent_sha": parent,
-                    "tree_sha": tree,
-                    "message": message,
-                },
-                intent,
-            )
+            params: dict[str, object] = {
+                "repository_full_name": repo,
+                "parent_sha": parent,
+                "tree_sha": tree,
+                "message": message,
+            }
+            if integration_base is not None:
+                params["additional_parent_shas"] = [integration_base]
+            result = self._object_write(selected, "create_commit", params, intent)
             last_response = result.response
             if result.status != "observed" or not isinstance(result.identity, str):
                 # A lost commit response cannot prove an unattached object SHA.
@@ -868,7 +902,7 @@ class NativeWorkWriter:
             commit = result.identity
             native = self.reader.read_object(f"/git/commits/{commit}")
             if native.get("message") != message or not self._candidate_revision_matches(
-                native, commit, parent, tree
+                native, commit, parent, tree, integration_base
             ):
                 return NativeWriteResult("unknown", response=result.response)
             return self._save_candidate_ref(
@@ -878,6 +912,8 @@ class NativeWorkWriter:
                 commit=commit,
                 test_only=test_only,
                 changes=changed,
+                integration_base=integration_base,
+                integrated_tree=integrated_tree,
             )
         except (OSError, ValueError):
             return NativeWriteResult("unknown", response=last_response)
@@ -890,7 +926,10 @@ class NativeWorkWriter:
         tree: str,
         commit: str,
         test_only: bool = False,
+        integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
+        if integration is not None:
+            return NativeWriteResult("held")
         if _candidate_branch(selected) is None:
             return NativeWriteResult("held")
         try:
