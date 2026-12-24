@@ -1,6 +1,6 @@
-## MODIFIED Requirements
+## ADDED Requirements
 
-### Requirement: Governance rule categories have one authoritative surface
+### Requirement: Governance authority has one owner per native work responsibility
 
 Normative governance SHALL be read from current default branch. Canonical OpenSpec and approved material artifacts own meaning; repository executable chooser owns deterministic selection; existing trusted writer owns exact native authorization and mutation; native work facts own observable progress, skills own procedures and Lead/Reviewer/Executor own semantic responsibility, Human owns reserved decisions. No prose topology, persisted route, second selector, mailbox, or carrier progress authority. Human-readable views SHALL remain derived/non-authoritative and cannot grant progress or authority. Quality and trusted exact review remain independent; external cadence is transport only. README is orientation, agents/AGENTS.md shared execution invariants, applicable Skill procedure, current default-branch executable chooser selection, trusted writer actual mutation authorization and observation, OpenSpec approved meaning, external product schedule cadence. A consumer MUST reuse the applicable authoritative evidence rather than reproduce the same normative decision; documentation SHALL link to owners and avoid copy synchronization. Source tests verify behavior rather than prose topology.
 
@@ -15,6 +15,101 @@ Normative governance SHALL be read from current default branch. Canonical OpenSp
 - WHEN invoked by the authorized writer
 - THEN it performs only that exact allowed operation and returns actual observations
 - AND no independent workflow, progress metadata, approval or successor comes from the actuator.
+
+### Requirement: Repository Skills preserve standard anatomy and bounded responsibility provenance
+
+Every repository-authored Skill package under `agents/skills/` that is consumed as a Skill SHALL provide a `SKILL.md` with YAML frontmatter containing at least a stable `name` and a trigger-oriented `description` consistent with the Skill's actual bounded responsibility. Adding standard Skill metadata MUST NOT itself expand selection, responsibility authority, Human authority, or approved work semantics.
+
+When a repository Skill materially derives from, adapts, decomposes, or composes behavior from an actual upstream Skill, the repository SHALL keep reproducible Skill-local provenance identifying the upstream repository, exact Skill path, and immutable upstream revision inspected. That provenance SHALL classify the local relationship and SHALL record every material local Add, Delete-or-omit, and Modify responsibility difference with a concrete repository policy, role split, environment/tool, or ownership reason and a maintenance implication.
+
+A repository-original Skill with no actual upstream Skill equivalent MUST NOT invent an upstream mapping merely to satisfy provenance uniformity. Reusable upstream responsibility moved to another local owner SHALL identify that owner rather than appearing as an unexplained omission.
+
+#### Scenario: Mapped repository Skill lacks standard frontmatter
+
+- GIVEN a repository-authored mapped Skill has executable work procedure content
+- AND its `SKILL.md` does not contain required YAML frontmatter with `name` and `description`
+- WHEN repository Skill-conformance regression evaluates the Skill
+- THEN the Skill fails structural conformance
+- AND the repository does not treat historical routing metadata elsewhere as a substitute for standard Skill anatomy
+
+#### Scenario: Standard metadata preserves existing responsibility authority
+
+- GIVEN an applicable work Skill receives standard `name` and `description` frontmatter
+- WHEN the normalized Skill is consumed by Scheduled-Agent execution
+- THEN its applicable procedure, responsibility, approved scope and evidence meaning remain governed by the current default branch and appropriate Skill; no selection or effect authority derives from metadata
+- AND the metadata does not create a new selection mechanism or broaden the Skill's legal mutation scope
+
+#### Scenario: OpenSpec-derived Skill records immutable responsibility provenance
+
+- GIVEN a repository Skill materially adapts an upstream OpenSpec Skill
+- WHEN its provenance is inspected
+- THEN the record identifies the upstream repository, exact Skill path, and immutable revision
+- AND it classifies the local relationship such as semantic adaptation or repository-specific composition
+- AND every material local addition, omission, or modification states the concrete reason and maintenance implication
+
+#### Scenario: Upstream responsibility is intentionally decomposed across repository owners
+
+- GIVEN an upstream Skill responsibility is split across repository Lead, Reviewer, Executor, automation, or multiple mapped Skills
+- WHEN the local delta ledger records that difference
+- THEN it identifies the exact local owner of each moved responsibility
+- AND explains the repository role/stage or environment reason for the decomposition
+- AND the decomposition is not represented as unexplained upstream drift
+
+#### Scenario: Repository-original Skill has no upstream equivalent
+
+- GIVEN a repository Skill implements a repository-specific responsibility with no actual upstream Skill equivalent
+- WHEN provenance requirements are evaluated
+- THEN the repository records or classifies it as repository-original where needed for maintenance
+- AND it does not fabricate an upstream path, commit, or semantic mapping
+
+#### Scenario: Future upstream refresh can distinguish intentional local deltas
+
+- GIVEN a later maintainer compares a repository Skill with a newer upstream Skill revision
+- WHEN they inspect the Skill-local provenance and delta ledger
+- THEN they can distinguish unchanged upstream responsibility from intentional local additions, omissions, and modifications
+- AND unexplained differences remain review findings rather than being accepted as historical customization
+
+### Requirement: Independent implementation review findings bind approved scope and observable closure
+
+For independent implementation review, every blocking Finding SHALL identify (1) the violated Human-approved requirement or currently applicable invariant, (2) reproducible or inspectable evidence tied to the exact reviewed revision, (3) the delivery stage and gate whose current exit criterion is unsatisfied, and (4) an observable, testable closure condition. The Reviewer MUST separate a demonstrated defect from a suggested implementation mechanism and MUST evaluate an alternate implementation or valid counterevidence against the same original closure condition. A suggestion or advisory improvement MUST NOT become an additional binding requirement without an approved semantic/scope change.
+
+For Executor, a Reviewer Finding SHALL be independently checked against approved meaning, exact evidence and the applicable delivery stage before code or Skill changes. Executor SHALL correct only substantiated, in-scope defects with the smallest sufficient implementation and SHALL verify the original failure/counterexample or equivalent evidence. Executor MUST retain contradictory evidence or a demonstrated alternative in the existing review record for independent Reviewer adjudication and MUST NOT self-clear Reviewer PASS. If correction requires materially changing approved semantics, responsibility or scope, Executor MUST stop and return the material question to Lead for authorized semantic correction and renewed independent semantic acceptance before implementation resumes. Existing exact-head review, required downstream checks, non-idempotent no-replay, and mutation authorization remain in force.
+
+#### Scenario: Current materialization preimage contradicts the requested write
+
+- GIVEN the currently reviewed materialization requests a path whose intended exact preimage does not match current observed content, as in PR #455
+- WHEN Reviewer judges the relevant materialization/safety gate
+- THEN the mismatched preimage is a substantiated `CONTRADICTORY` condition and the original actual preimage and requested-effect evidence are preserved
+- AND zero unauthorized Git mutations are accepted as closure
+- AND Reviewer does not require a preferred alternative mechanism if an independently proven correction satisfies the same invariant and closure condition
+
+#### Scenario: RED-stage diagnostic is assessed at its own stage boundary
+
+- GIVEN an approved RED-stage counterexample is under review, as in PR #453
+- WHEN the observed failure is the intended failure caused by the missing target behavior
+- THEN Reviewer evaluates that RED evidence against RED's exit criterion
+- AND Reviewer MUST NOT block RED merely because later GREEN, regression, type-check or merge gates have not yet completed
+- AND those later-stage gates remain mandatory at their own applicable boundaries
+
+#### Scenario: Historical UNKNOWN does not grant replay or perpetual unrelated blockage
+
+- GIVEN an earlier accepted non-idempotent Effect has an unresolved historical `UNKNOWN`, as in Issue #435
+- AND a separately authorized correction is proposed without replaying that original Effect
+- WHEN Reviewer considers whether the historical uncertainty blocks the correction
+- THEN the original non-idempotent Effect remains subject to no-replay and no unfounded inference of completion or absence is made
+- AND a blocking Finding identifies the concrete currently conflicting target/effect and observable release condition rather than relying only on hypothetical historical uncertainty
+- AND the affected unresolved effect remains under its actual no-replay and applicable authority/postcondition boundary
+
+#### Scenario: Executor produces counterevidence or a valid alternative repair
+
+- GIVEN Reviewer has recorded a blocking Finding with an approved invariant, exact revision, stage and observable closure condition
+- AND Executor independently verifies the evidence and produces either an in-scope alternative fix or counterevidence
+- WHEN implementation is submitted for independent re-review
+- THEN the Reviewer adjudicates against the original closure condition, not a newly preferred mechanism
+- AND Executor does not mark its own Finding resolved or expand the scope
+- AND any material spec or approved-scope change is returned to Lead for authorized semantic correction and renewed independent semantic review
+
+## MODIFIED Requirements
 
 ### Requirement: Reviewer and Executor use ownership boundaries during changes
 
@@ -125,99 +220,6 @@ Unsupported optional upstream mechanics such as a required external CLI, browser
 - THEN the action does not invent a new runtime dependency or fail solely because that optional facility is unavailable
 - AND it uses the pinned Skill's applicable fallback or omits the explicitly conditional facility
 
-### Requirement: Repository Skills use standard anatomy and explicit provenance
-
-Every repository-authored Skill package under `agents/skills/` that is consumed as a Skill SHALL provide a `SKILL.md` with YAML frontmatter containing at least a stable `name` and a trigger-oriented `description` consistent with the Skill's actual bounded responsibility. Adding standard Skill metadata MUST NOT itself expand selection, responsibility authority, Human authority, or approved work semantics.
-
-When a repository Skill materially derives from, adapts, decomposes, or composes behavior from an actual upstream Skill, the repository SHALL keep reproducible Skill-local provenance identifying the upstream repository, exact Skill path, and immutable upstream revision inspected. That provenance SHALL classify the local relationship and SHALL record every material local Add, Delete-or-omit, and Modify responsibility difference with a concrete repository policy, role split, environment/tool, or ownership reason and a maintenance implication.
-
-A repository-original Skill with no actual upstream Skill equivalent MUST NOT invent an upstream mapping merely to satisfy provenance uniformity. Reusable upstream responsibility moved to another local owner SHALL identify that owner rather than appearing as an unexplained omission.
-
-#### Scenario: Mapped repository Skill lacks standard frontmatter
-
-- GIVEN a repository-authored mapped Skill has executable work procedure content
-- AND its `SKILL.md` does not contain required YAML frontmatter with `name` and `description`
-- WHEN repository Skill-conformance regression evaluates the Skill
-- THEN the Skill fails structural conformance
-- AND the repository does not treat historical routing metadata elsewhere as a substitute for standard Skill anatomy
-
-#### Scenario: Standard metadata preserves existing responsibility authority
-
-- GIVEN an applicable work Skill receives standard `name` and `description` frontmatter
-- WHEN the normalized Skill is consumed by Scheduled-Agent execution
-- THEN its applicable procedure, responsibility, approved scope and evidence meaning remain governed by the current default branch and appropriate Skill; no selection or effect authority derives from metadata
-- AND the metadata does not create a new selection mechanism or broaden the Skill's legal mutation scope
-
-#### Scenario: OpenSpec-derived Skill records immutable responsibility provenance
-
-- GIVEN a repository Skill materially adapts an upstream OpenSpec Skill
-- WHEN its provenance is inspected
-- THEN the record identifies the upstream repository, exact Skill path, and immutable revision
-- AND it classifies the local relationship such as semantic adaptation or repository-specific composition
-- AND every material local addition, omission, or modification states the concrete reason and maintenance implication
-
-#### Scenario: Upstream responsibility is intentionally decomposed across repository owners
-
-- GIVEN an upstream Skill responsibility is split across repository Lead, Reviewer, Executor, automation, or multiple mapped Skills
-- WHEN the local delta ledger records that difference
-- THEN it identifies the exact local owner of each moved responsibility
-- AND explains the repository role/stage or environment reason for the decomposition
-- AND the decomposition is not represented as unexplained upstream drift
-
-#### Scenario: Repository-original Skill has no upstream equivalent
-
-- GIVEN a repository Skill implements a repository-specific responsibility with no actual upstream Skill equivalent
-- WHEN provenance requirements are evaluated
-- THEN the repository records or classifies it as repository-original where needed for maintenance
-- AND it does not fabricate an upstream path, commit, or semantic mapping
-
-#### Scenario: Future upstream refresh can distinguish intentional local deltas
-
-- GIVEN a later maintainer compares a repository Skill with a newer upstream Skill revision
-- WHEN they inspect the Skill-local provenance and delta ledger
-- THEN they can distinguish unchanged upstream responsibility from intentional local additions, omissions, and modifications
-- AND unexplained differences remain review findings rather than being accepted as historical customization
-
-### Requirement: Implementation review findings stay within approved scope and stage-specific closure
-
-For independent implementation review, every blocking Finding SHALL identify (1) the violated Human-approved requirement or currently applicable invariant, (2) reproducible or inspectable evidence tied to the exact reviewed revision, (3) the delivery stage and gate whose current exit criterion is unsatisfied, and (4) an observable, testable closure condition. The Reviewer MUST separate a demonstrated defect from a suggested implementation mechanism and MUST evaluate an alternate implementation or valid counterevidence against the same original closure condition. A suggestion or advisory improvement MUST NOT become an additional binding requirement without an approved semantic/scope change.
-
-For Executor, a Reviewer Finding SHALL be independently checked against approved meaning, exact evidence and the applicable delivery stage before code or Skill changes. Executor SHALL correct only substantiated, in-scope defects with the smallest sufficient implementation and SHALL verify the original failure/counterexample or equivalent evidence. Executor MUST retain contradictory evidence or a demonstrated alternative in the existing review record for independent Reviewer adjudication and MUST NOT self-clear Reviewer PASS. If correction requires materially changing approved semantics, responsibility or scope, Executor MUST stop and return the material question to Lead for authorized semantic correction and renewed independent semantic acceptance before implementation resumes. Existing exact-head review, required downstream checks, non-idempotent no-replay, and mutation authorization remain in force.
-
-#### Scenario: Current materialization preimage contradicts the requested write
-
-- GIVEN the currently reviewed materialization requests a path whose intended exact preimage does not match current observed content, as in PR #455
-- WHEN Reviewer judges the relevant materialization/safety gate
-- THEN the mismatched preimage is a substantiated `CONTRADICTORY` condition and the original actual preimage and requested-effect evidence are preserved
-- AND zero unauthorized Git mutations are accepted as closure
-- AND Reviewer does not require a preferred alternative mechanism if an independently proven correction satisfies the same invariant and closure condition
-
-#### Scenario: RED-stage diagnostic is assessed at its own stage boundary
-
-- GIVEN an approved RED-stage counterexample is under review, as in PR #453
-- WHEN the observed failure is the intended failure caused by the missing target behavior
-- THEN Reviewer evaluates that RED evidence against RED's exit criterion
-- AND Reviewer MUST NOT block RED merely because later GREEN, regression, type-check or merge gates have not yet completed
-- AND those later-stage gates remain mandatory at their own applicable boundaries
-
-#### Scenario: Historical UNKNOWN does not grant replay or perpetual unrelated blockage
-
-- GIVEN an earlier accepted non-idempotent Effect has an unresolved historical `UNKNOWN`, as in Issue #435
-- AND a separately authorized correction is proposed without replaying that original Effect
-- WHEN Reviewer considers whether the historical uncertainty blocks the correction
-- THEN the original non-idempotent Effect remains subject to no-replay and no unfounded inference of completion or absence is made
-- AND a blocking Finding identifies the concrete currently conflicting target/effect and observable release condition rather than relying only on hypothetical historical uncertainty
-- AND the affected unresolved effect remains under its actual no-replay and applicable authority/postcondition boundary
-
-#### Scenario: Executor produces counterevidence or a valid alternative repair
-
-- GIVEN Reviewer has recorded a blocking Finding with an approved invariant, exact revision, stage and observable closure condition
-- AND Executor independently verifies the evidence and produces either an in-scope alternative fix or counterevidence
-- WHEN implementation is submitted for independent re-review
-- THEN the Reviewer adjudicates against the original closure condition, not a newly preferred mechanism
-- AND Executor does not mark its own Finding resolved or expand the scope
-- AND any material spec or approved-scope change is returned to Lead for authorized semantic correction and renewed independent semantic review
-
 ### Requirement: Test-first delivery and independent engineering review preserve observable behavior
 
 For executable feature or defect-correction work, Executor SHALL use the repository-owned TDD procedure to develop one observable behavior at a time through a relevant public test seam: a test with independently derived expected behavior, an intended target RED before implementation, and the minimum sufficient implementation yielding GREEN. The next behavior cycle SHALL follow the prior cycle rather than batching tests and implementation horizontally. A test double SHALL preserve the contract of the substituted boundary; implementation-coupled tests SHALL NOT be used as a substitute for relevant observable behavior coverage.
@@ -293,3 +295,21 @@ Within the affected scope, tests SHALL be retained, rewritten, consolidated or r
 **Reason:** Normal CarrierPlan/mailbox lifecycle is retired, not renamed. The replacement scheduled-agent-workflow native-effects and replacement requirements preserve the real missing-capability, exact authorization, unknown/no-replay and observed postcondition boundaries.
 
 **Migration:** Reconcile genuinely unresolved affected native effects, stop obsolete normal producer/writers and delete dependent control paths. Historical evidence remains immutable. Independent engineering review and Test First remain governed by their existing requirements.
+
+### Requirement: Governance rule categories have one authoritative surface
+
+**Reason:** Old Action/role derivation, carrier plan and structured consequence consumers are retired. Preserve one authoritative owner, current default-branch governance, shared rule ownership, non-authoritative views and transport, and proportionality through the adopted native owner mapping and existing repository-governance requirements.
+
+**Migration:** Replace only at the first actual activation with the complete adopted requirement `Governance authority has one owner per native work responsibility` in ADDED; retain immutable history and all still-applicable guarantees.
+
+### Requirement: Repository Skills use standard anatomy and explicit provenance
+
+**Reason:** Retire mapped Action authority as a Skill metadata contract. Preserve all ordinary standard anatomy and provenance guarantees; the approved scenario changes the authority vocabulary to actual bounded responsibility and explicitly denies metadata selection/effect authority.
+
+**Migration:** Replace only at the first actual activation with the complete adopted requirement `Repository Skills preserve standard anatomy and bounded responsibility provenance` in ADDED; retain immutable history and all still-applicable guarantees.
+
+### Requirement: Implementation review findings stay within approved scope and stage-specific closure
+
+**Reason:** Retire accepted-materialization manifest as prerequisite/authority. Preserve current intended exact preimage contradiction, original actual observations, zero unauthorized writes, evidence-based finding closure, RED-stage and historical UNKNOWN handling.
+
+**Migration:** Replace only at the first actual activation with the complete adopted requirement `Independent implementation review findings bind approved scope and observable closure` in ADDED; retain immutable history and all still-applicable guarantees.
