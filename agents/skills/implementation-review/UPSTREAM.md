@@ -46,3 +46,10 @@ Maintenance implication: any future upstream verify-and-fix behavior must remain
 Reason: at-least-once scheduled execution, later PR changes, and newer material Human input require stale-review protection.
 
 Maintenance implication: reassess upstream verification changes against exact-head coverage, contradiction handling, and the shared consequential-boundary invariant, not only checklist similarity.
+
+## Native current-work local divergence (Task 4)
+
+The historical integration above is retained as upstream adaptation provenance, not current procedure.
+The prospective adopted Skill replaces Action/occurrence/checkpoint/READY routing and formal-delivery
+requirements with current native candidate, exact verification, independent finding correction and
+actual applicable review. The upstream source identity and responsibility separation remain unchanged.

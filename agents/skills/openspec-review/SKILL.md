@@ -5,7 +5,7 @@ description: Reviewer procedure for independent exact-revision OpenSpec semantic
 
 # OpenSpec Review
 
-Mapped Action: Reviewer / review-openspec.
+Use when the current-work chooser selects independent semantic assessment of this Change.
 
 When openspec/config.yaml declares schema: spec-driven, load
 agents/skills/skill-creator/SKILL.md, agents/skills/skill-creator/references/repository-governance.md,
@@ -16,6 +16,10 @@ Fresh-read the current default branch, Issue/Change/PR, exact proposed revision,
 design, tasks, Human input, and exact-R validation. The semantic baseline B is the exact baseline, and the reviewed
 target is R; a bookkeeping-only revision does not advance or invalidate B. Mechanical validation
 alone does not create semantic acceptance, even when strict validation passes.
+
+When the approved final candidate contains the archive rather than active artifacts, evaluate
+the same complete Change in its actual archive path and canonical delta. Use
+`agents/skills/archive-review/SKILL.md` for applicable canonical evidence, without a separate gate.
 
 ## Semantic-proof loop
 
@@ -44,8 +48,8 @@ tasks -> design -> specs -> proposal
 proposal -> specs -> design -> tasks
 Both directions must be complete before PASS. Check scope, scenarios, safety invariants, design
 trade-offs, task traceability, and Skill maintenance traceability. An undeclared material Skill,
-differently classified material change, or Formatting drift is a finding. Review material semantic
-changes in (B, R] and do not substitute a historical PASS.
+differently classified material change, or Formatting drift is a finding. Review the complete current material meaning and cumulative unreviewed deltas in (B, R];
+reuse a previously qualified assessment only where its reviewed meaning is still applicable.
 
 If an exact same-Issue Explore result and supporting source/evidence are applicable, dereference and
 preserve them before review; this is not a re-run of Explore. Missing, contradictory, stale, or
@@ -54,16 +58,21 @@ unqualified evidence is a finding or blocked result.
 Reviewer symmetry is an independent predicate. A retained or additional mechanism without an exact
 current requirement, concrete safety property, or demonstrated failure mode is an existing
 `FINDINGS`. A removal, reuse, consolidation, or existing ownership layer that is sufficient while
-a new mechanism remains is also an existing FINDINGS; the executable model routes that result
-through `resolve-question`. No new Action, Result, routing state, or review-result type is needed.
+a new mechanism remains is a substantiated finding. Lead evaluates and corrects material meaning in the same Issue and Change.
 
-Return one structured PASS, FINDINGS, HUMAN_DECISION_REQUIRED, NO_GO, or BLOCKED result with exact
-revision and evidence. The executable model derives the next Action; Reviewer does not choose routing,
-mutate the repository, or execute a successor.
+Record the independent assessment of the exact current Issue/Change/PR, base, reviewed revision,
+full scope and findings in the existing native review evidence through the narrow writer
+(`native_review_work.persist_review`). The trusted host that obtains the independent clean Reviewer
+execution binds the actual reviewed source and report to its author and reviewer sources; shared
+Connector login does not prove or disprove independence. No author can manufacture this provenance.
+Mechanical Strict evidence is separate. A bookkeeping-only change retains semantic applicability,
+but actual material change needs fresh review. Missing or contradictory evidence is not PASS.
+The current-work chooser observes the findings or applicable assessment on the next wake; Reviewer
+does not edit its own target, select work, or publish a candidate.
 
 ## Conditional repository Skill composition
 
-When this Action materially creates or modifies a repository Skill, conditionally compose:
+When the proposed work materially creates or modifies a repository Skill, conditionally compose:
 `agents/skills/skill-creator/SKILL.md`
 and `agents/skills/skill-creator/references/repository-governance.md`.
 This repository Skill guidance is procedural input, not runtime authority.

@@ -59,28 +59,12 @@ Taiwan EOD market-data infrastructure 已合併至 `main`，目前作為 reposit
 
 Repository 使用 OpenSpec + GitHub Issue/PR 進行規格驅動開發。README 只提供 Human/contributor 導覽，不複製 Scheduled-Agent runtime protocol 或 lifecycle topology。
 
-**Authoritative Scheduled-Agent shared runtime governance** is in default-branch agents/AGENTS.md;
-the Human-readable Action projection is in agents/workflow.md; semantic Role authority is in
-agents/roles/*.md; and action procedure is in agents/skills/*. OpenSpec authoring conventions are in
-openspec/config.yaml and approved capability requirements are in openspec/specs/*. README is Human/
-contributor orientation and does not duplicate the runtime protocol or lifecycle topology.
-
-Canonical current workflow state is Issue lifecycle + immutable Change + action:<action>. Role is
-derived as role_for(Action). The executable Action model, fresh application reauthorization, exact
-postconditions, and stale/replay/no-rewind/fail-closed guards are repository-owned. The mapped Role
-and Skill perform one Action per wake; application persists the derived successor or terminal state,
-and a later wake executes any successor.
-
-External Scheduled Task slot count, topology, cadence, notification, and associated-conversation
-configuration are product/deployment configuration. The repository governs bootstrap and bounded
-dispatch behavior. The Asia/Taipei daily shard is transport/audit only and is not workflow state.
-
-Implementation review PASS and archive review PASS select review-implementation and the explicit merge-implementation-pr and
-merge-archive-pr Actions. Exact-R validation, content-addressed ingress, WIP=1, finish-first,
-Human authority, independent review, exact-head merge safety, and mutation-carrier separation remain
-required. WIP limits execution, not the number of open formal Changes; suspended work keeps its
-identity and progress until its prerequisites are satisfied. Detailed semantics belong to the default-branch governance, role, Skill, OpenSpec, and
-workflow projection files; README does not redefine them.
+Current default-branch agents/AGENTS.md owns shared governance; agents/workflow.md is a
+derived overview, agents/roles and agents/skills own semantic responsibilities and procedures.
+The normal host calls `scheduled_agent_work_mode_wake.run_normal_wake` once for a manual
+message or later enabled schedule. It observes actual current native work, selects at most one
+useful responsibility and uses the single NativeWorkWriter for qualified effects.
+OpenSpec config (openspec/config.yaml) and canonical/approved Change specifications own approved meaning.
 
 ## OpenSpec lifecycle
 
@@ -320,7 +304,7 @@ Request-boundary rejection 不屬於這個 envelope，因為 application 尚未�
 - `.github/workflows/backtest.yml`：analytical Backtest orchestration scaffold；不含 fill simulation。
 - `.github/workflows/quality.yml`：`uv run pytest`、`ruff check`、`ruff format --check`、`mypy src tests`。
 - `.github/workflows/openspec-validate.yml`：執行 `openspec list` 與 project-level `openspec validate --all --strict --json --no-interactive`，不綁定已 archived change；對 exact-revision mechanical gate，workflow 先決定 target revision/repository、checkout 該 target、以 `git rev-parse HEAD` 驗證實際 validator `HEAD` 等於 target，並把 target/checkout identity 寫入 job log/summary 後才執行 strict validation。`run.head_sha` 只是 association metadata，單獨使用是 insufficient checkout proof；PR synthetic merge revision validation 不等於不同 PR head 的 exact-head validation。此 mechanical PASS 不自行建立或刷新 semantic acceptance。
-- `.github/workflows/openspec-archive.yml`：state-driven archive automation；詳細 classifier/request/linkage/carrier behavior 見上方 orientation 與 workflow/tests。
+- Canonical archive preparation is part of the reviewed current candidate, not a separate triggered writer.
 
 Generated analytical results 應上傳 Actions Artifacts，不 commit 回 repository。Production strategy/workflow activation 保持 deferred。
 
@@ -351,13 +335,6 @@ openspec validate --all --strict --json --no-interactive
 - execution/fill/portfolio state
 
 The default-branch merge is the activation boundary. An unmerged governance PR is review target/input
-and must not govern its own current invocation. A run head_sha is association metadata; validator
+and must not govern its own current invocation. A run head_sha is association metadata and insufficient as checkout proof; validator
 checkout `HEAD` and exact target identity are the checkout proof, and synthetic merge validation
 is not exact-head validation for another PR head.
-
-The current runtime contract is Role = role_for(Action): review-implementation PASS and review-archive
-PASS select merge-implementation-pr and merge-archive-pr. A run head_sha is association metadata;
-validator checkout `HEAD` and exact target identity are checkout proof, and synthetic merge
-validation is not exact-head validation for another PR head. The default-branch merge is the
-activation boundary, so an unmerged governance PR is review target/input and must not govern its own
-current invocation.

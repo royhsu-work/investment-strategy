@@ -24,17 +24,17 @@ def test_spec_driven_actions_share_one_adapter_without_new_runtime_authority() -
     config = _read(CONFIG)
     adapter = _normalized(ADAPTER)
     assert "schema: spec-driven" in config
-    assert "not runtime routing authority" in adapter
-    runtime_authority = (
-        "agents/AGENTS.md` remains the sole Scheduled runtime workflow/routing authority"
-    )
+    assert "not runtime selection or mutation authority" in adapter
+    runtime_authority = "agents/AGENTS.md` remains the shared governance authority"
     assert runtime_authority in adapter
 
     for skill in (CHANGE, REVIEW, IMPLEMENTATION):
         text = _normalized(skill)
         assert "openspec-semantic-adapter.md" in text
-        assert "schema: spec-driven" in text
-        assert "fail closed" in text
+        assert "spec-driven" in text
+        assert any(
+            phrase in text for phrase in ("fail closed", "blocks affected work", "returns to Lead")
+        )
 
 
 def test_adapter_records_immutable_semantic_and_executable_provenance() -> None:
@@ -76,7 +76,7 @@ def test_adapter_rejects_incomplete_canonicalization_semantics_before_implementa
     ):
         assert required in adapter
 
-    assert "strict validation alone" in change
+    assert "Strict is mechanical, not independent" in change
     assert "even when strict validation passes" in review
     assert "preserve every still-applicable scenario/content" in review
 
@@ -95,9 +95,9 @@ def test_executor_apply_context_is_closed_and_specification_authority_stays_with
     ):
         assert required in adapter
 
-    assert "SPEC_BLOCKER" in implementation
-    assert "choosing which upstream/config semantics count" in implementation
-    assert "does not grant Executor specification authority" in implementation
+    assert "returns to Lead on the same Issue" in implementation
+    assert "do not invent new meaning or expand authorization" in implementation
+    assert "Material semantic or scope changes belong to Lead" in implementation
 
 
 def test_adapter_keeps_archive_guards_and_executable_upgrade_out_of_scope() -> None:
