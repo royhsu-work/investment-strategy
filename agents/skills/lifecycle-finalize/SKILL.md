@@ -1,72 +1,45 @@
 ---
 name: lifecycle-finalize
-description: Lead procedure for finalize-change and finalize-archive lifecycle preparation and terminal evidence.
+description: Lead verifies actual native delivery, remaining obligations and qualified cleanup before closing the original coordination Issue.
 ---
 
-# Lifecycle Finalize
+# Coordination Completion
 
-Mapped Actions: Lead / finalize-change and Lead / finalize-archive.
+Read the same selected Issue/Change, native actual merged PR/commit and default-branch ancestry,
+canonical spec and intact archived history, approved obligations, required tracker and current
+Human decisions. The current reader establishes actual delivery facts; do not use a historical
+Action result or routing label as completion evidence.
 
-Fresh-read the current Issue/Change, PR/ref state, OpenSpec status, implementation/archive evidence,
-Human input, and exact gates. For finalize-change, determine whether more approved implementation is
-required or whether the Change is ready for independent archive review. For finalize-archive, verify
-the Change is complete and archive terminal evidence is ready.
+A genuinely missing or deficient canonical delta or approved implementation belongs to ordinary
+same-Change correction and independent review, not an obligatory separate Archive PR or refresh.
+Do not repeat a completed merge.
 
-Archive preparation owns semantic completeness, exact Change/Issue linkage, non-closing linkage,
-Archive preparation does not perform normal PR merge mutation.
-archive preparation is a Lead-only semantic step with no duplicate Change, PR, lifecycle state, recovery state, or control mailbox.
-deterministic cleanup obligations, and the evidence needed by Reviewer / review-archive. It does not
-perform normal PR merge mutation. A premature close or ambiguous cleanup condition is blocked.
+Observe workflow-owned temporary refs. Only a qualified native deletion that protects the actual
+preimage and proves absence of active PR/use and uniquely required commits is permissible. If
+retention is substantively justified, record the exact current branch/head and reason on this
+Issue via the existing evidence writer (`Retain ref: <branch>@<sha>` followed by a `Reason:` line).
+The trusted domain owner must establish actual applicability of the reason. Never force-delete
+or assume unsupported deletion succeeded. Unclear mandatory cleanup remains unresolved. If a genuinely required missing tracker can be
+created under an existing qualified same-Issue decision, use the existing writer's
+`create_related_issue` operation and verify its actual native identity. Otherwise hold only this
+affected outcome. The chooser selects Lead only for a concrete authorized actionable remaining
+operation or fully satisfied closure preconditions; mere incomplete cleanup/tracker facts are not
+runnable work.
 
-For `finalize-change`, return `spec-blocker` only when fresh evidence proves a material specification, canonicalization, or lifecycle-contract defect outside the action's local repair authority; the executable model derives `resolve-question`. A progressing archive wait, known semantic-neutral mechanical recovery, genuine Human-reserved decision, or ambiguous evidence keeps its existing action-local or fail-closed handling. `spec-blocker` is not a generic recovery state.
+When actual implementation, canonical history, mandatory trackers and qualified cleanup are
+complete, call `NativeWorkWriter.close_formal`. Confirm the original Issue is closed as
+completed. On unknown response re-read the same native Issue; do not replay conflicting effects.
+A nonformal disposition is not implementation fulfillment. The next fresh chooser releases only
+the dependencies whose actual required outcome is fulfilled.
 
-Return one structured `spec-blocker`, `archive-ready`, `more-implementation-required`,
-`lifecycle-complete`, `human-decision-required`, `no-go`, or `blocked` result. The executable model derives
-`review-archive`, `implement-change`, `finalize-archive`, or terminal state; the successor executes
-only on a later wake.
+A claimed already-closed Issue is not settlement. Reconstruct the qualifying current native
+close/reopen provenance and applicable actual scope/cleanup/canonical obligations. The latest
+source-qualified direct completed close after the observed merge can corroborate settled delivery
+without rereading expired historical CI. Actor identity alone or a premature/mismatched close
+cannot do so; when settlement provenance is unavailable, rely only on ordinary available exact
+proof and current fulfilled obligations. Applicable remaining material correction, Human question
+or required tracker prevents formal completion; hold only the affected prerequisite and never
+reopen as an automatic retry.
 
-The lifecycle result is evidence, not runtime state. Do not create a duplicate Change, PR, lifecycle
-state, recovery state, or control mailbox. There is no duplicate Change, PR, lifecycle state, recovery
-state, or control mailbox. Optional or deferred prose is not a lifecycle obligation.
-
-## Archive activation carrier
-
-For `finalize-change` returning `archive-ready`, fresh-read exact archive evidence before selecting
-effects:
-
-- If no exact successful archive workflow run and archive branch head are present for the current
-  default-branch revision, request the invocation-local five-line `ARCHIVE_REQUEST` evidence comment
-  and one `workflow-dispatch` effect. The dispatch must use `openspec-archive.yml`, the current
-  default branch, exact current revision, and request key
-  `archive-<coordination-issue>-<revision>`.
-- If the exact archive run already produced the archive branch at the expected head, do not request
-  another archive comment or workflow dispatch. Return `archive-ready` with only the missing
-  `pull-request-create` mutation.
-
-The archive PR creation effect must bind all carrier identity:
-`head=agent/archive-<change>`, `expected_head_sha=<fresh archive branch head>`,
-`base=<current default branch>`, and the current default-branch revision observed by the
-application. Use a non-draft title and the exact non-closing archive body:
-
-```text
-Archive OpenSpec change `<change>`.
-
-This pull request is the repository-owned final archive snapshot. Its non-closing linkage preserves traceability while the coordination Issue remains open; independent Reviewer PASS, unchanged-head verification, current gates, and Lead terminal finalization remain required.
-
-Refs #<coordination-issue>
-```
-
-The application must verify the exact archive branch SHA, default-branch ref and SHA, repository
-identity, title, body, draft state, open/non-merged state, and absence of an existing PR before
-creating the carrier; it must then re-read and verify the same postcondition.
-
-For `finalize-archive`, verify the archive PR is the exact non-closing carrier, the independent
-Reviewer PASS and current gates are fresh, the expected head is unchanged, and cleanup is
-deterministic before returning `lifecycle-complete`.
-
-## Conditional staged-delivery composition
-
-When deciding implementation or archive readiness for a staged Change, load
-agents/skills/openspec-delivery/SKILL.md as procedural input. Prevent completion while approved
-mandatory work remains and retain the existing MORE_IMPLEMENTATION_REQUIRED continuation; preserve
-this Action's existing finalization, archive, and terminal-result boundaries.
+For an approved staged parent outcome, use agents/skills/openspec-delivery/SKILL.md to verify
+remaining mandatory scope before closure, not as a separate lifecycle or successor.

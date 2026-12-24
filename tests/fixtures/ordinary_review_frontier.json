@@ -1,0 +1,80 @@
+{
+  "native_authorize": {
+    "action": "review-openspec",
+    "default_branch_revision": "cc37cd7db2896c94ac98e0fb9f73ce63f7e9cda0",
+    "disposition": "AUTHORIZE",
+    "issue_number": 529,
+    "request_comment_id": 7443295639,
+    "schema": "scheduled-agent-dispatch-result/v1"
+  },
+  "issue": {
+    "number": 529,
+    "title": "Formal Explore：讓既有 Forward Correction 驗證完整 test-only Manifest",
+    "body": "Change: verify-complete-test-only-forward-correction",
+    "state": "open",
+    "created_at": "2026-12-04T04:36:58Z"
+  },
+  "timeline": [
+    {
+      "id": 7443105581,
+      "event": "commented",
+      "created_at": "2026-12-05T18:24:58Z"
+    },
+    {
+      "id": 7443106210,
+      "event": "commented",
+      "created_at": "2026-12-05T18:25:00Z"
+    },
+    {
+      "id": 38334270035,
+      "event": "unlabeled",
+      "created_at": "2026-12-05T18:25:06Z",
+      "label": {
+        "name": "action:implement-change",
+        "color": "ededed"
+      }
+    },
+    {
+      "id": 38334270062,
+      "event": "labeled",
+      "created_at": "2026-12-05T18:25:06Z",
+      "label": {
+        "name": "action:resolve-question",
+        "color": "ededed"
+      }
+    },
+    {
+      "id": 7443238629,
+      "event": "commented",
+      "created_at": "2026-12-05T18:34:03Z"
+    },
+    {
+      "id": 7443287229,
+      "event": "commented",
+      "created_at": "2026-12-05T18:37:25Z"
+    },
+    {
+      "id": 38335063600,
+      "event": "unlabeled",
+      "created_at": "2026-12-05T18:37:31Z",
+      "label": {
+        "name": "action:resolve-question",
+        "color": "ededed"
+      }
+    },
+    {
+      "id": 38335063657,
+      "event": "labeled",
+      "created_at": "2026-12-05T18:37:31Z",
+      "label": {
+        "name": "action:review-openspec",
+        "color": "ededed"
+      }
+    }
+  ],
+  "later_reviewer_accept_timeline": {
+    "event": "commented",
+    "id": 7443372941,
+    "created_at": "2026-12-05T18:43:15Z"
+  }
+}

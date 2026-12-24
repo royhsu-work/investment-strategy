@@ -1,6 +1,6 @@
 # Spec-driven OpenSpec semantic adapter
 
-This progressive-disclosure reference carries material `spec-driven` OpenSpec semantics that Scheduled roles would otherwise receive from unavailable OpenSpec CLI schema/status/instructions surfaces. It is not runtime routing authority, a capability specification, or a second workflow DAG.
+This progressive-disclosure reference carries material `spec-driven` OpenSpec semantics that Scheduled roles would otherwise receive from unavailable OpenSpec CLI schema/status/instructions surfaces. It is not runtime selection or mutation authority, a capability specification, or a second workflow DAG.
 
 Load this reference only from the default branch after the Change that introduced it is merged. Until then, it is implementation/review input only.
 
@@ -36,11 +36,11 @@ tasks
 - Proposal capability declarations bind the specs phase: listed new/modified capabilities require corresponding delta specs.
 - A zero-delta Change is valid only through the explicit `skip_specs: true` path when no spec-level behavior changes.
 
-This graph describes OpenSpec artifact readiness only. `agents/AGENTS.md` remains the sole Scheduled runtime workflow/routing authority.
+This graph describes OpenSpec artifact readiness only. `agents/AGENTS.md` remains the shared governance authority, with the repository-owned native chooser and writer owning executable selection and mutation.
 
 ## Project, config, and artifact rules
 
-For the artifact/action being governed, consume the materially applicable default-branch `openspec/config.yaml` project context and artifact-specific rules. Specs additionally consume applicable canonical `openspec/specs/*` state. Design consumes approved behavioral context and must not defer a question that would change specs, chosen approach, or task breakdown. Tasks consume approved specs/design and are implementation steps, not a source of new normative behavior.
+For the artifact/responsibility being governed, consume the materially applicable default-branch `openspec/config.yaml` project context and artifact-specific rules. Specs additionally consume applicable canonical `openspec/specs/*` state. Design consumes approved behavioral context and must not defer a question that would change specs, chosen approach, or task breakdown. Tasks consume approved specs/design and are implementation steps, not a source of new normative behavior.
 
 A required applicable config/context rule that cannot be reconstructed is a fail-closed blocker. Scheduled roles must not omit a rule merely because upstream would normally inject it through CLI instructions.
 
