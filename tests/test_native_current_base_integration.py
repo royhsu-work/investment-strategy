@@ -5,11 +5,13 @@ import json
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from investment_strategy.native_lead_work import LeadWork
+from investment_strategy.native_review_work import ReviewSource, persist_review
 from investment_strategy.scheduled_agent_effects import (
     NativeFileEdit,
     NativeIntegration,
@@ -17,7 +19,7 @@ from investment_strategy.scheduled_agent_effects import (
 )
 from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
 from investment_strategy.workflow_dispatch import CurrentEvidence, Native
-from tests.test_native_current_work import REPO, native_pr
+from tests.test_native_current_work import REPO, blocker, native_pr
 from tests.test_native_review_current import Host
 
 
@@ -137,6 +139,10 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             super().__init__()
             self.base = base
             self.head = head
+            self.after_save = False
+            self.merge_sha: str | None = None
+            self.archive_ready = False
+            self.merge_tree = expected
 
         def assess(self, row: Native, reader: ConnectorCurrentReader) -> CurrentEvidence:
             if row["number"] == 2:
@@ -148,18 +154,41 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 pr_number=503,
                 repository_source_qualified=True,
                 research_adequate=True,
-                proposal_complete=False,
+                proposal_complete=self.after_save,
+                implementation_complete=self.archive_ready,
+                merge_authorized=self.archive_ready,
+                canonical_complete=self.merge_sha is not None and self.archive_ready,
+                cleanup_clear=self.merge_sha is not None,
+                formal_terminal=self.merge_sha is not None and self.archive_ready,
             )
 
         def get(self, url: str) -> Native:
             if url.startswith(self.src):
                 revision, path = url.removeprefix(self.src).split("/", 1)
-                if path in source_files or path in authored or path == canonical:
+                if (
+                    path in source_files
+                    or path in authored
+                    or path in archived
+                    or path == canonical
+                ):
                     value = git("show", f"{revision}:{path}")
                     return {"isError": False, "structuredContent": {"url": url, "content": value}}
             return super().get(url)
 
         def read_native(self, path: str) -> object:
+            if path.startswith("/issues?"):
+                return [row for row in self.rows if row["state"] == "open"]
+            if path.startswith("/branches?"):
+                return (
+                    []
+                    if self.merge_sha is not None
+                    else [
+                        {
+                            "name": branch,
+                            "commit": {"sha": git("rev-parse", f"refs/heads/{branch}")},
+                        }
+                    ]
+                )
             if path.startswith("/git/blobs/"):
                 assert executable is not None
                 sha = path.split("/")[-1]
@@ -171,17 +200,32 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 data = dict(native_pr(503, 1, "candidate"))
                 data["head"] = {
                     "ref": branch,
-                    "sha": git("rev-parse", f"refs/heads/{branch}"),
+                    "sha": self.head
+                    if self.merge_sha
+                    else git("rev-parse", f"refs/heads/{branch}"),
                     "repo": {"full_name": REPO},
                 }
                 # The linked native PR's raw base SHA is historical metadata.
                 data["base"] = {"ref": "main", "sha": initial, "repo": {"full_name": REPO}}
-                data["mergeable"] = not dirty
-                data["merge_commit_sha"] = preview
+                data["mergeable"] = self.after_save or not dirty
+                data["merge_commit_sha"] = self.merge_sha or preview
+                data["commits"] = len(
+                    git("rev-list", "--reverse", f"{base}..{self.head}").splitlines()
+                )
+                if self.merge_sha is not None:
+                    data.update(merged=True, state="closed", merged_at="2026-01-02T00:00:00Z")
                 return data
+            if path.startswith("/pulls/503/commits?"):
+                return [
+                    {"sha": sha, "commit": {"message": git("show", "-s", "--format=%B", sha)}}
+                    for sha in git("rev-list", "--reverse", f"{base}..{self.head}").splitlines()
+                ]
             if path.startswith("/pulls?"):
-                return [{"number": 503, "state": "open"}] if f":{branch}&" in path else []
+                state = "closed" if self.merge_sha else "open"
+                return [{"number": 503, "state": state}] if f":{branch}&" in path else []
             if path == f"/git/ref/heads/{branch}":
+                if self.merge_sha is not None:
+                    raise ValueError(path)
                 return {
                     "ref": f"refs/heads/{branch}",
                     "object": {"type": "commit", "sha": git("rev-parse", f"refs/heads/{branch}")},
@@ -211,9 +255,26 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                     "status": "ahead" if left == ancestor else "diverged",
                     "behind_by": int(git("rev-list", "--count", f"{right}..{left}")),
                 }
-            return super().read_native(path)
+            result = super().read_native(path)
+            if path.startswith("/actions/") and isinstance(result, dict):
+                # The controlled native CI service binds actual checked-out
+                # commit, branch and pinned source bytes for each fresh head.
+                result = json.loads(json.dumps(result).replace("agent/candidate", branch))
+            return result
 
         def execute(self, operation: str, args: dict[str, object]) -> Native:
+            if operation in ("add_comment_to_issue", "update_issue"):
+                return super().execute(operation, args)
+            if operation == "merge_pull_request":
+                assert args["expected_head_sha"] == self.head and args["merge_method"] == "merge"
+                self.merge_sha = git(
+                    "commit-tree", self.merge_tree, "-p", base, "-p", self.head, "-m", "Refs #1"
+                )
+                git("update-ref", "refs/heads/main", self.merge_sha, base)
+                self.base = self.merge_sha
+                git("update-ref", "-d", f"refs/heads/{branch}", self.head)
+                self.calls.append((operation, args))
+                return {"isError": True}
             if operation == "create_commit":
                 assert args["parent_sha"] == head and args["additional_parent_shas"] == [base]
                 assert args["tree_sha"] == expected
@@ -229,6 +290,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             git("merge-base", "--is-ancestor", str(args["expected_sha"]), target)
             git("update-ref", f"refs/heads/{branch}", target, str(args["expected_sha"]))
             self.calls.append((operation, args))
+            if self.after_save:
+                self.head = target
             return {"isError": True}  # lost reply: actual native ref decides the outcome
 
     host = IntegrationHost()
@@ -303,3 +366,89 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         == "observed"
     )
     assert len(host.calls) == count
+    if not dirty:
+        return
+
+    # GitHub retains historical PR base metadata. A fresh normal wake must
+    # nevertheless use the actual pinned default for independent review,
+    # exact gates, merge and reconstructable historical Archive applicability.
+    host.after_save = True
+    host.head = commit
+    host.declarations[2] = (blocker(2, 10, "Blocked by: #1"),)
+    reviewer = manual_wake("manual", host.reader()).selected
+    assert reviewer is not None
+    assert (reviewer.issue_number, reviewer.skill, reviewer.base, reviewer.head) == (
+        1,
+        "openspec-review",
+        base,
+        commit,
+    )
+    consumer = NativeWorkWriter(
+        host.reader(), host.execute, lambda *_: True, merge_protected=lambda *_: True
+    )
+    report = ReviewSource(
+        0,
+        "Exact current material meaning",
+        "lead-source",
+        "independent-review-source",
+        1,
+        503,
+        "candidate",
+        base,
+        commit,
+        "semantic",
+        "PASS",
+    )
+    assert persist_review(consumer, reviewer, replace(report, base=initial)).status == "held"
+    observed = persist_review(consumer, reviewer, report)
+    assert observed.status == "observed" and isinstance(observed.identity, int)
+    host.reviews = (replace(report, comment_id=observed.identity),)
+    executor = manual_wake("manual", host.reader()).selected
+    assert executor and executor.skill == "implementation" and executor.base == base
+    archive_files = {
+        path.replace(
+            "openspec/changes/candidate/", "openspec/changes/archive/2026-01-01-candidate/"
+        ): value
+        for path, value in corrected.items()
+    }
+    archive_expected = tree({**source_files, **archive_files, canonical: integrated_content + "\n"})
+    archive_head = git("commit-tree", archive_expected, "-p", commit, "-m", "Complete archive")
+    assert (
+        consumer.save_candidate(
+            executor, parent=commit, tree=archive_expected, commit=archive_head
+        ).status
+        == "observed"
+    )
+    host.archive_ready = True
+    host.merge_tree = archive_expected
+    reviewer = manual_wake("manual", host.reader()).selected
+    assert reviewer and reviewer.skill == "openspec-review" and reviewer.base == base
+    report = replace(report, revision=archive_head)
+    observed = persist_review(consumer, reviewer, report)
+    assert observed.status == "observed" and isinstance(observed.identity, int)
+    host.reviews += (replace(report, comment_id=observed.identity),)
+    reviewer = manual_wake("manual", host.reader()).selected
+    assert reviewer and reviewer.skill == "implementation-review" and reviewer.base == base
+    implementation = replace(
+        report,
+        phase="implementation",
+        reviewer_source="distinct-implementation-review",
+        integration_tree=archive_expected,
+    )
+    observed = persist_review(consumer, reviewer, implementation)
+    assert observed.status == "observed" and isinstance(observed.identity, int)
+    host.reviews += (replace(implementation, comment_id=observed.identity),)
+    executor = manual_wake("manual", host.reader()).selected
+    assert executor and executor.skill == "merge-pr" and executor.base == base
+    merged = consumer.merge_candidate(executor, intended_tree=archive_expected)
+    assert merged.status == "observed" and merged.identity == host.merge_sha
+    assert git("rev-parse", "refs/heads/main") == host.merge_sha
+    assert consumer.merge_candidate(executor, intended_tree=archive_expected).status == "observed"
+    assert [op for op, _ in host.calls].count("merge_pull_request") == 1
+    final_reader = host.reader()
+    finalize = manual_wake("manual", final_reader).selected
+    assert finalize and finalize.issue_number == 1 and finalize.skill == "lifecycle-finalize"
+    final_writer = NativeWorkWriter(final_reader, host.execute, lambda *_: True)
+    assert final_writer.close_formal(finalize).status == "observed"
+    following = manual_wake("manual", final_reader).selected
+    assert following and following.issue_number == 2
