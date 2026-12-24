@@ -2,22 +2,24 @@
 
 ## Why
 
-[#525](https://github.com/royhsu-work/investment-strategy/issues/525) is the Human-authorized early delivery of the smallest ordinary D5 capability in [#496 / #503](https://github.com/royhsu-work/investment-strategy/issues/496#issuecomment-7366200852). The exact [Lead Explore result](https://github.com/royhsu-work/investment-strategy/issues/525#issuecomment-7366831387) established that today's Runtime Issue is currently required for ordinary Dispatch, typed Worker ingress and relevant native Quality/source requalification. This couples ordinary development to daily Check-in even though transport owns no selection, acceptance or lifecycle authority. The existing Runtime can bootstrap #525; that does not prove the replacement is deployed.
+[#525](https://github.com/royhsu-work/investment-strategy/issues/525) is the Human-authorized D5 delivery in [#496/#503](https://github.com/royhsu-work/investment-strategy/issues/496#issuecomment-7366200852): ordinary new work must be executable without a daily Runtime Issue, with one repository-owned selection per wake and a lawful source-bound effect and readback. The original proposal prioritized reuse of the former Bridge; it did not require that retired mechanism as an independent outcome. #503 has since deployed a replacement that removes that dependency and the former transport, so carrying the old implementation into #526 would contradict current canonical ownership.
 
 ## What changes
 
-- A legitimate ordinary new-work request reaches the existing native selection and Application chain from an exact trusted work-Issue origin without waiting for or creating a daily Runtime shard.
-- Preserve exact source and native result provenance, current Action/application authority, applicable Quality evidence, and actual effect readback. The transport origin does not choose work or confer authority. New ordinary admission cuts over only with one writer, including pending activity and rollback.
-- Keep idle, already-accepted/unknown effects, original recovery and historical proof with their existing qualified owners. Do not add a second workflow, selector, writer, credential, persisted state, mailbox or polling. No claim that this repairs #496 ordinal 6.
+- Reuse the deployed ordinary manual-first path and its current native exact effect, recovery and lifecycle authority. Verify the D5 outcome against actual source and real native execution, not a historical route or a transport marker.
+- Correct the existing same Change/PR and retire its superseded unmerged transport delta and associated obsolete code/tests. Preserve the original evidence and still-applicable safety coverage; do not replay the old accepted test-only save or produce an artificial RED for retired behavior.
+- Establish verified D5 acceptance and complete this Change's actual governed lifecycle. If an indispensable current behavior gap is found, correct only the affected approved outcome using the existing interface and Test First; no new selector, writer, state, workflow, ingress Issue, mailbox or duplicate Recovery.
 
 ## Capabilities
 
 ### New Capabilities
-- None.
+
+None.
 
 ### Modified Capabilities
-- `scheduled-agent-workflow`: date-independent ordinary ingress and exact evidence; keep legacy transport only in still-applicable scopes.
+
+None. The affected capability is `scheduled-agent-workflow` for traceability; the deployed canonical requirements already own D5. This is a zero-delta correction (`skip_specs: true`), not a proposal to weaken or duplicate the canonical behavior.
 
 ## Impact
 
-Changes only ordinary Scheduled-Agent transport, affected native evidence consumers, governed bootstrap guidance and tests. One complete #525 implementation release under existing exact strict, independent review and lifecycle gates. N−1 uses current authorized Runtime transport to deliver this Change; postmerge observe a genuine work-Issue-origin occurrence on the deployed default branch and lawful Application effect/readback, with native evidence that the ordinary chain did not use a shard, Check-in/rollover or legacy fallback. The presence of an unrelated legacy shard does not preclude acceptance; physical absence is a stronger optional observation, not a release prerequisite. No market or investment output change. #496/#503 are not replaced or reduced: original review/GREEN remain historical at their exact revisions, accepted intents remain immutable, and all remaining implementation, D6 and #493/#478/#473 obligations remain mandatory. #525's qualified lifecycle completion releases #496's dependency; reuse its actual evidence without duplicating replacement code.
+Preserve #525 and #526 identities and previously established exact evidence. Current actual manual normal delivery and recovery must be demonstrated independently of historical candidate checks. Complete applicable exact verification, independent review, canonical archive/history and verified cleanup/closure. Only actual qualified #525 completion releases #496. D6 schedule integration/actual scheduled observation, #493, #478 and #473 remain separate mandatory obligations; #524 D2 remains independent. No claim of repair of ordinal 6, no market or investment behavior change, no additional Human-reserved scope.

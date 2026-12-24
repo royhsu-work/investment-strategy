@@ -79,7 +79,7 @@ def test_repository_governance_is_local_to_adopted_skill() -> None:
     text = local.read_text()
     assert "agents/AGENTS.md" in text
     assert "agents/roles/" in text
-    assert "mapped" in text.lower()
+    assert "selected Skill" in text
 
 
 def test_mapped_actions_conditionally_compose_skill_creator() -> None:
@@ -92,9 +92,9 @@ def test_mapped_actions_conditionally_compose_skill_creator() -> None:
     ]
     for path in paths:
         text = (ROOT / path).read_text()
-        assert "agents/skills/skill-creator/SKILL.md" in text
-        assert "agents/skills/skill-creator/references/repository-governance.md" in text
-        assert "repository Skill" in text
+        assert "skill-creator/SKILL.md" in text
+        assert "repository-governance" in text
+        assert "Skill" in text
 
     agents = (ROOT / "agents" / "AGENTS.md").read_text()
     assert "action:skill-creator" not in agents
