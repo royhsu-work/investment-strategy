@@ -14,7 +14,7 @@ from investment_strategy.scheduled_agent_action_model import render_workflow_pre
 def test_workflow_document_is_a_human_projection_of_the_action_model() -> None:
     path = Path("agents/workflow.md")
     workflow = path.read_text(encoding="utf-8")
-    assert "Scheduled-Dispatch-Mode: workflow-dynamic" in workflow
+    assert "Scheduled-Dispatch-Mode:" not in workflow
     assert "one Action per Scheduled Task wake" in workflow
     assert "Role = role_for(Action)" in workflow
     assert "next_action(current_action, result)" in workflow
@@ -34,6 +34,17 @@ def test_workflow_document_is_a_human_projection_of_the_action_model() -> None:
         "Markdown topology parsing",
     ):
         assert forbidden not in workflow
+
+
+def test_dispatch_mode_has_one_authoritative_marker_in_shared_governance() -> None:
+    governance = Path("agents/AGENTS.md").read_text(encoding="utf-8")
+    workflow = Path("agents/workflow.md").read_text(encoding="utf-8")
+    marker_lines = [
+        line for line in governance.splitlines() if line.startswith("Scheduled-Dispatch-Mode:")
+    ]
+
+    assert marker_lines == ["Scheduled-Dispatch-Mode: workflow-dynamic"]
+    assert "Scheduled-Dispatch-Mode:" not in workflow
 
 
 def test_quality_workflow_checks_the_exact_pull_request_head() -> None:

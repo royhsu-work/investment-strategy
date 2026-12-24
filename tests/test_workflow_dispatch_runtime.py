@@ -1203,7 +1203,9 @@ def test_activation_postcondition_requires_exact_change_and_action() -> None:
 
 def test_generated_governance_projection_has_no_second_runtime_dag() -> None:
     workflow = Path("agents/workflow.md").read_text(encoding="utf-8")
-    assert "Scheduled-Dispatch-Mode: workflow-dynamic" in workflow
+    governance = Path("agents/AGENTS.md").read_text(encoding="utf-8")
+    assert "Scheduled-Dispatch-Mode: workflow-dynamic" in governance
+    assert "Scheduled-Dispatch-Mode:" not in workflow
     start_marker = "<!-- BEGIN GENERATED ACTION MODEL -->"
     end_marker = "<!-- END GENERATED ACTION MODEL -->"
     start = workflow.index(start_marker)
