@@ -336,6 +336,7 @@ def qualify_current_native_target(
             or native[0] != branch
             or not isinstance(base, Mapping)
             or not isinstance(base.get("sha"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", cast(str, base["sha"])) is None
             or type(pr.get("merged")) is not bool
             or (current_pr.get("state") is not None and current_pr.get("state") != pr.get("state"))
         ):
@@ -373,7 +374,10 @@ def qualify_current_native_target(
             pr_number=pr_number,
             native_pr=pr,
             head=native[1],
-            base=cast(str, base["sha"]),
+            # An open PR targets the actual current default ref. The raw
+            # metadata SHA can lag; historical merged geometry is qualified
+            # separately from the immutable native merge parents.
+            base=gov.revision if pr.get("merged") is False else cast(str, base["sha"]),
             ref=branch,
             native_ref_sha=head,
             merged=cast(bool, pr["merged"]),

@@ -352,14 +352,19 @@ def _target_qualified(governance: CurrentGovernance, number: int, facts: Current
         or not isinstance(base, Mapping)
         or not isinstance(facts.base, str)
         or re.fullmatch(r"[0-9a-f]{40}", facts.base) is None
-        or base.get("sha") != facts.base
+        or not isinstance(base.get("sha"), str)
+        or re.fullmatch(r"[0-9a-f]{40}", str(base.get("sha"))) is None
         or type(pr.get("merged")) is not bool
         or pr.get("merged") is not facts.merged
     ):
         return False
     if facts.merged is True:
-        return pr.get("state") == "closed"
-    return pr.get("state") == "open" and facts.native_ref_sha == facts.head
+        return pr.get("state") == "closed" and facts.base == base.get("sha")
+    return (
+        pr.get("state") == "open"
+        and facts.native_ref_sha == facts.head
+        and facts.base == governance.revision
+    )
 
 
 def qualified_terminal_delivery(

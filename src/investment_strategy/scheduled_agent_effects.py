@@ -800,9 +800,19 @@ class NativeWorkWriter:
             integrated_tree = None
             if not remaining and selected.head not in (None, parent):
                 return NativeWriteResult("held")
-            if not remaining and (
-                integration is not None or selected.base not in (None, gov.revision)
-            ):
+            needs_integration = integration is not None
+            if not remaining and selected.pr_number is not None and parent != gov.revision:
+                pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
+                raw_base = pr.get("base")
+                if (
+                    isinstance(raw_base, Mapping)
+                    and raw_base.get("sha") != gov.revision
+                    and integration is None
+                ):
+                    from investment_strategy.scheduled_agent_merge_acceptance import native_contains
+
+                    needs_integration = not native_contains(self.reader, gov.revision, parent)
+            if not remaining and needs_integration:
                 if (
                     selected.pr_number is None
                     or selected.head != parent
@@ -1063,7 +1073,6 @@ class NativeWorkWriter:
                         current,
                         governance.revision,
                         governance,
-                        allow_historical_base=integration_base is not None,
                     )
                 ):
                     return NativeWriteResult("unknown")
@@ -1110,8 +1119,6 @@ class NativeWorkWriter:
         head: str,
         base: str,
         governance: CurrentGovernance,
-        *,
-        allow_historical_base: bool = False,
     ) -> bool:
         if selected.issue_number is None:
             return False
@@ -1126,11 +1133,7 @@ class NativeWorkWriter:
             )
             == (_candidate_branch(selected), head)
             and isinstance(pr_base, Mapping)
-            and (
-                pr_base.get("sha") == base
-                or allow_historical_base
-                and pr_base.get("sha") == selected.base
-            )
+            and _valid_sha(pr_base.get("sha"))
             and pr.get("state") == "open"
             and pr.get("merged") is False
         )

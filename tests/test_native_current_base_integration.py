@@ -171,7 +171,12 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                     or path in archived
                     or path == canonical
                 ):
-                    value = git("show", f"{revision}:{path}")
+                    assert executable is not None
+                    value = subprocess.check_output(  # noqa: S603 - exact bytes, local fixture
+                        [executable, "-C", str(tmp_path), "show", f"{revision}:{path}"],
+                        env=env,
+                        text=True,
+                    )
                     return {"isError": False, "structuredContent": {"url": url, "content": value}}
             return super().get(url)
 
@@ -384,7 +389,11 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         commit,
     )
     consumer = NativeWorkWriter(
-        host.reader(), host.execute, lambda *_: True, merge_protected=lambda *_: True
+        host.reader(),
+        host.execute,
+        lambda *_: True,
+        ref_update_protected=lambda *_: True,
+        merge_protected=lambda *_: True,
     )
     report = ReviewSource(
         0,
