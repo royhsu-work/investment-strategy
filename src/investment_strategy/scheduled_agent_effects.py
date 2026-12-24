@@ -483,6 +483,7 @@ class NativeWorkWriter:
         tree: str,
         commit: str,
         test_only: bool,
+        integration: NativeIntegration | None,
     ) -> tuple[tuple[str, ...], str | None, str | None]:
         if not all(_valid_sha(value) for value in (parent, tree, commit)):
             raise ValueError("invalid candidate identity")
@@ -497,6 +498,8 @@ class NativeWorkWriter:
             raise ValueError("candidate parent/tree mismatch")
         after = self._tree(tree)
         if self._candidate_revision_matches(revision, commit, parent, tree):
+            if integration is not None:
+                raise ValueError("resolution requires exact integration ancestry")
             before = self._tree(cast(str, parent_tree["sha"]))
             return self._changed_scope(selected, before, after, test_only), None, None
         gov = self.reader.governance()
@@ -509,7 +512,7 @@ class NativeWorkWriter:
             or not self._candidate_revision_matches(revision, commit, parent, tree, base)
         ):
             raise ValueError("unqualified candidate integration")
-        integrated = self._native_integration_tree(selected, parent, base, gov)
+        integrated = self._native_integration_tree(selected, parent, base, gov, integration)
         before = self._tree(integrated)
         deployed = self._tree(self._commit_tree(base))
         changes = self._integrated_scope(selected, before, after, deployed, test_only)
@@ -521,26 +524,34 @@ class NativeWorkWriter:
         return current_commit_tree(self.reader, revision)
 
     def _native_integration_tree(
-        self, selected: WorkSelection, head: str, base: str, gov: CurrentGovernance
+        self,
+        selected: WorkSelection,
+        head: str,
+        base: str,
+        gov: CurrentGovernance,
+        integration: NativeIntegration | None = None,
     ) -> str:
         if selected.pr_number is None or selected.issue_number is None:
             raise ValueError("missing native integration target")
         pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
         preview = pr.get("merge_commit_sha")
+        identity = github_pr_identity_is_coherent(
+            pr,
+            repository=selected.repository,
+            issue_number=selected.issue_number,
+            default_branch=gov.default_branch,
+        )
         if (
             pr.get("number") != selected.pr_number
             or pr.get("state") != "open"
             or pr.get("merged") is not False
-            or pr.get("mergeable") is not True
-            or not _valid_sha(preview)
-            or github_pr_identity_is_coherent(
-                pr,
-                repository=selected.repository,
-                issue_number=selected.issue_number,
-                default_branch=gov.default_branch,
-            )
-            is None
+            or identity is None
+            or identity[0] != _candidate_branch(selected)
         ):
+            raise ValueError("unavailable native integration target")
+        if integration is not None:
+            return self._resolved_integration_tree(selected, head, base, integration)
+        if pr.get("mergeable") is not True or not _valid_sha(preview):
             raise ValueError("unavailable native integration preview")
         native = self.reader.read_object(f"/git/commits/{preview}")
         raw = native.get("tree")
@@ -557,6 +568,59 @@ class NativeWorkWriter:
         ):
             raise ValueError("unqualified native integration preview")
         return cast(str, raw["sha"])
+
+    def _resolved_integration_tree(
+        self,
+        selected: WorkSelection,
+        head: str,
+        base: str,
+        integration: NativeIntegration,
+    ) -> str:
+        """Verify native object identities; existing authority qualifies actual Git resolution."""
+        paths = integration.resolution_paths
+        if (
+            integration.base != base
+            or not _valid_sha(integration.merge_base)
+            or not _valid_sha(integration.tree)
+            or not paths
+            or len(paths) != len(set(paths))
+            or any(not _valid_repo_path(path) for path in paths)
+        ):
+            raise ValueError("unqualified integration resolution")
+        compare = self.reader.read_object(f"/compare/{head}...{base}")
+        origin, ancestor = compare.get("base_commit"), compare.get("merge_base_commit")
+        if (
+            not isinstance(origin, Mapping)
+            or origin.get("sha") != head
+            or not isinstance(ancestor, Mapping)
+            or ancestor.get("sha") != integration.merge_base
+        ):
+            raise ValueError("unqualified integration common ancestor")
+        source = self._tree(self._commit_tree(head))
+        deployed = self._tree(self._commit_tree(base))
+        common = self._tree(self._commit_tree(integration.merge_base))
+        resolved = self._tree(integration.tree)
+        for path in paths:
+            if source.get(path) == deployed.get(path) or (
+                source.get(path) == common.get(path) or deployed.get(path) == common.get(path)
+            ):
+                raise ValueError("resolution does not identify an overlapping change")
+            # Lead may restore same-Change artifacts, but resolution outside
+            # that scope cannot author a replacement for deployed content.
+            # Choosing exact current default resolves obsolete conflicting
+            # historical branch content without creating a canonical edit.
+            if resolved.get(path) != deployed.get(path):
+                self._candidate_path_scope(selected, (path,), False)
+        return integration.tree
+
+    @staticmethod
+    def _integration_authority(integration: NativeIntegration | None) -> Native:
+        if integration is None:
+            return {}
+        return {
+            "integration_merge_base": integration.merge_base,
+            "integration_resolution_paths": integration.resolution_paths,
+        }
 
     def _integrated_scope(
         self,
@@ -723,8 +787,6 @@ class NativeWorkWriter:
         test_only: bool = False,
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
-        if integration is not None:
-            return NativeWriteResult("held")
         branch = _candidate_branch(selected)
         if branch is None or not message.strip() or not _valid_sha(parent) or not _valid_sha(tree):
             return NativeWriteResult("held")
@@ -738,7 +800,9 @@ class NativeWorkWriter:
             integrated_tree = None
             if not remaining and selected.head not in (None, parent):
                 return NativeWriteResult("held")
-            if not remaining and selected.base not in (None, gov.revision):
+            if not remaining and (
+                integration is not None or selected.base not in (None, gov.revision)
+            ):
                 if (
                     selected.pr_number is None
                     or selected.head != parent
@@ -748,7 +812,7 @@ class NativeWorkWriter:
                     return NativeWriteResult("held")
                 integration_base = gov.revision
                 integrated_tree = self._native_integration_tree(
-                    selected, parent, integration_base, gov
+                    selected, parent, integration_base, gov, integration
                 )
             if current is None and parent != gov.revision:
                 return NativeWriteResult("held")
@@ -817,6 +881,7 @@ class NativeWorkWriter:
                     changes=changed,
                     integration_base=integration_base,
                     integrated_tree=integrated_tree,
+                    integration=integration,
                 )
             if self.ref_update_protected is None or not self.ref_update_protected(
                 selected, branch, current
@@ -830,6 +895,7 @@ class NativeWorkWriter:
                 "test_only": test_only,
                 "integration_base": integration_base,
                 "integrated_tree": integrated_tree,
+                **self._integration_authority(integration),
             }
             # Blobs and trees are immutable content-addressed data. Rewriting
             # equivalent bytes cannot move a ref or publish an extra semantic
@@ -914,6 +980,7 @@ class NativeWorkWriter:
                 changes=changed,
                 integration_base=integration_base,
                 integrated_tree=integrated_tree,
+                integration=integration,
             )
         except (OSError, ValueError):
             return NativeWriteResult("unknown", response=last_response)
@@ -928,13 +995,11 @@ class NativeWorkWriter:
         test_only: bool = False,
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
-        if integration is not None:
-            return NativeWriteResult("held")
         if _candidate_branch(selected) is None:
             return NativeWriteResult("held")
         try:
             changes, integration_base, integrated_tree = self._candidate_changes(
-                selected, parent, tree, commit, test_only
+                selected, parent, tree, commit, test_only, integration
             )
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
@@ -947,6 +1012,7 @@ class NativeWorkWriter:
             changes=changes,
             integration_base=integration_base,
             integrated_tree=integrated_tree,
+            integration=integration,
         )
 
     def _save_candidate_ref(
@@ -960,6 +1026,7 @@ class NativeWorkWriter:
         changes: tuple[str, ...],
         integration_base: str | None = None,
         integrated_tree: str | None = None,
+        integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
         """Advance only the affected ref after actual immutable object qualification."""
         branch = _candidate_branch(selected)
@@ -1031,6 +1098,7 @@ class NativeWorkWriter:
                 "test_only": test_only,
                 "integration_base": integration_base,
                 "integrated_tree": integrated_tree,
+                **self._integration_authority(integration),
             },
             expected_base=governance.revision,
         )
