@@ -179,9 +179,11 @@ def test_first_activation_result_is_application_bound_to_exact_change_revision()
     assert f"Application-Correlation: {correlation}" in body
 
 
+@pytest.mark.parametrize("stale_cli_echo", [False, True])
 def test_validation_passed_first_activation_does_not_promote_inside_materialization(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    stale_cli_echo: bool,
 ) -> None:
     source = WorkerRequest(138, "lead", "propose-change")
     materialization = _activation_materialization()
@@ -295,13 +297,19 @@ def test_validation_passed_first_activation_does_not_promote_inside_materializat
             "main",
             "--validation-passed",
             "--validated-revision",
-            _TARGET_REVISION,
+            "c" * 40 if stale_cli_echo else _TARGET_REVISION,
         ],
     )
 
-    assert bridge.main() == 0
-    assert calls == [(False, False, _TARGET_REVISION)]
-    assert completions == [target]
+    if stale_cli_echo:
+        with pytest.raises(RuntimeError, match="validation proof is stale"):
+            bridge._main_unprotected(bridge.ApplicationExceptionContext())
+        assert calls == []
+        assert completions == []
+    else:
+        assert bridge.main() == 0
+        assert calls == [(False, False, _TARGET_REVISION)]
+        assert completions == [target]
 
 
 def test_first_activation_promotes_change_and_successor_in_one_issue_patch(
