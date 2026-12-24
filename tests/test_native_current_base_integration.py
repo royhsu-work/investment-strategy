@@ -43,11 +43,20 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
     archive = "openspec/changes/archive/2026-01-01-candidate/proposal.md"
     canonical = "openspec/specs/sample/spec.md"
     branch = "agent/archive-candidate"
-    initial_files = {active: "Original proposal\n", canonical: "Old canonical\n"}
+    initial_files = {
+        active: "Original proposal\n",
+        canonical: "Old first\nUnchanged middle\nOld last\n",
+    }
     initial = git("commit-tree", tree(initial_files), "-m", "Original base")
-    head_files = {archive: "Original proposal\n", canonical: "Old canonical\n"}
+    head_files = {
+        archive: "Original proposal\n",
+        canonical: "Branch first\nUnchanged middle\nOld last\n",
+    }
     head = git("commit-tree", tree(head_files), "-p", initial, "-m", "Unmerged archive")
-    base_files = {active: "Original proposal\n", canonical: "Deployed canonical\n"}
+    base_files = {
+        active: "Original proposal\n",
+        canonical: "Old first\nUnchanged middle\nDeployed last\n",
+    }
     base = git("commit-tree", tree(base_files), "-p", initial, "-m", "Advance deployed main")
     git("update-ref", "refs/heads/main", base)
     git("update-ref", f"refs/heads/{branch}", head)
@@ -56,12 +65,17 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
     # restores only the same unmerged Change for material correction.
     integration = git("merge-tree", "--write-tree", head, base)
     assert git("show", f"{integration}:{archive}") == "Original proposal"
-    assert git("show", f"{integration}:{canonical}") == "Deployed canonical"
-    expected = tree({active: "Corrected proposal\n", canonical: "Deployed canonical\n"})
+    integrated_content = "Branch first\nUnchanged middle\nDeployed last"
+    assert git("show", f"{integration}:{canonical}") == integrated_content
+    # Exact native merge-preview object, not a claimed caller-supplied result.
+    preview = git("commit-tree", integration, "-p", base, "-p", head, "-m", "Git integration")
+    expected = tree({active: "Corrected proposal\n", canonical: integrated_content + "\n"})
     commit = git("commit-tree", expected, "-p", head, "-p", base, "-m", "Integrate current work")
     # Two parents and correct Change scope do not authorize discarding a
     # non-authored deployed path.
-    wrong_tree = tree({active: "Corrected proposal\n", canonical: "Old canonical\n"})
+    wrong_tree = tree(
+        {active: "Corrected proposal\n", canonical: "Branch first\nUnchanged middle\nOld last\n"}
+    )
     wrong = git("commit-tree", wrong_tree, "-p", head, "-p", base, "-m", "Discard deployed change")
 
     class IntegrationHost(Host):
@@ -93,6 +107,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
                 }
                 # The linked native PR's raw base SHA is historical metadata.
                 data["base"] = {"ref": "main", "sha": initial, "repo": {"full_name": REPO}}
+                data["mergeable"] = True
+                data["merge_commit_sha"] = preview
                 return data
             if path.startswith("/pulls?"):
                 return [{"number": 503, "state": "open"}] if f":{branch}&" in path else []
@@ -162,7 +178,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(tmp_path
     assert saved.identity == commit
     assert git("rev-parse", f"refs/heads/{branch}") == commit
     assert git("rev-parse", "refs/heads/main") == base
-    assert git("show", f"{commit}:{canonical}") == "Deployed canonical"
+    assert git("show", f"{commit}:{canonical}") == integrated_content
     assert git("show", f"{commit}:{active}") == "Corrected proposal"
     assert len(host.calls) == 1
     assert writer.save_candidate(selected, parent=head, tree=expected, commit=commit).status == (
