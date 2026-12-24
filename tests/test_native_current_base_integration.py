@@ -15,6 +15,7 @@ from investment_strategy.native_review_work import ReviewSource, persist_review
 from investment_strategy.scheduled_agent_effects import (
     NativeFileEdit,
     NativeIntegration,
+    NativeTreeEdit,
     NativeWorkWriter,
 )
 from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
@@ -23,12 +24,15 @@ from tests.test_native_current_work import REPO, blocker, native_pr
 from tests.test_native_review_current import Host
 
 
-@pytest.mark.parametrize("mode", ["save", "lead-materialize", "lead-dirty-resolution"])
+@pytest.mark.parametrize(
+    "mode", ["save", "lead-materialize", "lead-dirty-resolution", "lead-dirty-tree-missing"]
+)
 def test_current_linked_archive_integrates_actual_default_without_force(
     tmp_path: Path, mode: str
 ) -> None:
     materialize = mode != "save"
-    dirty = mode == "lead-dirty-resolution"
+    dirty = mode.startswith("lead-dirty")
+    missing = mode == "lead-dirty-tree-missing"
     executable = shutil.which("git")
     assert executable
     env = dict(
@@ -63,6 +67,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     source_files = {
         path: fixture["blobs"][blob] for path, blob in fixture["commits"]["base"]["files"].items()
     }
+    if missing:
+        source_files["notes.txt"] = "Old first\nUnchanged middle\nOld last\n"
     authored = {
         path: fixture["blobs"][blob]
         for path, blob in fixture["commits"]["head"]["files"].items()
@@ -91,12 +97,16 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             else "Branch first\nUnchanged middle\nOld last\n"
         ),
     }
+    if missing:
+        head_files["notes.txt"] = "Branch first\nUnchanged middle\nOld last\n"
     head = git("commit-tree", tree(head_files), "-p", initial, "-m", "Unmerged archive")
     base_files = {
         **source_files,
         **authored,
         canonical: "Old first\nUnchanged middle\nDeployed last\n",
     }
+    if missing:
+        base_files["notes.txt"] = "Old first\nUnchanged middle\nDeployed last\n"
     base = git("commit-tree", tree(base_files), "-p", initial, "-m", "Advance deployed main")
     git("update-ref", "refs/heads/main", base)
     git("update-ref", f"refs/heads/{branch}", head)
@@ -125,6 +135,37 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         preview = git("commit-tree", integration, "-p", base, "-p", head, "-m", "Git integration")
     assert git("show", f"{integration}:{archive}") == "Original proposal"
     assert git("show", f"{integration}:{canonical}") == integrated_content
+
+    def leaves(revision: str) -> dict[str, tuple[str, str, str]]:
+        result = {}
+        for line in git("ls-tree", "-r", revision).splitlines():
+            entry, name = line.split("\t")
+            mode, kind, blob = entry.split()
+            result[name] = (kind, mode, blob)
+        return result
+
+    new_blobs: dict[str, str] = {}
+    if missing:
+        assert resolution is not None and executable is not None
+        old_entries, integrated_entries = leaves(base), leaves(integration)
+        known = set(leaves(base).values()) | set(leaves(head).values())
+        manifest = []
+        for path in sorted(old_entries.keys() | integrated_entries.keys()):
+            prior, value = old_entries.get(path), integrated_entries.get(path)
+            if prior == value:
+                continue
+            content = None
+            if value is not None and value not in known:
+                content = subprocess.check_output(  # noqa: S603 - exact local Git bytes
+                    [executable, "-C", str(tmp_path), "cat-file", "blob", value[2]],
+                    text=True,
+                    env=env,
+                )
+                new_blobs[value[2]] = content
+            manifest.append(NativeTreeEdit(path, prior, value, content))
+        assert len(new_blobs) == 1
+        source_files["notes.txt"] = "Branch first\nUnchanged middle\nDeployed last\n"
+        resolution = replace(resolution, tree_edits=tuple(manifest))
     expected = tree({**source_files, **corrected, canonical: integrated_content + "\n"})
     commit = git("commit-tree", expected, "-p", head, "-p", base, "-m", "Integrate current work")
     # Two parents and correct Change scope do not authorize discarding a
@@ -143,6 +184,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             self.merge_sha: str | None = None
             self.archive_ready = False
             self.merge_tree = expected
+            self.integration_visible = not missing
+            self.visible_blobs: set[str] = set()
 
         def assess(self, row: Native, reader: ConnectorCurrentReader) -> CurrentEvidence:
             if row["number"] == 2:
@@ -197,6 +240,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             if path.startswith("/git/blobs/"):
                 assert executable is not None
                 sha = path.split("/")[-1]
+                if sha in new_blobs and sha not in self.visible_blobs:
+                    raise ValueError(path)
                 raw = subprocess.check_output(  # noqa: S603 - fixed local Git fixture
                     [executable, "-C", str(tmp_path), "cat-file", "blob", sha], env=env
                 )
@@ -245,6 +290,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 }
             if path.startswith("/git/trees/"):
                 sha = path.split("/")[-1].split("?")[0]
+                if sha == integration and not self.integration_visible:
+                    raise ValueError(path)
                 rows = []
                 for line in git("ls-tree", "-r", sha).splitlines():
                     entry, name = line.split("\t")
@@ -280,6 +327,39 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 git("update-ref", "-d", f"refs/heads/{branch}", self.head)
                 self.calls.append((operation, args))
                 return {"isError": True}
+            if operation == "create_blob":
+                assert missing
+                content = str(args["content"])
+                oid = git("hash-object", "-w", "--stdin", content=content)
+                assert new_blobs[oid] == content
+                self.visible_blobs.add(oid)
+                self.calls.append((operation, args))
+                return {"isError": False, "structuredContent": {"sha": oid}}
+            if operation == "create_tree":
+                assert missing and not self.integration_visible
+                assert args["base_tree_sha"] == git("rev-parse", f"{base}^{{tree}}")
+                elements = args["tree_elements"]
+                assert isinstance(elements, list)
+                git("read-tree", base)
+                for element in elements:
+                    assert isinstance(element, dict)
+                    path = str(element["path"])
+                    if element["sha"] is None:
+                        git("update-index", "--force-remove", "--", path)
+                    else:
+                        oid = str(element["sha"])
+                        assert oid not in new_blobs or oid in self.visible_blobs
+                        git(
+                            "update-index",
+                            "--add",
+                            "--cacheinfo",
+                            f"{element['mode']},{oid},{path}",
+                        )
+                oid = git("write-tree")
+                assert oid == integration
+                self.integration_visible = True
+                self.calls.append((operation, args))
+                return {"isError": False, "structuredContent": {"sha": oid}}
             if operation == "create_commit":
                 assert args["parent_sha"] == head and args["additional_parent_shas"] == [base]
                 assert args["tree_sha"] == expected
@@ -361,7 +441,11 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     assert git("show", f"{commit}:{canonical}") == integrated_content
     assert git("show", f"{commit}:{active}") == "Corrected proposal"
     assert [op for op, _ in host.calls] == (
-        ["create_commit", "update_ref"] if materialize else ["update_ref"]
+        ["create_blob", "create_tree", "create_commit", "update_ref"]
+        if missing
+        else ["create_commit", "update_ref"]
+        if materialize
+        else ["update_ref"]
     )
     count = len(host.calls)
     assert (
@@ -371,7 +455,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         == "observed"
     )
     assert len(host.calls) == count
-    if not dirty:
+    if not dirty or missing:
         return
 
     # GitHub retains historical PR base metadata. A fresh normal wake must
