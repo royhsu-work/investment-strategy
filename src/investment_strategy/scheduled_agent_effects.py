@@ -106,6 +106,16 @@ class NativeFileEdit:
 
 
 @dataclass(frozen=True)
+class NativeTreeEdit:
+    """Exact immutable Git leaf delta; optional bytes for a newly merged blob."""
+
+    path: str
+    before: tuple[str, str, str] | None
+    after: tuple[str, str, str] | None
+    content: str | None = None
+
+
+@dataclass(frozen=True)
 class NativeIntegration:
     """Exact trusted-host Git resolution input, subject to existing writer authority."""
 
@@ -113,6 +123,7 @@ class NativeIntegration:
     merge_base: str
     tree: str
     resolution_paths: tuple[str, ...]
+    tree_edits: tuple[NativeTreeEdit, ...] = ()
 
 
 class NativeResourceReader(NativeReader, Protocol):
