@@ -1,0 +1,539 @@
+{
+  "artifact_bytes": {
+    "16152421446": "{\"accepted_decision_sha256\":\"0c723b1f008c0a6324deee4eb0d3e05310836b07d22ae391311a23eaab5101c0\",\"action\":\"finalize-change\",\"authorization_revision\":\"3b5410244e2406560c40af16d6067693ba93802c\",\"continuation_eligible\":false,\"current_revision\":\"3b5410244e2406560c40af16d6067693ba93802c\",\"failure_evidence\":{\"completed_effect_indexes\":[0],\"completed_effect_sha256\":[\"c197775cbf22701949c1dc1a09ba80ab9f1a65db1cbbbcf33128866c76c4fd85\"],\"failed_effect_index\":1,\"failed_effect_kind\":\"routing-transition\",\"failed_effect_sha256\":\"1e7dcc0d5089c922550ad26fe1039045f932cf30dcc540292c08b87d6a1c7942\",\"mutation_status\":\"not-complete\",\"operation_stage\":\"BEFORE-WRITE\",\"reason\":\"effect precondition rejected\",\"rejection\":{\"classification\":\"observation-unqualified\",\"expected\":\"{\\\"application_correlation\\\": \\\"application:7511981558:529:verify-complete-test-only-forward-correction:lead:finalize-change:archive-ready:3b5410244e2406560c40af16d6067693ba93802c\\\", \\\"repository_owned_formal_postcondition\\\": true}\",\"observed\":\"{\\\"action\\\": \\\"review-archive\\\", \\\"issue_number\\\": 529}\"},\"unfinished_boundary\":\"effect-precondition\",\"write_call_entered\":false},\"failure_evidence_sha256\":\"75453eeaa61d3f9308892f6aeee48ec67bce40c8d01e4ede8708d63a31d2f92d\",\"issue_number\":529,\"predecessor\":null,\"prior_failure_evidence_sha256\":[],\"recovery_attempt\":1,\"recovery_episode_sha256\":\"9bbc6d0d1503cacb26039c9e3a3edc8c66053ccde2f82511b8101fcb740a3299\",\"repository\":\"royhsu-work/investment-strategy\",\"request_comment_id\":7511981558,\"role\":\"lead\",\"run_attempt\":1,\"run_id\":48027051976,\"schema\":\"scheduled-agent-application-recovery/v1\",\"trigger_comment_id\":7511981558}\n",
+    "17624593850": "{\"accepted_decision_sha256\":\"8886b6968e67858faa832db59b53edde378d01cfa998e0efb7c482f4f45ad4ab\",\"action\":\"finalize-change\",\"authorization_revision\":\"05e1d334b7fee11a6c91505243e25db9d3086b95\",\"continuation_eligible\":false,\"current_revision\":\"05e1d334b7fee11a6c91505243e25db9d3086b95\",\"failure_evidence\":{\"completed_effect_indexes\":[0],\"completed_effect_sha256\":[\"681939787d49a3660673d3a6977265daf1df48b9510bd168a0d071e18d3ead82\"],\"failed_effect_index\":1,\"failed_effect_kind\":\"routing-transition\",\"failed_effect_sha256\":\"1e7dcc0d5089c922550ad26fe1039045f932cf30dcc540292c08b87d6a1c7942\",\"mutation_status\":\"not-complete\",\"operation_stage\":\"BEFORE-WRITE\",\"reason\":\"effect precondition rejected\",\"rejection\":{\"classification\":\"observation-unqualified\",\"expected\":\"{\\\"application_correlation\\\": \\\"application:7978919048:529:verify-complete-test-only-forward-correction:lead:finalize-change:archive-ready:05e1d334b7fee11a6c91505243e25db9d3086b95\\\", \\\"repository_owned_formal_postcondition\\\": true}\",\"observed\":\"{\\\"action\\\": \\\"review-archive\\\", \\\"issue_number\\\": 529}\"},\"unfinished_boundary\":\"effect-precondition\",\"write_call_entered\":false},\"failure_evidence_sha256\":\"eae0b3a69bb563eb36b38376eff668cbf7dc1a8f600807f0e2aeb94f2d5b89c2\",\"issue_number\":529,\"predecessor\":null,\"prior_failure_evidence_sha256\":[],\"recovery_attempt\":1,\"recovery_episode_sha256\":\"89e7ede1bb0737eb472c9827131f38122ae98881137d6fdd791927ab5460053a\",\"repository\":\"royhsu-work/investment-strategy\",\"request_comment_id\":7978919048,\"role\":\"lead\",\"run_attempt\":1,\"run_id\":51244500152,\"schema\":\"scheduled-agent-application-recovery/v1\",\"trigger_comment_id\":7978919048}\n"
+  },
+  "latest_attempt_first_page_jobs": {
+    "A": {
+      "jobs": [
+        {
+          "conclusion": "failure",
+          "id": 147342237755,
+          "logs_url": null,
+          "name": "apply",
+          "run_id": 48027051976,
+          "status": "completed",
+          "steps": [
+            {
+              "conclusion": "success",
+              "name": "Set up job",
+              "number": 1,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Check out authoritative default branch",
+              "number": 2,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Set up uv",
+              "number": 3,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Set up Python",
+              "number": 4,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Record exact checked-out default-branch revision",
+              "number": 5,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Qualify",
+              "number": 6,
+              "status": "completed"
+            },
+            {
+              "conclusion": "failure",
+              "name": "Freshly authorize and apply repository-owned effects",
+              "number": 7,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Bounded original",
+              "number": 8,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Upload exact application recovery evidence",
+              "number": 9,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload pre-ACCEPT or interrupted application exception evidence",
+              "number": 10,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Persist exact external carrier plan",
+              "number": 11,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload exact external carrier plan",
+              "number": 12,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "End invocation at CarrierRequired boundary",
+              "number": 13,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Select the exact application-owned validation target",
+              "number": 14,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Checkout exact validation target",
+              "number": 15,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Verify exact validation checkout revision",
+              "number": 16,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Set up Node for exact validation",
+              "number": 17,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Install qualified OpenSpec baseline",
+              "number": 18,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Qualify pinned OpenSpec compatibility",
+              "number": 19,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Validate exact OpenSpec target strictly",
+              "number": 20,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Persist the derived successor after exact validation",
+              "number": 21,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload final exact application recovery evidence",
+              "number": 22,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload post-validation application exception evidence",
+              "number": 23,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Post Set up Python",
+              "number": 44,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Post Set up uv",
+              "number": 45,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Post Check out authoritative default branch",
+              "number": 46,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Complete job",
+              "number": 47,
+              "status": "completed"
+            }
+          ]
+        },
+        {
+          "conclusion": "skipped",
+          "id": 147342240218,
+          "logs_url": null,
+          "name": "idle-admission",
+          "run_id": 48027051976,
+          "status": "completed",
+          "steps": null
+        }
+      ]
+    },
+    "B": {
+      "jobs": [
+        {
+          "conclusion": "failure",
+          "id": 158288669565,
+          "logs_url": null,
+          "name": "apply",
+          "run_id": 51244500152,
+          "status": "completed",
+          "steps": [
+            {
+              "conclusion": "success",
+              "name": "Set up job",
+              "number": 1,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Check out authoritative default branch",
+              "number": 2,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Set up uv",
+              "number": 3,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Set up Python",
+              "number": 4,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Record exact checked-out default-branch revision",
+              "number": 5,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Qualify",
+              "number": 6,
+              "status": "completed"
+            },
+            {
+              "conclusion": "failure",
+              "name": "Freshly authorize and apply repository-owned effects",
+              "number": 7,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Bounded original",
+              "number": 8,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Upload exact application recovery evidence",
+              "number": 9,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload pre-ACCEPT or interrupted application exception evidence",
+              "number": 10,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Persist exact external carrier plan",
+              "number": 11,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload exact external carrier plan",
+              "number": 12,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "End invocation at CarrierRequired boundary",
+              "number": 13,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Select the exact application-owned validation target",
+              "number": 14,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Checkout exact validation target",
+              "number": 15,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Verify exact validation checkout revision",
+              "number": 16,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Set up Node for exact validation",
+              "number": 17,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Install qualified OpenSpec baseline",
+              "number": 18,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Qualify pinned OpenSpec compatibility",
+              "number": 19,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Validate exact OpenSpec target strictly",
+              "number": 20,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Persist the derived successor after exact validation",
+              "number": 21,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload final exact application recovery evidence",
+              "number": 22,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Upload post-validation application exception evidence",
+              "number": 23,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Post Set up Python",
+              "number": 44,
+              "status": "completed"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Post Set up uv",
+              "number": 45,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Post Check out authoritative default branch",
+              "number": 46,
+              "status": "completed"
+            },
+            {
+              "conclusion": "success",
+              "name": "Complete job",
+              "number": 47,
+              "status": "completed"
+            }
+          ]
+        },
+        {
+          "conclusion": "skipped",
+          "id": 158288672304,
+          "logs_url": null,
+          "name": "idle-admission",
+          "run_id": 51244500152,
+          "status": "completed",
+          "steps": null
+        }
+      ]
+    }
+  },
+  "normalized_issue_comments": [
+    {
+      "body": "APPLICATION_DECISION\nRequest-Comment: 7511981558\nRequest-Body-SHA256: d23a8a52251ac2c521fc36165418dcf308cf202c23872b65705ce0aa6d608fee\nAuthorization-Revision: 3b5410244e2406560c40af16d6067693ba93802c\nIssue: 529\nRole: lead\nAction: finalize-change\nChange: verify-complete-test-only-forward-correction\nResult-Kind: archive-ready\nDisposition: ACCEPTED\nWorker-Result-SHA256: 048f8c6f08e851c8f81a00a24b50c4e641e5518ad9c553b4f833222e271d7b04\nApplication-Intent-B64: eyJfc2VtYW50aWNfaW50ZW50X3ZlcnNpb24iOjIsImFjdGlvbiI6ImZpbmFsaXplLWNoYW5nZSIsImNoYW5nZSI6InZlcmlmeS1jb21wbGV0ZS10ZXN0LW9ubHktZm9yd2FyZC1jb3JyZWN0aW9uIiwiZXZpZGVuY2VfcmVmIjoiaHR0cHM6Ly9naXRodWIuY29tL3JveWhzdS13b3JrL2ludmVzdG1lbnQtc3RyYXRlZ3kvY29tbWl0LzNiNTQxMDI0NGUyNDA2NTYwYzQwYWYxNmQ2MDY3NjkzYmE5MzgwMmMiLCJpc3N1ZV9udW1iZXIiOjUyOSwicmVxdWVzdGVkX2VmZmVjdHMiOltdLCJyZXN1bHRfY29udGVudCI6IkF0IGV4YWN0IGN1cnJlbnQgbWFpbiAzYjU0MTAyNDRlMjQwNjU2MGM0MGFmMTZkNjA2NzY5M2JhOTM4MDJjLCBuYXRpdmUgRGlzcGF0Y2ggNDgwMjYxODgzMzAvQTEgam9iIDE0NzMzOTMxMjk1MyBhbmQgcmVzdWx0IGFydGlmYWN0IDE2MTUxODI3OTU0IGF1dGhvcml6ZSAjNTI5IExlYWQvZmluYWxpemUtY2hhbmdlIGZvciB0aGUgdHJ1c3RlZCAjNTU0IHJlcXVlc3QgNzUxMTg1NDc0Mi4gIzUyOSBpcyBvcGVuIHdpdGggb25seSBhY3Rpb246ZmluYWxpemUtY2hhbmdlIGZvbGxvd2luZyBhY3R1YWwgbmF0aXZlIExJRkVDWUNMRV9WSU9MQVRJT04gNzUxMDg1MDYyNSwgd2hpY2ggcmVxdWVzdGVkIG5vIG1lcmdlL3JlZi9QUiBlZmZlY3QuICM1MzAgcmVtYWlucyBtZXJnZWQgYXQgMjY4YmRjOWE1YjQ0NGQ5MDliZTFmZjE4OTVlNGE4NTBhMDg4N2FlYSwgYW5jZXN0b3Igb2YgY3VycmVudCBtYWluOyBhcHByb3ZlZCBpbXBsZW1lbnRhdGlvbiB0YXNrcyAxLjFcdTIwMTMxLjMgcmVtYWluIGNvbXBsZXRlLCBhbmQgYWxsIGZvdXIgYWN0aXZlIGFwcHJvdmVkIE9wZW5TcGVjIGFydGlmYWN0cyBhcmUgdW5jaGFuZ2VkIGZyb20gdGhhdCBtZXJnZS4gQ3VycmVudCBtYWluIG5hdGl2ZSBRdWFsaXR5IDQ4MDI0ODk2MjEwL0ExIGpvYiAxNDczMzUwMDU1ODEgcmVwb3J0cyAzNzU0IHBhc3NlZCAvIDEgeGZhaWxlZDsgZXhhY3Qgc3RyaWN0IDQ4MDI0ODk2MjMwL0ExIGpvYiAxNDczMzUwMDY1NDggcmVwb3J0cyA4LzguIEZyZXNoIGNvbXBsZXRlICM1MjkgY2hyb25vbG9neSBhbmQgIzU1OCByZXZpZXdzL2NvbnZlcnNhdGlvbiBzaG93IG5vIG5ld2VyIHVucmVzb2x2ZWQgZGlyZWN0IEh1bWFuIGlucHV0LiBDdXJyZW50IGFyY2hpdmUgYnJhbmNoIGlzIHN0aWxsIDNlZmQzNjQ4MjA5YjBlZDE4ZTgwZmRmZWZhZjhiZjJiYjcwZjQ1NGE7IG9wZW4gbm9uZHJhZnQgdW5tZXJnZWQgIzU1OCBpcyBpdHMgc2luZ2xlIHNhbWUtcmVwbywgZXhhY3QgYnJhbmNoIGNhcnJpZXIsIHdpdGggbm9uLWNsb3NpbmcgUmVmcyAjNTI5LiBPbGQgYXJjaGl2ZSBzb3VyY2UgaXMgc3RhbGUgYWdhaW5zdCBjdXJyZW50IGV4YWN0IG1haW47IG5vIGFyY2hpdmUgcmV2aWV3IG9yIHJlYWRpbmVzcyBpcyBhc3NlcnRlZCBmb3IgdGhhdCBvbGQgaGVhZC4gRXhhY3QtZGVwbG95ZWQtc2NyaXB0IGlzb2xhdGVkIHJlaGVhcnNhbCBzaG93cyBtZWNoYW5pY2FsIHNhbWUtbmFtZWQgYnJhbmNoIHJlY29uY2lsaWF0aW9uIGFnYWluc3QgY3VycmVudCBtYWluIGNhbiBwcmVzZXJ2ZSB0aGUgb3JpZ2luYWwgYXJjaGl2ZSBjb21taXQgYW5kIGFsbCBmb3VyIGFwcHJvdmVkIGFyY2hpdmUgYXJ0aWZhY3RzLCByZXRhaW4gdGhlIGNhbm9uaWNhbCByZXF1aXJlbWVudHMgYW5kIGFkZCBvbmx5IHRoZSBhcHByb3ZlZCByZXF1aXJlbWVudCwgYW5kIGtlZXAgdGhlIHNhbWUgb3BlbiAjNTU4LiBUaGUgcmVoZWFyc2FsIGNvbW1pdCBpcyBub3QgYSBob3N0ZWQgdGFyZ2V0LiBSZXF1ZXN0IG9ubHkgb25lIGN1cnJlbnQtcmV2aXNpb24gbmF0aXZlIGFyY2hpdmUgcmVmcmVzaCB1c2luZyB0aGUgc2NvcGVkIGV4aXN0aW5nIHJlcXVlc3QvZGlzcGF0Y2guIE5vIGRpcmVjdCByZWYvUFIgd3JpdGUsIGR1cGxpY2F0ZSBQUiwgbWVyZ2UsIHJldmlldywgY2xvc3VyZSBvciByZXBsYXkgaXMgcmVxdWVzdGVkLiBGb3JtYWwgYXJjaGl2ZSByZWFkaW5lc3MgYW5kIHN1Y2Nlc3NvciBtdXN0IGF3YWl0IGFjdHVhbCBjdXJyZW50IG5hdGl2ZSBhcmNoaXZlIGNvbnNlcXVlbmNlL3JlYWRiYWNrLiAjNTI1LyM1MjYgYW5kIEQ1L0Q2IHJlbWFpbiBkb3duc3RyZWFtLiIsInJlc3VsdF9raW5kIjoiYXJjaGl2ZS1yZWFkeSIsInJvbGUiOiJsZWFkIn0=\nReason: application accepted",
+      "created_at": "2026-12-08T09:14:25Z",
+      "id": 7512034475,
+      "updated_at": "2026-12-08T09:14:25Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7512034475",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4",
+        "email": null,
+        "id": 41898282,
+        "login": "github-actions[bot]",
+        "name": "github-actions[bot]"
+      }
+    },
+    {
+      "body": "APPLICATION_DECISION\nRequest-Comment: 7978919048\nRequest-Body-SHA256: c0f5830e26252c0156590e72729dc3bedca6e1f5ce3d0f6c2adf091972afe304\nAuthorization-Revision: 05e1d334b7fee11a6c91505243e25db9d3086b95\nIssue: 529\nRole: lead\nAction: finalize-change\nChange: verify-complete-test-only-forward-correction\nResult-Kind: archive-ready\nDisposition: ACCEPTED\nWorker-Result-SHA256: 27586d317a60a4008aeaa7d9269a310d93a0f7e9eb2738bb1eb54a9558225466\nApplication-Intent-B64: eyJfc2VtYW50aWNfaW50ZW50X3ZlcnNpb24iOjIsImFjdGlvbiI6ImZpbmFsaXplLWNoYW5nZSIsImNoYW5nZSI6InZlcmlmeS1jb21wbGV0ZS10ZXN0LW9ubHktZm9yd2FyZC1jb3JyZWN0aW9uIiwiZXZpZGVuY2VfcmVmIjoiaHR0cHM6Ly9naXRodWIuY29tL3JveWhzdS13b3JrL2ludmVzdG1lbnQtc3RyYXRlZ3kvY29tbWl0LzA1ZTFkMzM0YjdmZWUxMWE2YzkxNTA1MjQzZTI1ZGI5ZDMwODZiOTUiLCJpc3N1ZV9udW1iZXIiOjUyOSwicmVxdWVzdGVkX2VmZmVjdHMiOltdLCJyZXN1bHRfY29udGVudCI6IkF0IGN1cnJlbnQgbWFpbiAwNWUxZDMzNGI3ZmVlMTFhNmM5MTUwNTI0M2UyNWRiOWQzMDg2Yjk1LCAjNTI5IGlzIG9wZW4gYW5kIHJvdXRlZCB0byBmaW5hbGl6ZS1jaGFuZ2UuIEV4aXN0aW5nICM1NTggaXMgb3Blbiwgbm9uLWRyYWZ0LCBhbmQgdW5tZXJnZWQsIGJ1dCBpdHMgaGVhZCBkNmViYzkxOWUyZWVmNDg2MGE4NGFlN2Y2MzM3ZjcxMTI2OGJmNmZiIGFuZCBiYXNlIDI2OGJkYzlhNWI0NDRkOTA5YmUxZmYxODk1ZTRhODUwYTA4ODdhZWEgYXJlIHN0YWxlIHJlbGF0aXZlIHRvIGN1cnJlbnQgbWFpbi4gUmVxdWVzdCBvbmUgY3VycmVudC1yZXZpc2lvbiBuYXRpdmUgYXJjaGl2ZSByZWZyZXNoIHRocm91Z2ggdGhlIGV4aXN0aW5nIEFwcGxpY2F0aW9uIHBhdGguIE5vIGRpcmVjdCBQUi9yZWYgd3JpdGUsIGR1cGxpY2F0ZSBQUiwgbWVyZ2UsIHJldmlldywgY2xvc3VyZSwgcmVwbGF5LCBvciBzdWNjZXNzb3IgZXhlY3V0aW9uIGlzIHJlcXVlc3RlZC4gRm9ybWFsIGFyY2hpdmUgcmVhZGluZXNzIGFuZCBzdWNjZXNzb3IgYXdhaXQgYWN0dWFsIGN1cnJlbnQgbmF0aXZlIGFyY2hpdmUgY29uc2VxdWVuY2UgYW5kIHJlYWRiYWNrOyAjNTI1LyM1MjYgYW5kIEQ1L0Q2IHJlbWFpbiBkb3duc3RyZWFtLiIsInJlc3VsdF9raW5kIjoiYXJjaGl2ZS1yZWFkeSIsInJvbGUiOiJsZWFkIn0=\nReason: application accepted",
+      "created_at": "2026-12-23T04:13:31Z",
+      "id": 7978983081,
+      "updated_at": "2026-12-23T04:13:31Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7978983081",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4",
+        "email": null,
+        "id": 41898282,
+        "login": "github-actions[bot]",
+        "name": "github-actions[bot]"
+      }
+    },
+    {
+      "body": "RUNTIME_REPAIR_REQUEST\nIssue: 529\nChange: verify-complete-test-only-forward-correction\nAction: finalize-change\nAccepted-Request-Comment: 7978919048\nAccepted-Decision-SHA256: 8886b6968e67858faa832db59b53edde378d01cfa998e0efb7c482f4f45ad4ab\nRepair-PR: 565\nRepair-HEAD: 6b0a759a25f3a4f034c4b93d6d138e9ba4c5818c\n``",
+      "created_at": "2026-12-23T07:22:03Z",
+      "id": 7983681914,
+      "updated_at": "2026-12-23T07:22:03Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7983681914",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/u/38490879?v=4",
+        "email": null,
+        "id": 38490879,
+        "login": "royhsu-work",
+        "name": "royhsu-work"
+      }
+    },
+    {
+      "body": "RUNTIME_REPAIR_REQUEST\nIssue: 529\nChange: verify-complete-test-only-forward-correction\nAction: finalize-change\nAccepted-Request-Comment: 7978919048\nAccepted-Decision-SHA256: 8886b6968e67858faa832db59b53edde378d01cfa998e0efb7c482f4f45ad4ab\nRepair-PR: 565\nRepair-HEAD: 6b0a759a25f3a4f034c4b93d6d138e9ba4c5818c",
+      "created_at": "2026-12-23T07:27:10Z",
+      "id": 7983818055,
+      "updated_at": "2026-12-23T07:27:10Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7983818055",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/u/38490879?v=4",
+        "email": null,
+        "id": 38490879,
+        "login": "royhsu-work",
+        "name": "royhsu-work"
+      }
+    },
+    {
+      "body": "APPLICATION_DECISION\nRequest-Comment: 7509829903\nRequest-Body-SHA256: fe3a5343cc4f5da4202707f924c90d9dad6c87e6a75213d25811ae73ad5add72\nAuthorization-Revision: 268bdc9a5b444d909be1ff1895e4a850a0887aea\nIssue: 529\nRole: lead\nAction: finalize-change\nChange: verify-complete-test-only-forward-correction\nResult-Kind: archive-ready\nDisposition: ACCEPTED\nWorker-Result-SHA256: 93f13f5befe136b995b4875d1cd508cd398ecdce1695fa19c135642381337291\nApplication-Intent-B64: eyJfc2VtYW50aWNfaW50ZW50X3ZlcnNpb24iOjIsImFjdGlvbiI6ImZpbmFsaXplLWNoYW5nZSIsImNoYW5nZSI6InZlcmlmeS1jb21wbGV0ZS10ZXN0LW9ubHktZm9yd2FyZC1jb3JyZWN0aW9uIiwiZXZpZGVuY2VfcmVmIjoiaHR0cHM6Ly9naXRodWIuY29tL3JveWhzdS13b3JrL2ludmVzdG1lbnQtc3RyYXRlZ3kvY29tbWl0LzNlZmQzNjQ4MjA5YjBlZDE4ZTgwZmRmZWZhZjhiZjJiYjcwZjQ1NGEiLCJpc3N1ZV9udW1iZXIiOjUyOSwicmVxdWVzdGVkX2VmZmVjdHMiOltdLCJyZXN1bHRfY29udGVudCI6IkV4YWN0IG5hdGl2ZSBEaXNwYXRjaCA0ODAxMTY1NTczNS9BMSBqb2IgMTQ3MjkwNzc0ODMwLCBpbW11dGFibGUgIzU1NCByZXF1ZXN0IDc1MDk2NzY3NzQgYW5kIHNvbGUgcmF3IGRpZ2VzdC12ZXJpZmllZCBhcnRpZmFjdCAxNjE0NTgwMzIxNywgQVVUSE9SSVpFICM1MjkgTGVhZC9maW5hbGl6ZS1jaGFuZ2UgYXQgMjY4YmRjOWE1YjQ0NGQ5MDliZTFmZjE4OTVlNGE4NTBhMDg4N2FlYS4gIzUyOSBpcyBPUEVOIHdpdGggc29sZSBmaW5hbGl6ZS1jaGFuZ2Ugcm91dGUgYW5kIGNvbXBsZXRlZCBuYXRpdmUgTUVSR0VfUkVTVUxUIDc1MDk2MzQ2MDkvQXBwbGljYXRpb24gNDgwMTA5OTI5MDgvQTEsIGRlcml2ZWQgZnJvbSB0aGUgb3JpZ2luYWwgYWNjZXB0ZWQgb2NjdXJyZW5jZS4gIzUzMCBpcyBtZXJnZWQgYXQgTSB3aXRoIHJldmlld2VkIG9yZGVyZWQgcGFyZW50cyBbNTY1MDg0NzFjMWE5NWNkOThmYzhmNTVjYjI2N2JhNmIxY2U3MjVhZCwzNjU1MDY2YzMwYWI3NjJlMDU2ZmQzMzgwODJiNWY0YWUzMDcyNjRkXSBhbmQgZXhhY3Qgd2hvbGUgdHJlZSA4NGMzYWJmMTJjOGM0YTg2MGQ1ZmJmN2EwZGMzZmIxNzRiNjNiMDYzOyBpbmRlcGVuZGVudCBQQVNTIDc1MDkxNTc4OTYuIFRhc2tzIDEuMVx1MjAxMzEuMyBhcmUgY29tcGxldGU7IGV4YWN0IGFjdHVhbCBtYWluIGNoZWNrb3V0IG5hdGl2ZSBRdWFsaXR5IDQ4MDEwMjA3Njg3L0ExIGpvYiAxNDcyODYwMTc2OTUgKDM3NTMgcGFzc2VkLCAxIHhmYWlsZWQpIGFuZCBwaW5uZWQgc3RyaWN0IDQ4MDEwMjA3ODAxL0ExIGpvYiAxNDcyODYwMTg3MzUgKDgvOCkgc3VjY2VlZGVkLiBTYW1lLXRyZWUgaXNvbGF0ZWQgdmVyaWZpY2F0aW9uIHJlcHJvZHVjZWQgY2xlYW4gaW50ZWdyYXRpb24sIGdlbnVpbmUgY29uZmxpY3QsIGFuZCB0YW1wZXJlZC10cmVlIGNvbnRyb2xzICgzLzMpLiBOb3JtYWwgbWVyZ2UtdHJpZ2dlcmVkIEFyY2hpdmUgNDgwMTAyMDc5NzQvQTEgam9iIDE0NzI4NjAxOTY5NCBzdWNjZWVkZWQgYXQgZXhhY3QgY2hlY2tlZC1vdXQgbWFpbiBhbmQgYWxyZWFkeSBwdXNoZWQgdGhlIHVuaXF1ZSBhcmNoaXZlIGJyYW5jaCBhdCAzZWZkMzY0ODIwOWIwZWQxOGU4MGZkZmVmYWY4YmYyYmI3MGY0NTRhOyBuYXRpdmUgaGFuZG9mZiB3YXMgZm9yICM1MjkgYW5kIHJlYWR5LWZvci1sZWdhbC1jYXJyaWVyLiBGcmVzaCBjb21wYXJlIGNvbmZpcm1zIGEgc29sZSBwYXJlbnQgTSBhbmQgdHJlZSAyYmJkYzQxZGNiM2ExMGIzZTRjNjU0ZDM3ZTVhYTk4MGM1NTcxYmY1OiBwcm9kdWN0aW9uIGJ5dGVzIHVudG91Y2hlZCwgdGhlIGZvdXIgZXhhY3QgYXBwcm92ZWQgYXJ0aWZhY3QgYmxvYnMgbW92ZWQgdW5jaGFuZ2VkLCBQdXJwb3NlIGFuZCBhbGwgODUgcHJpb3IgcmVxdWlyZW1lbnRzIHVuY2hhbmdlZCwgb25seSBvbmUgZXhhY3QgYXBwcm92ZWQgcmVxdWlyZW1lbnQgd2l0aCBzZXZlbiBzY2VuYXJpb3MgYWRkZWQuIEFyY2hpdmUgc3RyaWN0IDcvNyBhbmQgbm8gZHVwbGljYXRlIGRlcGxveWVkIG9yZGluYXJ5IGNvbnRyYWN0LiBGcmVzaCByYXcgIzUyOSBjaHJvbm9sb2d5IHRvIGN1cnJlbnQgY291bnQsIFBSICM1MzAgY29tbWVudHMvcmV2aWV3cywgYW5kIGN1cnJlbnQgcm91dGUgaGF2ZSBubyBuZXdlciBjb25mbGljdGluZyBkaXJlY3QgSHVtYW4gZXZpZGVuY2U7IGV4YWN0IGFsbC1zdGF0ZSBoZWFkIHNlYXJjaCBzaG93cyBubyBBcmNoaXZlIFBSLiBPbmx5IHRoZSBtaXNzaW5nIG5vbi1kcmFmdCwgbm9uLWNsb3NpbmcgQXJjaGl2ZSBQUiBpcyByZXF1ZXN0ZWQuIE5vIHNlY29uZCBBcmNoaXZlIHdvcmtmbG93LCBubyBjbG9zdXJlIG9yIGluZGVwZW5kZW50IEFyY2hpdmUgcmV2aWV3L21lcmdlIGlzIGNsYWltZWQuICM1MjUvIzUyNiBhbmQgRDUvRDYvIzQ5NiBvYmxpZ2F0aW9ucyBhcmUgbm90IGNvbXBsZXRlZCBoZXJlIGFuZCByZW1haW4gc2VwYXJhdGVseSBnb3Zlcm5lZC4iLCJyZXN1bHRfa2luZCI6ImFyY2hpdmUtcmVhZHkiLCJyb2xlIjoibGVhZCJ9\nReason: application accepted",
+      "created_at": "2026-12-08T07:42:11Z",
+      "id": 7509876448,
+      "updated_at": "2026-12-08T07:42:11Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7509876448",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4",
+        "email": null,
+        "id": 41898282,
+        "login": "github-actions[bot]",
+        "name": "github-actions[bot]"
+      }
+    },
+    {
+      "body": "ACTION_RESULT\nWorkflow: #529\nChange: verify-complete-test-only-forward-correction\nRole: lead\nAction: finalize-change\nResult: ARCHIVE_READY\nRevision: 3efd3648209b0ed18e80fdfefaf8bf2bb70f454a\nDefault-Branch-Revision: 268bdc9a5b444d909be1ff1895e4a850a0887aea\nApplication-Correlation: application:7509829903:529:verify-complete-test-only-forward-correction:lead:finalize-change:archive-ready:268bdc9a5b444d909be1ff1895e4a850a0887aea\nRepository-derived successor: Reviewer / review-archive\nEvidence: Exact native Dispatch 48011655735/A1 job 147290774830, immutable #554 request 7509676774 and sole raw digest-verified artifact 16145803217, AUTHORIZE #529 Lead/finalize-change at 268bdc9a5b444d909be1ff1895e4a850a0887aea. #529 is OPEN with sole finalize-change route and completed native MERGE_RESULT 7509634609/Application 48010992908/A1, derived from the original accepted occurrence. #530 is merged at M with reviewed ordered parents [56508471c1a95cd98fc8f55cb267ba6b1ce725ad,3655066c30ab762e056fd338082b5f4ae307264d] and exact whole tree 84c3abf12c8c4a860d5fbf7a0dc3fb174b63b063; independent PASS 7509157896. Tasks 1.1–1.3 are complete; exact actual main checkout native Quality 48010207687/A1 job 147286017695 (3753 passed, 1 xfailed) and pinned strict 48010207801/A1 job 147286018735 (8/8) succeeded. Same-tree isolated verification reproduced clean integration, genuine conflict, and tampered-tree controls (3/3). Normal merge-triggered Archive 48010207974/A1 job 147286019694 succeeded at exact checked-out main and already pushed the unique archive branch at 3efd3648209b0ed18e80fdfefaf8bf2bb70f454a; native handoff was for #529 and ready-for-legal-carrier. Fresh compare confirms a sole parent M and tree 2bbdc41dcb3a10b3e4c654d37e5aa980c5571bf5: production bytes untouched, the four exact approved artifact blobs moved unchanged, Purpose and all 85 prior requirements unchanged, only one exact approved requirement with seven scenarios added. Archive strict 7/7 and no duplicate deployed ordinary contract. Fresh raw #529 chronology to current count, PR #530 comments/reviews, and current route have no newer conflicting direct Human evidence; exact all-state head search shows no Archive PR. Only the missing non-draft, non-closing Archive PR is requested. No second Archive workflow, no closure or independent Archive review/merge is claimed. #525/#526 and D5/D6/#496 obligations are not completed here and remain separately governed.",
+      "created_at": "2026-12-08T07:53:27Z",
+      "id": 7510136005,
+      "updated_at": "2026-12-08T07:53:27Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7510136005",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4",
+        "email": null,
+        "id": 41898282,
+        "login": "github-actions[bot]",
+        "name": "github-actions[bot]"
+      }
+    },
+    {
+      "body": "REVIEW_RESULT\nWorkflow: #529\nChange: verify-complete-test-only-forward-correction\nRole: reviewer\nAction: review-archive\nResult: PASS\nRevision: 3efd3648209b0ed18e80fdfefaf8bf2bb70f454a\nDefault-Branch-Revision: 268bdc9a5b444d909be1ff1895e4a850a0887aea\nApplication-Correlation: application:7510303041:529:verify-complete-test-only-forward-correction:reviewer:review-archive:pass:268bdc9a5b444d909be1ff1895e4a850a0887aea\nRepository-derived successor: Executor / merge-archive-pr\nEvidence: Default-Branch-Revision: 268bdc9a5b444d909be1ff1895e4a850a0887aea Integration-Tree: 2bbdc41dcb3a10b3e4c654d37e5aa980c5571bf5. Independent exact-head archive review, not inherited PASS. Native Dispatch 48014767741/A1 bridge 147301031206 succeeded at exact checked-out main, immutable connector #554 request 7510169944, sole raw digest-verified artifact 16147196694 SHA-256 15a7728d52c2bf31e98b657046cd0bebcca12adadfbbd7de18252847b66d86de, deployed parser AUTHORIZE #529 review-archive. Actual immutable ARCHIVE_READY 7510136005 in successful Application 48014277689/A1 job 147299418385 ties original Worker 7509829903, #529 and exact A/M. Checked #529 intake/Explore 7401664711 and exact approved H 3655066c30ab762e056fd338082b5f4ae307264d (scope evidence 7506009284), actual merged #530 at M, and merge 7509634609. Native automatic Archive 48010207974/A1 job 147286019694 checked out M, passed 7/7, and its real handoff output binds Issue 529 and pushed archive head A 3efd3648209b0ed18e80fdfefaf8bf2bb70f454a. A has sole parent M; signed GitHub #558 preview a28ff3974411d9d40f2a174f7bf2427ffde0df37 has ordered parents [M,A] and identical complete tree. Exact M-to-A comparison comprises five entries only: four byte-identical renames from the active Change into 2026-12-08 archive (proposal/design/tasks/delta exact at approved H, deployed M and A) and one canonical addition, no unrelated files changed. Independently rehashed Git blobs and verified byte equality of all prior canonical content, Purpose and all 85 old requirement blocks. The one appended prospective full-manifest requirement is exactly the approved delta and includes its seven scenarios once; the existing ordinary integration owner is unchanged. Task 1.1 complete accepted tuple, task 1.2 exact prospective Git proof and task 1.3 separate ordinary authority trace to the proposal/design and canonical owners; all three exact archived markers complete. #558 is the unique open non-Draft unmerged same-repo Archive PR, body exact canonical non-closing Refs #529; deployed native-closing preflight on its exact body, sole commit and observed preview presentation yields ALLOW. Native exact A Quality 48013672087/A1 job 147297410002 proves target/checkout A and definition preview (Ruff lint and format, mypy, 3753 passed/1 xfailed); native exact A Strict 48013672083/A1 job 147297410664 proves actual checkout A with pinned 1.9.0 and 7/7. Lead preparation is reconstructable; full count-matched raw #529 chronology and exact archive/implementation provenance disclose no separately owned temporary cleanup branch or unresolved required separate tracker for #529. Normal carrier branches are not temporary cleanup inputs. #525/#526 is the existing tracked downstream dependency (7401440421), not missing or completed; D5/D6/#496 remain downstream. Fresh raw #529 still OPEN with sole review-archive route, only immutable ARCHIVE_READY in the bounded newer tail, #558 raw conversation/reviews empty, and no unresolved newer substantive direct Human input. No requested effects. Merge and terminal lifecycle remain separate.",
+      "created_at": "2026-12-08T08:03:29Z",
+      "id": 7510356939,
+      "updated_at": "2026-12-08T08:03:29Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7510356939",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4",
+        "email": null,
+        "id": 41898282,
+        "login": "github-actions[bot]",
+        "name": "github-actions[bot]"
+      }
+    },
+    {
+      "body": "MERGE_RESULT\nWorkflow: #529\nChange: verify-complete-test-only-forward-correction\nRole: executor\nAction: merge-archive-pr\nResult: LIFECYCLE_VIOLATION\nRevision: 268bdc9a5b444d909be1ff1895e4a850a0887aea\nDefault-Branch-Revision: 268bdc9a5b444d909be1ff1895e4a850a0887aea\nApplication-Correlation: application:7510809171:529:verify-complete-test-only-forward-correction:executor:merge-archive-pr:lifecycle-violation:268bdc9a5b444d909be1ff1895e4a850a0887aea\nRepository-derived successor: Lead / finalize-change\nEvidence: Default-Branch-Revision: 268bdc9a5b444d909be1ff1895e4a850a0887aea Deterministic, still-current Archive merge prerequisite defect; no merge or repository content/ref/PR effect requested. Immutable Connector dispatch #554 comment 7510676871, native Dispatch 48018121150/A1 bridge 147312112149 and sole digest-verified artifact 16148326856 authorize Executor / merge-archive-pr for #529 at this exact default. Fresh #529 is open with sole action:merge-archive-pr; #558 is open, non-Draft and unmerged at exact head 3efd3648209b0ed18e80fdfefaf8bf2bb70f454a, base/main 268bdc9a5b444d909be1ff1895e4a850a0887aea. Immutable formal Reviewer PASS 7510356939 is unchanged; its Evidence machine tree value is the 40-hex tree 2bbdc41dcb3a10b3e4c654d37e5aa980c5571bf5 followed immediately by a period. Previous native Application 48017043575/A1 job 147308521829 for Worker 7510511872 logged fresh merge acceptance rejected at Step 7, before ACCEPT; no recovery or carrier artifact, no ACCEPT or MERGE_RESULT for that Worker, and no observed PR/ref write. The native log did not identify a failed predicate. Read-only replay of the deployed formal result and merge acceptance code on the actual immutable comment independently reproduced an unusable tree token (non-hex suffix) and an incomplete exact-A review observation. A counterfactual adjusting only the punctuation passes the open acceptance predicates; a separate counterfactual appending a valid same-A PASS leaves completeness false with the immutable original present. This is a current evidence acceptance defect, not a transient external condition, a failed semantic review, or proof of archive delivery. Preserve original PASS, exact #558, and the previous rejected Worker; no merge, replay, comment edit, carrier/ref operation, or successor execution is requested.",
+      "created_at": "2026-12-08T08:24:34Z",
+      "id": 7510850625,
+      "updated_at": "2026-12-08T08:24:34Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/529#issuecomment-7510850625",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4",
+        "email": null,
+        "id": 41898282,
+        "login": "github-actions[bot]",
+        "name": "github-actions[bot]"
+      }
+    }
+  ],
+  "requests": [
+    {
+      "body": "WORKER_RESULT\n{\"issue_number\":529,\"role\":\"lead\",\"action\":\"finalize-change\",\"change\":\"verify-complete-test-only-forward-correction\",\"result_kind\":\"archive-ready\",\"evidence_ref\":\"https://github.com/royhsu-work/investment-strategy/commit/3efd3648209b0ed18e80fdfefaf8bf2bb70f454a\",\"result_content\":\"Exact native Dispatch 48011655735/A1 job 147290774830, immutable #554 request 7509676774 and sole raw digest-verified artifact 16145803217, AUTHORIZE #529 Lead/finalize-change at 268bdc9a5b444d909be1ff1895e4a850a0887aea. #529 is OPEN with sole finalize-change route and completed native MERGE_RESULT 7509634609/Application 48010992908/A1, derived from the original accepted occurrence. #530 is merged at M with reviewed ordered parents [56508471c1a95cd98fc8f55cb267ba6b1ce725ad,3655066c30ab762e056fd338082b5f4ae307264d] and exact whole tree 84c3abf12c8c4a860d5fbf7a0dc3fb174b63b063; independent PASS 7509157896. Tasks 1.1–1.3 are complete; exact actual main checkout native Quality 48010207687/A1 job 147286017695 (3753 passed, 1 xfailed) and pinned strict 48010207801/A1 job 147286018735 (8/8) succeeded. Same-tree isolated verification reproduced clean integration, genuine conflict, and tampered-tree controls (3/3). Normal merge-triggered Archive 48010207974/A1 job 147286019694 succeeded at exact checked-out main and already pushed the unique archive branch at 3efd3648209b0ed18e80fdfefaf8bf2bb70f454a; native handoff was for #529 and ready-for-legal-carrier. Fresh compare confirms a sole parent M and tree 2bbdc41dcb3a10b3e4c654d37e5aa980c5571bf5: production bytes untouched, the four exact approved artifact blobs moved unchanged, Purpose and all 85 prior requirements unchanged, only one exact approved requirement with seven scenarios added. Archive strict 7/7 and no duplicate deployed ordinary contract. Fresh raw #529 chronology to current count, PR #530 comments/reviews, and current route have no newer conflicting direct Human evidence; exact all-state head search shows no Archive PR. Only the missing non-draft, non-closing Archive PR is requested. No second Archive workflow, no closure or independent Archive review/merge is claimed. #525/#526 and D5/D6/#496 obligations are not completed here and remain separately governed.\",\"requested_effects\":[{\"kind\":\"github-mutation\",\"payload_json\":\"{\\\"issue_number\\\":529,\\\"operation\\\":\\\"pull-request-create\\\",\\\"title\\\":\\\"Archive OpenSpec change verify-complete-test-only-forward-correction\\\",\\\"body\\\":\\\"Archive OpenSpec change `verify-complete-test-only-forward-correction`.\\\\n\\\\nThis pull request is the repository-owned final archive snapshot. Its non-closing linkage preserves traceability while the coordination Issue remains open; independent Reviewer PASS, unchanged-head verification, current gates, and Lead terminal finalization remain required.\\\\n\\\\nRefs #529\\\\n\\\",\\\"head\\\":\\\"agent/archive-verify-complete-test-only-forward-correction\\\",\\\"base\\\":\\\"main\\\",\\\"draft\\\":false,\\\"expected_head_sha\\\":\\\"3efd3648209b0ed18e80fdfefaf8bf2bb70f454a\\\"}\"}]}",
+      "created_at": "2026-12-08T07:40:16Z",
+      "fixture_issue_number": 554,
+      "id": 7509829903,
+      "updated_at": "2026-12-08T07:40:16Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/554#issuecomment-7509829903",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/u/38490879?v=4",
+        "email": null,
+        "id": 38490879,
+        "login": "royhsu-work",
+        "name": "royhsu-work"
+      }
+    },
+    {
+      "body": "WORKER_RESULT\n{\"issue_number\":529,\"role\":\"lead\",\"action\":\"finalize-change\",\"change\":\"verify-complete-test-only-forward-correction\",\"result_kind\":\"archive-ready\",\"evidence_ref\":\"https://github.com/royhsu-work/investment-strategy/commit/3b5410244e2406560c40af16d6067693ba93802c\",\"result_content\":\"At exact current main 3b5410244e2406560c40af16d6067693ba93802c, native Dispatch 48026188330/A1 job 147339312953 and result artifact 16151827954 authorize #529 Lead/finalize-change for the trusted #554 request 7511854742. #529 is open with only action:finalize-change following actual native LIFECYCLE_VIOLATION 7510850625, which requested no merge/ref/PR effect. #530 remains merged at 268bdc9a5b444d909be1ff1895e4a850a0887aea, ancestor of current main; approved implementation tasks 1.1–1.3 remain complete, and all four active approved OpenSpec artifacts are unchanged from that merge. Current main native Quality 48024896210/A1 job 147335005581 reports 3754 passed / 1 xfailed; exact strict 48024896230/A1 job 147335006548 reports 8/8. Fresh complete #529 chronology and #558 reviews/conversation show no newer unresolved direct Human input. Current archive branch is still 3efd3648209b0ed18e80fdfefaf8bf2bb70f454a; open nondraft unmerged #558 is its single same-repo, exact branch carrier, with non-closing Refs #529. Old archive source is stale against current exact main; no archive review or readiness is asserted for that old head. Exact-deployed-script isolated rehearsal shows mechanical same-named branch reconciliation against current main can preserve the original archive commit and all four approved archive artifacts, retain the canonical requirements and add only the approved requirement, and keep the same open #558. The rehearsal commit is not a hosted target. Request only one current-revision native archive refresh using the scoped existing request/dispatch. No direct ref/PR write, duplicate PR, merge, review, closure or replay is requested. Formal archive readiness and successor must await actual current native archive consequence/readback. #525/#526 and D5/D6 remain downstream.\",\"requested_effects\":[{\"kind\":\"issue-comment\",\"payload_json\":\"{\\\"issue_number\\\":529,\\\"body\\\":\\\"ARCHIVE_REQUEST\\\\nWorkflow: #529\\\\nChange: verify-complete-test-only-forward-correction\\\\nAction: finalize-change\\\\nRevision: 3b5410244e2406560c40af16d6067693ba93802c\\\"}\"},{\"kind\":\"github-mutation\",\"payload_json\":\"{\\\"issue_number\\\":529,\\\"operation\\\":\\\"workflow-dispatch\\\",\\\"workflow_id\\\":\\\"openspec-archive.yml\\\",\\\"ref\\\":\\\"main\\\",\\\"inputs\\\":{\\\"change\\\":\\\"verify-complete-test-only-forward-correction\\\",\\\"issue\\\":\\\"529\\\",\\\"revision\\\":\\\"3b5410244e2406560c40af16d6067693ba93802c\\\",\\\"request_key\\\":\\\"archive-529-3b5410244e2406560c40af16d6067693ba93802c\\\"}}\"}]}",
+      "created_at": "2026-12-08T09:12:34Z",
+      "fixture_issue_number": 554,
+      "id": 7511981558,
+      "updated_at": "2026-12-08T09:12:34Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/554#issuecomment-7511981558",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/u/38490879?v=4",
+        "email": null,
+        "id": 38490879,
+        "login": "royhsu-work",
+        "name": "royhsu-work"
+      }
+    },
+    {
+      "body": "WORKER_RESULT\n{\"issue_number\":529,\"role\":\"lead\",\"action\":\"finalize-change\",\"change\":\"verify-complete-test-only-forward-correction\",\"result_kind\":\"archive-ready\",\"evidence_ref\":\"https://github.com/royhsu-work/investment-strategy/commit/05e1d334b7fee11a6c91505243e25db9d3086b95\",\"result_content\":\"At current main 05e1d334b7fee11a6c91505243e25db9d3086b95, #529 is open and routed to finalize-change. Existing #558 is open, non-draft, and unmerged, but its head d6ebc919e2eef4860a84ae7f6337f711268bf6fb and base 268bdc9a5b444d909be1ff1895e4a850a0887aea are stale relative to current main. Request one current-revision native archive refresh through the existing Application path. No direct PR/ref write, duplicate PR, merge, review, closure, replay, or successor execution is requested. Formal archive readiness and successor await actual current native archive consequence and readback; #525/#526 and D5/D6 remain downstream.\",\"requested_effects\":[{\"kind\":\"issue-comment\",\"payload_json\":\"{\\\"issue_number\\\":529,\\\"body\\\":\\\"ARCHIVE_REQUEST\\\\nWorkflow: #529\\\\nChange: verify-complete-test-only-forward-correction\\\\nAction: finalize-change\\\\nRevision: 05e1d334b7fee11a6c91505243e25db9d3086b95\\\"}\"},{\"kind\":\"github-mutation\",\"payload_json\":\"{\\\"issue_number\\\":529,\\\"operation\\\":\\\"workflow-dispatch\\\",\\\"workflow_id\\\":\\\"openspec-archive.yml\\\",\\\"ref\\\":\\\"main\\\",\\\"inputs\\\":{\\\"change\\\":\\\"verify-complete-test-only-forward-correction\\\",\\\"issue\\\":\\\"529\\\",\\\"revision\\\":\\\"05e1d334b7fee11a6c91505243e25db9d3086b95\\\",\\\"request_key\\\":\\\"archive-529-05e1d334b7fee11a6c91505243e25db9d3086b95\\\"}}\"}]}",
+      "created_at": "2026-12-23T04:10:51Z",
+      "fixture_issue_number": 577,
+      "id": 7978919048,
+      "updated_at": "2026-12-23T04:10:51Z",
+      "url": "https://github.com/royhsu-work/investment-strategy/issues/577#issuecomment-7978919048",
+      "user": {
+        "avatar_url": "https://avatars.githubusercontent.com/u/38490879?v=4",
+        "email": null,
+        "id": 38490879,
+        "login": "royhsu-work",
+        "name": "royhsu-work"
+      }
+    }
+  ]
+}

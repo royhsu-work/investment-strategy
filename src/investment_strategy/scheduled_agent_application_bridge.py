@@ -3658,6 +3658,15 @@ def _qualified_committed_implementation_result(
             qualification,
             authorization_ancestry=((latest.default_branch_revision, current_revision),),
         )
+    from investment_strategy.issue_comment_bridge import bind_historical_archive_settlement
+
+    qualification = bind_historical_archive_settlement(
+        qualification,
+        comments,
+        repository=repository,
+        token=token,
+        read=_github_json,
+    )
     decision = qualify_current_formal_consequence(qualification)
     event = decision.event
     if (
@@ -3913,6 +3922,15 @@ def _formal_qualification(
             expected_application_correlation if mode == "pending" else None
         ),
         lifecycle_events=lifecycle,
+    )
+    from investment_strategy.issue_comment_bridge import bind_historical_archive_settlement
+
+    qualification = bind_historical_archive_settlement(
+        qualification,
+        comments,
+        repository=repository,
+        token=token,
+        read=_github_json,
     )
     return qualify_current_formal_consequence(qualification).qualified
 
@@ -6905,6 +6923,45 @@ def _recovery_obligation(effect: StagedEffect, source: WorkerRequest) -> Recover
     )
 
 
+def _accepted_archive_dispatch_prefix(
+    attempted: Sequence[StagedEffect],
+    *,
+    record: ApplicationDecisionRecord,
+    source: WorkerRequest,
+    default_branch: str,
+) -> StagedEffect | None:
+    """Identify the invocation-owned Archive control from the existing checkpoint.
+
+    The semantic ACCEPT is unchanged. Only the exact deterministic dispatch
+    for its original authorization revision can precede Formal/Successor.
+    """
+    if not attempted or (source.role, source.action, record.result_kind) != (
+        "lead",
+        "finalize-change",
+        "archive-ready",
+    ):
+        return None
+    payload = _fresh_workflow_dispatch_payload(
+        issue_number=source.issue_number,
+        change=record.change,
+        current_revision=record.authorization_revision,
+        default_branch=default_branch,
+    )
+    entry = _effect_document(GITHUB_MUTATION_KIND, payload)
+    expected = StagedEffect(entry["kind"], entry["payload_json"])
+    return expected if attempted[0] == expected else None
+
+
+def _prepend_archive_dispatch(raw: str, effect: StagedEffect) -> str:
+    """Retain the exact observed control as a read-only prefix on reentry."""
+    document = json.loads(raw)
+    requested = document["requested_effects"]
+    entry = {"kind": effect.kind, "payload_json": effect.payload_json}
+    if not requested or requested[0] != entry:
+        requested.insert(0, entry)
+    return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
 def _qualified_accepted_derived_suffix_identity(
     attempted: Sequence[StagedEffect],
     *,
@@ -8045,6 +8102,7 @@ def _read_accepted_never_called_evidence(
     failed_index: int,
     repository: str,
     token: str,
+    default_branch: str | None = None,
 ) -> AcceptedNeverCalledEvidence:
     """Qualify historical facts; only the shared DAG decides NOT_APPLIED.
 
@@ -8090,6 +8148,24 @@ def _read_accepted_never_called_evidence(
     )
     if isinstance(original, TypedEvidenceError):
         return original
+    if (
+        not original.effects
+        and artifact is not None
+        and (source.role, source.action, record.result_kind)
+        == ("lead", "finalize-change", "archive-ready")
+    ):
+        failure = artifact.document.get("failure_evidence")
+        attempted = (
+            _verified_attempted_effect_checkpoint(failure, source=source)
+            if isinstance(failure, Mapping)
+            else None
+        )
+        if attempted and default_branch is not None:
+            prefix = _accepted_archive_dispatch_prefix(
+                attempted, record=record, source=source, default_branch=default_branch
+            )
+            if prefix is not None:
+                original = replace(original, effects=(prefix,))
     if _accepted_frontier_obligation(len(original.effects), failed_index) is None:
         return error("SOURCE_IDENTITY", "immutable original result/frontier invalid", conflict=True)
     typed_original = cast(BoundedActionResult, original.typed_result)
@@ -8566,6 +8642,13 @@ def classify_accepted_read_only_effects(
                 current_revision=current_revision,
                 default_branch=default_branch,
             )
+        dispatch_prefix = None
+        if not original.effects:
+            dispatch_prefix = _accepted_archive_dispatch_prefix(
+                attempted, record=record, source=source, default_branch=default_branch
+            )
+            if dispatch_prefix is not None:
+                original = replace(original, effects=(dispatch_prefix,))
         # The qualified EffectBatch already excludes an absent typed result.
         typed_original = cast(BoundedActionResult, original.typed_result)
         # Positive postconditions cannot rehabilitate an immutable Effect
@@ -8679,6 +8762,21 @@ def classify_accepted_read_only_effects(
                     attempted_proof if index >= len(original.effects) else None
                 ),
             )
+        if dispatch_prefix is not None:
+            archive_state, _, _ = _fresh_archive_state(
+                repository,
+                token,
+                issue_number=source.issue_number,
+                change=record.change,
+                current_revision=current_revision,
+                default_branch=default_branch,
+            )
+            if archive_state not in {"ready", "missing-pr"}:
+                return AcceptedPostEffectProof(
+                    "INDETERMINATE",
+                    "accepted Archive consequence not yet source-qualified",
+                    original_effect_proof=original_effect_proof,
+                )
         # R9: an unentered successor is independently re-observed only
         # when its exact Formal/Successor identity can qualify. No second DAG
         # evaluation is needed for a negative observation.
@@ -8747,6 +8845,7 @@ def classify_accepted_read_only_effects(
             failed_index=historical_frontier,
             repository=repository,
             token=token,
+            default_branch=default_branch,
         )
         # Evidence Result is a leaf fact, never a caller-side Boolean decision.
         # No physical Effect object is invented for the future formal/successor
@@ -8861,7 +8960,20 @@ _INITIAL_TEST_SAVE_PRODUCER = {
     "pyproject.toml": "91efd3ad0a481068590b58603d677b4dae723699",
     "uv.lock": "006b0d07febb28a51fa5e5d63a4673ae9148ebdf",
 }
+# Explicit release-bound workflow definitions of this historical exception.
+# The second is the same checkout/serialization/Carrier owner with only the
+# bounded R9 finalize-change repair ingress added. The historical producer
+# closure above is unchanged. Do not infer safety for arbitrary workflow
+# changes from current-main identity; retire these pins with the exception.
 _INITIAL_TEST_SAVE_WORKFLOW = "e5c49079c1ba21fa0cc39df1b3a82176dabe7bfb"
+_INITIAL_TEST_SAVE_R9_WORKFLOW = "fc5394004b993471859fb2b4affdbfd7941b58c0"
+
+
+def _initial_test_save_workflow_qualified(blob: str | None) -> bool:
+    """Both audited definitions preserve the native Test First write boundary."""
+    return blob in (_INITIAL_TEST_SAVE_WORKFLOW, _INITIAL_TEST_SAVE_R9_WORKFLOW)
+
+
 _HISTORICAL_TEST_SAVE_MODULE = (
     "/src/investment_strategy/scheduled_agent_application_materialization.py"
 )
@@ -9124,8 +9236,11 @@ def _initial_test_save_receipt(
                 or run.get("event") != "issue_comment"
                 or not isinstance(definition, str)
                 or _SHA.fullmatch(definition) is None
-                or _quality_content_blob(repository, token, definition, workflow, read=_github_json)
-                != _INITIAL_TEST_SAVE_WORKFLOW
+                or not _initial_test_save_workflow_qualified(
+                    _quality_content_blob(
+                        repository, token, definition, workflow, read=_github_json
+                    )
+                )
             ):
                 # A skipped latest rerun cannot exclude a writer in its
                 # unobserved A1. Do not infer a closed chain from that attempt.
@@ -9320,9 +9435,8 @@ def _initial_test_save_native_invocation(
                 return False
     # An unrelated workflow revision cannot turn the invocation into a new
     # writer. The checkout, global serialized apply, and Carrier handoff stay.
-    return (
+    return _initial_test_save_workflow_qualified(
         _quality_content_blob(repository, token, revision, workflow, read=_github_json)
-        == _INITIAL_TEST_SAVE_WORKFLOW
     )
 
 
@@ -10160,6 +10274,193 @@ def _qualify_marker_replacement(
     return construct
 
 
+def _apply_historical_archive_return(
+    event: Mapping[str, object],
+    *,
+    repository: str,
+    token: str,
+    current_revision: str,
+    context: ApplicationExceptionContext,
+) -> int:
+    from investment_strategy.issue_comment_bridge import (
+        _paged_list,
+        historical_archive_result_state,
+        qualify_runtime_repair_admission,
+        refresh_historical_archive_settlement,
+    )
+
+    admission = qualify_runtime_repair_admission(
+        event,
+        repository=repository,
+        token=token,
+        current_revision=current_revision,
+        read=_github_json,
+    )
+    if (
+        admission is None
+        or admission.historical_archive is None
+        or admission.archive_settlement is None
+    ):
+        print("NO_WRITE: runtime-repair-source-unqualified")
+        return 1
+    # Exact native event/run/attempt is the execution owner, while the
+    # original accepted request remains the effect owner. A rerun keeps its
+    # original run identity; no new marker or normal selector can replace it.
+    run_text = os.environ.get("GITHUB_RUN_ID", "")
+    run_id = int(run_text) if re.fullmatch(r"[1-9][0-9]*", run_text) else None
+    run = (
+        None
+        if run_id is None
+        else _as_mapping(_github_json(repository, token, f"actions/runs/{run_id}"))
+    )
+    run_head = None if run is None else run.get("head_sha")
+    jobs = (
+        None
+        if run_id is None
+        else github_complete_run_jobs(
+            repository,
+            token,
+            run_id=run_id,
+            run_attempt=context.run_attempt,
+            read=_github_json,
+        )
+    )
+    apply_job = None if jobs is None else jobs.single_apply
+    if (
+        os.environ.get("GITHUB_EVENT_NAME") != "issue_comment"
+        or run is None
+        or run.get("id") != run_id
+        or run.get("run_attempt") != context.run_attempt
+        or run.get("display_title") != f"Scheduled Agent Application {admission.trigger_comment_id}"
+        or run.get("event") != "issue_comment"
+        or run.get("path") != ".github/workflows/scheduled-agent-application.yml"
+        or run.get("status") != "in_progress"
+        or not isinstance(run_head, str)
+        or (
+            run_head != current_revision
+            and not _authorization_revision_is_ancestor(
+                repository, token, run_head, current_revision
+            )
+        )
+        or apply_job is None
+        or apply_job.status != "in_progress"
+        or apply_job.conclusion is not None
+    ):
+        print("NO_WRITE: runtime-repair-native-run-unqualified")
+        return 1
+    pair = admission.historical_archive
+    owner = (
+        pair.earlier
+        if admission.accepted_request_comment_id == pair.earlier.record.request_comment_id
+        else pair.later
+    )
+    record, source = owner.record, admission.source
+    context.source, context.change, context.request_comment_id = (
+        source,
+        record.change,
+        record.request_comment_id,
+    )
+    settlement = admission.archive_settlement
+    if settlement.archive_head is None:
+        return 1
+
+    def state() -> Literal["COMPLETE", "MISSING", "CONFLICT"]:
+        head = settlement.archive_head
+        if head is None:
+            return "CONFLICT"
+        comments = _paged_list(
+            repository,
+            token,
+            f"issues/{source.issue_number}/comments?sort=created&direction=asc",
+            read=_github_json,
+        )
+        return historical_archive_result_state(
+            repository,
+            token,
+            record=record,
+            comments=comments,
+            current_revision=current_revision,
+            archive_head=head,
+            read=_github_json,
+        )
+
+    def adapter_for(proof: HistoricalArchiveSettlement) -> GitHubEffectAdapter:
+        return GitHubEffectAdapter(
+            repository,
+            token,
+            source,
+            authorized_change=record.change,
+            current_revision=current_revision,
+            expected_result_kind=record.result_kind,
+            request_comment_id=record.request_comment_id,
+            authorization_revision=record.authorization_revision,
+            accepted_intent=True,
+            historical_archive_settlement=proof,
+        )
+
+    from investment_strategy.scheduled_agent_formal_qualification import HistoricalArchiveSettlement
+
+    state_before = state()
+    if state_before == "CONFLICT":
+        return 1
+    if state_before == "COMPLETE":
+        return 0 if len(settlement.route_event_ids) == 2 else 1
+    if not settlement.route_event_ids:
+        if owner != pair.later:
+            return 1
+        refreshed = refresh_historical_archive_settlement(
+            repository,
+            token,
+            admission=admission,
+            read=_github_json,
+        )
+        if refreshed is None:
+            return 1
+        adapter = adapter_for(refreshed)
+        route = owner.routing_effect
+        if not adapter.observe_postcondition(route):
+            if not adapter.guard(route):
+                return 1
+            context.stage = "runtime-repair-routing-effect"
+            adapter.apply(route)
+            if not adapter.observe_postcondition(route):
+                raise RuntimeError("historical archive routing postcondition unavailable")
+    refreshed = refresh_historical_archive_settlement(
+        repository,
+        token,
+        admission=admission,
+        read=_github_json,
+    )
+    if refreshed is None or len(refreshed.route_event_ids) != 2:
+        print("NO_WRITE: runtime-repair-settlement-unqualified")
+        return 1
+    settlement = refreshed
+    adapter = adapter_for(settlement)
+    projected = _application_owned_worker_result(
+        record.raw_worker_result,
+        source=source,
+        change=record.change,
+        current_revision=current_revision,
+        result_revision=settlement.archive_head,
+        request_comment_id=record.request_comment_id,
+    )
+    worker = parse_worker_result(projected, source, authorized_change=record.change)
+    body = _formal_body_for_worker(worker, source=source)
+    if body is None:
+        return 1
+    effect_document = _effect_document(
+        "issue-comment", {"issue_number": source.issue_number, "body": body}
+    )
+    effect = StagedEffect(effect_document["kind"], effect_document["payload_json"])
+    if not adapter.guard(effect):
+        return 1
+    context.stage = "runtime-repair-formal-result"
+    adapter.apply(effect)
+    if state() != "COMPLETE":
+        raise RuntimeError("historical archive formal result postcondition unavailable")
+    return 0
+
+
 def _main_unprotected(context: ApplicationExceptionContext) -> int:
     """Apply one worker result after fresh repository authorization."""
 
@@ -10216,6 +10517,22 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
         return 0
     event_comment_id = _positive_int(None if event_comment is None else event_comment.get("id"))
     context.trigger_comment_id = event_comment_id
+    if body.splitlines()[:1] == [RUNTIME_REPAIR_REQUEST_WIRE.marker]:
+        # The repair marker is not a worker result or a normal selection.
+        fields = RUNTIME_REPAIR_REQUEST_WIRE.parse(body)
+        if fields is None:
+            print("NO_WRITE: runtime-repair-marker-invalid")
+            return 1
+        if fields["Action"] != "finalize-change":
+            return 0
+        context.stage = "runtime-repair-source-admission"
+        return _apply_historical_archive_return(
+            event,
+            repository=repository,
+            token=token,
+            current_revision=args.revision,
+            context=context,
+        )
     accepted_intent: ApplicationDecisionRecord | None = None
     accepted_raw_worker_result: str | None = None
     continuation: ApplicationContinuationRequest | None = None
@@ -10862,6 +11179,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             authorized_change=plan.change,
         )
 
+    archive_dispatch_prefix: StagedEffect | None = None
     retained_formal_correlation = plan.pending_application_correlation
     predecessor_disposition = (
         None
@@ -11073,6 +11391,18 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
                         plan.source,
                         authorized_change=plan.change,
                     )
+                attempted = _verified_attempted_effect_checkpoint(failure, source=plan.source)
+                if attempted and accepted_intent is not None:
+                    archive_dispatch_prefix = _accepted_archive_dispatch_prefix(
+                        attempted,
+                        record=accepted_intent,
+                        source=plan.source,
+                        default_branch=args.default_branch,
+                    )
+                    if archive_dispatch_prefix is not None:
+                        application_worker_result = _prepend_archive_dispatch(
+                            application_worker_result, archive_dispatch_prefix
+                        )
     if continuation is not None and predecessor_disposition == "ZERO_WRITE_REJECTION":
         # Only a *proven* deterministic zero-write rejection takes the
         # administrative correction route. CarrierRequired (even for merge)
@@ -11415,10 +11745,28 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             options["reconcile_only"] = True
             if original_effect_count == 0:
                 options["proven_empty_original_effects"] = True
+        if archive_dispatch_prefix is not None:
+            options["reconcile_only"] = True
+            uncertain_effect_index = 0
         if settled_reconciliation_base is not None:
             options["settled_reconciliation_base"] = settled_reconciliation_base
         if marker_replacement is not None:
             marker_replacement()
+        archive_control_only = (
+            (plan.source.role, plan.source.action, worker_result.typed_result.result.kind.value)
+            == ("lead", "finalize-change", "archive-ready")
+            and len(projected_batch.effects) == 1
+            and (
+                _effect_payload(
+                    {
+                        "kind": projected_batch.effects[0].kind,
+                        "payload_json": projected_batch.effects[0].payload_json,
+                    }
+                )
+                or {}
+            ).get("operation")
+            == "workflow-dispatch"
+        )
         batch, result = run_guarded_effect_application(
             application_worker_result,
             source=plan.source,
@@ -11427,6 +11775,7 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             current_revision=args.revision,
             apply_derived=(
                 not physical_only
+                and not archive_control_only
                 and not activation_validated
                 and (not requires_validation or args.validation_passed)
                 and not defer_accepted_checkpoint
@@ -11452,6 +11801,56 @@ def _main_unprotected(context: ApplicationExceptionContext) -> int:
             accepted_correction_observer=accepted_correction_observer,
             **options,
         )
+        if archive_control_only and result.applied:
+            # Native E0 completed (observed by existing postcondition owner).
+            # Reproject its Formal revision from the now-current Archive PR.
+            # Re-enter the same accepted lifecycle; never re-dispatch E0.
+            control = batch.effects[0]
+            refreshed_archive = _fresh_application_worker_result(
+                semantic_worker_result,
+                source=plan.source,
+                change=effective_change,
+                repository=repository,
+                token=token,
+                current_revision=args.revision,
+                default_branch=args.default_branch,
+                request_comment_id=plan.request_comment_id,
+            )
+            refreshed_batch = parse_effect_batch(
+                refreshed_archive, plan.source, authorized_change=plan.change
+            )
+            has_formal = any(
+                _accepted_formal_effect_body(effect) for effect in refreshed_batch.effects
+            )
+            if not has_formal and (
+                len(refreshed_batch.effects) != 1
+                or (
+                    _effect_payload(
+                        {
+                            "kind": refreshed_batch.effects[0].kind,
+                            "payload_json": refreshed_batch.effects[0].payload_json,
+                        }
+                    )
+                    or {}
+                ).get("operation")
+                != "pull-request-create"
+            ):
+                raise RuntimeError("Archive control complete but formal consequence unavailable")
+            batch, result = run_guarded_effect_application(
+                _prepend_archive_dispatch(refreshed_archive, control),
+                source=plan.source,
+                repository=repository,
+                token=token,
+                current_revision=args.revision,
+                request_comment_id=plan.request_comment_id,
+                authorized_change=plan.change,
+                authorization_revision=request.authorization_revision,
+                allow_pending_continuation=True,
+                accepted_intent=True,
+                apply_derived=has_formal,
+                reconcile_only=True,
+                uncertain_effect_index=0,
+            )
         if activation_validated and result.applied:
             if materialization is None or target is None:
                 raise RuntimeError("first activation validation target is unavailable")

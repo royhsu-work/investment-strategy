@@ -20,6 +20,7 @@ from urllib.request import Request
 
 import pytest
 
+import investment_strategy.issue_comment_bridge as dispatch_bridge
 import investment_strategy.scheduled_agent_application_bridge as bridge
 import investment_strategy.scheduled_agent_carrier as carrier
 import investment_strategy.scheduled_agent_runtime as runtime
@@ -5020,6 +5021,7 @@ def test_main_validation_boundary_preserves_exact_binding_for_fresh_successor(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """CLI validation echo cannot authorize an unproven checkpoint revision."""
     expected_source = WorkerRequest(138, "lead", "resolve-question")
     formal_body = (
         "ACTION_RESULT\n"
@@ -5213,10 +5215,8 @@ def test_main_validation_boundary_preserves_exact_binding_for_fresh_successor(
     )
     assert bridge.main() == 0
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
+    def validation_args(revision: str) -> list[str]:
+        return [
             "scheduled_agent_application_bridge",
             "--event-path",
             str(event_path),
@@ -5226,9 +5226,24 @@ def test_main_validation_boundary_preserves_exact_binding_for_fresh_successor(
             "main",
             "--validation-passed",
             "--validated-revision",
-            target.revision,
-        ],
-    )
+            revision,
+        ]
+
+    # The accepted source and freshly observed target are unchanged. A stale
+    # CLI echo must stop at the validation boundary, before guarded effects
+    # can promote the checkpoint, publish its result or route its successor.
+    before_calls = calls[:]
+    before_evidence = durable_evidence[:]
+    monkeypatch.setattr(sys, "argv", validation_args("c" * 40))
+    with pytest.raises(RuntimeError, match="validation proof is stale"):
+        bridge._main_unprotected(bridge.ApplicationExceptionContext())
+    assert calls == before_calls
+    assert durable_evidence == before_evidence
+
+    # Matching CLI transport allows the existing guard to bind the independently
+    # observed target, not a caller-supplied revision. The complete expected
+    # arguments and formal evidence below verify the exact effect boundary.
+    monkeypatch.setattr(sys, "argv", validation_args(target.revision))
     assert bridge.main() == 0
 
     assert calls == [
@@ -7678,24 +7693,6 @@ def test_strict_recovery_reader_distinguishes_legacy_absence_from_missing_upload
         assert f"actions/runs/{run_id}/artifacts?per_page=100" not in seen
 
 
-def test_cli_checkpoint_revision_is_bound_to_fresh_proven_target_not_unverified_argument() -> None:
-    """CLI echo is evidence transport, never the materialized checkpoint authority."""
-    import inspect
-
-    main_source = inspect.getsource(bridge._main_unprotected)
-    assert "validated_materialization_revision=args.validated_revision" not in main_source
-    # Only one guarded Effect call owns both validated first activation
-    # and ordinary accepted continuation. Neither trusts CLI revision input.
-    assert main_source.count("batch, result = run_guarded_effect_application(") == 1
-    assert main_source.count("validated_materialization_revision=(") == 1
-    assert "activation_validated = first_activation and args.validation_passed" in main_source
-    assert (
-        "if target is None or (not activation_validated and checkpoint_already_durable)"
-        in main_source
-    )
-    assert "else target.revision" in main_source
-
-
 def test_accepted_checkpoint_and_formal_projection_rebind_only_after_proven_target() -> None:
     checkpoint = "\n".join(
         (
@@ -9261,3 +9258,72 @@ def test_semantic_merge_does_not_project_formal_from_incomplete_carrier(
             request_comment_id=123,
         )
     assert reads == [_REVISION]
+
+
+def test_r9_marker_without_native_owner_does_not_enter_normal_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An R9 return is never an ordinary new work ingress.
+
+    This is a synthetic negative event with the observed finalize-change wire
+    shape. Every outbound GET returns unavailable, and no write or normal
+    selection can be authorized from the marker alone.
+    """
+    marker = dispatch_bridge.RUNTIME_REPAIR_REQUEST_WIRE.render(
+        {
+            "Issue": "529",
+            "Change": "verify-complete-test-only-forward-correction",
+            "Action": "finalize-change",
+            "Accepted-Request-Comment": "7978919048",
+            "Accepted-Decision-SHA256": "a" * 64,
+            "Repair-PR": "565",
+            "Repair-HEAD": _REVISION,
+        }
+    )
+    event_path = tmp_path / "event.json"
+    event_path.write_text(
+        json.dumps(
+            {
+                "action": "created",
+                "repository": {"full_name": _REPOSITORY, "default_branch": "main"},
+                "issue": {"number": 529},
+                "sender": {"login": "royhsu-work", "id": 77, "type": "User"},
+                "comment": {
+                    "body": marker,
+                    "id": 9001,
+                    "user": {"login": "royhsu-work", "id": 77, "type": "User"},
+                    "performed_via_github_app": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_REPOSITORY", _REPOSITORY)
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-token")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scheduled_agent_application_bridge",
+            "--event-path",
+            str(event_path),
+            "--revision",
+            _REVISION,
+            "--default-branch",
+            "main",
+        ],
+    )
+
+    def unavailable_read(*_args: object, **kwargs: object) -> None:
+        assert kwargs.get("method", "GET") == "GET"
+
+    monkeypatch.setattr(bridge, "_github_json", unavailable_read)
+    monkeypatch.setattr(dispatch_bridge, "_github_json", unavailable_read)
+
+    def forbidden_dispatch(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("R9 marker entered ordinary global Dispatch preflight")
+
+    monkeypatch.setattr(bridge, "acquire_current_github_preflight", forbidden_dispatch)
+    monkeypatch.setattr(bridge, "classify_dispatch", forbidden_dispatch)
+    assert bridge._main_unprotected(bridge.ApplicationExceptionContext()) != 0

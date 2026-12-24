@@ -38,6 +38,9 @@ _REQUEST, _ACCEPT, _CONTINUATION = 902, 904, 905
 _SHARD, _RUN, _JOB, _ARTIFACT = 320, 922, 927, 928
 _DISPATCH, _BRIDGE_RUN, _BRIDGE_JOB, _BRIDGE_ARTIFACT = 901, 915, 916, 917
 _APP_PATH = ".github/workflows/scheduled-agent-application.yml"
+_HISTORICAL_APP_WORKFLOW = (
+    Path(__file__).parent / "fixtures/initial-test-save-workflow-e5c49079.yml"
+)
 _BRIDGE_PATH = ".github/workflows/scheduled-agent-bridge.yml"
 _QUALITY_PATH = ".github/workflows/quality.yml"
 _CHILD_RUN, _CHILD_JOB, _CHILD_PLAN, _CHILD_RECOVERY = 940, 942, 941, 943
@@ -56,6 +59,8 @@ _SAME_SAVE_CASES = {
     "changed-and-added-conflict",
     "only-side-branch-edited",
     "directory-sibling-change",
+    "old-workflow-current",
+    "unknown-current-workflow",
 }
 _TEXT = "def test_the_new_behavior():\n    assert False\n"
 
@@ -74,12 +79,21 @@ def _prepare_graph(git: _ProofGitRepository, current: str) -> str:
     prefix_case = current in {"transient-prefix-obstruction", "directory-sibling-change"}
     git.path = "tests/nested/test_fixture_red.py" if prefix_case else "tests/test_fixture_red.py"
     lines = "".join(f"unchanged context {number}\n" for number in range(8))
+    historical_workflow = _HISTORICAL_APP_WORKFLOW.read_text(encoding="utf-8")
+    assert git.blob(historical_workflow) == "e5c49079c1ba21fa0cc39df1b3a82176dabe7bfb"
+    current_workflow = (
+        historical_workflow
+        if current == "old-workflow-current"
+        else Path(_APP_PATH).read_text(encoding="utf-8")
+    )
+    if current == "unknown-current-workflow":
+        current_workflow += "\n# Unqualified separate workflow edit.\n"
     fork = git.commit(
         {
             **({} if prefix_case else {git.path: "prior test"}),
             _OVERLAP: f"old carrier\n{lines}old default\n",
             _EXTRA_OVERLAP: "shared outside preimage\n",
-            _APP_PATH: Path(_APP_PATH).read_text(encoding="utf-8"),
+            _APP_PATH: historical_workflow,
             _BRIDGE_PATH: Path(_BRIDGE_PATH).read_text(encoding="utf-8"),
             _QUALITY_PATH: Path(_QUALITY_PATH).read_text(encoding="utf-8"),
         },
@@ -116,6 +130,7 @@ def _prepare_graph(git: _ProofGitRepository, current: str) -> str:
             "src/investment_strategy/scheduled_agent_application_materialization.py": Path(
                 materialization.__file__
             ).read_text(encoding="utf-8"),
+            _APP_PATH: current_workflow,
             **(
                 {_OVERLAP: f"old carrier\n{lines}another default change\n"}
                 if current
@@ -269,6 +284,8 @@ def _native_artifact(
         ("only-side-branch-edited", "CONTINUE"),
         ("transient-prefix-obstruction", "OBSERVE"),
         ("directory-sibling-change", "CONTINUE"),
+        ("old-workflow-current", "CONTINUE"),
+        ("unknown-current-workflow", "CONTINUE"),
     ],
 )
 def test_interrupted_exact_test_save_admits_only_a_proven_missing_original(
@@ -906,6 +923,7 @@ def test_interrupted_exact_test_save_admits_only_a_proven_missing_original(
             parent=parent,
             already_written=case == "written",
             withdraw_before_apply=case == "admission-revoked",
+            unqualified_workflow=case == "unknown-current-workflow",
             publish_terminal_job=publish_terminal_job,
             observe_dispatch=observe_dispatch,
             publish_later_accepted_work=publish_later_accepted_work,
@@ -923,6 +941,7 @@ def _apply_continuation_and_read_back(
     parent: str,
     already_written: bool,
     withdraw_before_apply: bool,
+    unqualified_workflow: bool,
     publish_terminal_job: Callable[[bytes | None, bytes | None], None],
     observe_dispatch: Callable[[], dispatch.ApplicationCompletion],
     publish_later_accepted_work: Callable[[], None],
@@ -958,6 +977,14 @@ def _apply_continuation_and_read_back(
         git.routing = "review-implementation"
         with pytest.raises(ValueError, match="predecessor evidence is invalid"):
             application.main()
+        assert git.mutations == []
+        assert git.git("rev-parse", f"refs/heads/{git.branch}") == parent
+        return
+    if unqualified_workflow:
+        # The otherwise-qualified original ACCEPT still cannot enter a new
+        # Carrier write under an unaudited current workflow definition.
+        with pytest.raises(RuntimeError, match="not an exact native invocation"):
+            application._main_unprotected(application.ApplicationExceptionContext())
         assert git.mutations == []
         assert git.git("rev-parse", f"refs/heads/{git.branch}") == parent
         return

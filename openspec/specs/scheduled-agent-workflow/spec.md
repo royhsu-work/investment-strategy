@@ -553,7 +553,7 @@ classified independently as exactly one of `ACCEPTED`, `LIVE_PREACCEPT`,
 `TERMINAL_NO_ACCEPT`, `REJECTED`, or `INVALID/UNKNOWN` before reduction. A
 missing or not-yet-visible Actions run is asynchronous observation evidence,
 not terminal or rejected evidence; `TERMINAL_NO_ACCEPT` requires authoritative
-terminal/non-mutation evidence from the exact application execution. Before applying the reducer to current-frontier owners, the existing qualification owner SHALL exclude only the independently proven causally ordered settled physical-only prefix under the development/completion requirement. Each attempt requires its own immutable W witness, source-bound fresh authorization, absence of competing acceptance and the applicable verification evidence required for continuation (including exact terminal CI at W for implementation behavior progression); a later T verdict cannot replace W and unknown, incomplete, conflicting or replayed evidence MUST NOT be erased. Historical acceptance and physical evidence remain immutable; historical formal-completion intents MUST NOT be reclassified. A marker-only physical acceptance carries no publication authority; qualified terminal FAIL permits same-slice correction without suspending an accepted completion. A publication-only acceptance invalidated before any publication effect SHALL release current ownership only under the exact terminal zero-effect and fresh failed-gate predicate in the development/completion requirement; unknown or partial publication retains original ownership. The reducer SHALL apply these rules to the remaining current owners: more than one `ACCEPTED` is ambiguous; one
+terminal/non-mutation evidence from the exact application execution. Before applying the reducer to current-frontier owners, the existing qualification owner SHALL exclude only the independently proven causally ordered settled physical-only prefix under the development/completion requirement. Each attempt requires its own immutable W witness, source-bound fresh authorization, absence of competing acceptance and the applicable verification evidence required for continuation (including exact terminal CI at W for implementation behavior progression); a later T verdict cannot replace W and unknown, incomplete, conflicting or replayed evidence MUST NOT be erased. Historical acceptance and physical evidence remain immutable; historical formal-completion intents MUST NOT be reclassified. A marker-only physical acceptance carries no publication authority; qualified terminal FAIL permits same-slice correction without suspending an accepted completion. A publication-only acceptance invalidated before any publication effect SHALL release current ownership only under the exact terminal zero-effect and fresh failed-gate predicate in the development/completion requirement; unknown or partial publication retains original ownership. The reducer SHALL apply these rules to the remaining current owners: more than one `ACCEPTED` is ambiguous except for the bounded historical accepted-owner settlement defined below; one
 `ACCEPTED` exclusively owns continuation and terminal/rejected noise does not
 compete; zero accepted plus more than one live candidate is ambiguous; zero
 accepted plus exactly one live candidate waits without semantic redispatch;
@@ -583,6 +583,18 @@ predecessor whose repository-derived successor equals that routing.  The
 derivation SHALL preserve legal same-Action recurrence and alternating
 recurrence (including `A -> A` and `A -> B -> A`) without persisting an epoch,
 generation, retry counter, lease, mailbox, or second lifecycle/state system.
+
+For the bounded historical accepted-owner recovery of two distinct Lead / `finalize-change` occurrences for the same Issue and Change, the existing Application-owned qualifier SHALL distinguish their immutable request, ACCEPT digest, worker intent, original authorization revision, native source and recovery evidence. This exception to the current-frontier multiple-ACCEPT ambiguity rule applies only to a uniquely reconstructed ordered pair A (earlier) and B (later), whose exact accepted effect projections and qualified observations establish the same legal archive-review routing consequence, and whose original archive-dispatch effects are separately identifiable and verifiable. A direct, unedited native repository OWNER repair request in the existing wire format SHALL identify exactly one such owner; it MUST NOT select by latest ACCEPT, current label, PR prose, or marker count. The original source request may reside on its qualified original surface, not necessarily the coordination Issue. The named repair PR and exact head SHALL be read-only qualified as a separately deployed eligible Independent Maintenance repair of the demonstrated source-scope failure, not this Change’s own implementation PR or another unmerged proposal: same repository, canonical default-branch base, closed and merged, with qualified merge ancestry in the current default branch and applicable current repair evidence. Open, draft, unmerged, wrong-head, unrelated, unverifiable or contradictory repair evidence MUST NOT admit this bounded path. This is a qualification of the repair source for this historical recovery, not a new prerequisite for ordinary Application, ordinary carriers, or the existing open/unmerged forward-correction path.
+
+Every other accepted owner and potentially competing repair request SHALL remain visible to the existing qualification owner. An independently qualified, causally settled earlier same-Action occurrence remains historical under the existing formal qualification rule and MUST NOT count as a third unresolved owner. Distinct native repair requests name B and A respectively; after B settles, the exact B marker is historical only when its own exact accepted consequence, formal result and postconditions are qualified. This completed marker MUST NOT compete with A’s independently qualified request. An unresolved B marker cannot be discarded or borrowed for A. An older marker may be excluded as a no-admission attempt only with uniquely correlated complete native event/run/attempt/job history, exact pre-effect NO_WRITE diagnostics or a proven skipped apply boundary, and an authoritatively empty relevant artifact inventory. For the older Bridge marker, qualify the actual pre-effect rejection and skipped admission/output; for the Application marker, qualify the exact Application run and job. Incomplete pagination, missing evidence, a possibly admitted attempt, unresolved competing owner, additional unresolved or orphan marker, or inconsistent evidence MUST remain fail closed. No generic relaxation of multiple-ACCEPT, artifact or historical replay protection is permitted.
+
+For this bounded pair, B MAY reconcile first while A stays outstanding, under B's own exact accepted authorization and original evidence. Reconstruct each accepted archive-dispatch effect (E0) and routing effect (E1) using the original authorization revision and Application-owned projection; require exact original effect identity and payload bindings. A positively observed E0 SHALL be read-only reconciled, never re-dispatched; absent or unknown E0 on this recovery path SHALL authorize no effect or result. Only B's positively absent, still-needed and freshly authorized E1 may be written, with exact readback. B's own canonical formal result SHALL follow proven E0 and E1; a rerun of the same native event/run after E1 readback but before result confirmation SHALL freshly reconcile each effect and publish only a proven missing B result, without repeating the route or archive dispatch. A may subsequently reconcile only under its own original accepted intent after B's exact correlated formal result, route and deployed repair ancestry are qualified. A SHALL independently re-prove its own E0 and the already-satisfied E1 and publish only its own proven missing formal result; it MUST NOT replay B or either effect. Formal publication and any remaining mutation retain existing current authorization, current revision correlation, writer exclusion, and readback requirements; original effect identity is not fresh write permission. UNKNOWN or ambiguity remains unresolved, not success.
+
+Historical accepted-owner settlement and current successor readiness SHALL have distinct meanings within the same formal qualification owner. For the bounded A/B archive-ready recovery only, the pre-result and result-observation consumers SHALL use the same accepted-occurrence postcondition qualification instead of requiring the original Archive branch to descend the newer repair-deployed default revision. Independently prove the original authorization/source revision, exact native E0 and its qualified Archive output, the original Archive branch/head and unique non-closing PR identity for that Issue/Change, and the original source-to-archive content and ancestry. Freshly observe the current target identity, lineage and non-conflict, current Issue/routing applicability, and the active Change and applicable canonical archive inputs; qualify compatible intervening default-branch evolution from complete Git evidence, including that only unrelated repair changes intervened where the original artifact is reused. A main ancestor relation alone, an old successful run, or a matching PR number MUST NOT establish this proof. The exact current target may retain the historical artifact without being a descendant of the newly deployed repair; a disjoint main advance by itself MUST NOT invalidate already-observed E0 or prevent the qualified historical formal result. Current authorization remains mandatory for a missing E1/result, and result correlation uses its applicable current revision. If current semantic inputs, target identity, or ownership conflict or necessary evidence is unknown, no stale route/result write is authorized; use existing correction/reconciliation with the exact unresolved evidence, not automatic E0 replay.
+
+This historical result records completion of the original accepted occurrence, not current Archive review PASS or a new authorization to merge. Once both A and B are settled, fresh ordinary review-archive selection uses existing eligibility and the selected Reviewer independently examines exact current Archive source, target, lifecycle obligations and gates. If the historical Archive is no longer current or applicable, the existing lawful review FINDINGS to finalize-change correction path remains available; a fresh accepted semantic occurrence may repair the obsolete Archive under its own authority, not replay either historical E0. Do not substitute the historical settlement proof for normal archive-pr-successor-ready checks on ordinary finalize-change, review-archive PASS or merge. An unrelated main advance does not require a repeated historical Archive dispatch merely to settle a formal result, and settlement is not permission to accept a stale current Archive.
+
+For the historical pair, a fresh ordinary selector SHALL NOT authorize the archive-review successor while either exact accepted consequence remains unsettled, even if the route already names review-archive or a marker is absent. Once both independently qualified formal results and postconditions (including applicable ancestry) are established, the existing selector SHALL evaluate ordinary reviewer/review-archive eligibility under its unchanged gates and ordering. Recovery consumption of original owners MUST NOT self-block on that successor condition. Work without this historical occurrence pair retains the ordinary contract. No new Action, persistent registry, general multi-owner admission, result writer, or recovery protocol is introduced.
 
 Phase A SHALL resolve the exact machine dispatch, derive authoritative source
 and Change, normalize the semantic worker payload, validate it, fresh-
@@ -958,6 +970,58 @@ After a lost or ambiguous write response, recovery SHALL observe/reconcile the e
 - THEN each `expected_sha` must match the requested path in `P`, with complete lineage, overlap, cardinality, and unrelated-content guards
 - AND a preimage that matches only `A`, `B`, or `D` but differs in `P` rejects the write
 - AND after accepted desired content is proven at a qualified witness, the obsolete preimage need not remain current
+
+#### Scenario: Deployed source-scope repair admits only an exact historic owner
+
+- GIVEN two separately qualified accepted finalize-change occurrences A and B and the native direct OWNER request names B
+- AND the exact repaired head is deployed in main ancestry and qualifies the demonstrated source-scope repair
+- WHEN the existing Application recovery admission reconstructs the original native sources and effect identities
+- THEN B retains its own accepted authorization and recovery evidence and A remains outstanding
+- AND an otherwise identical request citing a draft or unmerged repair, wrong source, head, digest, ancestry, or incomplete evidence authorizes zero effects and zero result writes
+- AND an ordinary open/unmerged forward-correction carrier retains its existing independent qualification.
+
+#### Scenario: Historical marker without admission cannot erase a competing owner
+
+- GIVEN a previous repair marker is present for the same historical pair
+- WHEN the exact native run and job prove pre-effect NO_WRITE or skipped apply with a complete empty relevant artifact inventory
+- THEN the existing qualifier may exclude that marker as a no-admission attempt, preserving both ACCEPTs
+- AND missing, capped/incomplete, contradictory or possibly admitted native evidence, orphan or additional markers remain non-authorizing.
+
+#### Scenario: Later accepted owner resumes an interrupted archive transition
+
+- GIVEN the exact qualified B intent with E0 proven already complete and E1 positively missing
+- WHEN the normal Application recovery runner processes B
+- THEN only the freshly authorized E1 is written and read back before B's correlated formal result
+- AND if execution interrupts after E1 readback but before result confirmation, rerunning the same event/run re-proves E0 and E1 and publishes only a proven missing B result
+- AND ambiguous result publication is reconciled read-only and an unproven E0 authorizes no writes.
+
+#### Scenario: Earlier owner settles without replay after later owner
+
+- GIVEN B's exact correlated result, E1 postcondition and required deployed ancestry are qualified
+- WHEN the same Application runner receives the uniquely qualified separate native OWNER repair source for A
+- THEN it reconstructs A's distinct E0 using A's original authorization revision and independently observes it complete
+- AND it observes E1 already satisfied and publishes only A's own missing correlated result under current authority
+- AND B's own marker is retained as a qualified completed historical source, not an extra pending marker
+- AND missing B proof, wrong routing, absent A E0, or competing evidence prevents all recovery writes.
+
+#### Scenario: Deployed repair advances main without replaying the historical Archive
+
+- GIVEN the exact accepted A/B sources and independently proven original native E0 and corresponding Archive output/PR identity
+- AND the separately eligible source-scope repair has advanced main beyond B's authorization revision, leaving the original Archive branch not descended from current main
+- AND complete fresh source/target observations prove the original effect identities, compatible unrelated main evolution and still-applicable E1/result without conflict
+- WHEN the existing Application pre-result and formal-postcondition consumers qualify historical settlement
+- THEN both use the same accepted-occurrence proof, and B followed by A can settle their exact missing consequences without new Archive dispatch, ref change or PR mutation
+- AND their historical proof does not satisfy ordinary current archive readiness, review PASS or merge authority
+- AND wrong or unknown output lineage, conflicting target or material source changes prevent stale recovery writes
+- AND a fresh otherwise eligible reviewer examines current Archive readiness, using existing FINDINGS to finalize-change correction if needed instead of replaying the original accepted effects.
+
+#### Scenario: Fresh successor selection waits for both formal consequences
+
+- GIVEN the bounded accepted pair exists and current routing points at reviewer/review-archive
+- WHEN the real ordinary selector fresh-observes B's completed consequence but A's result is absent, unknown or contradictory
+- THEN it does not authorize that successor, regardless of marker presence
+- AND after both independently qualified results and postconditions are durable, a later fresh selector may authorize reviewer/review-archive when otherwise eligible
+- AND a genuine ordinary archive-review case without this pair follows unchanged eligibility.
 
 ### Requirement: Coordination Issue closure is the durable final lifecycle transition
 
