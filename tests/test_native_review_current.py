@@ -71,6 +71,46 @@ class Host(NativeRepository):
             pr["draft"] = self.draft
             pr["mergeable"] = True
             return pr
+        if path.startswith("/compare/"):
+            left, right = path.removeprefix("/compare/").split("...")
+            # The fixture stores genuine Git DAG parents. Supply the new
+            # public native ancestry observation, not a raw PR base shortcut.
+            parents = {
+                entry["sha"]: [p["sha"] for p in entry["parents"]] for entry in self.data.values()
+            }
+
+            def ancestors(sha: str) -> set[str]:
+                pending = [sha]
+                seen: set[str] = set()
+                while pending:
+                    item = pending.pop()
+                    if item not in seen:
+                        seen.add(item)
+                        pending.extend(parents[item])
+                return seen
+
+            before, after = ancestors(left), ancestors(right)
+            shared = before & after
+            common = [
+                sha
+                for sha in shared
+                if not any(sha != other and sha in ancestors(other) for other in shared)
+            ]
+            if len(common) != 1:
+                raise ValueError("fixture ancestry is not unique")
+            return {
+                "base_commit": {"sha": left},
+                "merge_base_commit": {"sha": common[0]},
+                "status": "identical"
+                if left == right
+                else "ahead"
+                if left in after
+                else "behind"
+                if right in before
+                else "diverged",
+                "behind_by": len(before - after),
+                "ahead_by": len(after - before),
+            }
         for value in self.data.values():
             if path == "/git/commits/" + value["sha"]:
                 return {

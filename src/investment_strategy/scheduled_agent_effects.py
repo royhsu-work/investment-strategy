@@ -497,6 +497,19 @@ class NativeWorkWriter:
             result[cast(str, path)] = (cast(str, kind), mode, cast(str, sha))
         return result
 
+    def _candidate_needs_integration(self, parent: str, base: str, previous: Native) -> bool:
+        """Only actual native ancestry, never PR metadata, establishes containment."""
+        from investment_strategy.scheduled_agent_merge_acceptance import native_contains
+
+        if parent == base:
+            return False
+        parents = previous.get("parents")
+        if isinstance(parents, list) and any(
+            isinstance(item, Mapping) and item.get("sha") == base for item in parents
+        ):
+            return False
+        return not native_contains(self.reader, base, parent)
+
     def _candidate_changes(
         self,
         selected: WorkSelection,
@@ -517,16 +530,18 @@ class NativeWorkWriter:
             or not _valid_sha(parent_tree.get("sha"))
         ):
             raise ValueError("candidate parent/tree mismatch")
-        after = self._tree(tree)
-        if self._candidate_revision_matches(revision, commit, parent, tree):
-            if integration is not None:
-                raise ValueError("resolution requires exact integration ancestry")
-            before = self._tree(cast(str, parent_tree["sha"]))
-            return self._changed_scope(selected, before, after, test_only), None, None
         gov = self.reader.governance()
         base = gov.revision
+        needs_integration = self._candidate_needs_integration(parent, base, previous)
+        after = self._tree(tree)
+        if self._candidate_revision_matches(revision, commit, parent, tree):
+            if integration is not None or needs_integration:
+                raise ValueError("candidate requires exact current-base integration ancestry")
+            before = self._tree(cast(str, parent_tree["sha"]))
+            return self._changed_scope(selected, before, after, test_only), None, None
         if (
-            selected.pr_number is None
+            not needs_integration
+            or selected.pr_number is None
             or selected.head != parent
             or selected.revision != base
             or base == parent
@@ -983,18 +998,17 @@ class NativeWorkWriter:
             preimage = None
             if not remaining and selected.head not in (None, parent):
                 return NativeWriteResult("held")
-            needs_integration = integration is not None
-            if not remaining and selected.pr_number is not None and parent != gov.revision:
-                pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
-                raw_base = pr.get("base")
-                if (
-                    isinstance(raw_base, Mapping)
-                    and raw_base.get("sha") != gov.revision
-                    and integration is None
-                ):
-                    from investment_strategy.scheduled_agent_merge_acceptance import native_contains
-
-                    needs_integration = not native_contains(self.reader, gov.revision, parent)
+            prior = self.reader.read_object(f"/git/commits/{parent}")
+            old = prior.get("tree")
+            if (
+                prior.get("sha") != parent
+                or not isinstance(old, Mapping)
+                or not _valid_sha(old.get("sha"))
+            ):
+                return NativeWriteResult("unknown")
+            needs_integration = self._candidate_needs_integration(parent, gov.revision, prior)
+            if integration is not None and not needs_integration:
+                return NativeWriteResult("held")
             if not remaining and needs_integration:
                 if (
                     selected.pr_number is None
@@ -1010,14 +1024,6 @@ class NativeWorkWriter:
                 integrated_tree = preimage.tree
             if current is None and parent != gov.revision:
                 return NativeWriteResult("held")
-            prior = self.reader.read_object(f"/git/commits/{parent}")
-            old = prior.get("tree")
-            if (
-                prior.get("sha") != parent
-                or not isinstance(old, Mapping)
-                or not _valid_sha(old.get("sha"))
-            ):
-                return NativeWriteResult("unknown")
             old_tree = integrated_tree or cast(str, old["sha"])
             before = preimage.leaves if preimage is not None else self._tree(old_tree)
             expected = dict(before)
