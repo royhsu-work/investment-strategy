@@ -6,6 +6,7 @@ No historical effect is executed or historical result used as new authority.
 """
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
 )
 from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WakeResult
 from tests.test_native_current_work import REPO, issue
+from tests.test_native_delivery_current import HEAD, TREE, Delivery, selection
 from tests.test_native_review_current import Host
 
 CHANGE = "verify-complete-test-only-forward-correction"
@@ -243,3 +245,70 @@ def test_current_carrier_writer_requires_fresh_authority_and_observes_existing_r
         )
     assert [name for name, _ in host.calls] == ["mark_pull_request_ready_for_review"]
     assert not host.draft
+
+
+def test_previously_admitted_direct_owner_can_reuse_actual_carrier() -> None:
+    host = ExistingWork()
+    host.rows[0]["performed_via_github_app"] = None
+    result = host.wake()
+    assert result.selected is not None and result.selected.ref == ARCHIVE
+    assert result.selected.pr_number == 558
+
+
+def test_new_competing_carrier_holds_old_selected_writer_without_reselection() -> None:
+    host = ExistingWork()
+    host.base = ARCHIVE_BASE
+    host.draft = True
+
+    def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected is not None and wake.selected.pr_number == 558
+        host.active_conflict = True
+        assert (
+            writer.ready_candidate(
+                wake.selected, pr_number=558, head=ARCHIVE_HEAD, base=ARCHIVE_BASE
+            ).status
+            != "observed"
+        )
+
+    run_normal_wake(
+        "Manual wake",
+        source_revision=host.base,
+        get=host.get,
+        execute=host.execute,
+        qualify=host.assess,
+        idle_policy=lambda _: False,
+        authorize=lambda *_: True,
+        perform=perform,
+    )
+    assert not host.calls
+
+
+def test_exact_existing_branch_merge_readback_without_replay() -> None:
+    branch = "agent/previously-observed-native-ref"
+
+    class ExistingDelivery(Delivery):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rows[0]["performed_via_github_app"] = {"slug": "chatgpt-codex-connector"}
+            native_head = self.pr["head"]
+            assert isinstance(native_head, dict)
+            native_head["ref"] = branch
+            self.facts[1] = replace(
+                self.facts[1],
+                repository_source_qualified=True,
+                ref=branch,
+            )
+
+        def read_object(self, path: str) -> Native:
+            if path == f"/git/ref/heads/{branch}":
+                return {"ref": f"refs/heads/{branch}", "object": {"sha": HEAD, "type": "commit"}}
+            return super().read_object(path)
+
+    native = ExistingDelivery()
+    selected = replace(selection(), ref=branch)
+    writer = NativeWorkWriter(
+        native, native.execute, lambda *_: True, merge_protected=lambda *_: True
+    )
+    assert writer.merge_candidate(selected, intended_tree=TREE).status == "observed"
+    assert writer.merge_candidate(selected, intended_tree=TREE).status == "observed"
+    assert [name for name, _ in native.calls] == ["merge_pull_request"]

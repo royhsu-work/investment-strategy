@@ -65,6 +65,9 @@ class CurrentEvidence:
     change: str | None
     identity_qualified: Truth = True
     # A connector-created Issue requires independent source qualification.
+    # For previously admitted scope the independently qualified immutable Work
+    # is issue:<number>; a new derived intake instead identifies its distinct
+    # actual source. Neither form grants current operation authority.
     repository_source_qualified: Truth = False
     pr_number: int | None = None
     head: str | None = None
@@ -234,6 +237,37 @@ def parse_issue_change(body: str) -> str | None:
     return declared
 
 
+def _owner_issue_source(repository: str, row: Native, facts: CurrentEvidence) -> bool:
+    user = row.get("user")
+    return (
+        isinstance(user, Mapping)
+        and user.get("login") == repository.split("/", 1)[0]
+        and row.get("author_association") == "OWNER"
+        and facts.source == f"issue:{row.get('number')}"
+    )
+
+
+def _existing_repository_admission(repository: str, row: Native, facts: CurrentEvidence) -> bool:
+    """Trusted, independently qualified prior admission of this immutable Work.
+
+    The host establishes actual source/applicable scope from bounded native
+    evidence; actor, label, prior transition and the Issue ID alone do not
+    constitute that qualification. This is not current write permission.
+    """
+    app = row.get("performed_via_github_app")
+    return (
+        facts.repository_source_qualified is True
+        and _owner_issue_source(repository, row, facts)
+        and "performed_via_github_app" in row
+        and (
+            app is None
+            or github_comment_has_app_provenance(
+                row, actor=repository.split("/", 1)[0], app_slug="chatgpt-codex-connector"
+            )
+        )
+    )
+
+
 def _source_qualified(governance: CurrentGovernance, row: Native, facts: CurrentEvidence) -> bool:
     if (
         facts.scope_qualified is not True
@@ -252,17 +286,15 @@ def _source_qualified(governance: CurrentGovernance, row: Native, facts: Current
         return False
     if declared != facts.change:
         return False
-    user = row.get("user")
     direct = (
-        isinstance(user, Mapping)
-        and user.get("login") == governance.repository.split("/", 1)[0]
-        and row.get("author_association") == "OWNER"
+        _owner_issue_source(governance.repository, row, facts)
         and "performed_via_github_app" in row
         and row["performed_via_github_app"] is None
-        and facts.source == f"issue:{row['number']}"
     )
-    return direct or (
-        facts.repository_source_qualified is True and facts.source != f"issue:{row['number']}"
+    return (
+        direct
+        or _existing_repository_admission(governance.repository, row, facts)
+        or (facts.repository_source_qualified is True and facts.source != f"issue:{row['number']}")
     )
 
 
@@ -272,7 +304,15 @@ def _target_qualified(governance: CurrentGovernance, number: int, facts: Current
         # Native branch creation may complete before the linked PR. The
         # existing immutable Change remains the same work, and only the exact
         # observed ref can be resumed. No new candidate may replace it.
-        if facts.change is not None and facts.ref == f"agent/{facts.change}":
+        if facts.change is not None and (
+            facts.ref == f"agent/{facts.change}"
+            or (
+                facts.repository_source_qualified is True
+                and facts.source == f"issue:{number}"
+                and isinstance(facts.ref, str)
+                and facts.ref != governance.default_branch
+            )
+        ):
             return (
                 facts.merged is False
                 and facts.proposal_complete is False

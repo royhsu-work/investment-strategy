@@ -79,6 +79,14 @@ def _source_branch(change: object) -> str | None:
     return branch if _valid_branch(branch) else None
 
 
+def _candidate_branch(selected: WorkSelection) -> str | None:
+    # An already observed native carrier retains its exact ref. New work
+    # without a native target uses the ordinary canonical Change branch.
+    # The writer always requalifies this same affected ref before mutation.
+    branch = selected.ref or _source_branch(selected.change)
+    return branch if selected.change is not None and _valid_branch(branch) else None
+
+
 @dataclass(frozen=True)
 class NativeWriteResult:
     status: Literal["observed", "absent", "unknown", "held"]
@@ -232,6 +240,10 @@ class NativeWorkWriter:
                 )
             )
             or facts.affected_resource_clear is not True
+            or (selected.ref is not None and facts.ref != selected.ref)
+            or (
+                selected.change is not None and facts.ref not in (None, _candidate_branch(selected))
+            )
         ):
             return None
         return governance, row, facts
@@ -603,7 +615,7 @@ class NativeWorkWriter:
         message: str,
         test_only: bool = False,
     ) -> NativeWriteResult:
-        branch = _source_branch(selected.change)
+        branch = _candidate_branch(selected)
         if branch is None or not message.strip() or not _valid_sha(parent) or not _valid_sha(tree):
             return NativeWriteResult("held")
         repo = selected.repository
@@ -782,7 +794,7 @@ class NativeWorkWriter:
         commit: str,
         test_only: bool = False,
     ) -> NativeWriteResult:
-        if _source_branch(selected.change) is None:
+        if _candidate_branch(selected) is None:
             return NativeWriteResult("held")
         try:
             changes = self._candidate_changes(selected, parent, tree, commit, test_only)
@@ -808,7 +820,7 @@ class NativeWorkWriter:
         changes: tuple[str, ...],
     ) -> NativeWriteResult:
         """Advance only the affected ref after actual immutable object qualification."""
-        branch = _source_branch(selected.change)
+        branch = _candidate_branch(selected)
         if branch is None:
             return NativeWriteResult("held")
         try:
@@ -891,7 +903,7 @@ class NativeWorkWriter:
                 issue_number=selected.issue_number,
                 default_branch=governance.default_branch,
             )
-            == (_source_branch(selected.change), head)
+            == (_candidate_branch(selected), head)
             and isinstance(pr_base, Mapping)
             and pr_base.get("sha") == base
             and pr.get("state") == "open"
@@ -907,7 +919,7 @@ class NativeWorkWriter:
         title: str,
         body: str,
     ) -> NativeWriteResult:
-        branch = _source_branch(selected.change)
+        branch = _candidate_branch(selected)
         if (
             branch is None
             or selected.issue_number is None
@@ -983,7 +995,7 @@ class NativeWorkWriter:
     def ready_candidate(
         self, selected: WorkSelection, *, pr_number: int, head: str, base: str
     ) -> NativeWriteResult:
-        branch = _source_branch(selected.change)
+        branch = _candidate_branch(selected)
         if branch is None or selected.pr_number not in (None, pr_number):
             return NativeWriteResult("held")
 
@@ -1344,7 +1356,7 @@ class NativeWorkWriter:
         title: str,
         body: str,
     ) -> NativeWriteResult:
-        branch = _source_branch(selected.change)
+        branch = _candidate_branch(selected)
         if (
             branch is None
             or selected.issue_number is None
@@ -1409,7 +1421,8 @@ class NativeWorkWriter:
                 or number is None
                 or head is None
                 or base is None
-                or selected.ref != _source_branch(selected.change)
+                or selected.ref is None
+                or _candidate_branch(selected) is None
                 or not all(_valid_sha(value) for value in (head, base, intended_tree))
             ):
                 return NativeWriteResult("held")

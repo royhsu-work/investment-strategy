@@ -11,6 +11,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
+from urllib.parse import quote
 
 import yaml
 
@@ -27,6 +28,7 @@ from investment_strategy.workflow_dispatch import (
     CurrentGovernance,
     Native,
     WorkSelection,
+    _existing_repository_admission,
     parse_issue_change,
 )
 
@@ -157,6 +159,7 @@ def qualify_current_native_target(
     from investment_strategy.native_github_facts import github_pr_identity_is_coherent
     from investment_strategy.scheduled_agent_effects import (
         _source_branch,
+        _valid_branch,
         observe_native_branch,
         qualified_defer_source,
     )
@@ -169,7 +172,11 @@ def qualify_current_native_target(
         declared = parse_issue_change(body)
         if declared != facts.change:
             return replace(facts, identity_qualified=False)
-        if facts.repository_source_qualified is True:
+        if facts.repository_source_qualified is True and not _existing_repository_admission(
+            reader.repository, row, facts
+        ):
+            # New derived intake must still prove the precise repository source.
+            # Independent prior admission of this Work is not a new intake.
             links = [
                 line.removeprefix("Source: ")
                 for line in body.splitlines()
@@ -210,15 +217,57 @@ def qualify_current_native_target(
             if any(value is not None for value in (facts.pr_number, facts.head, facts.ref)):
                 return replace(facts, identity_qualified=False)
             return facts
-        branch = _source_branch(declared)
-        if branch is None:
+        canonical = _source_branch(declared)
+        if canonical is None:
             return replace(facts, identity_qualified=False)
+        gov = gov or reader.governance()
         owner = reader.repository.split("/", 1)[0]
-        # Exact branch-filtered native collection; not an all-history scan.
-        prs = reader.read_collection(f"/pulls?state=all&head={owner}:{branch}&", "number")
-        # Physical cleanup (absence or actual applicable retention) is
-        # necessary even when a closed row claims completion.
-        head = observe_native_branch(reader, branch)
+        branches = [canonical]
+        hinted_pr: Native | None = None
+        # The independently resolved current Work may already have a linked
+        # native carrier from an earlier implementation. The host supplies
+        # its actual PR identity as a read pointer, not a branch or result to
+        # trust. Establish it by exact native identity and read both bounded
+        # carrier inventories so an older merge cannot mask the live PR.
+        if facts.pr_number is not None:
+            if type(facts.pr_number) is not int or facts.pr_number <= 0:
+                return replace(facts, identity_qualified=None)
+            hinted_pr = reader.read_object(f"/pulls/{facts.pr_number}")
+            linked = github_pr_identity_is_coherent(
+                hinted_pr,
+                repository=reader.repository,
+                issue_number=number,
+                default_branch=gov.default_branch,
+            )
+            if (
+                hinted_pr.get("number") != facts.pr_number
+                or linked is None
+                or not _valid_branch(linked[0])
+                or linked[0] == gov.default_branch
+            ):
+                return replace(facts, identity_qualified=None)
+            if linked[0] != canonical:
+                if not _existing_repository_admission(reader.repository, row, facts):
+                    return replace(facts, identity_qualified=None)
+                branches.append(linked[0])
+        prs: list[Native] = []
+        branch_by_pr: dict[object, str] = {}
+        for candidate in branches:
+            for native_row in reader.read_collection(
+                f"/pulls?state=all&head={owner}:{quote(candidate, safe='/')}&", "number"
+            ):
+                pr_id = native_row.get("number")
+                if pr_id in branch_by_pr:
+                    return replace(facts, identity_qualified=None)
+                branch_by_pr[pr_id] = candidate
+                prs.append(native_row)
+        if hinted_pr is not None:
+            hint_branch = branches[-1]
+            if branch_by_pr.get(facts.pr_number) != hint_branch:
+                return replace(facts, identity_qualified=None)
+        branch = canonical
+        # Physical cleanup needs observation of the actual selected native ref.
+        head: str | None = None
 
         def unlinked() -> CurrentEvidence:
             return replace(
@@ -234,6 +283,7 @@ def qualify_current_native_target(
             )
 
         if not prs:
+            head = observe_native_branch(reader, branch)
             return unlinked()
         # Native history does not become a second control plane. Only one
         # live PR may own this source branch; older merged PRs remain facts.
@@ -253,6 +303,7 @@ def qualify_current_native_target(
                 return replace(facts, identity_qualified=None)
             merged = [item for item in closed if isinstance(item["merged_at"], str)]
             if not opened and not merged:
+                head = observe_native_branch(reader, branch)
                 return unlinked()
             current_pr = (
                 opened[0]
@@ -264,8 +315,13 @@ def qualify_current_native_target(
         pr_number = current_pr.get("number")
         if type(pr_number) is not int or pr_number <= 0:
             return replace(facts, identity_qualified=None)
-        pr = reader.read_object(f"/pulls/{pr_number}")
-        gov = gov or reader.governance()
+        branch = branch_by_pr[pr_number]
+        pr = (
+            hinted_pr
+            if hinted_pr is not None and pr_number == facts.pr_number
+            else reader.read_object(f"/pulls/{pr_number}")
+        )
+        head = observe_native_branch(reader, branch)
         native = github_pr_identity_is_coherent(
             pr,
             repository=reader.repository,
@@ -280,6 +336,7 @@ def qualify_current_native_target(
             or not isinstance(base, Mapping)
             or not isinstance(base.get("sha"), str)
             or type(pr.get("merged")) is not bool
+            or (current_pr.get("state") is not None and current_pr.get("state") != pr.get("state"))
         ):
             return replace(facts, identity_qualified=None)
         if pr.get("state") == "closed" and pr.get("merged") is False:
