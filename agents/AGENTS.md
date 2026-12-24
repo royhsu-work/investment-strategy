@@ -103,6 +103,19 @@ governance cannot authorize itself. Do not use the normal Runtime or accepted hi
 qualify release. Independent Maintenance cannot select or write existing work, which
 remains with its original owner under fresh applicable authority.
 
+The canonical Independent Maintenance requirement also specifies a one-time, separately
+activated Owner-directed transition for the adopted Native Outcome migration of #496 on
+existing #503 only. It is not Independent Maintenance eligibility or normal dispatch.
+After this amendment is actually deployed and qualified, only the original owners may
+prepare and non-force update that same carrier, and only the existing publisher may
+release it, under the explicit current bounded grant and all canonical exact independent
+review, native verification, freshness, safety and readback requirements. Preparation or
+candidate text cannot authorize the amendment itself. Normal dependency suspension and
+all separate #529/#525 obligations remain; the grant cannot route, close, waive, replay,
+synthesize evidence or alter Human-reserved authority. No further mutation under the
+grant after first actual merge or earlier termination; only the specified read-only
+reconciliation and deployed acceptance remain.
+
 ## Fresh dispatch and one-wake boundary
 
 A Scheduled Task wake performs exactly this bounded sequence:
