@@ -10,17 +10,23 @@ from pathlib import Path
 import pytest
 
 from investment_strategy.native_lead_work import LeadWork
-from investment_strategy.scheduled_agent_effects import NativeFileEdit, NativeWorkWriter
+from investment_strategy.scheduled_agent_effects import (
+    NativeFileEdit,
+    NativeIntegration,
+    NativeWorkWriter,
+)
 from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
 from investment_strategy.workflow_dispatch import CurrentEvidence, Native
 from tests.test_native_current_work import REPO, native_pr
 from tests.test_native_review_current import Host
 
 
-@pytest.mark.parametrize("materialize", [False, True], ids=["save", "lead-materialize"])
+@pytest.mark.parametrize("mode", ["save", "lead-materialize", "lead-dirty-resolution"])
 def test_current_linked_archive_integrates_actual_default_without_force(
-    tmp_path: Path, materialize: bool
+    tmp_path: Path, mode: str
 ) -> None:
+    materialize = mode != "save"
+    dirty = mode == "lead-dirty-resolution"
     executable = shutil.which("git")
     assert executable
     env = dict(
@@ -77,7 +83,11 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     head_files = {
         **source_files,
         **archived,
-        canonical: "Branch first\nUnchanged middle\nOld last\n",
+        canonical: (
+            "Old first\nUnchanged middle\nObsolete branch last\n"
+            if dirty
+            else "Branch first\nUnchanged middle\nOld last\n"
+        ),
     }
     head = git("commit-tree", tree(head_files), "-p", initial, "-m", "Unmerged archive")
     base_files = {
@@ -91,12 +101,28 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     # Real Git three-way integration: the branch's archive and current
     # default's canonical modification both survive. The original Lead
     # restores only the same unmerged Change for material correction.
-    integration = git("merge-tree", "--write-tree", head, base)
+    resolution = None
+    preview = None
+    if dirty:
+        git("checkout", "--force", "--detach", head)
+        with pytest.raises(subprocess.CalledProcessError):
+            git("merge", "--no-commit", "--no-ff", base)
+        assert git("diff", "--name-only", "--diff-filter=U") == canonical
+        # The old unmerged branch's conflicting obsolete canonical meaning
+        # is not Lead-authored material. Resolve to exact deployed canonical.
+        git("checkout", "--theirs", "--", canonical)
+        git("add", "--", canonical)
+        integration = git("write-tree")
+        integrated_content = git("show", f"{base}:{canonical}")
+        assert git("merge-base", head, base) == initial
+        resolution = NativeIntegration(base, initial, integration, (canonical,))
+    else:
+        integration = git("merge-tree", "--write-tree", head, base)
+        integrated_content = "Branch first\nUnchanged middle\nDeployed last"
+        # Exact native merge-preview object, not a claimed caller-supplied result.
+        preview = git("commit-tree", integration, "-p", base, "-p", head, "-m", "Git integration")
     assert git("show", f"{integration}:{archive}") == "Original proposal"
-    integrated_content = "Branch first\nUnchanged middle\nDeployed last"
     assert git("show", f"{integration}:{canonical}") == integrated_content
-    # Exact native merge-preview object, not a claimed caller-supplied result.
-    preview = git("commit-tree", integration, "-p", base, "-p", head, "-m", "Git integration")
     expected = tree({**source_files, **corrected, canonical: integrated_content + "\n"})
     commit = git("commit-tree", expected, "-p", head, "-p", base, "-m", "Integrate current work")
     # Two parents and correct Change scope do not authorize discarding a
@@ -150,7 +176,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 }
                 # The linked native PR's raw base SHA is historical metadata.
                 data["base"] = {"ref": "main", "sha": initial, "repo": {"full_name": REPO}}
-                data["mergeable"] = True
+                data["mergeable"] = not dirty
                 data["merge_commit_sha"] = preview
                 return data
             if path.startswith("/pulls?"):
@@ -217,11 +243,26 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         head,
     )
     assert selected.revision == base
-    writer = NativeWorkWriter(
-        reader, host.execute, lambda *_: True, ref_update_protected=lambda *_: True
-    )
-    assert writer.save_candidate(selected, parent=head, tree=wrong_tree, commit=wrong).status != (
-        "observed"
+
+    def authorize(*args: object) -> bool:
+        if not dirty:
+            return True
+        data = args[-1]
+        assert isinstance(data, dict)
+        return (
+            data.get("integration_base") == base
+            and data.get("integrated_tree") == integration
+            and data.get("integration_merge_base") == initial
+            and data.get("integration_resolution_paths") == (canonical,)
+            and data.get("parent") == head
+        )
+
+    writer = NativeWorkWriter(reader, host.execute, authorize, ref_update_protected=lambda *_: True)
+    assert (
+        writer.save_candidate(
+            selected, parent=head, tree=wrong_tree, commit=wrong, integration=resolution
+        ).status
+        != "observed"
     )
     assert not host.calls
     if materialize:
@@ -240,6 +281,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             message="Integrate current work",
             title="Same Change",
             body="Refs #1",
+            integration=resolution,
         )
     else:
         saved = writer.save_candidate(selected, parent=head, tree=expected, commit=commit)
@@ -254,7 +296,10 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         ["create_commit", "update_ref"] if materialize else ["update_ref"]
     )
     count = len(host.calls)
-    assert writer.save_candidate(selected, parent=head, tree=expected, commit=commit).status == (
-        "observed"
+    assert (
+        writer.save_candidate(
+            selected, parent=head, tree=expected, commit=commit, integration=resolution
+        ).status
+        == "observed"
     )
     assert len(host.calls) == count
