@@ -19,6 +19,7 @@ from investment_strategy.native_closing_preflight import (
     explicit_merge_presentation,
 )
 from investment_strategy.native_github_facts import (
+    exact_merge_commit_matches,
     github_comment_has_app_provenance,
     github_pr_has_nonclosing_issue_link,
     github_pr_identity_is_coherent,
@@ -472,25 +473,116 @@ class NativeWorkWriter:
         tree: str,
         commit: str,
         test_only: bool,
-    ) -> tuple[str, ...]:
+    ) -> tuple[tuple[str, ...], str | None, str | None]:
         if not all(_valid_sha(value) for value in (parent, tree, commit)):
             raise ValueError("invalid candidate identity")
         revision = self.reader.read_object(f"/git/commits/{commit}")
         previous = self.reader.read_object(f"/git/commits/{parent}")
         parent_tree = previous.get("tree")
         if (
-            not self._candidate_revision_matches(revision, commit, parent, tree)
-            or previous.get("sha") != parent
+            previous.get("sha") != parent
             or not isinstance(parent_tree, Mapping)
             or not _valid_sha(parent_tree.get("sha"))
         ):
             raise ValueError("candidate parent/tree mismatch")
-        before = self._tree(cast(str, parent_tree["sha"]))
         after = self._tree(tree)
-        return self._changed_scope(selected, before, after, test_only)
+        if self._candidate_revision_matches(revision, commit, parent, tree):
+            before = self._tree(cast(str, parent_tree["sha"]))
+            return self._changed_scope(selected, before, after, test_only), None, None
+        gov = self.reader.governance()
+        base = gov.revision
+        if (
+            selected.pr_number is None
+            or selected.head != parent
+            or selected.revision != base
+            or base == parent
+            or not self._candidate_revision_matches(revision, commit, parent, tree, base)
+        ):
+            raise ValueError("unqualified candidate integration")
+        integrated = self._native_integration_tree(selected, parent, base, gov)
+        before = self._tree(integrated)
+        deployed = self._tree(self._commit_tree(base))
+        changes = self._integrated_scope(selected, before, after, deployed, test_only)
+        return changes, base, integrated
+
+    def _commit_tree(self, revision: str) -> str:
+        from investment_strategy.scheduled_agent_merge_acceptance import current_commit_tree
+
+        return current_commit_tree(self.reader, revision)
+
+    def _native_integration_tree(
+        self, selected: WorkSelection, head: str, base: str, gov: CurrentGovernance
+    ) -> str:
+        if selected.pr_number is None or selected.issue_number is None:
+            raise ValueError("missing native integration target")
+        pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
+        preview = pr.get("merge_commit_sha")
+        if (
+            pr.get("number") != selected.pr_number
+            or pr.get("state") != "open"
+            or pr.get("merged") is not False
+            or pr.get("mergeable") is not True
+            or not _valid_sha(preview)
+            or github_pr_identity_is_coherent(
+                pr,
+                repository=selected.repository,
+                issue_number=selected.issue_number,
+                default_branch=gov.default_branch,
+            )
+            is None
+        ):
+            raise ValueError("unavailable native integration preview")
+        native = self.reader.read_object(f"/git/commits/{preview}")
+        raw = native.get("tree")
+        if (
+            not isinstance(raw, Mapping)
+            or not _valid_sha(raw.get("sha"))
+            or not exact_merge_commit_matches(
+                native,
+                revision=cast(str, preview),
+                default=base,
+                head=head,
+                tree=cast(str, raw["sha"]),
+            )
+        ):
+            raise ValueError("unqualified native integration preview")
+        return cast(str, raw["sha"])
+
+    def _integrated_scope(
+        self,
+        selected: WorkSelection,
+        before: Mapping[str, tuple[str, str, str]],
+        after: Mapping[str, tuple[str, str, str]],
+        deployed: Mapping[str, tuple[str, str, str]],
+        test_only: bool,
+    ) -> tuple[str, ...]:
+        changes = tuple(
+            sorted(
+                path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
+            )
+        )
+        archive = (
+            r"^openspec/changes/archive/\d{4}-\d{2}-\d{2}-" + re.escape(selected.change or "") + "/"
+        )
+        for path in changes:
+            if (
+                not test_only
+                and selected.role == "lead"
+                and selected.change is not None
+                and path not in deployed
+                and path not in after
+                and re.match(archive, path)
+            ):
+                # Restore only this Change's unmerged archive artifact;
+                # deployed archive history cannot be removed by Lead.
+                continue
+            self._candidate_path_scope(selected, (path,), test_only)
+        return changes
 
     @staticmethod
-    def _candidate_revision_matches(revision: Native, commit: str, parent: str, tree: str) -> bool:
+    def _candidate_revision_matches(
+        revision: Native, commit: str, parent: str, tree: str, additional_parent: str | None = None
+    ) -> bool:
         target_tree = revision.get("tree")
         parents = revision.get("parents")
         return (
@@ -498,9 +590,14 @@ class NativeWorkWriter:
             and isinstance(target_tree, Mapping)
             and target_tree.get("sha") == tree
             and isinstance(parents, list)
-            and len(parents) == 1
+            and len(parents) == (1 if additional_parent is None else 2)
             and isinstance(parents[0], Mapping)
             and parents[0].get("sha") == parent
+            and (
+                additional_parent is None
+                or isinstance(parents[1], Mapping)
+                and parents[1].get("sha") == additional_parent
+            )
         )
 
     def _changed_scope(
@@ -797,7 +894,9 @@ class NativeWorkWriter:
         if _candidate_branch(selected) is None:
             return NativeWriteResult("held")
         try:
-            changes = self._candidate_changes(selected, parent, tree, commit, test_only)
+            changes, integration_base, integrated_tree = self._candidate_changes(
+                selected, parent, tree, commit, test_only
+            )
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
         return self._save_candidate_ref(
@@ -807,6 +906,8 @@ class NativeWorkWriter:
             commit=commit,
             test_only=test_only,
             changes=changes,
+            integration_base=integration_base,
+            integrated_tree=integrated_tree,
         )
 
     def _save_candidate_ref(
@@ -818,6 +919,8 @@ class NativeWorkWriter:
         commit: str,
         test_only: bool,
         changes: tuple[str, ...],
+        integration_base: str | None = None,
+        integrated_tree: str | None = None,
     ) -> NativeWriteResult:
         """Advance only the affected ref after actual immutable object qualification."""
         branch = _candidate_branch(selected)
@@ -827,9 +930,11 @@ class NativeWorkWriter:
             governance = self.reader.governance()
             existing = self._branch_head(branch)
             remaining = self._remaining_candidate(selected, parent, existing, governance)
+            if integration_base is not None and integration_base != governance.revision:
+                return NativeWriteResult("unknown")
             if not remaining and (
                 selected.head not in (None, parent)
-                or selected.base not in (None, governance.revision)
+                or (integration_base is None and selected.base not in (None, governance.revision))
             ):
                 return NativeWriteResult("held")
             if existing is None and parent != governance.revision:
@@ -847,7 +952,12 @@ class NativeWorkWriter:
                     pr.get("number") != selected.pr_number
                     or current is None
                     or not self._candidate_pr_target(
-                        selected, pr, current, governance.revision, governance
+                        selected,
+                        pr,
+                        current,
+                        governance.revision,
+                        governance,
+                        allow_historical_base=integration_base is not None,
                     )
                 ):
                     return NativeWriteResult("unknown")
@@ -880,6 +990,8 @@ class NativeWorkWriter:
                 "tree": tree,
                 "changed_paths": changes,
                 "test_only": test_only,
+                "integration_base": integration_base,
+                "integrated_tree": integrated_tree,
             },
             expected_base=governance.revision,
         )
@@ -891,6 +1003,8 @@ class NativeWorkWriter:
         head: str,
         base: str,
         governance: CurrentGovernance,
+        *,
+        allow_historical_base: bool = False,
     ) -> bool:
         if selected.issue_number is None:
             return False
@@ -905,7 +1019,11 @@ class NativeWorkWriter:
             )
             == (_candidate_branch(selected), head)
             and isinstance(pr_base, Mapping)
-            and pr_base.get("sha") == base
+            and (
+                pr_base.get("sha") == base
+                or allow_historical_base
+                and pr_base.get("sha") == selected.base
+            )
             and pr.get("state") == "open"
             and pr.get("merged") is False
         )
