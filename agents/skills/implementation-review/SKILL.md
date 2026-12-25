@@ -21,17 +21,21 @@ differently classified or undeclared Skill change is a finding.
 
 ## Substantiate blocking findings
 
-Own proactive refactoring assessment of the exact implementation and test evidence. Assess design
-and test quality through the existing approved requirement, evidence and closure criteria. For
-executable behavior, consult `agents/skills/tdd/SKILL.md` to assess the actual source-bound RED/GREEN
-chronology and test seam. For material procedural-only changes, assess the actual before/after
-semantic evaluation and consulted inputs. Reviewer does not modify its own target; Executor corrects
-substantiated findings and independent re-review qualifies the corrected exact revision.
+Derive the expected observable result independently from the approved contract before accepting
+author assertions or tests. For executable behavior or affected module responsibilities, test seams
+or protections, load `agents/skills/codebase-design/SKILL.md` and apply its Implementation Review
+guidance: trace the real affected caller/interface to its owner and challenge the candidate with the
+smallest contrasting input, boundary or failure case that could distinguish it from that expectation.
+Prefer a safe actual caller probe with a representative I/O substitute when available; otherwise
+inspect qualified exact source and evidence, distinguishing unsupported claims from demonstrated defects.
 
-When the diff affects module responsibilities, test seams, or existing test protections, load
-`agents/skills/codebase-design/SKILL.md` and apply its Implementation Review guidance to the exact head.
-For any test replacement or retirement, verify the affected protection and supporting evidence under
-this review's existing finding and closure criteria.
+Own proactive refactoring assessment of the exact implementation and test evidence. For executable
+behavior, consult `agents/skills/tdd/SKILL.md` to assess independently expected results, actual source-bound
+RED/GREEN chronology and test seam. For material procedural-only changes, assess actual before/after
+decisions and consulted inputs. Assess design and test quality through the existing approved
+requirement, evidence and closure criteria, including every affected test's replacement or retirement.
+Reviewer does not modify its own target; Executor corrects substantiated findings and independent
+re-review qualifies the corrected exact revision.
 
 For each blocking finding, identify the violated approved requirement or invariant, the evidence at
 the reviewed revision, the delivery stage or gate it blocks, and the observable condition that

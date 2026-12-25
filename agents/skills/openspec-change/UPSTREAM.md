@@ -12,6 +12,8 @@ Current upstream semantic responsibility remains; use current admitted Issue, ac
 research/source evidence, exact current Human provenance, complete native candidate and independent
 semantic review. No historical READY/occurrence/Action routing authority, no duplicate Change or
 writer. Optional/non-goal creates no work; required separate source-bound follow-up is deduplicated.
+Apply artifact responsibilities and reuse codebase-design for material caller/owner and independently
+verifiable slice decisions (#493); semantic acceptance remains independent.
 
 ## Historical ledger (pre-replacement, immutable comparison only)
 

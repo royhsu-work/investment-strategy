@@ -15,9 +15,15 @@ description: Author or materially correct complete OpenSpec meaning on the same 
    Apply the shared proportionality owner: remove -> reuse -> consolidate -> existing ownership layer.
 3. Consume the exact configured artifact rules. For the represented spec-driven schema use
    openspec-semantic-adapter.md if the CLI semantic instructions are unavailable. Unsupported or
-   contradictory schema/baseline/context blocks affected work. Author the complete proposal,
-   capability deltas, design and independently verifiable tasks in the supported artifact DAG;
-   validate coverage against actual canonical requirements. Carry exact source evidence, affected
+   contradictory schema/baseline/context blocks affected work. Author the complete artifact set
+   in the supported DAG: keep why, what and scope in proposal; observable requirements in deltas
+   (or justify zero-delta); ownership, alternatives and trade-offs in design; implementable,
+   independently verifiable project outcomes in tasks. For material interface or slice choices,
+   use `codebase-design/SKILL.md`: trace the real caller to the owner and choose the smallest
+   observable increment. Try its verification before later work: if it cannot establish the
+   outcome, revise the slice or identify the necessary dependency. Record the design choice and
+   why, including any needed new interface. Check the whole set against the configured artifact
+   rules, canonical requirements and actual N-1 delivery feasibility before handoff. Carry exact source evidence, affected
    capability and requirement traceability, required follow-up and remaining scope. Never use
    optional/non-goals as admission. A required tracker uses the exact source Issue and
    durable defer decision reference, not a matching title; preserve the existing activated target.
