@@ -53,6 +53,21 @@ Native = Mapping[str, object]
 
 
 @dataclass(frozen=True)
+class RejectedCandidate:
+    """Current independently qualified original Owner disposition source."""
+
+    pr_number: int
+    head: str
+    ref: str
+    decision_id: int
+
+
+def replacement_ref(change: str, withdrawn_pr: int) -> str:
+    """Deterministic nonnested locator, not a separate Work identity."""
+    return f"agent/{change}-replacement-{withdrawn_pr}"
+
+
+@dataclass(frozen=True)
 class CurrentEvidence:
     """Domain qualification interface; None means unavailable, never absent.
 
@@ -99,6 +114,9 @@ class CurrentEvidence:
     implementation_correction_required: Truth = False
     verification_pending: Truth = False
     archive_correction_required: Truth = False
+    # Host qualification is a read pointer, not replacement/close authority.
+    # The native reader observes the actual retired target before using it.
+    rejected_candidate: RejectedCandidate | None = None
 
 
 @dataclass(frozen=True)
@@ -410,11 +428,26 @@ def _source_qualified(governance: CurrentGovernance, row: Native, facts: Current
 def _target_qualified(governance: CurrentGovernance, number: int, facts: CurrentEvidence) -> bool:
     pr = facts.native_pr
     if pr is None:
+        replacement = (
+            facts.change is not None
+            and facts.rejected_candidate is not None
+            and facts.ref
+            == f"agent/{facts.change}-replacement-{facts.rejected_candidate.pr_number}"
+        )
+        if replacement and facts.head is None:
+            return (
+                facts.merged is False
+                and facts.proposal_complete is False
+                and facts.pr_number is None
+                and facts.native_ref_sha is None
+                and facts.base is None
+            )
         # Native branch creation may complete before the linked PR. The
         # existing immutable Change remains the same work, and only the exact
         # observed ref can be resumed. No new candidate may replace it.
         if facts.change is not None and (
             facts.ref == f"agent/{facts.change}"
+            or replacement
             or (
                 facts.repository_source_qualified is True
                 and facts.source == f"issue:{number}"

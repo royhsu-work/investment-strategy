@@ -199,6 +199,43 @@ def qualified_owner_decision_source(
     )
 
 
+def observe_candidate_withdrawal(
+    reader: NativeResourceReader,
+    repository: str,
+    number: int,
+    pr_number: int,
+    head: str,
+    branch: str,
+    decision_id: int,
+    governance: CurrentGovernance,
+) -> NativeWriteResult:
+    """Exact shared withdrawal preimage and native closed-unmerged observation."""
+    if not qualified_owner_decision_source(reader, repository, number, decision_id):
+        return NativeWriteResult("held")
+    pr = reader.read_object(f"/pulls/{pr_number}")
+    if (
+        pr.get("number") != pr_number
+        or branch == governance.default_branch
+        or github_pr_identity_is_coherent(
+            pr,
+            repository=repository,
+            issue_number=number,
+            default_branch=governance.default_branch,
+        )
+        != (branch, head)
+        or observe_native_branch(reader, branch) != head
+        or pr.get("merged") is not False
+        or "merged_at" not in pr
+        or pr["merged_at"] is not None
+    ):
+        return NativeWriteResult("unknown")
+    if pr.get("state") == "closed" and _is_nonempty_string(pr.get("closed_at")):
+        return NativeWriteResult("observed", pr_number)
+    if pr.get("state") == "open" and "closed_at" in pr and pr["closed_at"] is None:
+        return NativeWriteResult("absent")
+    return NativeWriteResult("unknown")
+
+
 class NativeWorkWriter:
     """One native persistence boundary; no selector, carrier or durable workflow state.
 
@@ -1798,32 +1835,16 @@ class NativeWorkWriter:
             return NativeWriteResult("unknown")
 
         def observe() -> NativeWriteResult:
-            if not qualified_owner_decision_source(
-                self.reader, selected.repository, number, decision_id
-            ):
-                return NativeWriteResult("held")
-            pr = self.reader.read_object(f"/pulls/{pr_number}")
-            if (
-                pr.get("number") != pr_number
-                or branch == governance.default_branch
-                or github_pr_identity_is_coherent(
-                    pr,
-                    repository=selected.repository,
-                    issue_number=number,
-                    default_branch=governance.default_branch,
-                )
-                != (branch, head)
-                or self._branch_head(branch) != head
-                or pr.get("merged") is not False
-                or "merged_at" not in pr
-                or pr["merged_at"] is not None
-            ):
-                return NativeWriteResult("unknown")
-            if pr.get("state") == "closed" and _is_nonempty_string(pr.get("closed_at")):
-                return NativeWriteResult("observed", pr_number)
-            if pr.get("state") == "open" and "closed_at" in pr and pr["closed_at"] is None:
-                return NativeWriteResult("absent")
-            return NativeWriteResult("unknown")
+            return observe_candidate_withdrawal(
+                self.reader,
+                selected.repository,
+                number,
+                pr_number,
+                cast(str, head),
+                branch,
+                decision_id,
+                governance,
+            )
 
         def observe_source(
             source: tuple[CurrentGovernance, Native, CurrentEvidence],

@@ -30,6 +30,7 @@ from investment_strategy.workflow_dispatch import (
     WorkSelection,
     _existing_repository_admission,
     parse_issue_change,
+    replacement_ref,
 )
 
 if TYPE_CHECKING:
@@ -161,6 +162,7 @@ def qualify_current_native_target(
     from investment_strategy.scheduled_agent_effects import (
         _source_branch,
         _valid_branch,
+        observe_candidate_withdrawal,
         observe_native_branch,
         qualified_owner_decision_source,
     )
@@ -224,6 +226,35 @@ def qualify_current_native_target(
         gov = gov or reader.governance()
         owner = reader.repository.split("/", 1)[0]
         branches = [canonical]
+        replacement: str | None = None
+        rejected = facts.rejected_candidate
+        if rejected is not None:
+            if (
+                type(rejected.pr_number) is not int
+                or rejected.pr_number <= 0
+                or type(rejected.decision_id) is not int
+                or rejected.decision_id <= 0
+                or not isinstance(rejected.head, str)
+                or re.fullmatch(r"[0-9a-f]{40}", rejected.head) is None
+                or not _valid_branch(rejected.ref)
+                or rejected.ref == gov.default_branch
+                or observe_candidate_withdrawal(
+                    reader,
+                    reader.repository,
+                    number,
+                    rejected.pr_number,
+                    rejected.head,
+                    rejected.ref,
+                    rejected.decision_id,
+                    gov,
+                ).status
+                != "observed"
+            ):
+                return replace(facts, identity_qualified=None)
+            replacement = replacement_ref(declared, rejected.pr_number)
+            if replacement == rejected.ref or not _valid_branch(replacement):
+                return replace(facts, identity_qualified=None)
+            branches = list(dict.fromkeys((canonical, rejected.ref, replacement)))
         hinted_pr: Native | None = None
         # The independently resolved current Work may already have a linked
         # native carrier from an earlier implementation. The host supplies
@@ -247,8 +278,10 @@ def qualify_current_native_target(
                 or linked[0] == gov.default_branch
             ):
                 return replace(facts, identity_qualified=None)
-            if linked[0] != canonical:
+            if linked[0] not in branches:
                 if not _existing_repository_admission(reader.repository, row, facts):
+                    return replace(facts, identity_qualified=None)
+                if replacement is not None:
                     return replace(facts, identity_qualified=None)
                 branches.append(linked[0])
         prs: list[Native] = []
@@ -263,10 +296,22 @@ def qualify_current_native_target(
                 branch_by_pr[pr_id] = candidate
                 prs.append(native_row)
         if hinted_pr is not None:
-            hint_branch = branches[-1]
+            hint_head = hinted_pr.get("head")
+            hint_branch = hint_head.get("ref") if isinstance(hint_head, Mapping) else None
             if branch_by_pr.get(facts.pr_number) != hint_branch:
                 return replace(facts, identity_qualified=None)
         branch = canonical
+        if replacement is not None and rejected is not None:
+            if branch_by_pr.get(rejected.pr_number) != rejected.ref or any(
+                item.get("state") not in ("open", "closed")
+                or item.get("state") == "open"
+                and branch_by_pr.get(item.get("number")) != replacement
+                for item in prs
+            ):
+                return replace(facts, identity_qualified=None)
+            # The rejected PR and ref remain actual history, not current material.
+            prs = [item for item in prs if branch_by_pr.get(item.get("number")) == replacement]
+            branch = replacement
         # Physical cleanup needs observation of the actual selected native ref.
         head: str | None = None
 
@@ -277,7 +322,7 @@ def qualify_current_native_target(
                 native_pr=None,
                 head=head,
                 base=reader.source_revision if head is not None else None,
-                ref=branch if head is not None else None,
+                ref=branch if head is not None or replacement is not None else None,
                 native_ref_sha=head,
                 proposal_complete=False,
                 merged=False,
@@ -304,6 +349,8 @@ def qualify_current_native_target(
                 return replace(facts, identity_qualified=None)
             merged = [item for item in closed if isinstance(item["merged_at"], str)]
             if not opened and not merged:
+                if replacement is not None:
+                    return replace(facts, identity_qualified=None)
                 head = observe_native_branch(reader, branch)
                 return unlinked()
             current_pr = (
@@ -342,7 +389,9 @@ def qualify_current_native_target(
         ):
             return replace(facts, identity_qualified=None)
         if pr.get("state") == "closed" and pr.get("merged") is False:
-            return unlinked()
+            return (
+                replace(facts, identity_qualified=None) if replacement is not None else unlinked()
+            )
         if (
             pr.get("merged") is True
             and head not in (None, native[1])
