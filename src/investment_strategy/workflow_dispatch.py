@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
+from hashlib import sha256
 from typing import Literal, Protocol, cast
 
 from investment_strategy.native_github_facts import (
@@ -109,12 +111,110 @@ class CurrentGovernance:
     idle_allowed: bool
 
 
+@dataclass(frozen=True)
+class DependencyBinding:
+    """Exact affected relation; not globally cached prerequisite eligibility."""
+
+    repository: str
+    revision: str
+    dependent: int
+    dependent_source: str
+    dependent_change: str | None
+    dependent_head: str | None
+    scope_sha256: str
+    declaration_id: int
+    declaration_sha256: str
+    prerequisite: int
+    prerequisite_source: str
+    prerequisite_change: str
+    prerequisite_head: str
+    prerequisite_pr: int
+    prerequisite_merge: str
+
+    @property
+    def identity(self) -> str:
+        return sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class OutcomeEvidence:
+    """One independently assessed original/current outcome lineage."""
+
+    original_path: str
+    original_sha256: str
+    current_path: str
+    current_sha256: str
+    successor_issue: int
+    successor_merge: str
+    original_requirement: str | None = None
+    current_requirement: str | None = None
+
+
+@dataclass(frozen=True)
+class DependencyOutcome:
+    """Trusted domain assessment, bounded to exact native relation and sources."""
+
+    binding: DependencyBinding
+    required_outcome: str
+    disposition: Literal["fulfilled", "not-fulfilled", "unknown"]
+    evidence: tuple[OutcomeEvidence, ...]
+
+    @property
+    def body(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True, ensure_ascii=False)
+
+    @classmethod
+    def decode(cls, raw: object) -> DependencyOutcome | None:
+        if not isinstance(raw, str):
+            return None
+        try:
+            value = json.loads(raw)
+            result = cls(
+                DependencyBinding(**value["binding"]),
+                value["required_outcome"],
+                value["disposition"],
+                tuple(OutcomeEvidence(**item) for item in value["evidence"]),
+            )
+            # Reject alternate/extra wire fields as well as malformed values.
+            if (
+                result.body != raw
+                or not isinstance(result.required_outcome, str)
+                or result.disposition not in ("fulfilled", "not-fulfilled", "unknown")
+                or not result.evidence
+                or any(
+                    type(item.successor_issue) is not int
+                    or item.successor_issue <= 0
+                    or re.fullmatch(r"[0-9a-f]{40}", item.successor_merge) is None
+                    or re.fullmatch(r"[0-9a-f]{64}", item.original_sha256) is None
+                    or re.fullmatch(r"[0-9a-f]{64}", item.current_sha256) is None
+                    or not isinstance(item.original_path, str)
+                    or not isinstance(item.current_path, str)
+                    or item.original_requirement is not None
+                    and not isinstance(item.original_requirement, str)
+                    or item.current_requirement is not None
+                    and not isinstance(item.current_requirement, str)
+                    for item in result.evidence
+                )
+            ):
+                return None
+            return result
+        except (ValueError, KeyError, TypeError):
+            return None
+
+
 class NativeReader(Protocol):
     def governance(self) -> CurrentGovernance: ...
     def issues(self) -> tuple[tuple[Native, ...], EnumerationEvidence]: ...
     def issue(self, number: int) -> Native | None: ...
     def evidence(self, issue: Native) -> CurrentEvidence: ...
     def comments(self, number: int) -> tuple[Native, ...]: ...
+    def dependency_outcome(
+        self,
+        binding: DependencyBinding,
+        dependent: Native,
+        prerequisite: Native,
+        facts: CurrentEvidence,
+    ) -> DependencyOutcome | None: ...
     def load_skill(self, revision: str, role: str, skill: str) -> tuple[str, str] | None: ...
 
 
@@ -148,9 +248,9 @@ def _valid_timestamp(value: str) -> bool:
         return False
 
 
-def declared_blockers(
+def _dependency_declaration(
     repository: str, issue_number: int, comments: tuple[Mapping[str, object], ...]
-) -> tuple[int | None, ...]:
+) -> Native | None:
     """The latest qualified declaration is the entire prerequisite set."""
     owner = repository.split("/", 1)[0]
     commands: list[tuple[datetime, int, Mapping[str, object]]] = []
@@ -188,10 +288,19 @@ def declared_blockers(
         seen.add(comment_id)
         commands.append((datetime.fromisoformat(created.replace("Z", "+00:00")), comment_id, raw))
     if not commands:
-        return ()
+        return None
     _, _, current = max(commands, key=lambda item: (item[0], item[1]))
     if current.get("created_at") != current.get("updated_at"):
         raise ValueError("maintenance declaration was edited")
+    return current
+
+
+def declared_blockers(
+    repository: str, issue_number: int, comments: tuple[Native, ...]
+) -> tuple[int | None, ...]:
+    current = _dependency_declaration(repository, issue_number, comments)
+    if current is None:
+        return ()
     return parse_dependency_command(cast(str, current["body"]), issue_number)
 
 
@@ -386,13 +495,65 @@ def qualified_terminal_delivery(
 
 
 def qualified_dependency_completion(
-    governance: CurrentGovernance, row: Native, facts: CurrentEvidence, number: int
+    reader: NativeReader,
+    governance: CurrentGovernance,
+    dependent: Native,
+    dependent_facts: CurrentEvidence,
+    declaration: Native | None,
+    row: Native,
+    facts: CurrentEvidence,
+    number: int,
 ) -> bool:
-    return (
-        row.get("state") == "closed"
-        and row.get("state_reason") == "completed"
-        and qualified_terminal_delivery(governance, row, facts, number)
-    )
+    """Shared affected relation qualification for chooser and immediate writer."""
+    try:
+        dependent_number = dependent.get("number")
+        if (
+            type(dependent_number) is not int
+            or dependent_facts.source is None
+            or not _source_qualified(governance, dependent, dependent_facts)
+            or row.get("state") != "closed"
+            or row.get("state_reason") != "completed"
+            or not qualified_terminal_delivery(governance, row, facts, number)
+            or declaration is None
+            or number not in parse_dependency_command(
+                cast(str, declaration["body"]), dependent_number
+            )
+            or facts.source is None
+            or facts.change is None
+            or facts.head is None
+            or facts.pr_number is None
+        ):
+            return False
+        merge = facts.native_pr.get("merge_commit_sha") if facts.native_pr else None
+        if not isinstance(merge, str):
+            return False
+        binding = DependencyBinding(
+            governance.repository,
+            governance.revision,
+            dependent_number,
+            dependent_facts.source,
+            dependent_facts.change,
+            dependent_facts.head,
+            sha256(cast(str, dependent["body"]).encode()).hexdigest(),
+            cast(int, declaration["id"]),
+            sha256(cast(str, declaration["body"]).encode()).hexdigest(),
+            number,
+            facts.source,
+            facts.change,
+            facts.head,
+            facts.pr_number,
+            merge,
+        )
+        outcome = reader.dependency_outcome(binding, dependent, row, facts)
+        return (
+            outcome is not None
+            and outcome.binding == binding
+            and bool(outcome.required_outcome.strip())
+            and outcome.disposition == "fulfilled"
+            and bool(outcome.evidence)
+        )
+    except (ValueError, TypeError, KeyError, OSError):
+        return False
 
 
 def _needed_skill(facts: CurrentEvidence) -> tuple[str, str] | None:
@@ -481,7 +642,8 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         created_at[number] = datetime.fromisoformat(created.replace("Z", "+00:00"))
     open_facts: dict[int, CurrentEvidence] = {}
     declarations: dict[int, tuple[int | None, ...] | None] = {}
-    closed_completion: dict[int, bool] = {}
+    closed_targets: dict[int, tuple[Native, CurrentEvidence]] = {}
+    declaration_sources: dict[int, Native | None] = {}
     for number, row in indexed.items():
         if row.get("state") != "open":
             continue
@@ -492,8 +654,12 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         if not _source_qualified(governance, row, facts):
             continue
         try:
-            declarations[number] = declared_blockers(
-                governance.repository, number, reader.comments(number)
+            source = _dependency_declaration(governance.repository, number, reader.comments(number))
+            declaration_sources[number] = source
+            declarations[number] = (
+                ()
+                if source is None
+                else parse_dependency_command(cast(str, source["body"]), number)
             )
         except ValueError:
             declarations[number] = None
@@ -532,12 +698,22 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         if target_row.get("state") != "closed":
             continue
         facts = reader.evidence(target_row)
-        closed_completion[number] = qualified_dependency_completion(
-            governance, target_row, facts, number
-        )
+        closed_targets[number] = (target_row, facts)
 
-    def satisfied(number: int | None) -> bool:
-        return number is not None and closed_completion.get(number, False)
+    def satisfied(dependent: int, number: int | None) -> bool:
+        if number is None or number not in closed_targets:
+            return False
+        target_row, target_facts = closed_targets[number]
+        return qualified_dependency_completion(
+            reader,
+            governance,
+            indexed[dependent],
+            open_facts[dependent],
+            declaration_sources.get(dependent),
+            target_row,
+            target_facts,
+            number,
+        )
 
     # Reachable still-admitted prerequisites of formal work take precedence
     # over ordinary preactivation work. Traversal is finite even for cycles.
@@ -563,7 +739,7 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         dependencies = declarations.get(number)
         if (
             dependencies is None
-            or not all(satisfied(target) for target in dependencies)
+            or not all(satisfied(number, target) for target in dependencies)
             or facts.human_decision_clear is not True
             or facts.affected_resource_clear is not True
             or facts.source is None

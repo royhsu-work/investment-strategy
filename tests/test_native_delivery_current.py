@@ -18,7 +18,10 @@ from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentR
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
     CurrentGovernance,
+    DependencyBinding,
+    DependencyOutcome,
     Native,
+    OutcomeEvidence,
     WorkSelection,
 )
 from tests.test_native_current_work import REPO, blocker, issue, native_pr
@@ -275,6 +278,71 @@ class RealGitDelivery(Host):
             completion_actionable=not self.deleted
             and self.retention_approved
             and not retention_evidence,
+        )
+
+    def outcome_source(
+        self,
+        binding: DependencyBinding,
+        dependent: Native,
+        prerequisite: Native,
+        reader: ConnectorCurrentReader,
+    ) -> str | None:
+        # Known admitted fixture outcome: the ordinary downstream request
+        # needs the approved current-value observation. Do not infer meaning
+        # of changed or unknown scope from the mere declared Issue number.
+        if dependent.get("body") != issue(binding.dependent)["body"]:
+            return None
+        pr = reader.read_object(f"/pulls/{binding.prerequisite_pr}")
+        merge = pr.get("merge_commit_sha")
+        if not isinstance(merge, str):
+            return None
+        path = "src/sample.py"
+        text = reader.read_source(merge, path)
+        if text != "def observe(value):\n    return value\n":
+            return None
+        digest = sha256(text.encode()).hexdigest()
+        from investment_strategy.native_openspec_sections import _canonical_sections
+
+        paths = ("openspec/specs/sample/spec.md", "openspec/specs/sample-v2/spec.md")
+        capability = next(
+            path
+            for path in paths
+            if path in next(entry["files"] for entry in self.data.values() if entry["sha"] == merge)
+        )
+        parsed = _canonical_sections(reader.read_source(merge, capability).encode())
+        assert parsed is not None
+        requirement = (
+            "Current observation" if capability == paths[0] else "Qualified current observation"
+        )
+        canonical_digest = sha256(parsed[1][requirement.encode()]).hexdigest()
+        return DependencyOutcome(
+            binding,
+            "Preserve current value",
+            "fulfilled",
+            (
+                OutcomeEvidence(
+                    capability,
+                    canonical_digest,
+                    capability,
+                    canonical_digest,
+                    binding.prerequisite,
+                    merge,
+                    requirement,
+                    requirement,
+                ),
+                OutcomeEvidence(path, digest, path, digest, binding.prerequisite, merge),
+            ),
+        ).body
+
+    def reader(self) -> ConnectorCurrentReader:
+        return ConnectorCurrentReader(
+            REPO,
+            self.base,
+            self.get,
+            self.assess,
+            lambda _: False,
+            review_sources=self.source,
+            dependency_sources=self.outcome_source,
         )
 
     def execute(self, operation: str, args: dict[str, object]) -> Native:

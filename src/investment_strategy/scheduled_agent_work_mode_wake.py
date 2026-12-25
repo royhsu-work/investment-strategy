@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from email.message import Message
+from hashlib import sha256
 from io import BytesIO
 from typing import TYPE_CHECKING, cast
 from urllib.error import HTTPError
@@ -21,6 +22,8 @@ from investment_strategy.native_review_work import CorrectionSource, ReviewSourc
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
     CurrentGovernance,
+    DependencyBinding,
+    DependencyOutcome,
     EnumerationEvidence,
     Native,
     NativeReader,
@@ -29,6 +32,7 @@ from investment_strategy.workflow_dispatch import (
     WorkSelection,
     _target_qualified,
     choose_current_work,
+    qualified_terminal_delivery,
 )
 
 if TYPE_CHECKING:
@@ -126,6 +130,10 @@ class ConnectorCurrentReader:
             tuple[tuple[ReviewSource, ...], tuple[CorrectionSource, ...]],
         ]
         | None = None,
+        dependency_sources: Callable[
+            [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
+        ]
+        | None = None,
     ) -> None:
         if repository != "royhsu-work/investment-strategy":
             raise ValueError("unexpected repository")
@@ -137,6 +145,7 @@ class ConnectorCurrentReader:
         self._wait = wait or time.sleep
         self._question_applies = question_applies
         self._review_sources = review_sources
+        self._dependency_sources = dependency_sources
         self.root = f"https://api.github.com/repos/{repository}"
         self.errors: list[tuple[str, Native]] = []
         self._objects: dict[str, Native] | None = None
@@ -439,6 +448,88 @@ class ConnectorCurrentReader:
         except ConnectorReadUnavailable:
             return CurrentEvidence(None, None, None, affected_resource_clear=None)
 
+    def dependency_outcome(
+        self,
+        binding: DependencyBinding,
+        dependent: Native,
+        prerequisite: Native,
+        facts: CurrentEvidence,
+    ) -> DependencyOutcome | None:
+        """Verify exact native source lineage supplied by the existing domain owner."""
+        from investment_strategy.native_openspec_sections import _canonical_sections
+
+        source = self._dependency_sources
+        if source is None:
+            return None
+        assessment = DependencyOutcome.decode(source(binding, dependent, prerequisite, self))
+        if (
+            assessment is None
+            or assessment.binding != binding
+            or not assessment.required_outcome.strip()
+            or not assessment.evidence
+            or assessment.disposition != "fulfilled"
+        ):
+            return None
+        gov = self.governance()
+        if gov.revision != binding.revision or gov.source_revision != binding.revision:
+            return None
+        if facts.native_pr is None:
+            return None
+        prior_merge = facts.native_pr.get("merge_commit_sha")
+        if prior_merge != binding.prerequisite_merge:
+            return None
+
+        def digest(revision: str, path: str, requirement: str | None) -> str:
+            data = self.read_source(revision, path).encode()
+            if requirement is not None:
+                if re.fullmatch(r"openspec/specs/[^/]+/spec\.md", path) is None:
+                    raise ValueError("not a canonical requirement")
+                sections = _canonical_sections(data)
+                if sections is None or requirement.encode() not in sections[1]:
+                    raise ValueError("required canonical source absent")
+                data = sections[1][requirement.encode()]
+            return sha256(data).hexdigest()
+
+        # The typed assessment must identify an approved canonical lineage; an
+        # arbitrary source-file digest alone cannot assert required semantics.
+        if not any(
+            item.original_requirement and item.current_requirement for item in assessment.evidence
+        ):
+            return None
+        try:
+            for item in assessment.evidence:
+                if item.successor_issue == binding.prerequisite:
+                    successor_merge = prior_merge
+                else:
+                    successor = self.issue(item.successor_issue)
+                    if successor is None or successor.get("state") != "closed":
+                        return None
+                    successor_facts = self.evidence(successor)
+                    if (
+                        not qualified_terminal_delivery(
+                            gov, successor, successor_facts, item.successor_issue
+                        )
+                        or successor_facts.native_pr is None
+                    ):
+                        return None
+                    successor_merge = successor_facts.native_pr.get("merge_commit_sha")
+                if successor_merge != item.successor_merge:
+                    return None
+                if (
+                    digest(
+                        binding.prerequisite_merge, item.original_path, item.original_requirement
+                    )
+                    != item.original_sha256
+                    or digest(item.successor_merge, item.current_path, item.current_requirement)
+                    != item.current_sha256
+                    or digest(gov.revision, item.current_path, item.current_requirement)
+                    != item.current_sha256
+                ):
+                    return None
+            return assessment
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
     def comments(self, number: int) -> tuple[Native, ...]:
         return self._paged(f"/issues/{number}/comments?", "id")
 
@@ -473,6 +564,10 @@ def run_normal_wake(
     ref_update_protected: Callable[[WorkSelection, str, str | None], bool] | None = None,
     authorize_idle_intake: Callable[[WakeResult, str, Native], bool] | None = None,
     merge_protected: Callable[[WorkSelection, str], bool] | None = None,
+    dependency_sources: Callable[
+        [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
+    ]
+    | None = None,
 ) -> WakeResult:
     """Common live host entry: one message, one selection, same affected writer.
 
@@ -493,6 +588,7 @@ def run_normal_wake(
         idle_policy,
         question_applies=question_applies,
         review_sources=review_sources,
+        dependency_sources=dependency_sources,
     )
     wake = manual_wake(message, reader)
     if wake.reason not in ("selected", "idle") or wake.skill_context is None:
