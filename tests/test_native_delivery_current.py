@@ -1111,11 +1111,9 @@ def test_historical_changed_gates_require_exact_independent_original_approval() 
         "wrong-logged-definition",
     ):
         host = HistoricalChangedGateDelivery()
-        approval: HistoricalGateApproval | None = host.approval
+        approval = host.approval
         implementation = host.reviews[1]
-        if failure == "missing":
-            approval = None
-        elif failure == "unqualified":
+        if failure == "unqualified":
             implementation = replace(implementation, reviewer_source=implementation.author_source)
         elif failure == "wrong-tree":
             implementation = replace(implementation, integration_tree="0" * 40)
@@ -1141,7 +1139,9 @@ def test_historical_changed_gates_require_exact_independent_original_approval() 
             host.quality_definition = host.original_base
         host.reviews = (
             host.reviews[0],
-            replace(implementation, historical_gate_approval=approval),
+            replace(
+                implementation, historical_gate_approval=None if failure == "missing" else approval
+            ),
         )
         row = host.issue(1)
         assert row is not None
