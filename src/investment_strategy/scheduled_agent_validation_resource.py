@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Protocol, cast
 from urllib.parse import urlencode
 
@@ -483,6 +484,33 @@ class HistoricalGateAttempt:
     job_id: int
     definition_revision: str
 
+    def valid_for(self, head: str) -> bool:
+        return (
+            self.event == "push"
+            and self.definition_revision == head
+            and all(
+                type(value) is int and value > 0
+                for value in (self.run_id, self.run_attempt, self.job_id)
+            )
+        )
+
+
+def historical_job_precedes(started: object, completed: object, review: str) -> bool:
+    """Original terminal gate evidence must have existed at the qualified review."""
+    if not isinstance(started, str) or not isinstance(completed, str):
+        return False
+    try:
+        begin, end, approved = (
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            for value in (started, completed, review)
+        )
+        return (
+            all(value.tzinfo is not None for value in (begin, end, approved))
+            and begin <= end < approved
+        )
+    except (ValueError, TypeError):
+        return False
+
 
 @dataclass(frozen=True)
 class NativeQualityAttempt:
@@ -576,20 +604,40 @@ class CurrentStrictReader(Protocol):
     def read_text(self, path: str) -> str: ...
 
 
+STRICT_GATE_INPUTS = (
+    ".github/workflows/openspec-validate.yml",
+    ".github/openspec-version",
+    ".github/scripts/openspec_compatibility.py",
+    ".github/scripts/openspec_archive.py",
+)
+
+
 def current_native_strict(
-    reader: CurrentStrictReader, *, repository: str, base: str, head: str, branch: str
+    reader: CurrentStrictReader,
+    *,
+    repository: str,
+    base: str,
+    head: str,
+    branch: str,
+    historical: tuple[HistoricalGateAttempt, str] | None = None,
 ) -> bool | None:
-    """Read the current exact applicable native Strict attempt, without historical gates."""
+    """Read the exact native Strict attempt, current or independently approved historical."""
     path = ".github/workflows/openspec-validate.yml"
     try:
-        rows = reader.read_object(
-            "/actions/workflows/openspec-validate.yml/runs?"
-            + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
-        )
-        run = github_current_workflow_run(rows, head=head, branch=branch)
-        if run is None:
-            return None
-        run_id, attempt, event = run
+        if historical is None:
+            rows = reader.read_object(
+                "/actions/workflows/openspec-validate.yml/runs?"
+                + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
+            )
+            run = github_current_workflow_run(rows, head=head, branch=branch)
+            if run is None:
+                return None
+            run_id, attempt, event = run
+        else:
+            original, _ = historical
+            if not original.valid_for(head):
+                return None
+            run_id, attempt, event = original.run_id, original.run_attempt, original.event
         detail = reader.read_object(f"/actions/runs/{run_id}/attempts/{attempt}")
         if (
             detail.get("id") != run_id
@@ -610,14 +658,11 @@ def current_native_strict(
         conclusion = detail.get("conclusion")
         if conclusion not in ("success", "failure"):
             return None
-        for source in (
-            path,
-            ".github/openspec-version",
-            ".github/scripts/openspec_compatibility.py",
-            ".github/scripts/openspec_archive.py",
+        if historical is None and any(
+            reader.read_source(base, source) != reader.read_source(head, source)
+            for source in STRICT_GATE_INPUTS
         ):
-            if reader.read_source(base, source) != reader.read_source(head, source):
-                return None
+            return None
         inventory = reader.read_object(
             f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"
         )
@@ -634,6 +679,13 @@ def current_native_strict(
             or job.get("conclusion") != conclusion
             or type(job.get("id")) is not int
             or not isinstance(job.get("steps"), list)
+        ):
+            return None
+        if historical is not None and (
+            job["id"] != historical[0].job_id
+            or not historical_job_precedes(
+                job.get("started_at"), job.get("completed_at"), historical[1]
+            )
         ):
             return None
         required = (
