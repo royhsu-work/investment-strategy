@@ -474,6 +474,17 @@ def read_native_quality_attempt(
 
 
 @dataclass(frozen=True)
+class HistoricalGateAttempt:
+    """Exact original independently qualified native attempt, not a current-run choice."""
+
+    run_id: int
+    run_attempt: int
+    event: Literal["push"]
+    job_id: int
+    definition_revision: str
+
+
+@dataclass(frozen=True)
 class NativeQualityAttempt:
     """One attempt observation for an already selected exact quality gate."""
 

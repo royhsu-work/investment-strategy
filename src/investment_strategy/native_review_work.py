@@ -17,6 +17,7 @@ from investment_strategy.native_github_facts import (
 )
 from investment_strategy.scheduled_agent_archive_freshness import archive_tree_blobs
 from investment_strategy.scheduled_agent_validation_resource import (
+    HistoricalGateAttempt,
     NativeQualityAttempt,
     _task_marker_update_is_checkbox_only,
     current_native_strict,
@@ -35,6 +36,15 @@ class NativePRReview:
 
     node_id: str
     body_sha256: str
+
+
+@dataclass(frozen=True)
+class HistoricalGateApproval:
+    """Original separately qualified gate-source and attempt evidence from the trusted host."""
+
+    evidence: str
+    strict: HistoricalGateAttempt
+    quality: HistoricalGateAttempt
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,7 @@ class ReviewSource:
     material_question: bool = False
     integration_tree: str | None = None
     pr_review: NativePRReview | None = None
+    historical_gate_approval: HistoricalGateApproval | None = None
 
     def valid(self) -> bool:
         return (
@@ -94,6 +105,7 @@ class ReviewSource:
         record = asdict(self)
         del record["comment_id"]
         del record["pr_review"]
+        del record["historical_gate_approval"]
         if record["integration_tree"] is None:
             del record["integration_tree"]
         return json.dumps(record, sort_keys=True, ensure_ascii=False)
@@ -137,6 +149,7 @@ def persist_review(
         )
         != (report.issue, report.pr_number, report.change, report.base, report.revision)
         or report.pr_review is not None
+        or report.historical_gate_approval is not None
         or not report.valid()
     ):
         return NativeWriteResult("held")
