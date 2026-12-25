@@ -95,7 +95,7 @@ Executor consumes a closed approved context set:
 5. canonical specs needed to interpret modified behavior; and
 6. materially applicable default-branch `openspec/config.yaml` context/rules.
 
-Executor works only approved pending tasks. Missing, contradictory, materially ambiguous, or baseline-inconsistent required context is a specification blocker and returns through the governed Lead question path.
+For approved work and applicable correction scope, follow the requirements **Scheduled roles preserve material OpenSpec semantics when CLI instructions are unavailable** and **Material work and its independent review remain authoritative** in `openspec/specs/scheduled-agent-workflow/spec.md`, together with **Correct independent findings** in `agents/skills/implementation/SKILL.md`. Missing, contradictory, materially ambiguous, or baseline-inconsistent required context is a specification blocker and returns through the governed Lead question path.
 
 Executor must not decide which upstream/config semantics count, invent omitted requirements, resolve material spec/design ambiguity, or reinterpret task meaning.
 
