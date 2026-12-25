@@ -181,13 +181,18 @@ class ConnectorCurrentReader:
             corrections,
             json.dumps(comments, sort_keys=True),
         )
-        if self._settled_reviews is not None and key in self._settled_reviews:
+        # PR review submissions can be dismissed or edited after the merge.
+        # Unlike already-fresh Issue comments, their native content must be
+        # observed anew on each qualification.
+        cacheable = not any(report.pr_review is not None for report in reviews)
+        if cacheable and self._settled_reviews is not None and key in self._settled_reviews:
             return self._settled_reviews[key]
         result = current_reviews(
             self, number, facts, comments, reviews, corrections, historical_base=historical_base
         )
         if (
-            self._settled_reviews is not None
+            cacheable
+            and self._settled_reviews is not None
             and result.independent_review_pass is True
             and result.exact_checks_pass is True
             and result.semantic_review_pass is True
