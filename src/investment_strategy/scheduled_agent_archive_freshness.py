@@ -232,6 +232,7 @@ def qualify_native_completion(
                 reviews,
                 corrections,
                 historical_base=premerge,
+                historical_merge_tree=merged_tree_sha,
             )
             if not (
                 qualified.independent_review_pass is True

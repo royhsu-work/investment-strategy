@@ -163,6 +163,7 @@ class ConnectorCurrentReader:
         corrections: tuple[CorrectionSource, ...],
         *,
         historical_base: str,
+        historical_merge_tree: str,
     ) -> CurrentEvidence:
         # Within this invocation only, exact finalized review and CI evidence
         # of the actual historical merge is reusable while source identities,
@@ -174,6 +175,7 @@ class ConnectorCurrentReader:
             facts.pr_number,
             facts.head,
             historical_base,
+            historical_merge_tree,
             facts.ref,
             facts.implementation_complete,
             facts.material_revision_required,
@@ -188,7 +190,14 @@ class ConnectorCurrentReader:
         if cacheable and self._settled_reviews is not None and key in self._settled_reviews:
             return self._settled_reviews[key]
         result = current_reviews(
-            self, number, facts, comments, reviews, corrections, historical_base=historical_base
+            self,
+            number,
+            facts,
+            comments,
+            reviews,
+            corrections,
+            historical_base=historical_base,
+            historical_merge_tree=historical_merge_tree,
         )
         if (
             cacheable

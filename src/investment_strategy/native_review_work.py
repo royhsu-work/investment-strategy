@@ -17,9 +17,13 @@ from investment_strategy.native_github_facts import (
 )
 from investment_strategy.scheduled_agent_archive_freshness import archive_tree_blobs
 from investment_strategy.scheduled_agent_validation_resource import (
+    STRICT_GATE_INPUTS,
+    HistoricalGateAttempt,
     NativeQualityAttempt,
+    NativeQualityJobTiming,
     _task_marker_update_is_checkbox_only,
     current_native_strict,
+    historical_job_precedes,
     read_native_quality_attempt,
 )
 from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WorkSelection
@@ -35,6 +39,15 @@ class NativePRReview:
 
     node_id: str
     body_sha256: str
+
+
+@dataclass(frozen=True)
+class HistoricalGateApproval:
+    """Original separately qualified gate-source and attempt evidence from the trusted host."""
+
+    evidence: str
+    strict: HistoricalGateAttempt
+    quality: HistoricalGateAttempt
 
 
 @dataclass(frozen=True)
@@ -61,6 +74,7 @@ class ReviewSource:
     material_question: bool = False
     integration_tree: str | None = None
     pr_review: NativePRReview | None = None
+    historical_gate_approval: HistoricalGateApproval | None = None
 
     def valid(self) -> bool:
         return (
@@ -94,6 +108,7 @@ class ReviewSource:
         record = asdict(self)
         del record["comment_id"]
         del record["pr_review"]
+        del record["historical_gate_approval"]
         if record["integration_tree"] is None:
             del record["integration_tree"]
         return json.dumps(record, sort_keys=True, ensure_ascii=False)
@@ -137,6 +152,7 @@ def persist_review(
         )
         != (report.issue, report.pr_number, report.change, report.base, report.revision)
         or report.pr_review is not None
+        or report.historical_gate_approval is not None
         or not report.valid()
     ):
         return NativeWriteResult("held")
@@ -161,7 +177,12 @@ def persist_correction(
     return writer.evidence(selected, evidence.body, candidate_bound=True)
 
 
-def _files(reader: ConnectorCurrentReader, revision: str) -> dict[str, str]:
+def _files(
+    reader: ConnectorCurrentReader,
+    revision: str,
+    *,
+    known_tree: tuple[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
     commit = reader.read_object(f"/git/commits/{revision}")
     tree = commit.get("tree")
     if commit.get("sha") != revision or not isinstance(tree, Mapping):
@@ -169,6 +190,8 @@ def _files(reader: ConnectorCurrentReader, revision: str) -> dict[str, str]:
     oid = tree.get("sha")
     if not isinstance(oid, str) or re.fullmatch(r"[0-9a-f]{40}", oid) is None:
         raise ValueError("unknown tree")
+    if known_tree is not None and oid == known_tree[0]:
+        return known_tree[1]
     raw = reader.read_object(f"/git/trees/{oid}?recursive=1")
     files = archive_tree_blobs(raw)
     if raw.get("sha") != oid or files is None:
@@ -244,6 +267,7 @@ def current_reviews(
     corrections: tuple[CorrectionSource, ...],
     *,
     historical_base: str | None = None,
+    historical_merge_tree: str | None = None,
 ) -> CurrentEvidence:
     """Qualify current applicability; stale PASS is never a progress marker."""
     change, head, base, branch = facts.change, facts.head, facts.base, facts.ref
@@ -394,10 +418,37 @@ def current_reviews(
         return None
 
     selected = current("semantic")
-    strict = current_native_strict(
-        reader, repository=reader.repository, base=base, head=head, branch=branch
-    )
     sem_pass = selected is not None and selected[2].verdict == "PASS"
+    original_gate_required = historical_merge_tree is not None and any(
+        record.historical_gate_approval is not None for record in review_sources
+    )
+    prior = current("implementation") if original_gate_required and sem_pass else None
+    approval = prior[2].historical_gate_approval if prior is not None else None
+    original: tuple[HistoricalGateApproval, str] | None = None
+    if approval is not None:
+        # A historical gate replacement is authorized by the independently
+        # qualified original review, never by the candidate's own workflow.
+        if (
+            selected is None
+            or selected[2].revision != head
+            or selected[2].pr_review is None
+            or prior is None
+            or prior[2].pr_review is None
+            or prior[2].verdict != "PASS"
+            or prior[2].integration_tree != historical_merge_tree
+            or not approval.evidence.strip()
+            or not _historical_gate_sources(reader, head, historical_merge_tree)
+        ):
+            return replace(facts, independent_review_pass=False, exact_checks_pass=None)
+        original = approval, prior[0]
+    strict = current_native_strict(
+        reader,
+        repository=reader.repository,
+        base=base,
+        head=head,
+        branch=branch,
+        historical=(original[0].strict, original[1]) if original is not None else None,
+    )
 
     def has_correction(prior: tuple[str, int, ReviewSource]) -> bool:
         if prior[2].pr_review is not None:
@@ -434,7 +485,8 @@ def current_reviews(
     if not sem_pass or strict is not True or facts.material_revision_required is not False:
         return facts
 
-    prior = current("implementation")
+    if not original_gate_required:
+        prior = current("implementation")
     if prior is not None and prior[2].verdict == "FINDINGS":
         record = prior[2]
         corrected = has_correction(prior)
@@ -449,7 +501,13 @@ def current_reviews(
             return replace(facts, implementation_correction_required=True)
     if facts.implementation_complete is not True:
         return facts
-    quality = current_quality(reader, base=base, head=head, branch=branch)
+    quality = current_quality(
+        reader,
+        base=base,
+        head=head,
+        branch=branch,
+        historical=(original[0].quality, original[1]) if original is not None else None,
+    )
     passed = prior is not None and prior[2].verdict == "PASS"
     conflict = facts.native_pr is not None and facts.native_pr.get("mergeable") is False
     return replace(
@@ -467,44 +525,100 @@ def current_reviews(
     )
 
 
+def _source_blob(source: str) -> str:
+    raw = source.encode()
+    return sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+
+
+def _historical_gate_sources(
+    reader: ConnectorCurrentReader,
+    head: str,
+    merged_tree: str | None,
+) -> bool:
+    """Bind all exact gate inputs to the original approved actual integration tree."""
+    if merged_tree is None:
+        return False
+    raw = reader.read_object(f"/git/trees/{merged_tree}?recursive=1")
+    files = archive_tree_blobs(raw)
+    if raw.get("sha") != merged_tree or files is None:
+        return False
+    target = _files(reader, head, known_tree=(merged_tree, files))
+    return all(
+        path in files
+        and target.get(path) == files[path]
+        and _source_blob(reader.read_source(head, path)) == files[path]
+        for path in (*STRICT_GATE_INPUTS, ".github/workflows/quality.yml")
+    )
+
+
 def current_quality_attempt(
-    reader: ConnectorCurrentReader, *, base: str, head: str, branch: str
+    reader: ConnectorCurrentReader,
+    *,
+    base: str,
+    head: str,
+    branch: str,
+    historical: tuple[HistoricalGateAttempt, str] | None = None,
 ) -> NativeQualityAttempt | None:
     """Use the mature native attempt owner, preserving source-bound evidence for TDD."""
     path = ".github/workflows/quality.yml"
     try:
-        trusted = reader.read_source(base, path).encode()
-        if reader.read_source(head, path).encode() != trusted:
-            return None
-        blob = sha1(f"blob {len(trusted)}\0".encode() + trusted, usedforsecurity=False).hexdigest()
-        inventory = reader.read_object(
-            "/actions/workflows/quality.yml/runs?"
-            + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
-        )
-        run = github_current_workflow_run(inventory, head=head, branch=branch)
-        if run is None:
-            return None
-        run_id, run_attempt, event = run
-        return read_native_quality_attempt(
+        if historical is None:
+            trusted = reader.read_source(base, path)
+            if reader.read_source(head, path) != trusted:
+                return None
+            inventory = reader.read_object(
+                "/actions/workflows/quality.yml/runs?"
+                + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
+            )
+            run = github_current_workflow_run(inventory, head=head, branch=branch)
+            if run is None:
+                return None
+            run_id, run_attempt, event = run
+        else:
+            original, _ = historical
+            if not original.valid_for(head):
+                return None
+            trusted = reader.read_source(original.definition_revision, path)
+            run_id, run_attempt, event = original.run_id, original.run_attempt, original.event
+        timing: list[NativeQualityJobTiming] = []
+        result = read_native_quality_attempt(
             reader.repository,
             "",
             revision=head,
             branch=branch,
-            workflow_blob=blob,
+            workflow_blob=_source_blob(trusted),
             run_id=run_id,
             run_attempt=run_attempt,
             event=event,
             read=lambda _repo, _token, path: reader.read_object("/" + path),
             log_read=lambda _repo, _token, job: reader.read_text(f"/actions/jobs/{job}/logs"),
+            observe_terminal_job=timing.append if historical is not None else None,
         )
+        if historical is not None and (
+            result.job_id != historical[0].job_id
+            or result.definition_revision != historical[0].definition_revision
+            or len(timing) != 1
+            or not historical_job_precedes(
+                timing[0].started_at, timing[0].completed_at, historical[1]
+            )
+        ):
+            return None
+        return result
     except (ValueError, OSError, KeyError, TypeError, AttributeError):
         return None
 
 
 def current_quality(
-    reader: ConnectorCurrentReader, *, base: str, head: str, branch: str
+    reader: ConnectorCurrentReader,
+    *,
+    base: str,
+    head: str,
+    branch: str,
+    historical: tuple[HistoricalGateAttempt, str] | None = None,
 ) -> bool | None:
-    attempt = current_quality_attempt(reader, base=base, head=head, branch=branch)
+    attempt = current_quality_attempt(
+        reader, base=base, head=head, branch=branch, historical=historical
+    )
     if attempt is not None:
         if attempt.outcome == "PASS":
             return True

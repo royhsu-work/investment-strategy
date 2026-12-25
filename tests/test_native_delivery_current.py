@@ -6,8 +6,14 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from investment_strategy.native_review_work import NativePRReview, ReviewSource, persist_review
+from investment_strategy.native_review_work import (
+    HistoricalGateApproval,
+    NativePRReview,
+    ReviewSource,
+    persist_review,
+)
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
+from investment_strategy.scheduled_agent_validation_resource import HistoricalGateAttempt
 from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
@@ -982,4 +988,183 @@ def test_historical_native_pr_changes_requested_cannot_corroborate_implementatio
     for state in ("CHANGES_REQUESTED", "COMMENTED"):
         host.native_review["state"] = state
         assert reader.evidence(row).formal_terminal is not True
+    assert not host.calls
+
+
+class HistoricalChangedGateDelivery(HistoricalPRDelivery):
+    """Exact original native push attempts with independently qualified changed gate sources."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        fixture = json.loads(
+            (Path(__file__).parent / "fixtures/native_delivery_changed_gate_git.json").read_text()
+        )
+        # The compact fixture records actual Git-generated commit/tree/blob
+        # identities for the three-file delta, reusing all existing source bytes.
+        self.data = {
+            name: {**self.data[name], **objects}
+            for name, objects in fixture["commit_objects"].items()
+        }
+        for name in ("head", "merge"):
+            entry = self.data[name]
+            for path, sha in fixture["changed_blobs"].items():
+                self.blobs[sha] = self.blobs[entry["files"][path]] + fixture["append"]
+                entry["files"][path] = sha
+            for blob in entry["rows"]:
+                blob["sha"] = entry["files"][blob["path"]]
+        self.original_base = self.data["base"]["sha"]
+        self.base = self.data["merge"]["sha"]
+        self.head = self.data["head"]["sha"]
+        self.native_review["commit_id"] = self.head
+        self.reviews = tuple(
+            replace(
+                review,
+                base=self.original_base,
+                revision=self.head,
+                integration_tree=self.data["merge"]["tree"]
+                if review.phase == "implementation"
+                else None,
+            )
+            for review in self.reviews
+        )
+        self.approval = HistoricalGateApproval(
+            "independently qualified original gate provenance",
+            HistoricalGateAttempt(90, 1, "push", 91, self.head),
+            HistoricalGateAttempt(100, 1, "push", 101, self.head),
+        )
+        self.reviews = (
+            self.reviews[0],
+            replace(self.reviews[1], historical_gate_approval=self.approval),
+        )
+        self.job_completed = {90: "2026-01-01T10:00:00Z", 100: "2026-01-01T10:00:00Z"}
+        self.changed_source: str | None = None
+        self.quality_definition: str | None = None
+        self.later_run = False
+
+    def read_native(self, path: str) -> object:
+        if path.startswith("/contents/.github/workflows/quality.yml?ref="):
+            revision = path.split("=", 1)[1]
+            file = ".github/workflows/quality.yml"
+            return {
+                "path": file,
+                "type": "file",
+                "sha": next(x["files"][file] for x in self.data.values() if x["sha"] == revision),
+            }
+        if self.later_run and path.startswith("/actions/workflows/"):
+            return {"total_count": 0, "workflow_runs": []}
+        response = super().read_native(path)
+        if "/attempts/1/jobs" in path:
+            job = cast(dict[str, Any], response)["jobs"][0]
+            job.update(
+                started_at="2026-01-01T09:00:00Z",
+                completed_at=self.job_completed[job["run_id"]],
+            )
+        if path == "/actions/jobs/101/logs" and self.quality_definition is not None:
+            assert isinstance(response, str)
+            return response.replace(
+                f"quality_definition_sha={self.head}",
+                f"quality_definition_sha={self.quality_definition}",
+            )
+        return response
+
+    def get(self, url: str) -> Native:
+        response = super().get(url)
+        if (
+            self.changed_source is not None
+            and url == self.src + self.head + "/" + self.changed_source
+        ):
+            content = cast(dict[str, Any], response["structuredContent"])
+            content["content"] += "\n# unqualified source"
+        return response
+
+
+def test_historical_changed_gates_qualify_actual_original_merge() -> None:
+    host = HistoricalChangedGateDelivery()
+    row = host.issue(1)
+    assert row is not None
+    assert host.reader().evidence(row).formal_terminal is True
+    assert not host.calls
+
+
+def test_historical_changed_gates_use_original_attempt_not_later_inventory() -> None:
+    host = HistoricalChangedGateDelivery()
+    host.later_run = True
+    row = host.issue(1)
+    assert row is not None
+    assert host.reader().evidence(row).formal_terminal is True
+    assert not any("/actions/workflows/" in path for path in host.native_reads)
+
+
+def test_historical_changed_gates_require_exact_independent_original_approval() -> None:
+    for failure in (
+        "missing",
+        "unqualified",
+        "wrong-tree",
+        "wrong-run",
+        "wrong-attempt",
+        "wrong-job",
+        "wrong-definition",
+        "late-strict",
+        "late-quality",
+        "wrong-source",
+        "wrong-checkout",
+        "wrong-logged-definition",
+    ):
+        host = HistoricalChangedGateDelivery()
+        approval = host.approval
+        implementation = host.reviews[1]
+        if failure == "unqualified":
+            implementation = replace(implementation, reviewer_source=implementation.author_source)
+        elif failure == "wrong-tree":
+            implementation = replace(implementation, integration_tree="0" * 40)
+        elif failure == "wrong-run":
+            approval = replace(approval, strict=replace(approval.strict, run_id=100))
+        elif failure == "wrong-attempt":
+            approval = replace(approval, quality=replace(approval.quality, run_attempt=2))
+        elif failure == "wrong-job":
+            approval = replace(approval, strict=replace(approval.strict, job_id=101))
+        elif failure == "wrong-definition":
+            approval = replace(
+                approval, quality=replace(approval.quality, definition_revision=host.original_base)
+            )
+        elif failure == "late-strict":
+            host.job_completed[90] = "2026-01-01T13:00:00Z"
+        elif failure == "late-quality":
+            host.job_completed[100] = "2026-01-01T13:00:00Z"
+        elif failure == "wrong-source":
+            host.changed_source = ".github/scripts/openspec_archive.py"
+        elif failure == "wrong-checkout":
+            host.strict = "wrong"
+        elif failure == "wrong-logged-definition":
+            host.quality_definition = host.original_base
+        host.reviews = (
+            host.reviews[0],
+            replace(
+                implementation, historical_gate_approval=None if failure == "missing" else approval
+            ),
+        )
+        row = host.issue(1)
+        assert row is not None
+        assert host.reader().evidence(row).formal_terminal is not True, failure
+        assert not host.calls
+
+
+def test_changed_gate_source_does_not_qualify_fresh_candidate() -> None:
+    host = HistoricalChangedGateDelivery()
+    host.merged = host.deleted = False
+    host.base = host.original_base
+    # A real current Issue review may establish scope but cannot allow its
+    # candidate to redefine its own exact Quality or Strict gates.
+    host.reviews = tuple(
+        replace(review, comment_id=650 + index, pr_review=None)
+        for index, review in enumerate(host.reviews)
+    )
+    host.declarations[1] = tuple(
+        blocker(1, review.comment_id, review.body) for review in host.reviews
+    )
+    row = host.issue(1)
+    assert row is not None
+    evidence = host.reader().evidence(row)
+    assert evidence.semantic_review_pass is True
+    assert evidence.exact_checks_pass is not True
     assert not host.calls
