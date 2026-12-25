@@ -6,7 +6,8 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
-from hashlib import sha1
+from datetime import datetime
+from hashlib import sha1, sha256
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlencode
 
@@ -41,7 +42,7 @@ class ReviewSource:
     """Existing trusted host's independently established assessment.
 
     Source identities are independently resolved host executions, not GitHub
-    usernames or worker-authored claims. The exact native comment is read back
+    usernames or worker-authored claims. The exact native carrier is read back
     separately; its untrusted prose may not manufacture this object.
     """
 
@@ -71,6 +72,14 @@ class ReviewSource:
             and self.phase in ("semantic", "implementation")
             and (not self.material_question or self.verdict == "FINDINGS")
             and all(item.strip() for item in self.findings)
+            and (
+                self.pr_review is None
+                or (
+                    self.comment_id > 0
+                    and bool(self.pr_review.node_id.strip())
+                    and re.fullmatch(r"[0-9a-f]{64}", self.pr_review.body_sha256) is not None
+                )
+            )
             and (
                 self.integration_tree is None
                 or (
@@ -127,6 +136,7 @@ def persist_review(
             selected.head,
         )
         != (report.issue, report.pr_number, report.change, report.base, report.revision)
+        or report.pr_review is not None
         or not report.valid()
     ):
         return NativeWriteResult("held")
@@ -192,6 +202,19 @@ def _same_meaning(reader: ConnectorCurrentReader, old: str, head: str, change: s
     )
 
 
+def _issue_carrier(
+    reader: ConnectorCurrentReader, comments: tuple[Native, ...], number: int, identity: int
+) -> Native | None:
+    rows = [row for row in comments if row.get("id") == identity]
+    if (
+        len(rows) == 1
+        and rows[0].get("issue_url") == f"{reader.root}/issues/{number}"
+        and isinstance(rows[0].get("created_at"), str)
+    ):
+        return rows[0]
+    return None
+
+
 def _native_bound(
     reader: ConnectorCurrentReader,
     comments: tuple[Native, ...],
@@ -199,14 +222,10 @@ def _native_bound(
     identity: int,
     body: str,
 ) -> Native | None:
-    rows = [row for row in comments if row.get("id") == identity]
-    if len(rows) != 1:
-        return None
-    row = rows[0]
+    row = _issue_carrier(reader, comments, number, identity)
     if (
-        row.get("body") != body
-        or row.get("issue_url") != f"{reader.root}/issues/{number}"
-        or not isinstance(row.get("created_at"), str)
+        row is None
+        or row.get("body") != body
         or row.get("created_at") != row.get("updated_at")
         or not github_comment_has_app_provenance(
             row, actor=reader.repository.split("/")[0], app_slug="chatgpt-codex-connector"
@@ -253,6 +272,63 @@ def current_reviews(
     }
     unordered: dict[str, list[ReviewSource]] = {"semantic": [], "implementation": []}
     meanings: dict[str, bool] = {head: True}
+    pr_rows: dict[int, Native] = {}
+
+    def carrier(record: ReviewSource) -> tuple[Native, str] | None:
+        if record.pr_review is None:
+            row = _issue_carrier(reader, comments, number, record.comment_id)
+            return None if row is None else (row, cast(str, row["created_at"]))
+        # This source corroborates a completed native submission, never
+        # authorizes a new review write or qualifies a live candidate.
+        if historical_base is None or facts.native_pr is None or record.revision != head:
+            return None
+        if record.comment_id not in pr_rows:
+            pr_rows[record.comment_id] = reader.read_object(
+                f"/pulls/{record.pr_number}/reviews/{record.comment_id}"
+            )
+        row = pr_rows[record.comment_id]
+        submitted, merged = row.get("submitted_at"), facts.native_pr.get("merged_at")
+        if not isinstance(submitted, str) or not isinstance(merged, str):
+            return None
+        try:
+            submission = datetime.fromisoformat(submitted.replace("Z", "+00:00"))
+            merge = datetime.fromisoformat(merged.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if (
+            submission.tzinfo is None
+            or merge.tzinfo is None
+            or submission >= merge
+            or submission.isoformat(timespec="seconds").replace("+00:00", "Z") != submitted
+        ):
+            return None
+        return row, submitted
+
+    def bound(record: ReviewSource) -> bool:
+        if record.pr_review is None:
+            return (
+                _native_bound(reader, comments, number, record.comment_id, record.body) is not None
+            )
+        observed = carrier(record)
+        if observed is None:
+            return False
+        row, _ = observed
+        body = row.get("body")
+        return (
+            type(row.get("id")) is int
+            and row.get("id") == record.comment_id
+            and row.get("node_id") == record.pr_review.node_id
+            and row.get("pull_request_url") == f"{reader.root}/pulls/{record.pr_number}"
+            and row.get("commit_id") == record.revision
+            and row.get("state") in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED")
+            and not (
+                row.get("state") == "CHANGES_REQUESTED"
+                and record.phase == "implementation"
+                and record.verdict == "PASS"
+            )
+            and isinstance(body, str)
+            and sha256(body.encode()).hexdigest() == record.pr_review.body_sha256
+        )
     for record in review_sources:
         if (record.issue, record.pr_number, record.change, record.base) != (
             number,
@@ -263,21 +339,13 @@ def current_reviews(
             continue
         if record.phase == "implementation" and record.revision != head:
             continue
-        rows = [row for row in comments if row.get("id") == record.comment_id]
-        if (
-            len(rows) != 1
-            or rows[0].get("issue_url") != f"{reader.root}/issues/{number}"
-            or not isinstance(rows[0].get("created_at"), str)
-        ):
+        if record.pr_review is not None and (historical_base is None or record.revision != head):
+            continue
+        observed = carrier(record)
+        if observed is None:
             unordered[record.phase].append(record)
             continue
-        candidates[record.phase].append(
-            (
-                cast(str, rows[0]["created_at"]),
-                record.comment_id,
-                record,
-            )
-        )
+        candidates[record.phase].append((observed[1], record.comment_id, record))
 
     def applicable(record: ReviewSource) -> bool:
         if record.phase == "implementation":
@@ -300,10 +368,16 @@ def current_reviews(
             if len(tied) != 1:
                 return None
             record = next(iter(tied))
-            if (
-                _native_bound(reader, comments, number, record.comment_id, record.body) is None
-                or not record.valid()
+            # Numeric IDs order submissions within their own carrier, not
+            # between Issue comments and PR reviews in the same second.
+            if any(
+                other[0] == order[0]
+                and (other[2].pr_review is None) != (record.pr_review is None)
+                and applicable(other[2])
+                for other in candidates[phase]
             ):
+                return None
+            if not record.valid() or not bound(record):
                 return None
             # Missing/ambiguous evidence for the exact current head remains
             # unresolved. An inherited semantic review also cannot override an
@@ -325,6 +399,8 @@ def current_reviews(
     sem_pass = selected is not None and selected[2].verdict == "PASS"
 
     def has_correction(prior: tuple[str, int, ReviewSource]) -> bool:
+        if prior[2].pr_review is not None:
+            return False
         for evidence in corrections:
             if (
                 evidence.issue,
