@@ -8,10 +8,10 @@
 
 ## Added responsibilities
 
-- Bind intended RED and GREEN to actual CI and source revision evidence; distinguish behavior cycles from verified Slice checkpoints.
+- Bind intended RED and GREEN to actual CI and source revision evidence; distinguish behavior cycles from actual task-level delivery; old Slice checkpoint owner retired prospectively.
 
 Reason: scheduled execution and existing delivery gates require reproducible evidence.
-Maintenance implication: preserve CI, exact revision and checkpoint owners.
+Maintenance implication: preserve actual native CI and exact revision owners; checkpoint is no longer a gate.
 
 ## Deleted or omitted responsibilities
 

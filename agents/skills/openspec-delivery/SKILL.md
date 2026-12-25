@@ -6,8 +6,8 @@ description: Reusable OpenSpec-domain procedure for staged delivery, parent-outc
 # OpenSpec staged delivery
 
 Load this procedure only when an approved OpenSpec outcome is being delivered in stages or when a
-then-current N-1 substrate affects the delivery boundary. It is a procedural adapter for the mapped
-action; openspec/config.yaml remains the single normative owner of OpenSpec authoring rules, and
+then-current N-1 substrate affects the delivery boundary. It is a procedural adapter for the selected
+responsibility; openspec/config.yaml remains the single normative owner of OpenSpec authoring rules, and
 the approved Change and canonical specs remain authoritative for meaning.
 
 ## Establish the stage boundary
@@ -42,15 +42,13 @@ decision is recorded.
 
 An explicit approved reduction or defer must be distinguishable from omission caused by stage size or
 implementation convenience. If mandatory work remains, keep the remaining mandatory outcome and
-required continuation explicit and use the existing MORE_IMPLEMENTATION_REQUIRED result through the
-current lifecycle. Do not declare the parent complete merely because the current stage is complete.
+required continuation explicit and preserve its actual scoped remaining work on the same Change. Do not declare the parent complete merely because the current stage is complete.
 
 ## Authority and completion boundary
 
-This procedure does not own canonical requirements, Human authority, Action selection, Result
-vocabulary, routing, merge gates, or implementation details. It must not create a new Action, a new
+This procedure does not own canonical requirements, Human authority, current-work selection, merge qualification, or implementation details. It must not create a new Action, a new
 Result kind, a lifecycle state, a stage-status label, hidden progress state, parallel artifact graph,
-or secondary registry. It only helps a mapped action reconstruct evidence at the action boundary.
+or secondary registry. It only helps the selected responsibility reconstruct current evidence.
 
 When no mandatory outcome remains and all parent exit criteria are met, the mapped lifecycle owner may
 use the existing completion path. Otherwise, preserve the required continuation for a later stage.

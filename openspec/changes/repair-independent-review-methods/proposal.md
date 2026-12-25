@@ -1,17 +1,15 @@
-# Repair independent Reviewer methods
+# Repair independent engineering authoring and review methods
 
 ## Why
 
-Independent review must discover material defects, not merely confirm the author's evidence or the internal consistency of artifacts. The exact historical semantic review of #491 accepted a proposal and delta containing implementation details that belonged in Design or Tasks. Existing review procedures contain valuable safeguards, but do not reliably direct the Reviewer to reconstruct the expected result, inspect the responsible surface and actively challenge the candidate. The Implementation Review procedure and Reviewer Role also disagree with the executable model on legal result categories.
-
-The Human has prioritized this repair before #491 and #478. The outcome is a concise, repeatable review method that independently detects material problems and distinguishes valid work from harmless alternatives. More rules, longer instructions or a new checklist are not the outcome.
+The exact semantic review of #491 accepted an artifact set containing implementation choices in its proposal and capability delta. The work therefore needs a better authoring method as well as independent semantic and implementation review that challenge material decisions rather than confirm the author's claims. Correctly passing Strict or obtaining green tests is necessary evidence, not proof that the approved behavior, artifact responsibilities or delivery feasibility are correct. The goal is better engineering decisions, not additional rules, longer instructions or a prescribed implementation preference.
 
 ## What changes
 
-- Make OpenSpec Review independently assess each artifact's responsibility, every material acceptance boundary, substantive correctness, architecture and delivery feasibility, and both directions of traceability before deciding.
-- Make Implementation Review independently derive expected behavior, inspect actual behavior, actively seek discriminating counterexamples, verify evidence, assess necessary refactoring and decide under existing authority.
-- Preserve all current independence, evidence, source chronology, Human intent, exact revision, safety, stage/closure and lifecycle protections. Align procedural result descriptions with the existing executable Action model.
-- Demonstrate improved review decisions on fixed representative inputs before and after the material procedural changes, and independent discovery on previously unused inputs at the existing independent review gate. Distinguish proposal and specification responsibility defects, material acceptance-boundary omissions, caller-visible defects and valid/advisory controls. Rehearsal of known findings alone does not demonstrate independent discovery. Preserve #481's Test First, test protection and independent refactoring outcomes.
+- Lead produces a coherent complete OpenSpec artifact set with each artifact serving its own purpose and an independently verifiable delivery plan grounded in actual affected responsibilities and observable behavior.
+- Independent OpenSpec Review distinguishes material artifact, requirement, acceptance-boundary and feasibility defects from valid alternatives, while retaining source evidence and both directions of traceability.
+- Independent Implementation Review establishes expected observable behavior independently, challenges actual affected behavior and test evidence, and distinguishes real defects and necessary refactoring from harmless preferences.
+- Preserve applicable independence, Human authority, exact revision, source chronology, scope, safety, finding closure and lifecycle protections, including #481's Test First and test-protection outcomes. Demonstrate the affected procedural behavior with actual fixed before/after decisions and independent Reviewer discovery on previously unused answer-undisclosed cases. Known-case rehearsal alone is not independent discovery.
 
 ## Capabilities
 
@@ -21,21 +19,17 @@ None.
 
 ### Modified Capabilities
 
-None at the normative specification level. This is implementation of existing repository-governance and scheduled-agent-workflow review, proportionality, Skill maintenance, Test First, evidence and exact-revision contracts. Use the explicit zero-delta path (skip_specs: true). No change to the normative acceptance predicates, executable transitions or required gates is authorized.
+None at the normative specification level. Existing repository-governance and scheduled-agent-workflow requirements already establish artifact conformance, source-backed feasibility, proportionality, Skill maintenance, Test First, independent review and exact-revision closure. Use the explicit zero-delta path; this change repairs execution of those existing responsibilities, not their authority or normative acceptance predicates.
 
 ## Scope and impact
 
-The two mapped Review Skills are the primary affected procedures; align only directly affected Reviewer responsibility wording, provenance and verification. Reuse existing engineering knowledge and canonical owners. No new review role, Action, Result, gate, runtime state, workflow, evaluator infrastructure or independent authority. Archive Review and unrelated governance remain outside scope.
+The three approved procedural responsibilities are Lead's OpenSpec change authoring and both existing independent Reviewer methods. Reuse their existing shared engineering knowledge and canonical owners; align only directly affected provenance and verification. Preserve deployed native workflow, exact source and authority boundaries. No new role, runtime state, result category, gate, workflow, evaluator infrastructure, canonical standard or approval mechanism. Archive Review and unrelated governance are excluded. Executor/TDD procedure consolidation is separate follow-up #498; this repair consumes, rather than redefines, the TDD contract.
 
-One formal Change delivers both independently verifiable review-method increments, with the full parent outcome retained until the normal lifecycle is complete. Each increment is usable and verifiable on the current deployed substrate without #478 or #491. Neither a partial increment nor mechanical validation alone establishes acceptance.
-
-#478 remains dependent on #493 (and its existing prerequisites). #491's pending A2 delivery stays paused until #493's formal lifecycle completes. Then independently re-review its exact OpenSpec revision under the newly deployed method; do not inherit the earlier PASS or decide now to retire #491. Preserve all other dependencies and approved outcomes. Any subsequent retirement, rework or replacement requires its own freshly qualified evidence and authority.
+Deliver the full approved outcome in the existing Change and PR, as one release stage with independently verifiable project increments on the current deployed substrate. Prior historical task markers do not establish completion for revised meaning. Do not advance or reconsider #491 or #478 within this Change; preserve their independently applicable dependency and scope decisions and require appropriate fresh review of affected work under the deployed method.
 
 ## Authority and source
 
-- Human scope: [#493](https://github.com/royhsu-work/investment-strategy/issues/493), including the explicit methods, evaluation requirements and priority/restoration boundary.
-- Same-Issue decision-complete Explore: [ACTION_RESULT 7210723113](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7210723113), accepted by [Application decision 7210722422](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7210722422).
-- Historical review target: [#491 semantic review 6082424882](https://github.com/royhsu-work/investment-strategy/pull/491#pullrequestreview-6082424882).
-- Positive review-method witness: [#486 review 6076168321](https://github.com/royhsu-work/investment-strategy/pull/486#pullrequestreview-6076168321).
-- Exact-revision corrective review: [REVIEW_RESULT 7211825342](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7211825342) (F1–F3 at 81c8af88ea2cea0e2ce5ee2c922eb0633058e367); correction preserves the accepted Explore and existing gates.
-- Authoring baseline: [f327e5f7f054affa40120c8ca93a2804032a3f25](https://github.com/royhsu-work/investment-strategy/commit/f327e5f7f054affa40120c8ca93a2804032a3f25). Current default-branch governance and exact source revalidation are the authority and feasibility basis, not the historical review's PASS.
+- [#493](https://github.com/royhsu-work/investment-strategy/issues/493), including [Human supplementation](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7221538321) and [scope clarification](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7221691634); #498 remains separate.
+- [Accepted Explore evidence](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7210723113), [historical acceptance](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7210722422), [#491 historical review](https://github.com/royhsu-work/investment-strategy/pull/491#pullrequestreview-6082424882), and [#486 positive method witness](https://github.com/royhsu-work/investment-strategy/pull/486#pullrequestreview-6076168321).
+- [Initial corrective findings](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7211825342), [F1 evaluation evidence](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7214330366), [subsequent F1 review](https://github.com/royhsu-work/investment-strategy/issues/493#issuecomment-7214687485). Preserve their historical dispositions; revised criteria require current applicable evidence.
+- Current authoring baseline [c9467e7889955b5ad9bcadb2a8695f285ffcc9f5](https://github.com/royhsu-work/investment-strategy/commit/c9467e7889955b5ad9bcadb2a8695f285ffcc9f5), existing [#494](https://github.com/royhsu-work/investment-strategy/pull/494) head 9dd8000c4332250bbecbf7a58d4b72ca6d7050fb. Current deployed governance controls authoring; the historical branch's old procedure and prior approval do not establish present acceptance.

@@ -6,6 +6,15 @@
 - Local Skill: `agents/skills/openspec-explore/SKILL.md`
 - Relationship: semantic adaptation for repository-scheduled Formal Explore.
 
+## Current local delta (approved native-outcome replacement)
+
+Current upstream semantic responsibility remains; use current admitted Issue, actual material
+research/source evidence, exact current Human provenance, complete native candidate and independent
+semantic review. No historical READY/occurrence/Action routing authority, no duplicate Change or
+writer. Optional/non-goal creates no work; required separate source-bound follow-up is deduplicated.
+
+## Historical ledger (pre-replacement, immutable comparison only)
+
 ## Relationship
 
 The local Skill preserves the upstream Explore responsibility of investigating a problem before committing to a formal change. Repository governance wraps that responsibility in durable admission, routing, evidence, and bounded-disposition rules needed by scheduled execution.
