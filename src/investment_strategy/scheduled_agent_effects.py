@@ -172,7 +172,7 @@ def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | No
     return cast(str, value)
 
 
-def qualified_defer_source(
+def qualified_owner_decision_source(
     reader: NativeResourceReader, repository: str, number: int, decision_id: int
 ) -> bool:
     """Actual exact immutable same-source decision; semantic approval belongs to Lead."""
@@ -1642,11 +1642,13 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
             # Verify native exact parent decision, not a title or guessed
             # scope. Existing domain authority qualifies its approved meaning.
-            if not qualified_defer_source(self.reader, selected.repository, number, decision_id):
+            if not qualified_owner_decision_source(
+                self.reader, selected.repository, number, decision_id
+            ):
                 return NativeWriteResult("unknown")
 
             def observe() -> NativeWriteResult:
-                if not qualified_defer_source(
+                if not qualified_owner_decision_source(
                     self.reader, selected.repository, number, decision_id
                 ):
                     return NativeWriteResult("unknown")
@@ -1761,6 +1763,106 @@ class NativeWorkWriter:
             )
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
+
+    def withdraw_rejected_candidate(
+        self, selected: WorkSelection, *, decision_id: int
+    ) -> NativeWriteResult:
+        """Retire the exact rejected candidate, never its Work or old ref.
+
+        The trusted host authorizes this exact operation only while actual
+        affected-resource coordination excludes conflicting authorized effects
+        through the final read, close and readback. The Connector close itself
+        does not provide expected-head CAS.
+        """
+        number, pr_number, head, branch = (
+            selected.issue_number,
+            selected.pr_number,
+            selected.head,
+            selected.ref,
+        )
+        if (
+            (selected.role, selected.skill) != ("lead", "openspec-change")
+            or selected.change is None
+            or number is None
+            or pr_number is None
+            or not _valid_sha(head)
+            or branch is None
+            or not _valid_branch(branch)
+            or type(decision_id) is not int
+            or decision_id <= 0
+        ):
+            return NativeWriteResult("held")
+        governance = self._read_governance()
+        if governance is None:
+            return NativeWriteResult("unknown")
+
+        def observe() -> NativeWriteResult:
+            if not qualified_owner_decision_source(
+                self.reader, selected.repository, number, decision_id
+            ):
+                return NativeWriteResult("held")
+            pr = self.reader.read_object(f"/pulls/{pr_number}")
+            if (
+                pr.get("number") != pr_number
+                or branch == governance.default_branch
+                or github_pr_identity_is_coherent(
+                    pr,
+                    repository=selected.repository,
+                    issue_number=number,
+                    default_branch=governance.default_branch,
+                )
+                != (branch, head)
+                or self._branch_head(branch) != head
+                or pr.get("merged") is not False
+                or "merged_at" not in pr
+                or pr["merged_at"] is not None
+            ):
+                return NativeWriteResult("unknown")
+            if pr.get("state") == "closed" and _is_nonempty_string(pr.get("closed_at")):
+                return NativeWriteResult("observed", pr_number)
+            if pr.get("state") == "open" and "closed_at" in pr and pr["closed_at"] is None:
+                return NativeWriteResult("absent")
+            return NativeWriteResult("unknown")
+
+        def observe_source(
+            source: tuple[CurrentGovernance, Native, CurrentEvidence],
+        ) -> NativeWriteResult:
+            result = observe()
+            facts = source[2]
+            if result.status == "absent" and (
+                (facts.pr_number, facts.head, facts.ref) != (pr_number, head, branch)
+                or facts.native_ref_sha != head
+                or facts.merged is not False
+            ):
+                return NativeWriteResult("unknown")
+            return result
+
+        params: dict[str, object] = {
+            "repository_full_name": selected.repository,
+            "pr_number": pr_number,
+            "state": "closed",
+        }
+        result = self._perform(
+            selected,
+            "update_pull_request",
+            params,
+            observe,
+            observe_source=observe_source,
+            authority_data={
+                **params,
+                "decision_id": decision_id,
+                "head": head,
+                "ref": branch,
+                "base": selected.base,
+            },
+            expected_base=governance.revision,
+            before_write=observe,
+        )
+        if result.status == "absent" and (
+            result.response is None or result.error_kind in ("transient", "unknown")
+        ):
+            return replace(result, status="unknown")
+        return result
 
     def update_candidate_pr(
         self,

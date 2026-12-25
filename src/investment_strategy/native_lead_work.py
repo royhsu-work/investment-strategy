@@ -162,7 +162,7 @@ def qualify_current_native_target(
         _source_branch,
         _valid_branch,
         observe_native_branch,
-        qualified_defer_source,
+        qualified_owner_decision_source,
     )
 
     try:
@@ -204,7 +204,7 @@ def qualify_current_native_target(
                     if len(decisions) == 1
                     else None
                 )
-                if decision is None or not qualified_defer_source(
+                if decision is None or not qualified_owner_decision_source(
                     reader, reader.repository, int(links[0][1:]), int(decision[1])
                 ):
                     return replace(facts, repository_source_qualified=False)
@@ -489,6 +489,10 @@ class LeadWork:
             if effect.status != "observed":
                 return None
         return self.writer.bind_current_change(self.selected, change)
+
+    def withdraw_rejected_candidate(self, *, decision_id: int) -> NativeWriteResult:
+        """Withdraw only the exact candidate under the existing writer's authority."""
+        return self.writer.withdraw_rejected_candidate(self.selected, decision_id=decision_id)
 
     def _candidate_context(self, parent: str, files: tuple[NativeFileEdit, ...]) -> bool:
         reader = self.writer.reader
