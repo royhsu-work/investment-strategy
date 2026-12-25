@@ -190,7 +190,13 @@ class ConnectorCurrentReader:
         if cacheable and self._settled_reviews is not None and key in self._settled_reviews:
             return self._settled_reviews[key]
         result = current_reviews(
-            self, number, facts, comments, reviews, corrections, historical_base=historical_base,
+            self,
+            number,
+            facts,
+            comments,
+            reviews,
+            corrections,
+            historical_base=historical_base,
             historical_merge_tree=historical_merge_tree,
         )
         if (
