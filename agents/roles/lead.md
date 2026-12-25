@@ -18,8 +18,13 @@ work may proceed. Only qualified exact Human provenance answers a reserved choic
 relevant authoritative evidence makes that specific question obsolete without expanding scope.
 Ordinary iteration within approved scope requires no generic new approval.
 
-A material correction reuses the immutable Change and actual PR; identify changed meaning, update
-complete artifacts and obtain phase Strict and independent semantic review of current meaning.
+An ordinary material correction reuses the immutable Change and actual PR; identify changed meaning,
+update complete artifacts and obtain phase Strict and independent semantic review of current meaning.
+For a current exact qualified Human withdrawal of an unmerged candidate, use
+`LeadWork.withdraw_rejected_candidate` during the existing Lead research or authoring responsibility,
+even before replacement readiness. The existing writer and trusted host qualify the exact affected
+decision, authority and protection; preserve the Work, old ref and actual candidate history.
+Only actual qualified closed-unmerged withdrawal permits subsequent fresh-main replacement.
 The author cannot supply their own independent review. For supported preactivation no-change/no-go,
 preserve the actual disposition and observe native nonformal closure. Required separate follow-up
 needs an exact durable source; optional/non-goal wording creates no work or admission.

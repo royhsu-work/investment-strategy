@@ -1,6 +1,6 @@
 ---
 name: openspec-change
-description: Author or materially correct complete OpenSpec meaning on the same selected Issue and immutable native Change/PR.
+description: Author or materially correct complete OpenSpec meaning on the same selected Issue and immutable native Change.
 ---
 
 # OpenSpec Change
@@ -29,7 +29,13 @@ description: Author or materially correct complete OpenSpec meaning on the same 
    durable defer decision reference, not a matching title; preserve the existing activated target.
 4. Use `LeadWork.activate` only when the current admitted Issue is still unset and adequate
    material evidence supports the actual Change. After readback bind that same Issue;
-   do not select work again. Reuse the same immutable Change and actual linked PR on correction.
+   do not select work again. Ordinary correction reuses the same immutable Change and actual linked
+   PR. For an explicit current qualified Human withdrawal, use
+   `LeadWork.withdraw_rejected_candidate` with its exact decision reference before replacement
+   readiness; observe exact closed-unmerged withdrawal under the existing scoped writer and actual
+   host protection, preserving the old ref/history and same Work. Wrong, stale, unknown or
+   unprotected withdrawal holds that operation. Do not reuse rejected material or start replacement
+   until actual qualified withdrawal is established.
 5. Save the exact complete artifact bytes through `LeadWork.persist_candidate`, using exact
    parent/tree/file preimages and the existing narrow writer. It observes actual native ref/PR
    and preserves an existing equivalent target; unavailable or conflicting effects isolate that
