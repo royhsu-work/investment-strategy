@@ -1321,3 +1321,81 @@ def test_original_reviewed_settlement_survives_later_owned_requirement_evolution
     # Original review, exact gates, merge, intact archive and closed lifecycle
     # settle the original Work. Current applicability is a different relation.
     assert observed.formal_terminal is True
+
+
+def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
+    """A reviewed merge alone cannot settle a canceled or unobserved closure."""
+    host = HistoricalChangedGateDelivery()
+    reader = host.reader()
+    successor = host.issue(1)
+    assert isinstance(successor, dict)
+    # Open, exact-reviewed actual merge remains eligible for its real close.
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.skill == "lifecycle-finalize"
+    assert (
+        NativeWorkWriter(reader, host.execute, lambda *_: True).close_formal(selected).status
+        == "observed"
+    )
+    # Preserve independently qualified original gates and actual completion
+    # event; the Connector may report explicit null app on an Owner close.
+    events = (dict(host.lifecycle_events[-1], performed_via_github_app=None),)
+    host.lifecycle_events = events
+    reader = host.reader()
+    prior_facts = reader.evidence(successor)
+    assert prior_facts.formal_terminal is True
+    host.calls.clear()
+
+    dependent = host.issue(2)
+    assert dependent is not None
+    declaration = blocker(2, 10, "Blocked by: #3")
+    # This direct public relation boundary consumes an already-qualified
+    # prerequisite from its caller; use the known original fixture source
+    # for the approved outcome bytes. Issue #1 is the independent reviewed
+    # successor whose real native closure is being qualified here.
+    prerequisite = issue(3, "previous", closed=True)
+    binding = DependencyBinding(
+        REPO,
+        host.base,
+        2,
+        "issue:2",
+        None,
+        None,
+        sha256(str(dependent["body"]).encode()).hexdigest(),
+        10,
+        sha256(str(declaration["body"]).encode()).hexdigest(),
+        3,
+        "issue:3",
+        "previous",
+        host.head,
+        503,
+        host.data["merge"]["sha"],
+    )
+    assessment = DependencyOutcome.decode(
+        host.outcome_source(replace(binding, prerequisite=1), dependent, successor, reader)
+    )
+    assert assessment is not None
+    source = replace(assessment, binding=binding)
+    observed: list[tuple[bool, bool]] = []
+    for reason, lifecycle in (
+        ("completed", events),
+        ("not_planned", events),
+        ("completed", ()),
+    ):
+        successor["state_reason"] = reason
+        host.lifecycle_events = lifecycle
+        current = ConnectorCurrentReader(
+            REPO,
+            host.base,
+            host.get,
+            host.assess,
+            lambda _: False,
+            review_sources=host.source,
+            dependency_sources=lambda *_: source.body,
+        )
+        settled = current.evidence(successor).formal_terminal is True
+        fulfilled = (
+            current.dependency_outcome(binding, dependent, prerequisite, prior_facts) is not None
+        )
+        observed.append((settled, fulfilled))
+    assert not host.calls
+    assert observed == [(True, True), (False, False), (False, False)]
