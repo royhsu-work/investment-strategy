@@ -860,9 +860,7 @@ class HistoricalPRDelivery(RealGitDelivery):
                 self.head,
                 cast(Literal["semantic", "implementation"], phase),
                 "PASS",
-                integration_tree=self.data["merge"]["tree"]
-                if phase == "implementation"
-                else None,
+                integration_tree=self.data["merge"]["tree"] if phase == "implementation" else None,
                 pr_review=reference,
             )
             for phase in ("semantic", "implementation")
