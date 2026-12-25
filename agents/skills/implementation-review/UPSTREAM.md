@@ -52,4 +52,6 @@ Maintenance implication: reassess upstream verification changes against exact-he
 The historical integration above is retained as upstream adaptation provenance, not current procedure.
 The prospective adopted Skill replaces Action/occurrence/checkpoint/READY routing and formal-delivery
 requirements with current native candidate, exact verification, independent finding correction and
-actual applicable review. The upstream source identity and responsibility separation remain unchanged.
+actual applicable review. Independently derive expected outcomes and challenge the actual caller
+with discriminating observable cases (#493), reusing codebase-design and TDD; the upstream source
+identity and responsibility separation remain unchanged.
