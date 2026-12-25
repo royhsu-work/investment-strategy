@@ -476,3 +476,43 @@ def test_partial_replacement_reconciles_ordinary_main_advance_without_force(
         "update_ref",
         "create_pull_request",
     ]
+
+
+@pytest.mark.parametrize(
+    "qualified", [True, False], ids=["qualified-readback", "unqualified-closed"]
+)
+def test_closed_rejected_target_is_history_never_reused_as_current_candidate(
+    qualified: bool,
+) -> None:
+    class HistoryHost(ReplacementHost):
+        def assess(self, row: Native, reader: ConnectorCurrentReader) -> CurrentEvidence:
+            if not qualified:
+                return Rejected.assess(self, row, reader)
+            return super().assess(row, reader)
+
+    host = HistoryHost()
+    results: list[NativeWriteResult] = []
+
+    def withdraw(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected and wake.selected.pr_number == 503
+        lead = LeadWork(writer, wake.selected)
+        results.append(lead.withdraw_rejected_candidate(decision_id=813))
+        if qualified:
+            # The current source now projects the fresh carrier, but the
+            # exact prior selected withdrawal must still recognize its own
+            # already observed closed-unmerged effect, without another write.
+            results.append(lead.withdraw_rejected_candidate(decision_id=813))
+
+    host.wake(withdraw)
+    assert results[0].status == "observed" and host.closed and host.head == host.old_head
+    if qualified:
+        assert results[1].status == "observed" and results[1].identity == 503, (
+            "known exact historical closure must be observed despite fresh target projection"
+        )
+    else:
+        observed = host.wake(lambda *_: None).selected
+        assert observed and observed.issue_number == 2, (
+            "unqualified closed-only history must not select the rejected old ref"
+        )
+    assert [operation for operation, _ in host.calls] == ["update_pull_request"]
+    assert host.new_ref is None and host.new_pr is None and host.rows[0]["state"] == "open"
