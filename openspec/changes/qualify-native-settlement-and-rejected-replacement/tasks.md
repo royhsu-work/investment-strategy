@@ -2,8 +2,8 @@
 
 ## 1. Historical settlement and current dependency outcomes
 
-- [ ] 1.1 A settled prerequisite releases only the dependent Work whose approved required outcome it actually fulfills. Verify two dependents of the same prerequisite with different required outcomes: the chooser and immediate writer permit only the fulfilled relation; unchanged text without the required outcome, unrelated, wrong, stale, missing or unknown evidence holds only the affected relation. Ordinary current exact delivery remains valid. G1, D1(b), D5 (dependency portion), D7.
-- [ ] 1.2 Legitimately completed historical Work remains settled under its then-effective authority after lawful evolution of source formats or canonical requirements. Verify the original attributable native merge, archive, applicable cleanup and closure; both actual #481 successor lineages satisfy eligible current dependents only through 1.1. Canceled, premature, incomplete, contradictory, forged or unknown historical completion remains held. G1, D1(a), D7; uses 1.1 for current successor outcome eligibility.
+- [x] 1.1 A settled prerequisite releases only the dependent Work whose approved required outcome it actually fulfills. Verify two dependents of the same prerequisite with different required outcomes: the chooser and immediate writer permit only the fulfilled relation; unchanged text without the required outcome, unrelated, wrong, stale, missing or unknown evidence holds only the affected relation. Ordinary current exact delivery remains valid. G1, D1(b), D5 (dependency portion), D7.
+- [x] 1.2 Legitimately completed historical Work remains settled under its then-effective authority after lawful evolution of source formats or canonical requirements. Verify the original attributable native merge, archive, applicable cleanup and closure; both actual #481 successor lineages satisfy eligible current dependents only through 1.1. Canceled, premature, incomplete, contradictory, forged or unknown historical completion remains held. G1, D1(a), D7; uses 1.1 for current successor outcome eligibility.
 
 ## Active Stage 1 verification and delivery
 
