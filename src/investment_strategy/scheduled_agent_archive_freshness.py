@@ -502,6 +502,11 @@ def qualify_native_completion(
                 and facts.canonical_complete is True
                 and _qualified_close_source(reader, row, pr, number, independently_reviewed=True)
             )
+        # A reviewed merge can establish open pre-close eligibility, but an
+        # already closed row must have a qualified actual closure. Neither
+        # unchanged canonical bytes nor a host completion claim can replace it.
+        if row.get("state") == "closed" and not (terminal or original_terminal):
+            return uncertain()
         merge_tree = reader.read_object(f"/git/trees/{merged_tree_sha}?recursive=1")
         live_tree_sha = current_commit_tree(reader, gov.revision)
         live_tree = (

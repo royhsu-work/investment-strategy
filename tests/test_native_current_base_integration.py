@@ -210,6 +210,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             self.merge_tree = expected
             self.integration_visible = not missing
             self.visible_blobs: set[str] = set()
+            self.lifecycle_events: tuple[Native, ...] = ()
 
         def assess(self, row: Native, reader: ConnectorCurrentReader) -> CurrentEvidence:
             if row["number"] == 2:
@@ -295,6 +296,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         def read_native(self, path: str) -> object:
             if path.startswith("/issues?"):
                 return [row for row in self.rows if row["state"] == "open"]
+            if path.startswith("/issues/1/events?"):
+                return list(self.lifecycle_events)
             if path.startswith("/branches?"):
                 return (
                     []
@@ -389,7 +392,28 @@ def test_current_linked_archive_integrates_actual_default_without_force(
 
         def execute(self, operation: str, args: dict[str, object]) -> Native:
             if operation in ("add_comment_to_issue", "update_issue"):
-                return super().execute(operation, args)
+                previous = self.issue(1)
+                was_open = previous is not None and previous.get("state") == "open"
+                response = super().execute(operation, args)
+                if operation == "update_issue" and args.get("state") == "closed" and was_open:
+                    row = self.issue(1)
+                    assert isinstance(row, dict)
+                    if row.get("state") == "closed":
+                        closed_at = "2026-01-04T00:00:00Z"
+                        row.update(closed_at=closed_at, closed_by={"login": "royhsu-work"})
+                        identity = 1000 + len(self.calls)
+                        self.lifecycle_events += (
+                            {
+                                "id": identity,
+                                "url": f"{self.root}/issues/events/{identity}",
+                                "event": "closed",
+                                "created_at": closed_at,
+                                "actor": {"login": "royhsu-work"},
+                                "performed_via_github_app": None,
+                                "commit_id": None,
+                            },
+                        )
+                return response
             if operation == "merge_pull_request":
                 assert args["expected_head_sha"] == self.head and args["merge_method"] == "merge"
                 self.merge_sha = git(
