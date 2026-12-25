@@ -1781,7 +1781,8 @@ class NativeWorkWriter:
             selected.ref,
         )
         if (
-            (selected.role, selected.skill) != ("lead", "openspec-change")
+            selected.role != "lead"
+            or selected.skill not in ("openspec-explore", "openspec-change")
             or selected.change is None
             or number is None
             or pr_number is None
