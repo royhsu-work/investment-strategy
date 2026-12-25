@@ -29,6 +29,14 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class NativePRReview:
+    """Independently recorded native PR submission identity and original body digest."""
+
+    node_id: str
+    body_sha256: str
+
+
+@dataclass(frozen=True)
 class ReviewSource:
     """Existing trusted host's independently established assessment.
 
@@ -51,6 +59,7 @@ class ReviewSource:
     findings: tuple[str, ...] = ()
     material_question: bool = False
     integration_tree: str | None = None
+    pr_review: NativePRReview | None = None
 
     def valid(self) -> bool:
         return (
@@ -75,6 +84,7 @@ class ReviewSource:
     def body(self) -> str:
         record = asdict(self)
         del record["comment_id"]
+        del record["pr_review"]
         if record["integration_tree"] is None:
             del record["integration_tree"]
         return json.dumps(record, sort_keys=True, ensure_ascii=False)

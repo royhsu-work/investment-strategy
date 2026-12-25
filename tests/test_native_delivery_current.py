@@ -2,10 +2,11 @@
 
 import json
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from investment_strategy.native_review_work import ReviewSource, persist_review
+from investment_strategy.native_review_work import NativePRReview, ReviewSource, persist_review
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
 from investment_strategy.workflow_dispatch import (
@@ -825,3 +826,162 @@ def test_native_merge_rejects_actual_closing_commit_or_incomplete_commit_invento
         )
         assert writer.merge_candidate(selection(), intended_tree=TREE).status != "observed"
         assert not native.calls
+
+
+class HistoricalPRDelivery(RealGitDelivery):
+    """Already merged delivery with actual native submissions, no Issue JSON comments."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.merged = self.deleted = True
+        self.base = self.data["merge"]["sha"]
+        body = "Independent final artifact; no machine-readable control record."
+        node = "PRR_fixture_native_review"
+        self.native_review: dict[str, object] = {
+            "id": 650,
+            "node_id": node,
+            "body": body,
+            "commit_id": self.head,
+            "pull_request_url": self.root + "/pulls/503",
+            "submitted_at": "2026-01-01T12:00:00Z",
+            "state": "COMMENTED",
+        }
+        reference = NativePRReview(node, sha256(body.encode()).hexdigest())
+        self.reviews = tuple(
+            ReviewSource(
+                650,
+                "independently recorded " + phase,
+                "author-execution",
+                "reviewer-execution-" + phase,
+                1,
+                503,
+                "candidate",
+                self.original_base,
+                self.head,
+                cast(Literal["semantic", "implementation"], phase),
+                "PASS",
+                integration_tree=self.data["merge"]["tree"]
+                if phase == "implementation"
+                else None,
+                pr_review=reference,
+            )
+            for phase in ("semantic", "implementation")
+        )
+
+    def read_native(self, path: str) -> object:
+        if path == "/pulls/503/reviews/650":
+            return self.native_review
+        return super().read_native(path)
+
+
+def test_historical_native_pr_review_qualifies_actual_merge_without_issue_record() -> None:
+    host = HistoricalPRDelivery()
+    reader = host.reader()
+    row = host.issue(1)
+    assert row is not None
+    assert not host.comments(1)
+    evidence = reader.evidence(row)
+    assert evidence.formal_terminal is True
+    assert not host.calls
+    assert reader.evidence(host.rows[1]).scope_qualified is True
+    assert host.native_reads.count(host.root + "/pulls/503/reviews/650") == 1
+
+
+def test_historical_native_pr_review_rejects_changed_or_unqualified_carrier() -> None:
+    for key, value in (
+        ("id", 651),
+        ("node_id", "PRR_wrong"),
+        ("body", "edited"),
+        ("commit_id", "0" * 40),
+        ("pull_request_url", "https://api.github.com/repos/" + REPO + "/pulls/504"),
+        ("state", "DISMISSED"),
+        ("state", "PENDING"),
+        ("state", "UNKNOWN"),
+        ("submitted_at", "2026-01-02T00:00:00Z"),
+        ("submitted_at", None),
+    ):
+        host = HistoricalPRDelivery()
+        host.native_review[key] = value
+        row = host.issue(1)
+        assert row is not None
+        assert host.reader().evidence(row).formal_terminal is not True, key
+        assert not host.calls
+
+
+def test_historical_native_pr_review_requires_actual_independent_source_and_gates() -> None:
+    for failure in ("missing", "same-source", "quality", "tree", "strict"):
+        host = HistoricalPRDelivery()
+        if failure == "missing":
+            host.reviews = ()
+        elif failure == "same-source":
+            host.reviews = (
+                host.reviews[0],
+                replace(host.reviews[1], reviewer_source="author-execution"),
+            )
+        elif failure == "quality":
+            host.quality = "pending"
+        elif failure == "tree":
+            host.reviews = (host.reviews[0], replace(host.reviews[1], integration_tree="0" * 40))
+        elif failure == "strict":
+            host.strict = "pending"
+        row = host.issue(1)
+        assert row is not None
+        assert host.reader().evidence(row).formal_terminal is not True, failure
+
+
+def test_historical_native_pr_review_is_reread_after_change_within_invocation() -> None:
+    host = HistoricalPRDelivery()
+    reader = host.reader()
+    row = host.issue(1)
+    assert row is not None
+    with reader.immutable_reads():
+        assert reader.evidence(row).formal_terminal is True
+        host.native_review["state"] = "DISMISSED"
+        assert reader.evidence(row).formal_terminal is not True
+
+
+def test_historical_native_pr_reference_cannot_qualify_or_write_live_review() -> None:
+    host = HistoricalPRDelivery()
+    host.merged = host.deleted = False
+    host.base = host.original_base
+    reader = host.reader()
+    row = host.issue(1)
+    assert row is not None
+    assert reader.evidence(row).semantic_review_pass is not True
+    selected = WorkSelection(
+        REPO,
+        host.base,
+        1,
+        "candidate",
+        "reviewer",
+        "openspec-review",
+        "issue:1",
+        503,
+        host.head,
+        host.base,
+        "agent/candidate",
+    )
+    writer = NativeWorkWriter(reader, host.execute, lambda *_: True)
+    assert persist_review(writer, selected, host.reviews[0]).status == "held"
+    assert not host.calls
+
+
+def test_historical_native_pr_changes_requested_cannot_corroborate_implementation_pass() -> None:
+    host = HistoricalPRDelivery()
+    reader = host.reader()
+    row = host.issue(1)
+    assert row is not None
+    host.native_review["state"] = "CHANGES_REQUESTED"
+    assert reader.evidence(row).formal_terminal is not True
+    host.native_review["state"] = "APPROVED"
+    assert reader.evidence(row).formal_terminal is True
+    # The substantive typed findings do not become PASS even if the native
+    # reviewer submits ordinary COMMENTED or requests changes.
+    host.reviews = (
+        host.reviews[0],
+        replace(host.reviews[1], verdict="FINDINGS", findings=("implementation defect",)),
+    )
+    for state in ("CHANGES_REQUESTED", "COMMENTED"):
+        host.native_review["state"] = state
+        assert reader.evidence(row).formal_terminal is not True
+    assert not host.calls
