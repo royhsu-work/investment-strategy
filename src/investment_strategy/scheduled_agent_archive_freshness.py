@@ -121,6 +121,7 @@ def _qualified_close_source(
     number: int,
     *,
     original_application: bool = False,
+    independently_reviewed: bool = False,
 ) -> bool:
     """Native last close/reopen evidence for a previously settled direct close.
 
@@ -166,8 +167,13 @@ def _qualified_close_source(
             and (
                 actor.get("login") == owner
                 and closed_by.get("login") == owner
-                and isinstance(app, Mapping)
-                and app.get("slug") == "chatgpt-codex-connector"
+                and (
+                    isinstance(app, Mapping)
+                    and app.get("slug") == "chatgpt-codex-connector"
+                    or independently_reviewed
+                    and "performed_via_github_app" in latest
+                    and app is None
+                )
                 if not original_application
                 else actor.get("login") == closed_by.get("login") == "github-actions[bot]"
                 and actor.get("id") == closed_by.get("id") == 41898282
@@ -486,6 +492,16 @@ def qualify_native_completion(
                 )
             ):
                 return uncertain()
+            # Current exact historical review and original gate evidence
+            # independently establish the reviewed delivery; a matching
+            # actual Owner close with explicit null app is then sufficient
+            # corroboration, never actor-only authority or a new review.
+            terminal = (
+                facts.formal_terminal is True
+                and facts.cleanup_clear is True
+                and facts.canonical_complete is True
+                and _qualified_close_source(reader, row, pr, number, independently_reviewed=True)
+            )
         merge_tree = reader.read_object(f"/git/trees/{merged_tree_sha}?recursive=1")
         live_tree_sha = current_commit_tree(reader, gov.revision)
         live_tree = (
