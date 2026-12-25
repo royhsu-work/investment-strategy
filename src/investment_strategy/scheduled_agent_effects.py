@@ -34,6 +34,7 @@ from investment_strategy.workflow_dispatch import (
     CurrentGovernance,
     Native,
     NativeReader,
+    RejectedCandidate,
     WakeResult,
     WorkSelection,
     _dependency_declaration,
@@ -280,6 +281,7 @@ class NativeWorkWriter:
         *,
         allow_closed: bool = False,
         activation_after: str | None = None,
+        withdrawal_readback: RejectedCandidate | None = None,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
         governance = self.reader.governance()
         number = selected.issue_number
@@ -297,6 +299,25 @@ class NativeWorkWriter:
         ):
             return None
         facts = self.reader.evidence(row)
+        historical = False
+        if withdrawal_readback is not None:
+            prior = facts.rejected_candidate
+            target = (
+                withdrawal_readback.pr_number,
+                withdrawal_readback.head,
+                withdrawal_readback.ref,
+            )
+            historical = (
+                prior is not None
+                and (prior.pr_number, prior.head, prior.ref) == target
+                and prior.decision_id == withdrawal_readback.decision_id
+            ) or (
+                (facts.pr_number, facts.head, facts.ref) == target
+                and facts.native_ref_sha == withdrawal_readback.head
+                and facts.native_pr is not None
+                and facts.native_pr.get("state") == "closed"
+                and facts.native_pr.get("merged") is False
+            )
         if (
             not _source_qualified(governance, row, facts)
             or facts.source != selected.source
@@ -309,10 +330,16 @@ class NativeWorkWriter:
                     and facts.change == parse_issue_change(activation_after)
                 )
             )
-            or facts.affected_resource_clear is not True
-            or (selected.ref is not None and facts.ref != selected.ref)
             or (
-                selected.change is not None and facts.ref not in (None, _candidate_branch(selected))
+                not historical
+                and (
+                    facts.affected_resource_clear is not True
+                    or (selected.ref is not None and facts.ref != selected.ref)
+                    or (
+                        selected.change is not None
+                        and facts.ref not in (None, _candidate_branch(selected))
+                    )
+                )
             )
         ):
             return None
@@ -354,6 +381,7 @@ class NativeWorkWriter:
         activation_after: str | None = None,
         expected_base: str | None = None,
         expected_candidate: bool = False,
+        withdrawal_readback: RejectedCandidate | None = None,
         expected_merge_tree: str | None = None,
         before_write: Callable[[], NativeWriteResult] | None = None,
         observe_source: Callable[
@@ -364,7 +392,10 @@ class NativeWorkWriter:
         """Observe exact effect, then fresh authorize absence, write once, read back."""
         try:
             source = self._source(
-                selected, allow_closed=allow_closed, activation_after=activation_after
+                selected,
+                allow_closed=allow_closed,
+                activation_after=activation_after,
+                withdrawal_readback=withdrawal_readback,
             )
             if source is None:
                 return NativeWriteResult("held")
@@ -407,6 +438,18 @@ class NativeWorkWriter:
                 return NativeWriteResult("unknown")
             if before.status in ("unknown", "held"):
                 return before
+            if (
+                withdrawal_readback is not None
+                and (
+                    facts.affected_resource_clear is not True
+                    or facts.ref != selected.ref
+                    or (facts.native_pr is not None and facts.native_pr.get("state") == "closed")
+                )
+                and before.status != "observed"
+            ):
+                # A historical identity permits only actual readback, never
+                # interpreting reopened or uncertain history as missing effect.
+                return NativeWriteResult("unknown")
             data = parameters if authority_data is None else authority_data
             if not self.authorize(selected, row, facts, operation, data):
                 return NativeWriteResult("held")
@@ -1917,6 +1960,7 @@ class NativeWorkWriter:
             },
             expected_base=governance.revision,
             before_write=observe,
+            withdrawal_readback=RejectedCandidate(pr_number, cast(str, head), branch, decision_id),
         )
         if result.status == "absent" and (
             result.response is None or result.error_kind in ("transient", "unknown")

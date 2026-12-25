@@ -349,10 +349,8 @@ def qualify_current_native_target(
                 return replace(facts, identity_qualified=None)
             merged = [item for item in closed if isinstance(item["merged_at"], str)]
             if not opened and not merged:
-                if replacement is not None:
-                    return replace(facts, identity_qualified=None)
-                head = observe_native_branch(reader, branch)
-                return unlinked()
+                # Closed-only history is not a resumable unlinked carrier.
+                return replace(facts, identity_qualified=None)
             current_pr = (
                 opened[0]
                 if opened
@@ -389,8 +387,18 @@ def qualify_current_native_target(
         ):
             return replace(facts, identity_qualified=None)
         if pr.get("state") == "closed" and pr.get("merged") is False:
-            return (
-                replace(facts, identity_qualified=None) if replacement is not None else unlinked()
+            # Retain observed native identity for exact read-only withdrawal
+            # reconciliation. It cannot qualify as an open or unlinked target.
+            return replace(
+                facts,
+                pr_number=pr_number,
+                native_pr=pr,
+                head=native[1],
+                base=gov.revision,
+                ref=branch,
+                native_ref_sha=head,
+                proposal_complete=False,
+                merged=False,
             )
         if (
             pr.get("merged") is True
