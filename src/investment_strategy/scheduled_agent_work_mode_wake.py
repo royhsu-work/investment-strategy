@@ -498,6 +498,7 @@ class ConnectorCurrentReader:
             return None
         try:
             for item in assessment.evidence:
+                successor_merge: object
                 if item.successor_issue == binding.prerequisite:
                     successor_merge = prior_merge
                 else:

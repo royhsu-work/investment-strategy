@@ -515,9 +515,8 @@ def qualified_dependency_completion(
             or row.get("state_reason") != "completed"
             or not qualified_terminal_delivery(governance, row, facts, number)
             or declaration is None
-            or number not in parse_dependency_command(
-                cast(str, declaration["body"]), dependent_number
-            )
+            or number
+            not in parse_dependency_command(cast(str, declaration["body"]), dependent_number)
             or facts.source is None
             or facts.change is None
             or facts.head is None

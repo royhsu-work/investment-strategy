@@ -6,11 +6,13 @@ import os
 import shutil
 import subprocess
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from investment_strategy.native_lead_work import LeadWork
+from investment_strategy.native_openspec_sections import _canonical_sections
 from investment_strategy.native_review_work import ReviewSource, persist_review
 from investment_strategy.scheduled_agent_effects import (
     NativeFileEdit,
@@ -19,8 +21,14 @@ from investment_strategy.scheduled_agent_effects import (
     NativeWorkWriter,
 )
 from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
-from investment_strategy.workflow_dispatch import CurrentEvidence, Native
-from tests.test_native_current_work import REPO, blocker, native_pr
+from investment_strategy.workflow_dispatch import (
+    CurrentEvidence,
+    DependencyBinding,
+    DependencyOutcome,
+    Native,
+    OutcomeEvidence,
+)
+from tests.test_native_current_work import REPO, blocker, issue, native_pr
 from tests.test_native_review_current import Host
 
 
@@ -71,6 +79,13 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     active = "openspec/changes/candidate/proposal.md"
     archive = "openspec/changes/archive/2026-01-01-candidate/proposal.md"
     canonical = "openspec/specs/sample/spec.md"
+
+    def spec(content: str) -> str:
+        return (
+            "# Sample Specification\n\n## Purpose\nPreserve authored and deployed meaning.\n\n"
+            "## Requirements\n### Requirement: Current observation\n" + content
+        )
+
     branch = "agent/archive-candidate"
     fixture = json.loads((Path(__file__).parent / "fixtures/native_review_git.json").read_text())
     source_files = {
@@ -94,13 +109,13 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     initial_files = {
         **source_files,
         **authored,
-        canonical: "Old first\nUnchanged middle\nOld last\n",
+        canonical: spec("Old first\nUnchanged middle\nOld last\n"),
     }
     initial = git("commit-tree", tree(initial_files), "-m", "Original base")
     head_files = {
         **source_files,
         **archived,
-        canonical: (
+        canonical: spec(
             "Old first\nUnchanged middle\nObsolete branch last\n"
             if dirty
             else "Branch first\nUnchanged middle\nOld last\n"
@@ -112,7 +127,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     base_files = {
         **source_files,
         **authored,
-        canonical: "Old first\nUnchanged middle\nDeployed last\n",
+        canonical: spec("Old first\nUnchanged middle\nDeployed last\n"),
     }
     if missing:
         base_files["notes.txt"] = "Old first\nUnchanged middle\nDeployed last\n"
@@ -139,7 +154,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         resolution = NativeIntegration(base, initial, integration, (canonical,))
     else:
         integration = git("merge-tree", "--write-tree", head, base)
-        integrated_content = "Branch first\nUnchanged middle\nDeployed last"
+        integrated_content = spec("Branch first\nUnchanged middle\nDeployed last")
         # Exact native merge-preview object, not a claimed caller-supplied result.
         preview = git("commit-tree", integration, "-p", base, "-p", head, "-m", "Git integration")
     assert git("show", f"{integration}:{archive}") == "Original proposal"
@@ -180,7 +195,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     # Two parents and correct Change scope do not authorize discarding a
     # non-authored deployed path.
     wrong_tree = tree(
-        {**source_files, **corrected, canonical: "Branch first\nUnchanged middle\nOld last\n"}
+        {**source_files, **corrected, canonical: spec("Branch first\nUnchanged middle\nOld last\n")}
     )
     wrong = git("commit-tree", wrong_tree, "-p", head, "-p", base, "-m", "Discard deployed change")
 
@@ -212,6 +227,51 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 canonical_complete=self.merge_sha is not None and self.archive_ready,
                 cleanup_clear=self.merge_sha is not None,
                 formal_terminal=self.merge_sha is not None and self.archive_ready,
+            )
+
+        def outcome_source(
+            self,
+            binding: DependencyBinding,
+            dependent: Native,
+            prerequisite: Native,
+            reader: ConnectorCurrentReader,
+        ) -> str | None:
+            if dependent.get("body") != issue(binding.dependent)["body"]:
+                return None
+            content = reader.read_source(binding.prerequisite_merge, canonical)
+            if content != integrated_content + "\n":
+                return None
+            parsed = _canonical_sections(content.encode())
+            assert parsed is not None
+            requirement = "Current observation"
+            digest = sha256(parsed[1][requirement.encode()]).hexdigest()
+            return DependencyOutcome(
+                binding,
+                "Preserve reviewed integrated canonical meaning",
+                "fulfilled",
+                (
+                    OutcomeEvidence(
+                        canonical,
+                        digest,
+                        canonical,
+                        digest,
+                        binding.prerequisite,
+                        binding.prerequisite_merge,
+                        requirement,
+                        requirement,
+                    ),
+                ),
+            ).body
+
+        def reader(self) -> ConnectorCurrentReader:
+            return ConnectorCurrentReader(
+                REPO,
+                self.base,
+                self.get,
+                self.assess,
+                lambda _: False,
+                review_sources=self.source,
+                dependency_sources=self.outcome_source,
             )
 
         def get(self, url: str) -> Native:

@@ -298,17 +298,23 @@ class RealGitDelivery(Host):
             return None
         path = "src/sample.py"
         text = reader.read_source(merge, path)
-        if text != "def observe(value):\n    return value\n":
+        if text not in (
+            "def observe(value):\n    return value\n",
+            "def observe(value: int) -> int:\n    return value\n",
+        ):
             return None
         digest = sha256(text.encode()).hexdigest()
         from investment_strategy.native_openspec_sections import _canonical_sections
 
         paths = ("openspec/specs/sample/spec.md", "openspec/specs/sample-v2/spec.md")
-        capability = next(
-            path
-            for path in paths
-            if path in next(entry["files"] for entry in self.data.values() if entry["sha"] == merge)
-        )
+        commit = reader.read_object(f"/git/commits/{merge}")
+        tree = commit.get("tree")
+        assert isinstance(tree, dict)
+        inventory = reader.read_object(f"/git/trees/{tree['sha']}?recursive=1")
+        rows = inventory.get("tree")
+        assert isinstance(rows, list)
+        available = {row["path"] for row in rows}
+        capability = next(path for path in paths if path in available)
         parsed = _canonical_sections(reader.read_source(merge, capability).encode())
         assert parsed is not None
         requirement = (
