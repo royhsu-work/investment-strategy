@@ -1,6 +1,8 @@
 """No-egress tests of the native merge and closure boundary."""
 
 import json
+import shutil
+import subprocess
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -1242,3 +1244,80 @@ def test_changed_gate_source_does_not_qualify_fresh_candidate() -> None:
     assert evidence.semantic_review_pass is True
     assert evidence.exact_checks_pass is not True
     assert not host.calls
+
+
+def test_original_reviewed_settlement_survives_later_owned_requirement_evolution(
+    tmp_path: Path,
+) -> None:
+    """A proven closed delivery is historical even when its own spec evolves."""
+    host = HistoricalChangedGateDelivery()
+    reader = host.reader()
+    row = host.issue(1)
+    assert isinstance(row, dict)
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.skill == "lifecycle-finalize"
+    assert (
+        NativeWorkWriter(reader, host.execute, lambda *_: True).close_formal(selected).status
+        == "observed"
+    )
+    # The original native close event may not retain Connector App attribution
+    # (e.g. the actually reviewed #496 source). Exact historical ReviewSource
+    # and its approved original gates remain valid, not a new terminal marker.
+    host.lifecycle_events = (dict(host.lifecycle_events[-1], performed_via_github_app=None),)
+    assert host.reader().evidence(row).formal_terminal is True
+    host.calls.clear()
+
+    merge = host.data["merge"]
+    canonical = "openspec/specs/sample/spec.md"
+    old_blob = merge["files"][canonical]
+    old = host.blobs[old_blob]
+    updated = old.replace(
+        "The system SHALL return the current value.",
+        "The system SHALL return the current value through the independently reviewed successor.",
+    )
+    assert old != updated
+    git_executable = shutil.which("git")
+    assert git_executable
+
+    def git(*args: str, content: str | None = None) -> str:
+        return subprocess.check_output(  # noqa: S603 - fixed Git, isolated local fixture
+            [git_executable, "-C", str(tmp_path), *args], text=True, input=content
+        ).strip()
+
+    # Model the later reviewed content with actual Git-generated blob/tree/
+    # commit identities and the original merge's exact represented ancestry.
+    git("init", "-q")
+    rows = [dict(item) for item in merge["rows"]]
+    files = dict(merge["files"])
+    for path, blob in files.items():
+        content = updated if path == canonical else host.blobs[blob]
+        oid = git("hash-object", "-w", "--stdin", content=content)
+        if path != canonical:
+            assert oid == blob
+        git("update-index", "--add", "--cacheinfo", f"100644,{oid},{path}")
+        files[path] = oid
+        if path == canonical:
+            host.blobs[oid] = updated
+            next(item for item in rows if item["path"] == path)["sha"] = oid
+    tree = git("write-tree")
+    source = (
+        f"tree {tree}\nparent {merge['sha']}\n"
+        "author Fixture <fixture@example.invalid> 1767571200 +0000\n"
+        "committer Fixture <fixture@example.invalid> 1767571200 +0000\n\n"
+        "Later reviewed canonical evolution\n"
+    )
+    advanced = git("hash-object", "-t", "commit", "-w", "--stdin", content=source)
+    host.data["successor"] = {
+        "sha": advanced,
+        "tree": tree,
+        "parents": [{"sha": merge["sha"]}],
+        "rows": rows,
+        "files": files,
+        "message": "Later reviewed canonical evolution",
+    }
+    host.base = advanced
+    observed = host.reader().evidence(row)
+    assert not host.calls
+    # Original review, exact gates, merge, intact archive and closed lifecycle
+    # settle the original Work. Current applicability is a different relation.
+    assert observed.formal_terminal is True
