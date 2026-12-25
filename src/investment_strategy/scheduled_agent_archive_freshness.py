@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -116,6 +119,9 @@ def _qualified_close_source(
     row: Native,
     pr: Native,
     number: int,
+    *,
+    original_application: bool = False,
+    independently_reviewed: bool = False,
 ) -> bool:
     """Native last close/reopen evidence for a previously settled direct close.
 
@@ -155,23 +161,255 @@ def _qualified_close_source(
             row.get("closed_by"),
         )
         owner = reader.repository.split("/")[0]
+        actor_matches = (
+            isinstance(actor, Mapping)
+            and isinstance(closed_by, Mapping)
+            and (
+                actor.get("login") == owner
+                and closed_by.get("login") == owner
+                and (
+                    isinstance(app, Mapping)
+                    and app.get("slug") == "chatgpt-codex-connector"
+                    or independently_reviewed
+                    and "performed_via_github_app" in latest
+                    and app is None
+                )
+                if not original_application
+                else actor.get("login") == closed_by.get("login") == "github-actions[bot]"
+                and actor.get("id") == closed_by.get("id") == 41898282
+                and "performed_via_github_app" in latest
+                and app is None
+                and row.get("labels") == []
+                and not any(entry[2].get("event") == "reopened" for entry in lifecycle)
+            )
+        )
         return (
             latest.get("event") == "closed"
             and when == closed_at
             and latest.get("url") == f"{reader.root}/issues/events/{identity}"
             and "commit_id" in latest
             and latest["commit_id"] is None
-            and isinstance(actor, Mapping)
-            and actor.get("login") == owner
-            and isinstance(closed_by, Mapping)
-            and closed_by.get("login") == owner
-            and isinstance(app, Mapping)
-            and app.get("slug") == "chatgpt-codex-connector"
+            and actor_matches
         )
     except (OSError, ValueError, TypeError, KeyError):
         # Missing/unknown provenance is not settlement. Available ordinary
         # exact proof may still establish the present completed obligations.
         return False
+
+
+def _original_application_settlement(
+    reader: ConnectorCurrentReader,
+    row: Native,
+    pr: Native,
+    number: int,
+    change: str,
+    head: str,
+    premerge: str,
+    merge: str,
+    comments: tuple[Native, ...],
+) -> bool:
+    """Read the native accepted archive/merge/finalization evidence as it existed.
+
+    This qualifies a historical settlement, not a current review or authority.
+    Native recorded Application ACCEPT is the original authority source; the
+    retired request need not still be present. Never replay the old protocol.
+    """
+    if not _qualified_close_source(reader, row, pr, number, original_application=True):
+        return False
+
+    def time(raw: object) -> datetime:
+        if not isinstance(raw, str):
+            raise ValueError("missing time")
+        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            raise ValueError("missing timezone")
+        return value
+
+    def fields(body: str, marker: str, tail: str) -> dict[str, str] | None:
+        prefix, sep, value = body.partition("\n" + tail + ": ")
+        if not sep or not value.strip():
+            return None
+        lines = prefix.splitlines()
+        if not lines or lines[0] != marker:
+            return None
+        result = {}
+        for line in lines[1:]:
+            key, sep, val = line.partition(": ")
+            if not sep or key in result or not val:
+                return None
+            result[key] = val
+        result[tail] = value
+        return result
+
+    # Source is pinned by the actual historical merge parents and result,
+    # never drawn from candidate text or today's retired workflow policy.
+    original_rule = (
+        "qualified formal `finalize-archive` / `lifecycle-complete` and closed/no-routing evidence"
+    )
+    for revision in (premerge, merge):
+        if original_rule not in " ".join(reader.read_source(revision, "agents/AGENTS.md").split()):
+            return False
+
+    stages = (
+        (
+            "reviewer",
+            "review-archive",
+            "pass",
+            "PASS",
+            "REVIEW_RESULT",
+            head,
+            premerge,
+            premerge,
+            "Executor / merge-archive-pr",
+        ),
+        (
+            "executor",
+            "merge-archive-pr",
+            "merged",
+            "MERGED",
+            "MERGE_RESULT",
+            merge,
+            premerge,
+            merge,
+            "Lead / finalize-archive",
+        ),
+        (
+            "lead",
+            "finalize-archive",
+            "lifecycle-complete",
+            "LIFECYCLE_COMPLETE",
+            "ACTION_RESULT",
+            merge,
+            merge,
+            merge,
+            "terminal",
+        ),
+    )
+    decisions: dict[str, list[tuple[datetime, int, dict[str, str]]]] = {}
+    results: dict[str, list[tuple[datetime, int, dict[str, str]]]] = {}
+    for comment in comments:
+        body = comment.get("body")
+        if not isinstance(body, str):
+            continue
+        marker = body.split("\n", 1)[0]
+        if marker not in ("APPLICATION_DECISION", "REVIEW_RESULT", "MERGE_RESULT", "ACTION_RESULT"):
+            continue
+        # Only relevant actions, not unrelated historical iterations.
+        if not any(f"\nAction: {stage[1]}\n" in body for stage in stages):
+            continue
+        identity, user, app = (
+            comment.get("id"),
+            comment.get("user"),
+            comment.get("performed_via_github_app"),
+        )
+        if not (
+            type(identity) is int
+            and identity > 0
+            and isinstance(user, Mapping)
+            and user.get("login") == "github-actions[bot]"
+            and user.get("id") == 41898282
+            and isinstance(app, Mapping)
+            and app.get("slug") == "github-actions"
+            and app.get("id") == 15368
+            and isinstance(app.get("owner"), Mapping)
+            and app["owner"].get("login") == "github"
+            and comment.get("url") == f"{reader.root}/issues/comments/{identity}"
+            and comment.get("issue_url") == f"{reader.root}/issues/{number}"
+            and comment.get("created_at") == comment.get("updated_at")
+        ):
+            # Untrusted lookalikes never qualify. Contradictory trusted
+            # records are checked below, not ignored.
+            continue
+        parsed = fields(body, marker, "Reason" if marker == "APPLICATION_DECISION" else "Evidence")
+        if parsed is None:
+            return False
+        action = parsed.get("Action")
+        if action is None:
+            return False
+        parsed["marker"] = marker
+        target = decisions if marker == "APPLICATION_DECISION" else results
+        target.setdefault(action, []).append((time(comment.get("created_at")), identity, parsed))
+
+    merged_at = time(pr.get("merged_at"))
+    closed_at = time(row.get("closed_at"))
+    previous: tuple[datetime, int] | None = None
+    for role, action, kind, verdict, marker, revision, authorized, default, successor in stages:
+        if not decisions.get(action) or not results.get(action):
+            return False
+        decision = max(decisions[action], key=lambda item: item[:2])
+        result = max(results[action], key=lambda item: item[:2])
+        accepted, decision_id, d = decision
+        recorded, result_id, r = result
+        if (
+            previous is not None
+            and previous >= (accepted, decision_id)
+            or (accepted, decision_id) >= (recorded, result_id)
+            or d.get("Disposition") != "ACCEPTED"
+            or d.get("Issue") != str(number)
+            or d.get("Change") != change
+            or d.get("Role") != role
+            or d.get("Result-Kind") != kind
+            or d.get("Authorization-Revision") != authorized
+            or r.get("marker") != marker
+            or r.get("Workflow") != f"#{number}"
+            or r.get("Change") != change
+            or r.get("Role") != role
+            or r.get("Result") != verdict
+            or r.get("Revision") != revision
+            or r.get("Default-Branch-Revision") != default
+            or r.get("Repository-derived successor") != successor
+            or not re.fullmatch(r"[0-9a-f]{64}", d.get("Request-Body-SHA256", ""))
+        ):
+            return False
+        request = d.get("Request-Comment", "")
+        if not re.fullmatch(r"[1-9][0-9]*", request) or int(request) >= decision_id:
+            return False
+        correlation = f"application:{request}:{number}:{change}:{role}:{action}:{kind}:"
+        # The original merge renderer may bind the post-effect revision;
+        # the ACCEPT separately preserves the actual pre-effect authority.
+        if r.get("Application-Correlation") not in {
+            correlation + authorized,
+            correlation + default,
+        }:
+            return False
+        wire = base64.b64decode(d["Application-Intent-B64"], validate=True)
+        if sha256(wire).hexdigest() != d.get("Worker-Result-SHA256"):
+            return False
+        intent = json.loads(wire)
+        evidence = r["Evidence"]
+        evidence_revision = head if role == "executor" else revision
+        if not isinstance(intent, dict) or type(intent.get("issue_number")) is not int:
+            return False
+        # The original Review renderer collapsed paragraph breaks; the
+        # accepted source remains the digest-bound authoritative content.
+        content = intent.get("result_content")
+        if not isinstance(content, str) or (
+            content.replace("\n\n", " ") != evidence and content != evidence
+        ):
+            return False
+        if intent != {
+            "_semantic_intent_version": 2,
+            "action": action,
+            "change": change,
+            "evidence_ref": f"https://github.com/{reader.repository}/commit/{evidence_revision}",
+            "issue_number": number,
+            "requested_effects": [],
+            "result_content": content,
+            "result_kind": kind,
+            "role": role,
+        }:
+            return False
+        if (
+            role == "reviewer"
+            and recorded >= merged_at
+            or role == "executor"
+            and not accepted <= merged_at <= recorded
+            or role == "lead"
+            and not merged_at < recorded <= closed_at
+        ):
+            return False
+        previous = recorded, result_id
+    return True
 
 
 def qualify_native_completion(
@@ -223,7 +461,15 @@ def qualify_native_completion(
             and facts.canonical_complete is True
             and _qualified_close_source(reader, row, pr, number)
         )
-        if not terminal:
+        original_terminal = (
+            facts.formal_terminal is True
+            and facts.cleanup_clear is True
+            and facts.canonical_complete is True
+            and _original_application_settlement(
+                reader, row, pr, number, change, head, premerge, revision, comments
+            )
+        )
+        if not terminal and not original_terminal:
             reviews, corrections = review_sources()
             qualified = reader.historical_reviews(
                 number,
@@ -246,6 +492,21 @@ def qualify_native_completion(
                 )
             ):
                 return uncertain()
+            # Current exact historical review and original gate evidence
+            # independently establish the reviewed delivery; a matching
+            # actual Owner close with explicit null app is then sufficient
+            # corroboration, never actor-only authority or a new review.
+            terminal = (
+                facts.formal_terminal is True
+                and facts.cleanup_clear is True
+                and facts.canonical_complete is True
+                and _qualified_close_source(reader, row, pr, number, independently_reviewed=True)
+            )
+        # A reviewed merge can establish open pre-close eligibility, but an
+        # already closed row must have a qualified actual closure. Neither
+        # unchanged canonical bytes nor a host completion claim can replace it.
+        if row.get("state") == "closed" and not (terminal or original_terminal):
+            return uncertain()
         merge_tree = reader.read_object(f"/git/trees/{merged_tree_sha}?recursive=1")
         live_tree_sha = current_commit_tree(reader, gov.revision)
         live_tree = (
@@ -295,6 +556,11 @@ def qualify_native_completion(
         for path in _archive_canonical_paths(archived):
             if path not in files or not reader.read_source(revision, path).strip():
                 return replace(facts, canonical_complete=False, formal_terminal=False)
+        # Actual closed settlement survives lawful canonical evolution.
+        # Current dependent outcome qualification is a separate predicate;
+        # active/unclosed work still requires its actual current obligations.
+        if original_terminal or terminal:
+            changes = {}
         for path, (settled, live) in changes.items():
             prior = before_files.get(path)
             if not archive_owned_requirements_still_present(

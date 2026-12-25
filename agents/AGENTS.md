@@ -48,9 +48,10 @@ and complete replacement `Blocked by: none`. Latest qualifying immutable standal
 repository owner with OWNER association and exact direct or approved Connector provenance wins,
 ordered by creation time and comment ID; do not edit/delete history or withdraw a necessary
 condition for eligibility. Freshly observe external resolution. Unknown/malformed/cyclic or
-unsatisfied dependencies hold the affected work. A prerequisite is satisfied only by actual
-independently qualified formal implementation/canonical completion, obligations and native closed
-state. Nonformal closure or a failed repair is not completion, and unrelated history is not scanned.
+unsatisfied dependencies hold the affected work. Original settlement requires independently qualified actual formal implementation/merge,
+canonical archive, applicable cleanup and native closure under then-effective governance. Each
+current dependent Work additionally requires independently qualified fulfillment of its approved
+required outcome. Nonformal closure or a failed repair is not settlement, and unrelated history is not scanned.
 
 Independent Maintenance may publish only a
 necessary Runtime repair through existing non-routed GitHub PR, verification, review

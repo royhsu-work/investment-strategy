@@ -36,6 +36,7 @@ from investment_strategy.workflow_dispatch import (
     NativeReader,
     WakeResult,
     WorkSelection,
+    _dependency_declaration,
     _native_issue_matches,
     _source_qualified,
     _target_qualified,
@@ -281,7 +282,15 @@ class NativeWorkWriter:
         return governance, row, facts
 
     def _depends_clear(self, governance: CurrentGovernance, number: int) -> bool:
-        blockers = declared_blockers(governance.repository, number, self.reader.comments(number))
+        comments = self.reader.comments(number)
+        blockers = declared_blockers(governance.repository, number, comments)
+        if not blockers:
+            return True
+        dependent = self.reader.issue(number)
+        if dependent is None:
+            return False
+        dependent_facts = self.reader.evidence(dependent)
+        declaration = _dependency_declaration(governance.repository, number, comments)
         for target in blockers:
             if target is None:
                 return False
@@ -289,7 +298,9 @@ class NativeWorkWriter:
             if row is None or row.get("state") != "closed":
                 return False
             facts = self.reader.evidence(row)
-            if not qualified_dependency_completion(governance, row, facts, target):
+            if not qualified_dependency_completion(
+                self.reader, governance, dependent, dependent_facts, declaration, row, facts, target
+            ):
                 return False
         return True
 

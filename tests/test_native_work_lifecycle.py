@@ -336,6 +336,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             idle_policy=lambda _: False,
             authorize=lambda *_: True,
             review_sources=host.source,
+            dependency_sources=host.outcome_source,
             ref_update_protected=lambda _, branch, prior: (
                 branch == "agent/candidate" and prior == host.ref()
             ),

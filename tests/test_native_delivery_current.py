@@ -1,6 +1,8 @@
 """No-egress tests of the native merge and closure boundary."""
 
 import json
+import shutil
+import subprocess
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -18,7 +20,10 @@ from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentR
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
     CurrentGovernance,
+    DependencyBinding,
+    DependencyOutcome,
     Native,
+    OutcomeEvidence,
     WorkSelection,
 )
 from tests.test_native_current_work import REPO, blocker, issue, native_pr
@@ -275,6 +280,77 @@ class RealGitDelivery(Host):
             completion_actionable=not self.deleted
             and self.retention_approved
             and not retention_evidence,
+        )
+
+    def outcome_source(
+        self,
+        binding: DependencyBinding,
+        dependent: Native,
+        prerequisite: Native,
+        reader: ConnectorCurrentReader,
+    ) -> str | None:
+        # Known admitted fixture outcome: the ordinary downstream request
+        # needs the approved current-value observation. Do not infer meaning
+        # of changed or unknown scope from the mere declared Issue number.
+        if dependent.get("body") != issue(binding.dependent)["body"]:
+            return None
+        pr = reader.read_object(f"/pulls/{binding.prerequisite_pr}")
+        merge = pr.get("merge_commit_sha")
+        if not isinstance(merge, str):
+            return None
+        path = "src/sample.py"
+        text = reader.read_source(merge, path)
+        if text not in (
+            "def observe(value):\n    return value\n",
+            "def observe(value: int) -> int:\n    return value\n",
+        ):
+            return None
+        digest = sha256(text.encode()).hexdigest()
+        from investment_strategy.native_openspec_sections import _canonical_sections
+
+        paths = ("openspec/specs/sample/spec.md", "openspec/specs/sample-v2/spec.md")
+        commit = reader.read_object(f"/git/commits/{merge}")
+        tree = commit.get("tree")
+        assert isinstance(tree, dict)
+        inventory = reader.read_object(f"/git/trees/{tree['sha']}?recursive=1")
+        rows = inventory.get("tree")
+        assert isinstance(rows, list)
+        available = {row["path"] for row in rows}
+        capability = next(path for path in paths if path in available)
+        parsed = _canonical_sections(reader.read_source(merge, capability).encode())
+        assert parsed is not None
+        requirement = (
+            "Current observation" if capability == paths[0] else "Qualified current observation"
+        )
+        canonical_digest = sha256(parsed[1][requirement.encode()]).hexdigest()
+        return DependencyOutcome(
+            binding,
+            "Preserve current value",
+            "fulfilled",
+            (
+                OutcomeEvidence(
+                    capability,
+                    canonical_digest,
+                    capability,
+                    canonical_digest,
+                    binding.prerequisite,
+                    merge,
+                    requirement,
+                    requirement,
+                ),
+                OutcomeEvidence(path, digest, path, digest, binding.prerequisite, merge),
+            ),
+        ).body
+
+    def reader(self) -> ConnectorCurrentReader:
+        return ConnectorCurrentReader(
+            REPO,
+            self.base,
+            self.get,
+            self.assess,
+            lambda _: False,
+            review_sources=self.source,
+            dependency_sources=self.outcome_source,
         )
 
     def execute(self, operation: str, args: dict[str, object]) -> Native:
@@ -1168,3 +1244,158 @@ def test_changed_gate_source_does_not_qualify_fresh_candidate() -> None:
     assert evidence.semantic_review_pass is True
     assert evidence.exact_checks_pass is not True
     assert not host.calls
+
+
+def test_original_reviewed_settlement_survives_later_owned_requirement_evolution(
+    tmp_path: Path,
+) -> None:
+    """A proven closed delivery is historical even when its own spec evolves."""
+    host = HistoricalChangedGateDelivery()
+    reader = host.reader()
+    row = host.issue(1)
+    assert isinstance(row, dict)
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.skill == "lifecycle-finalize"
+    assert (
+        NativeWorkWriter(reader, host.execute, lambda *_: True).close_formal(selected).status
+        == "observed"
+    )
+    # The original native close event may not retain Connector App attribution
+    # (e.g. the actually reviewed #496 source). Exact historical ReviewSource
+    # and its approved original gates remain valid, not a new terminal marker.
+    host.lifecycle_events = (dict(host.lifecycle_events[-1], performed_via_github_app=None),)
+    assert host.reader().evidence(row).formal_terminal is True
+    host.calls.clear()
+
+    merge = host.data["merge"]
+    canonical = "openspec/specs/sample/spec.md"
+    old_blob = merge["files"][canonical]
+    old = host.blobs[old_blob]
+    updated = old.replace(
+        "The system SHALL return the current value.",
+        "The system SHALL return the current value through the independently reviewed successor.",
+    )
+    assert old != updated
+    git_executable = shutil.which("git")
+    assert git_executable
+
+    def git(*args: str, content: str | None = None) -> str:
+        return subprocess.check_output(  # noqa: S603 - fixed Git, isolated local fixture
+            [git_executable, "-C", str(tmp_path), *args], text=True, input=content
+        ).strip()
+
+    # Model the later reviewed content with actual Git-generated blob/tree/
+    # commit identities and the original merge's exact represented ancestry.
+    git("init", "-q")
+    rows = [dict(item) for item in merge["rows"]]
+    files = dict(merge["files"])
+    for path, blob in files.items():
+        content = updated if path == canonical else host.blobs[blob]
+        oid = git("hash-object", "-w", "--stdin", content=content)
+        if path != canonical:
+            assert oid == blob
+        git("update-index", "--add", "--cacheinfo", f"100644,{oid},{path}")
+        files[path] = oid
+        if path == canonical:
+            host.blobs[oid] = updated
+            next(item for item in rows if item["path"] == path)["sha"] = oid
+    tree = git("write-tree")
+    source = (
+        f"tree {tree}\nparent {merge['sha']}\n"
+        "author Fixture <fixture@example.invalid> 1767571200 +0000\n"
+        "committer Fixture <fixture@example.invalid> 1767571200 +0000\n\n"
+        "Later reviewed canonical evolution\n"
+    )
+    advanced = git("hash-object", "-t", "commit", "-w", "--stdin", content=source)
+    host.data["successor"] = {
+        "sha": advanced,
+        "tree": tree,
+        "parents": [{"sha": merge["sha"]}],
+        "rows": rows,
+        "files": files,
+        "message": "Later reviewed canonical evolution",
+    }
+    host.base = advanced
+    observed = host.reader().evidence(row)
+    assert not host.calls
+    # Original review, exact gates, merge, intact archive and closed lifecycle
+    # settle the original Work. Current applicability is a different relation.
+    assert observed.formal_terminal is True
+
+
+def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
+    """A reviewed merge alone cannot settle a canceled or unobserved closure."""
+    host = HistoricalChangedGateDelivery()
+    reader = host.reader()
+    successor = host.issue(1)
+    assert isinstance(successor, dict)
+    # Open, exact-reviewed actual merge remains eligible for its real close.
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.skill == "lifecycle-finalize"
+    assert (
+        NativeWorkWriter(reader, host.execute, lambda *_: True).close_formal(selected).status
+        == "observed"
+    )
+    # Preserve independently qualified original gates and actual completion
+    # event; the Connector may report explicit null app on an Owner close.
+    events = (dict(host.lifecycle_events[-1], performed_via_github_app=None),)
+    host.lifecycle_events = events
+    reader = host.reader()
+    prior_facts = reader.evidence(successor)
+    assert prior_facts.formal_terminal is True
+    host.calls.clear()
+
+    dependent = host.issue(2)
+    assert dependent is not None
+    declaration = blocker(2, 10, "Blocked by: #3")
+    # This direct public relation boundary consumes an already-qualified
+    # prerequisite from its caller; use the known original fixture source
+    # for the approved outcome bytes. Issue #1 is the independent reviewed
+    # successor whose real native closure is being qualified here.
+    prerequisite = issue(3, "previous", closed=True)
+    binding = DependencyBinding(
+        REPO,
+        host.base,
+        2,
+        "issue:2",
+        None,
+        None,
+        sha256(str(dependent["body"]).encode()).hexdigest(),
+        10,
+        sha256(str(declaration["body"]).encode()).hexdigest(),
+        3,
+        "issue:3",
+        "previous",
+        host.head,
+        503,
+        host.data["merge"]["sha"],
+    )
+    assessment = DependencyOutcome.decode(
+        host.outcome_source(replace(binding, prerequisite=1), dependent, successor, reader)
+    )
+    assert assessment is not None
+    source = replace(assessment, binding=binding)
+    observed: list[tuple[bool, bool]] = []
+    for reason, lifecycle in (
+        ("completed", events),
+        ("not_planned", events),
+        ("completed", ()),
+    ):
+        successor["state_reason"] = reason
+        host.lifecycle_events = lifecycle
+        current = ConnectorCurrentReader(
+            REPO,
+            host.base,
+            host.get,
+            host.assess,
+            lambda _: False,
+            review_sources=host.source,
+            dependency_sources=lambda *_: source.body,
+        )
+        settled = current.evidence(successor).formal_terminal is True
+        fulfilled = (
+            current.dependency_outcome(binding, dependent, prerequisite, prior_facts) is not None
+        )
+        observed.append((settled, fulfilled))
+    assert not host.calls
+    assert observed == [(True, True), (False, False), (False, False)]

@@ -7,8 +7,11 @@ from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
     CurrentGovernance,
+    DependencyBinding,
+    DependencyOutcome,
     EnumerationEvidence,
     ObservationProvenance,
+    OutcomeEvidence,
     WakeResult,
 )
 
@@ -67,6 +70,26 @@ class Repository:
 
     def comments(self, number: int) -> tuple[Mapping[str, object], ...]:
         return self.declarations.get(number, ())
+
+    def dependency_outcome(
+        self,
+        binding: DependencyBinding,
+        dependent: Mapping[str, object],
+        prerequisite: Mapping[str, object],
+        facts: CurrentEvidence,
+    ) -> DependencyOutcome | None:
+        # This service double already represents the qualified-reader boundary;
+        # exact native source validation is exercised by RealGitDelivery.
+        return DependencyOutcome(
+            binding,
+            "Complete the admitted prerequisite",
+            "fulfilled",
+            (
+                OutcomeEvidence(
+                    "fixture", "fixture", "fixture", "fixture", binding.prerequisite, REV
+                ),
+            ),
+        )
 
     def load_skill(self, revision: str, role: str, skill: str) -> None:
         self.loaded.append((revision, role, skill))
@@ -168,6 +191,9 @@ def test_closed_nonformal_research_is_not_formal_dependency_satisfaction() -> No
     )
     # A native closed and previously qualified terminal row cannot release
     # the dependency while a relevant affected resource remains unresolved.
+    native = dict(repo.facts[3].native_pr or {})
+    native["merge_commit_sha"] = "e" * 40
+    repo.facts[3] = replace(repo.facts[3], native_pr=native)
     repo.facts[3] = replace(repo.facts[3], affected_resource_clear=None)
     assert manual_wake("wake", repo).reason == "blocked"
     repo.facts[3] = replace(repo.facts[3], affected_resource_clear=True)
