@@ -589,7 +589,6 @@ class NativeWorkWriter:
             return self._changed_scope(selected, before, after, test_only), None, None
         if (
             not needs_integration
-            or selected.pr_number is None
             or selected.head != parent
             or selected.revision != base
             or base == parent
@@ -614,7 +613,40 @@ class NativeWorkWriter:
         gov: CurrentGovernance,
         integration: NativeIntegration | None = None,
     ) -> _IntegrationPreimage:
-        if selected.pr_number is None or selected.issue_number is None:
+        if selected.pr_number is None:
+            source = self._source(selected)
+            facts = source[2] if source is not None else None
+            if (
+                facts is None
+                or facts.rejected_candidate is None
+                or facts.pr_number is not None
+                or facts.head != head
+                or facts.native_ref_sha != head
+                or integration is None
+            ):
+                raise ValueError("missing qualified unlinked replacement")
+            prepared = self._resolved_integration_tree(selected, head, base, integration)
+            # No linked PR preview exists yet. Independently compare the complete
+            # three native trees and preserve actual partial and deployed leaves.
+            common = self._tree(self._commit_tree(integration.merge_base))
+            partial = self._tree(self._commit_tree(head))
+            deployed = self._tree(self._commit_tree(base))
+            expected = dict(deployed)
+            for path in common.keys() | partial.keys():
+                old, authored, current = common.get(path), partial.get(path), deployed.get(path)
+                if authored == old:
+                    continue
+                self._candidate_path_scope(selected, (path,), False)
+                if current not in (old, authored):
+                    raise ValueError("conflicting partial replacement content")
+                if authored is None:
+                    expected.pop(path, None)
+                else:
+                    expected[path] = authored
+            if prepared.leaves != expected:
+                raise ValueError("partial replacement integration loses or adds material")
+            return prepared
+        if selected.issue_number is None:
             raise ValueError("missing native integration target")
         pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
         preview = pr.get("merge_commit_sha")
@@ -1058,12 +1090,7 @@ class NativeWorkWriter:
             if integration is not None and not needs_integration:
                 return NativeWriteResult("held")
             if not remaining and needs_integration:
-                if (
-                    selected.pr_number is None
-                    or selected.head != parent
-                    or selected.revision != gov.revision
-                    or current is None
-                ):
+                if selected.head != parent or selected.revision != gov.revision or current is None:
                     return NativeWriteResult("held")
                 integration_base = gov.revision
                 preimage = self._native_integration_tree(
@@ -1424,6 +1451,16 @@ class NativeWorkWriter:
                 return NativeWriteResult("unknown")
             return NativeWriteResult("observed", number)
 
+        def observe_source(
+            source: tuple[CurrentGovernance, Native, CurrentEvidence],
+        ) -> NativeWriteResult:
+            if source[2].rejected_candidate is not None:
+                from investment_strategy.scheduled_agent_merge_acceptance import native_contains
+
+                if not native_contains(self.reader, base, head):
+                    return NativeWriteResult("held")
+            return observe()
+
         return self._perform(
             selected,
             "create_pull_request",
@@ -1445,6 +1482,7 @@ class NativeWorkWriter:
                 "draft": True,
             },
             expected_base=base,
+            observe_source=observe_source,
         )
 
     def ready_candidate(
