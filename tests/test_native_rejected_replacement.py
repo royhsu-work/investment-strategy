@@ -2,14 +2,20 @@
 
 import base64
 import json
+import os
+import shutil
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import pytest
+
 from investment_strategy.native_lead_work import LeadWork
 from investment_strategy.scheduled_agent_effects import (
     NativeFileEdit,
+    NativeIntegration,
     NativeWorkWriter,
     NativeWriteResult,
 )
@@ -18,7 +24,7 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
     run_normal_wake,
 )
 from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WakeResult, WorkSelection
-from tests.test_native_current_work import REPO
+from tests.test_native_current_work import REPO, blocker
 from tests.test_native_rejected_withdrawal import Rejected
 
 
@@ -243,5 +249,230 @@ def test_withdrawn_work_creates_fresh_material_and_recovers_partial_and_lost_pr(
         "create_commit",
         "create_branch",
         "create_pull_request",
+        "create_pull_request",
+    ]
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["ordinary-main-advance", "conflict"])
+def test_partial_replacement_reconciles_ordinary_main_advance_without_force(
+    tmp_path: Path, conflict: bool
+) -> None:
+    # Independent real Git oracle: partial and advanced main are siblings.
+    executable = shutil.which("git")
+    assert executable
+    env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME="Fixture",
+        GIT_AUTHOR_EMAIL="fixture@example.invalid",
+        GIT_COMMITTER_NAME="Fixture",
+        GIT_COMMITTER_EMAIL="fixture@example.invalid",
+    )
+
+    def git(*args: str, content: str | None = None) -> str:
+        return subprocess.check_output(  # noqa: S603 - fixed isolated local Git
+            [executable, "-C", str(tmp_path), *args], text=True, input=content, env=env
+        ).strip()
+
+    git("init", "-q")
+    fixture = json.loads((Path(__file__).parent / "fixtures/native_lead_git.json").read_text())
+    original_files = fixture["base"]["files"]
+    authored_files = fixture["head"]["files"]
+    proposal = "openspec/changes/candidate/proposal.md"
+    deployed_files = {**original_files, "current-main.txt": "new deployed content\n"}
+    if conflict:
+        deployed_files[proposal] = "Conflicting current main material\n"
+    blobs: dict[str, str] = {}
+
+    def native(files: dict[str, str], parents: tuple[str, ...], message: str) -> dict[str, Any]:
+        git("read-tree", "--empty")
+        paths = {}
+        rows = []
+        for path, content in files.items():
+            blob = git("hash-object", "-w", "--stdin", content=content)
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+            paths[path] = blob
+            blobs[blob] = content
+            rows.append({"path": path, "type": "blob", "mode": "100644", "sha": blob})
+        tree = git("write-tree")
+        args = ["commit-tree", tree, "-m", message]
+        for parent in parents:
+            args.extend(("-p", parent))
+        sha = git(*args)
+        return {
+            "sha": sha,
+            "tree": tree,
+            "rows": rows,
+            "files": paths,
+            "parents": [{"sha": parent} for parent in parents],
+            "message": message,
+        }
+
+    origin = native(original_files, (), "Origin")
+    rejected = native(
+        {**authored_files, proposal: "Rejected old material\n"}, (origin["sha"],), "Rejected"
+    )
+    partial = native(authored_files, (origin["sha"],), ReplacementHost.message)
+    advanced = native(deployed_files, (origin["sha"],), "Main advances")
+    resolved = native(
+        {**authored_files, "current-main.txt": "new deployed content\n"},
+        (partial["sha"], advanced["sha"]),
+        "Integrate partial replacement",
+    )
+    if conflict:
+        with pytest.raises(subprocess.CalledProcessError):
+            git("merge-tree", "--write-tree", partial["sha"], advanced["sha"])
+    else:
+        assert (
+            git("merge-tree", "--write-tree", partial["sha"], advanced["sha"]) == resolved["tree"]
+        )
+    assert git("show", f"{resolved['sha']}:{proposal}") != "Rejected old material"
+
+    class AdvancedHost(ReplacementHost):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = origin["sha"]
+            self.head = self.old_head = rejected["sha"]
+            self.new_head, self.new_tree = partial["sha"], partial["tree"]
+            self.data = {
+                "origin": origin,
+                "rejected": rejected,
+                "partial": partial,
+                "advanced": advanced,
+                "resolved": resolved,
+            }
+            self.blobs = blobs
+            self.decision = blocker(
+                1, 813, f"Reject #503 at {self.old_head}; replace on current main."
+            )
+            self.declarations[1] = (self.decision,)
+
+        def read_native(self, path: str) -> object:
+            if path.startswith("/git/commits/"):
+                item = next(value for value in self.data.values() if path.endswith(value["sha"]))
+                return {
+                    "sha": item["sha"],
+                    "tree": {"sha": item["tree"]},
+                    "parents": item["parents"],
+                    "message": item["message"],
+                }
+            return super().read_native(path)
+
+        def authorize(
+            self,
+            selected: WorkSelection,
+            row: Native,
+            facts: CurrentEvidence,
+            op: str,
+            data: Native,
+        ) -> bool:
+            if op == "update_ref":
+                return (
+                    self.closed
+                    and selected.issue_number == 1
+                    and selected.change == "candidate"
+                    and selected.ref == self.branch
+                    and data.get("expected_sha") == partial["sha"]
+                    and data.get("force") is False
+                    and data.get("integration_base") == advanced["sha"]
+                )
+            return super().authorize(selected, row, facts, op, data)
+
+        def execute(self, operation: str, args: dict[str, object]) -> Native:
+            if operation == "create_commit" and self.base == advanced["sha"]:
+                assert args["parent_sha"] == partial["sha"]
+                assert args["additional_parent_shas"] == [advanced["sha"]]
+                assert args["tree_sha"] == resolved["tree"]
+                self.calls.append((operation, args))
+                return {"isError": False, "structuredContent": {"sha": resolved["sha"]}}
+            if operation == "update_ref":
+                assert args["branch_name"] == self.branch and args["force"] is False
+                assert args["expected_sha"] == self.new_ref == partial["sha"]
+                assert args["sha"] == resolved["sha"]
+                git("merge-base", "--is-ancestor", partial["sha"], resolved["sha"])
+                git("merge-base", "--is-ancestor", advanced["sha"], resolved["sha"])
+                self.new_ref = self.new_head = resolved["sha"]
+                self.new_tree = resolved["tree"]
+                self.calls.append((operation, args))
+                return {"isError": True, "status": 503, "body": "reply lost"}
+            return super().execute(operation, args)
+
+    host = AdvancedHost()
+    results: list[NativeWriteResult] = []
+
+    def withdraw(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected and wake.selected.pr_number == 503
+        results.append(LeadWork(writer, wake.selected).withdraw_rejected_candidate(decision_id=813))
+
+    host.wake(withdraw)
+    assert results[-1].status == "observed" and host.head == host.old_head and host.closed
+
+    def first(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected and wake.selected.issue_number == 1 and wake.selected.head is None
+        host.branch = wake.selected.ref
+        results.append(
+            LeadWork(writer, wake.selected).persist_candidate(
+                parent=host.base,
+                tree=host.new_tree,
+                files=tuple(
+                    NativeFileEdit(path, None, content) for path, content in host.authored.items()
+                ),
+                message=host.message,
+                title=host.title,
+                body=host.body,
+            )
+        )
+
+    host.wake(first)
+    assert host.new_ref == partial["sha"] and host.new_pr is None
+    host.base = advanced["sha"]
+    integration = NativeIntegration(advanced["sha"], origin["sha"], resolved["tree"], (proposal,))
+
+    def advance(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected and wake.selected.issue_number == 1 and wake.selected.pr_number is None
+        assert wake.selected.ref == host.branch and wake.selected.head == partial["sha"]
+        results.append(
+            LeadWork(writer, wake.selected).persist_candidate(
+                parent=partial["sha"],
+                tree=resolved["tree"],
+                files=(),
+                message="Integrate partial replacement",
+                title=host.title,
+                body=host.body,
+                integration=integration,
+            )
+        )
+
+    count = len(host.calls)
+    host.wake(advance)
+    if conflict:
+        assert results[-1].status != "observed" and len(host.calls) == count
+        assert host.new_ref == partial["sha"] and host.new_pr is None
+
+        def unsafe_link(wake: WakeResult, writer: NativeWorkWriter) -> None:
+            assert wake.selected and wake.selected.issue_number == 1
+            results.append(
+                LeadWork(writer, wake.selected).link_existing_candidate(
+                    title=host.title, body=host.body
+                )
+            )
+
+        host.wake(unsafe_link)
+        assert results[-1].status != "observed" and len(host.calls) == count, (
+            "a stale partial ref must not open a PR before safe current-base integration"
+        )
+        assert host.new_ref == partial["sha"] and host.new_pr is None
+        return
+    assert results[-1].status == "observed" and results[-1].identity == 504, (
+        "ordinary current-main advancement must recover the same partial replacement"
+    )
+    assert host.new_ref == resolved["sha"] and host.new_pr is not None
+    assert host.head == rejected["sha"] and host.closed and host.rows[0]["state"] == "open"
+    assert [op for op, _ in host.calls] == [
+        "update_pull_request",
+        "create_commit",
+        "create_branch",
+        "create_pull_request",
+        "create_commit",
+        "update_ref",
         "create_pull_request",
     ]
