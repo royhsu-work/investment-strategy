@@ -329,6 +329,7 @@ def current_reviews(
             and isinstance(body, str)
             and sha256(body.encode()).hexdigest() == record.pr_review.body_sha256
         )
+
     for record in review_sources:
         if (record.issue, record.pr_number, record.change, record.base) != (
             number,
