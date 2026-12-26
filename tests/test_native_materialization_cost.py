@@ -1,0 +1,352 @@
+"""Bounded native candidate save: exact immutable bytes reused, mutable facts fresh."""
+
+import base64
+from collections import Counter, defaultdict
+from hashlib import sha1
+from typing import cast
+
+import pytest
+
+from investment_strategy.scheduled_agent_effects import NativeFileEdit, NativeWorkWriter
+from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader, manual_wake
+from investment_strategy.workflow_dispatch import (
+    CurrentEvidence,
+    DependencyBinding,
+    Native,
+    WorkSelection,
+)
+from tests.test_native_current_work import blocker, issue
+from tests.test_native_delivery_current import RealGitDelivery, review_current
+
+
+def blob(content: str) -> str:
+    raw = content.encode()
+    return sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+
+
+def tree_hash(rows: list[dict[str, str]]) -> str:
+    """Git tree object hash, recursively grouping actual leaf names and modes."""
+    groups: dict[str, list[dict[str, str]]] = defaultdict(list)
+    leaves: list[tuple[str, str, str]] = []
+    for row in rows:
+        if row["type"] == "tree":
+            continue
+        first, separator, rest = row["path"].partition("/")
+        if separator:
+            groups[first].append(dict(row, path=rest))
+        else:
+            leaves.append((first, row["mode"], row["sha"]))
+    leaves.extend((name, "40000", tree_hash(group)) for name, group in groups.items())
+    raw = b"".join(
+        mode.encode() + b" " + name.encode() + b"\0" + bytes.fromhex(sha)
+        for name, mode, sha in sorted(
+            leaves, key=lambda leaf: leaf[0] + ("/" if leaf[1] == "40000" else "")
+        )
+    )
+    return sha1(f"tree {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+
+
+class MaterialDelivery(RealGitDelivery):
+    """Actual native history proof plus deterministic Git-compatible candidate objects."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.materializing = False
+        self.branch: str | None = None
+        self.material_tree = "1" * 40
+        self.material_commit = "2" * 40
+        self.created_blobs: dict[str, str] = {}
+        self.material_rows: list[dict[str, str]] | None = None
+        self.commit_created = False
+        self.bindings: list[DependencyBinding] = []
+        self.interrupt: str | None = None
+        self.assessments: Counter[int] = Counter()
+        self.callback_ops: list[str] = []
+
+    def assess(self, row: Native, reader: ConnectorCurrentReader) -> CurrentEvidence:
+        if self.materializing:
+            self.assessments[int(str(row["number"]))] += 1
+            if row["number"] == 2:
+                return CurrentEvidence(True, "issue:2", "followup", research_adequate=True)
+        return super().assess(row, reader)
+
+    def outcome_source(
+        self,
+        binding: DependencyBinding,
+        dependent: Native,
+        prerequisite: Native,
+        reader: ConnectorCurrentReader,
+    ) -> str | None:
+        if self.materializing:
+            self.bindings.append(binding)
+            if (
+                dependent["body"] != issue(2, "followup")["body"]
+                or self.interrupt == "unknown"
+                and self.created_blobs
+                or self.interrupt == "new_binding"
+                and binding.declaration_id == 11
+            ):
+                return None
+            # The fixture's original approved downstream outcome is unchanged;
+            # only its now-activated immutable Change differs.
+            dependent = dict(dependent, body=issue(2)["body"])
+        return super().outcome_source(binding, dependent, prerequisite, reader)
+
+    def read_native(self, path: str) -> object:
+        if self.materializing:
+            if path.startswith("/pulls?") and "agent/followup" in path:
+                return []
+            if path == "/git/ref/heads/agent/followup":
+                if self.branch is None:
+                    raise ValueError(path)
+                return {
+                    "ref": "refs/heads/agent/followup",
+                    "object": {"sha": self.branch, "type": "commit"},
+                }
+            if path.startswith("/branches?"):
+                return (
+                    []
+                    if self.branch is None
+                    else [{"name": "agent/followup", "commit": {"sha": self.branch}}]
+                )
+            if path.startswith("/git/blobs/"):
+                sha = path.rsplit("/", 1)[-1]
+                if sha not in self.created_blobs:
+                    raise ValueError(path)
+                content = self.created_blobs[sha]
+                if self.interrupt == "corrupt_blob":
+                    content += "wrong bytes"
+                return {
+                    "sha": sha,
+                    "encoding": "base64",
+                    "content": base64.b64encode(content.encode()).decode(),
+                }
+            if path == f"/git/trees/{self.material_tree}?recursive=1":
+                if self.material_rows is None:
+                    raise ValueError(path)
+                return {"sha": self.material_tree, "truncated": False, "tree": self.material_rows}
+            if path == f"/git/commits/{self.material_commit}":
+                if not self.commit_created:
+                    raise ValueError(path)
+                return {
+                    "sha": self.material_commit,
+                    "tree": {"sha": self.material_tree},
+                    "parents": [{"sha": self.data["merge"]["sha"]}],
+                    "message": "Follow-up",
+                }
+        return super().read_native(path)
+
+    def interrupt_after_object(self) -> None:
+        if self.interrupt == "declaration":
+            self.declarations[2] += (blocker(2, 11, "Blocked by: external"),)
+        elif self.interrupt == "new_binding":
+            self.declarations[2] += (blocker(2, 11, "Blocked by: #1"),)
+        elif self.interrupt == "reopened":
+            prior = self.issue(1)
+            assert isinstance(prior, dict)
+            prior["state"] = "open"
+        elif self.interrupt == "ref":
+            self.branch = "3" * 40
+        elif self.interrupt == "main":
+            self.base = self.original_base
+
+    def execute(self, operation: str, args: dict[str, object]) -> Native:
+        if not self.materializing:
+            return super().execute(operation, args)
+        self.calls.append((operation, args))
+        if operation == "create_blob":
+            content = str(args["content"])
+            sha = blob(content)
+            self.created_blobs[sha] = content
+            if len(self.created_blobs) == 1:
+                self.interrupt_after_object()
+        elif operation == "create_tree":
+            assert args["base_tree_sha"] == self.data["merge"]["tree"]
+            elements = args["tree_elements"]
+            assert isinstance(elements, list)
+            entries: list[dict[str, str]] = []
+            for element in elements:
+                entry = cast(dict[str, str], dict(element))
+                assert "sha" in entry and "content" not in entry
+                entries.append(entry)
+            self.material_rows = self.data["merge"]["rows"] + entries
+            assert tree_hash(self.material_rows) == self.material_tree
+            sha = self.material_tree
+            if self.interrupt == "tree_reply_loss":
+                return {"isError": True}
+        elif operation == "create_commit":
+            assert args["parent_sha"] == self.base and args["tree_sha"] == self.material_tree
+            self.commit_created = True
+            sha = self.material_commit
+            if self.interrupt == "commit_reply_loss":
+                return {"isError": True}
+        elif operation == "create_branch":
+            assert self.branch is None and args["sha"] == self.material_commit
+            self.branch = self.material_commit
+            return {"isError": self.interrupt == "ref_reply_loss"}
+        else:
+            raise AssertionError(operation)
+        return {"isError": False, "structuredContent": {"sha": sha}}
+
+
+def materialize(interrupt: str | None = None, n: int = 2) -> tuple[MaterialDelivery, str]:
+    host = MaterialDelivery()
+    reader = host.reader()
+    writer = NativeWorkWriter(
+        reader, host.execute, lambda *_: True, merge_protected=lambda *_: True
+    )
+    review_current(host, writer)
+    selected = manual_wake("wake", reader).selected
+    assert (
+        selected
+        and writer.merge_candidate(selected, intended_tree=host.data["head"]["tree"]).status
+        == "observed"
+    )
+    reader = host.reader()
+    close = manual_wake("wake", reader).selected
+    assert (
+        close
+        and NativeWorkWriter(reader, host.execute, lambda *_: True).close_formal(close).status
+        == "observed"
+    )
+    dependent = host.issue(2)
+    assert isinstance(dependent, dict)
+    dependent.update(issue(2, "followup"))
+    host.materializing = True
+    reader = host.reader()
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.issue_number == 2
+    host.native_reads.clear()
+    host.assessments.clear()
+    host.bindings.clear()
+    host.calls.clear()
+    host.interrupt = interrupt
+    files = tuple(
+        NativeFileEdit(f"openspec/changes/followup/{i}.md", None, f"新增 content {i}\n")
+        for i in range(n)
+    )
+    prior_rows = cast(list[dict[str, str]], host.data["merge"]["rows"])
+    assert tree_hash(prior_rows) == host.data["merge"]["tree"]
+    expected_rows = [row for row in prior_rows if row["type"] != "tree"]
+    expected_entries: list[dict[str, str]] = []
+    for file in files:
+        assert file.content is not None
+        expected_rows.append(
+            {"path": file.path, "type": "blob", "mode": "100644", "sha": blob(file.content)}
+        )
+        expected_entries.append(
+            {"path": file.path, "type": "blob", "mode": "100644", "content": file.content}
+        )
+    host.material_tree = tree_hash(expected_rows)
+    commit_bytes = (
+        f"tree {host.material_tree}\nparent {host.data['merge']['sha']}\n"
+        "author Trial <trial@localhost> 1700000000 +0000\n"
+        "committer Trial <trial@localhost> 1700000000 +0000\n\nFollow-up\n"
+    ).encode()
+    host.material_commit = sha1(
+        f"commit {len(commit_bytes)}\0".encode() + commit_bytes,
+        usedforsecurity=False,
+    ).hexdigest()
+
+    def authorize_exact(
+        current: WorkSelection, row: Native, facts: CurrentEvidence, operation: str, data: Native
+    ) -> bool:
+        host.callback_ops.append(operation)
+        assert current == selected and row["number"] == 2
+        assert data["parent"] == host.data["merge"]["sha"]
+        assert data["tree"] == host.material_tree
+        assert set(cast(tuple[str, ...], data["changed_paths"])) == {f.path for f in files}
+        assert data["test_only"] is False
+        if operation == "create_tree":
+            assert data["base_tree_sha"] == host.data["merge"]["tree"]
+            elements = cast(list[dict[str, str]], data["tree_elements"])
+            assert elements == [
+                dict(path=e["path"], type=e["type"], mode=e["mode"], sha=blob(e["content"]))
+                for e in expected_entries
+            ]
+        elif operation == "create_blob":
+            assert data["content"] in [entry["content"] for entry in expected_entries]
+        elif operation == "create_commit":
+            assert data["parent_sha"] == host.data["merge"]["sha"]
+            assert data["tree_sha"] == host.material_tree and data["message"] == "Follow-up"
+        elif operation == "create_branch":
+            assert data["sha"] == host.material_commit
+        else:
+            raise AssertionError(operation)
+        return host.interrupt != "authority" or not host.created_blobs
+
+    writer = NativeWorkWriter(
+        reader,
+        host.execute,
+        authorize_exact,
+        ref_update_protected=lambda _, _branch, before: before is None,
+    )
+    result = writer.materialize_candidate(
+        selected, parent=host.base, tree=host.material_tree, files=files, message="Follow-up"
+    )
+    return host, result.status
+
+
+def test_materialization_reuses_exact_history_not_current_dependency_evidence() -> None:
+    history_reads = []
+    for n in (1, 2, 8):
+        host, status = materialize(n=n)
+        assert status == "observed"
+        assert host.branch == host.material_commit
+        counts = Counter(host.native_reads)
+        history = counts[host.src + host.head + "/src/sample.py"]
+        operations = [op for op, _ in host.calls]
+        print(
+            "candidate",
+            n,
+            "native reads",
+            len(host.native_reads),
+            "historical source reads",
+            history,
+            "current bindings",
+            len(host.bindings),
+            "writes",
+            operations,
+        )
+        assert (
+            host.callback_ops
+            == operations
+            == ["create_blob"] * n + ["create_tree", "create_commit", "create_branch"]
+        )
+        assert len(host.bindings) == len(operations)
+        assert len(set(host.bindings)) == 1
+        assert host.created_blobs == {
+            blob(f"新增 content {i}\n"): f"新增 content {i}\n" for i in range(n)
+        }
+        assert host.material_rows is not None
+        assert tree_hash(host.material_rows) == host.material_tree
+        history_reads.append(history)
+    # Exact reviewed historical source is identical throughout each invocation.
+    # Fresh authority and current dependency binding still occur at every effect.
+    assert history_reads == [1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    "reason", ["declaration", "reopened", "unknown", "main", "authority", "corrupt_blob"]
+)
+def test_changed_or_unavailable_binding_after_partial_candidate_is_held(reason: str) -> None:
+    host, status = materialize(reason)
+    assert status != "observed"
+    assert host.branch is None
+    assert not host.commit_created
+    assert all(op not in ("create_commit", "create_branch", "update_ref") for op, _ in host.calls)
+
+
+def test_competing_ref_is_not_overwritten_after_partial_candidate() -> None:
+    host, status = materialize("ref")
+    assert status != "observed"
+    assert host.branch == "3" * 40
+    assert all(operation not in ("create_branch", "update_ref") for operation, _ in host.calls)
+
+
+def test_changed_declaration_binding_cannot_reuse_old_current_relation() -> None:
+    host, status = materialize("new_binding")
+    assert status != "observed"
+    assert host.branch is None and not host.commit_created
+    assert {binding.declaration_id for binding in host.bindings} == {10, 11}
+    assert len({binding.identity for binding in host.bindings}) == 2
