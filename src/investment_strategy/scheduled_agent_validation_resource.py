@@ -612,6 +612,19 @@ STRICT_GATE_INPUTS = (
 )
 
 
+@dataclass(frozen=True)
+class NativeValidationDiagnostic:
+    """One source-qualified executed validation failure, scoped to its revision."""
+
+    revision: str
+    definition_revision: str
+    run_id: int
+    run_attempt: int
+    job_id: int
+    failed_step: str
+    log_path: str
+
+
 def current_native_strict(
     reader: CurrentStrictReader,
     *,
@@ -621,6 +634,22 @@ def current_native_strict(
     branch: str,
     historical: tuple[HistoricalGateAttempt, str] | None = None,
 ) -> bool | None:
+    """Retain the exact gate verdict interface."""
+    attempt = current_native_strict_attempt(
+        reader, repository=repository, base=base, head=head, branch=branch, historical=historical
+    )
+    return False if isinstance(attempt, NativeValidationDiagnostic) else attempt
+
+
+def current_native_strict_attempt(
+    reader: CurrentStrictReader,
+    *,
+    repository: str,
+    base: str,
+    head: str,
+    branch: str,
+    historical: tuple[HistoricalGateAttempt, str] | None = None,
+) -> Literal[True] | NativeValidationDiagnostic | None:
     """Read the exact native Strict attempt, current or independently approved historical."""
     path = ".github/workflows/openspec-validate.yml"
     try:
@@ -709,7 +738,8 @@ def current_native_strict(
             (required[-1], conclusion),
         ):
             return None
-        log = reader.read_text(f"/actions/jobs/{job['id']}/logs")
+        log_path = f"/actions/jobs/{job['id']}/logs"
+        log = reader.read_text(log_path)
         if conclusion == "success":
             return True if native_strict_checkout_witness(log, repository, head) else None
         if (
@@ -718,7 +748,15 @@ def current_native_strict(
             and re.search(r'"failed"\s*:\s*[1-9]\d*', log) is not None
             and re.search(r'"failed"\s*:\s*0\b', log) is None
         ):
-            return False
+            return NativeValidationDiagnostic(
+                revision=head,
+                definition_revision=head,
+                run_id=run_id,
+                run_attempt=attempt,
+                job_id=job["id"],
+                failed_step=required[-1],
+                log_path=log_path,
+            )
         return None
     except (KeyError, AttributeError, TypeError, ValueError, OSError):
         return None

@@ -21,8 +21,9 @@ from investment_strategy.scheduled_agent_validation_resource import (
     HistoricalGateAttempt,
     NativeQualityAttempt,
     NativeQualityJobTiming,
+    NativeValidationDiagnostic,
     _task_marker_update_is_checkbox_only,
-    current_native_strict,
+    current_native_strict_attempt,
     historical_job_precedes,
     read_native_quality_attempt,
 )
@@ -441,7 +442,7 @@ def current_reviews(
         ):
             return replace(facts, independent_review_pass=False, exact_checks_pass=None)
         original = approval, prior[0]
-    strict = current_native_strict(
+    strict_attempt = current_native_strict_attempt(
         reader,
         repository=reader.repository,
         base=base,
@@ -449,6 +450,8 @@ def current_reviews(
         branch=branch,
         historical=(original[0].strict, original[1]) if original is not None else None,
     )
+
+    strict = False if isinstance(strict_attempt, NativeValidationDiagnostic) else strict_attempt
 
     def has_correction(prior: tuple[str, int, ReviewSource]) -> bool:
         if prior[2].pr_review is not None:
@@ -478,6 +481,9 @@ def current_reviews(
         exact_checks_pass=False,
         implementation_correction_required=False,
         verification_pending=strict is None,
+        validation_diagnostics=(
+            (strict_attempt,) if isinstance(strict_attempt, NativeValidationDiagnostic) else ()
+        ),
         material_revision_required=(
             True if sem_finding or strict is False else facts.material_revision_required
         ),
