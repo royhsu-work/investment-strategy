@@ -455,15 +455,25 @@ def read_native_quality_attempt(
                 or file.get("sha") != workflow_blob
             ):
                 return unknown
-        if verdict is None:
-            return no_verdict
+        # At this point the definition, exact checkout, attempt and job
+        # are independently bound. Setup failure after checkout remains a
+        # non-verdict, but its actual executed failing step is inspectable.
+        steps = _NATIVE_QUALITY_SETUP_STEPS + _NATIVE_QUALITY_STEPS
+        outcomes = _native_quality_step_outcomes(job)
+        failed_step = (
+            steps[outcomes.index("failure")]
+            if outcomes is not None and "failure" in outcomes
+            else None
+        )
         result = NativeQualityAttempt(
             run_id,
             run_attempt,
-            verdict,
+            verdict if verdict is not None else "NO_VERDICT",
             job_id=job_id,
             checkout_revision=revision,
             definition_revision=definition_sha,
+            failed_step=failed_step,
+            log_path=f"/actions/jobs/{job_id}/logs",
         )
         if observe_terminal_job is not None:
             timing = native_quality_job_timing(result, job)
@@ -530,6 +540,16 @@ class NativeQualityAttempt:
     checkout_revision: str | None = None
     definition_revision: str | None = None
     source_comment_id: int | None = None
+    failed_step: str | None = None
+    log_path: str | None = None
+
+    @property
+    def gate_verdict(self) -> bool | None:
+        if self.outcome == "PASS":
+            return True
+        if self.outcome in ("STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
+            return False
+        return None
 
 
 @dataclass(frozen=True)

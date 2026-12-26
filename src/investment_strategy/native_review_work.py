@@ -491,6 +491,19 @@ def current_reviews(
     if not sem_pass or strict is not True or facts.material_revision_required is not False:
         return facts
 
+    # Observe an applicable attempt even before implementation completion.
+    # Incomplete candidates retain their existing eligibility and gate state;
+    # the attempt supplies evidence to the selected owner, never completion.
+    quality_attempt = current_quality_attempt(
+        reader,
+        base=base,
+        head=head,
+        branch=branch,
+        historical=(original[0].quality, original[1]) if original is not None else None,
+    )
+    if quality_attempt is not None:
+        facts = replace(facts, validation_diagnostics=(quality_attempt,))
+
     if not original_gate_required:
         prior = current("implementation")
     if prior is not None and prior[2].verdict == "FINDINGS":
@@ -507,13 +520,7 @@ def current_reviews(
             return replace(facts, implementation_correction_required=True)
     if facts.implementation_complete is not True:
         return facts
-    quality = current_quality(
-        reader,
-        base=base,
-        head=head,
-        branch=branch,
-        historical=(original[0].quality, original[1]) if original is not None else None,
-    )
+    quality = quality_attempt.gate_verdict if quality_attempt is not None else None
     passed = prior is not None and prior[2].verdict == "PASS"
     conflict = facts.native_pr is not None and facts.native_pr.get("mergeable") is False
     return replace(
@@ -625,9 +632,4 @@ def current_quality(
     attempt = current_quality_attempt(
         reader, base=base, head=head, branch=branch, historical=historical
     )
-    if attempt is not None:
-        if attempt.outcome == "PASS":
-            return True
-        if attempt.outcome in ("STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
-            return False
-    return None
+    return attempt.gate_verdict if attempt is not None else None

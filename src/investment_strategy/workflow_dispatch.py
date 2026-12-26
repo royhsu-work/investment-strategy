@@ -16,7 +16,10 @@ from investment_strategy.native_github_facts import (
     github_comment_has_app_provenance,
     github_pr_identity_is_coherent,
 )
-from investment_strategy.scheduled_agent_validation_resource import NativeValidationDiagnostic
+from investment_strategy.scheduled_agent_validation_resource import (
+    NativeQualityAttempt,
+    NativeValidationDiagnostic,
+)
 
 
 class ObservationProvenance(StrEnum):
@@ -118,7 +121,7 @@ class CurrentEvidence:
     # Host qualification is a read pointer, not replacement/close authority.
     # The native reader observes the actual retired target before using it.
     rejected_candidate: RejectedCandidate | None = None
-    validation_diagnostics: tuple[NativeValidationDiagnostic, ...] = ()
+    validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -259,7 +262,7 @@ class WakeResult:
     reason: Literal["selected", "blocked", "incomplete", "idle", "no-work"]
     revision: str | None = None
     skill_context: tuple[str, str] | None = None
-    validation_diagnostics: tuple[NativeValidationDiagnostic, ...] = ()
+    validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
 
 
 def _valid_timestamp(value: str) -> bool:
