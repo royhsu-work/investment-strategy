@@ -274,6 +274,15 @@ class CorrectionSource:
         return json.dumps(record, sort_keys=True, ensure_ascii=False)
 
 
+@dataclass(frozen=True)
+class CurrentReviewContext:
+    """Qualified source context for the selected owner, not current PASS."""
+
+    reviews: tuple[ReviewSource, ...]
+    corrections: tuple[CorrectionSource, ...]
+    unavailable_review_ids: tuple[int, ...] = ()
+
+
 def decode_review(
     body: str, *, comment_id: int, author_source: str, reviewer_source: str
 ) -> ReviewSource | None:
@@ -592,6 +601,42 @@ def current_reviews(
             )
             and isinstance(body, str)
             and sha256(body.encode()).hexdigest() == record.pr_review.body_sha256
+        )
+
+    if historical_base is None:
+        # Preserve source-bound prior assessments at their original revision.
+        # They are context for fresh review, not current eligibility or PASS.
+        context_reviews: dict[int, ReviewSource] = {}
+        unavailable: set[int] = set()
+        for record in review_sources:
+            if (record.issue, record.pr_number, record.change) != (
+                number,
+                facts.pr_number,
+                change,
+            ) or record.pr_review is not None:
+                continue
+            if not record.valid() or not bound(record):
+                unavailable.add(record.comment_id)
+                continue
+            previous = context_reviews.get(record.comment_id)
+            if previous is not None and previous != record:
+                unavailable.add(record.comment_id)
+            context_reviews[record.comment_id] = record
+        for identity in unavailable:
+            context_reviews.pop(identity, None)
+        context_corrections = tuple(
+            evidence
+            for evidence in corrections
+            if (report := context_reviews.get(evidence.finding_comment_id)) is not None
+            and evidence.refers_to(report)
+            and _native_bound(reader, comments, number, evidence.comment_id, evidence.body)
+            is not None
+        )
+        facts = replace(
+            facts,
+            review_context=CurrentReviewContext(
+                tuple(context_reviews.values()), context_corrections, tuple(sorted(unavailable))
+            ),
         )
 
     for record in review_sources:
