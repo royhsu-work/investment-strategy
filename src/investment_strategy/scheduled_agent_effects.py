@@ -34,6 +34,7 @@ from investment_strategy.workflow_dispatch import (
     CurrentGovernance,
     Native,
     NativeReader,
+    RejectedCandidate,
     WakeResult,
     WorkSelection,
     _dependency_declaration,
@@ -172,7 +173,7 @@ def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | No
     return cast(str, value)
 
 
-def qualified_defer_source(
+def qualified_owner_decision_source(
     reader: NativeResourceReader, repository: str, number: int, decision_id: int
 ) -> bool:
     """Actual exact immutable same-source decision; semantic approval belongs to Lead."""
@@ -197,6 +198,43 @@ def qualified_defer_source(
             and raw["performed_via_github_app"] is None
         )
     )
+
+
+def observe_candidate_withdrawal(
+    reader: NativeResourceReader,
+    repository: str,
+    number: int,
+    pr_number: int,
+    head: str,
+    branch: str,
+    decision_id: int,
+    governance: CurrentGovernance,
+) -> NativeWriteResult:
+    """Exact shared withdrawal preimage and native closed-unmerged observation."""
+    if not qualified_owner_decision_source(reader, repository, number, decision_id):
+        return NativeWriteResult("held")
+    pr = reader.read_object(f"/pulls/{pr_number}")
+    if (
+        pr.get("number") != pr_number
+        or branch == governance.default_branch
+        or github_pr_identity_is_coherent(
+            pr,
+            repository=repository,
+            issue_number=number,
+            default_branch=governance.default_branch,
+        )
+        != (branch, head)
+        or observe_native_branch(reader, branch) != head
+        or pr.get("merged") is not False
+        or "merged_at" not in pr
+        or pr["merged_at"] is not None
+    ):
+        return NativeWriteResult("unknown")
+    if pr.get("state") == "closed" and _is_nonempty_string(pr.get("closed_at")):
+        return NativeWriteResult("observed", pr_number)
+    if pr.get("state") == "open" and "closed_at" in pr and pr["closed_at"] is None:
+        return NativeWriteResult("absent")
+    return NativeWriteResult("unknown")
 
 
 class NativeWorkWriter:
@@ -243,6 +281,7 @@ class NativeWorkWriter:
         *,
         allow_closed: bool = False,
         activation_after: str | None = None,
+        withdrawal_readback: RejectedCandidate | None = None,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
         governance = self.reader.governance()
         number = selected.issue_number
@@ -260,6 +299,25 @@ class NativeWorkWriter:
         ):
             return None
         facts = self.reader.evidence(row)
+        historical = False
+        if withdrawal_readback is not None:
+            prior = facts.rejected_candidate
+            target = (
+                withdrawal_readback.pr_number,
+                withdrawal_readback.head,
+                withdrawal_readback.ref,
+            )
+            historical = (
+                prior is not None
+                and (prior.pr_number, prior.head, prior.ref) == target
+                and prior.decision_id == withdrawal_readback.decision_id
+            ) or (
+                (facts.pr_number, facts.head, facts.ref) == target
+                and facts.native_ref_sha == withdrawal_readback.head
+                and facts.native_pr is not None
+                and facts.native_pr.get("state") == "closed"
+                and facts.native_pr.get("merged") is False
+            )
         if (
             not _source_qualified(governance, row, facts)
             or facts.source != selected.source
@@ -272,10 +330,16 @@ class NativeWorkWriter:
                     and facts.change == parse_issue_change(activation_after)
                 )
             )
-            or facts.affected_resource_clear is not True
-            or (selected.ref is not None and facts.ref != selected.ref)
             or (
-                selected.change is not None and facts.ref not in (None, _candidate_branch(selected))
+                not historical
+                and (
+                    facts.affected_resource_clear is not True
+                    or (selected.ref is not None and facts.ref != selected.ref)
+                    or (
+                        selected.change is not None
+                        and facts.ref not in (None, _candidate_branch(selected))
+                    )
+                )
             )
         ):
             return None
@@ -317,6 +381,7 @@ class NativeWorkWriter:
         activation_after: str | None = None,
         expected_base: str | None = None,
         expected_candidate: bool = False,
+        withdrawal_readback: RejectedCandidate | None = None,
         expected_merge_tree: str | None = None,
         before_write: Callable[[], NativeWriteResult] | None = None,
         observe_source: Callable[
@@ -327,7 +392,10 @@ class NativeWorkWriter:
         """Observe exact effect, then fresh authorize absence, write once, read back."""
         try:
             source = self._source(
-                selected, allow_closed=allow_closed, activation_after=activation_after
+                selected,
+                allow_closed=allow_closed,
+                activation_after=activation_after,
+                withdrawal_readback=withdrawal_readback,
             )
             if source is None:
                 return NativeWriteResult("held")
@@ -370,6 +438,18 @@ class NativeWorkWriter:
                 return NativeWriteResult("unknown")
             if before.status in ("unknown", "held"):
                 return before
+            if (
+                withdrawal_readback is not None
+                and (
+                    facts.affected_resource_clear is not True
+                    or facts.ref != selected.ref
+                    or (facts.native_pr is not None and facts.native_pr.get("state") == "closed")
+                )
+                and before.status != "observed"
+            ):
+                # A historical identity permits only actual readback, never
+                # interpreting reopened or uncertain history as missing effect.
+                return NativeWriteResult("unknown")
             data = parameters if authority_data is None else authority_data
             if not self.authorize(selected, row, facts, operation, data):
                 return NativeWriteResult("held")
@@ -552,7 +632,6 @@ class NativeWorkWriter:
             return self._changed_scope(selected, before, after, test_only), None, None
         if (
             not needs_integration
-            or selected.pr_number is None
             or selected.head != parent
             or selected.revision != base
             or base == parent
@@ -577,7 +656,40 @@ class NativeWorkWriter:
         gov: CurrentGovernance,
         integration: NativeIntegration | None = None,
     ) -> _IntegrationPreimage:
-        if selected.pr_number is None or selected.issue_number is None:
+        if selected.pr_number is None:
+            source = self._source(selected)
+            facts = source[2] if source is not None else None
+            if (
+                facts is None
+                or facts.rejected_candidate is None
+                or facts.pr_number is not None
+                or facts.head != head
+                or facts.native_ref_sha != head
+                or integration is None
+            ):
+                raise ValueError("missing qualified unlinked replacement")
+            prepared = self._resolved_integration_tree(selected, head, base, integration)
+            # No linked PR preview exists yet. Independently compare the complete
+            # three native trees and preserve actual partial and deployed leaves.
+            common = self._tree(self._commit_tree(integration.merge_base))
+            partial = self._tree(self._commit_tree(head))
+            deployed = self._tree(self._commit_tree(base))
+            expected = dict(deployed)
+            for path in common.keys() | partial.keys():
+                old, authored, current = common.get(path), partial.get(path), deployed.get(path)
+                if authored == old:
+                    continue
+                self._candidate_path_scope(selected, (path,), False)
+                if current not in (old, authored):
+                    raise ValueError("conflicting partial replacement content")
+                if authored is None:
+                    expected.pop(path, None)
+                else:
+                    expected[path] = authored
+            if prepared.leaves != expected:
+                raise ValueError("partial replacement integration loses or adds material")
+            return prepared
+        if selected.issue_number is None:
             raise ValueError("missing native integration target")
         pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
         preview = pr.get("merge_commit_sha")
@@ -1021,12 +1133,7 @@ class NativeWorkWriter:
             if integration is not None and not needs_integration:
                 return NativeWriteResult("held")
             if not remaining and needs_integration:
-                if (
-                    selected.pr_number is None
-                    or selected.head != parent
-                    or selected.revision != gov.revision
-                    or current is None
-                ):
+                if selected.head != parent or selected.revision != gov.revision or current is None:
                     return NativeWriteResult("held")
                 integration_base = gov.revision
                 preimage = self._native_integration_tree(
@@ -1387,6 +1494,16 @@ class NativeWorkWriter:
                 return NativeWriteResult("unknown")
             return NativeWriteResult("observed", number)
 
+        def observe_source(
+            source: tuple[CurrentGovernance, Native, CurrentEvidence],
+        ) -> NativeWriteResult:
+            if source[2].rejected_candidate is not None:
+                from investment_strategy.scheduled_agent_merge_acceptance import native_contains
+
+                if not native_contains(self.reader, base, head):
+                    return NativeWriteResult("held")
+            return observe()
+
         return self._perform(
             selected,
             "create_pull_request",
@@ -1408,6 +1525,7 @@ class NativeWorkWriter:
                 "draft": True,
             },
             expected_base=base,
+            observe_source=observe_source,
         )
 
     def ready_candidate(
@@ -1642,11 +1760,13 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
             # Verify native exact parent decision, not a title or guessed
             # scope. Existing domain authority qualifies its approved meaning.
-            if not qualified_defer_source(self.reader, selected.repository, number, decision_id):
+            if not qualified_owner_decision_source(
+                self.reader, selected.repository, number, decision_id
+            ):
                 return NativeWriteResult("unknown")
 
             def observe() -> NativeWriteResult:
-                if not qualified_defer_source(
+                if not qualified_owner_decision_source(
                     self.reader, selected.repository, number, decision_id
                 ):
                     return NativeWriteResult("unknown")
@@ -1761,6 +1881,92 @@ class NativeWorkWriter:
             )
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
+
+    def withdraw_rejected_candidate(
+        self, selected: WorkSelection, *, decision_id: int
+    ) -> NativeWriteResult:
+        """Retire the exact rejected candidate, never its Work or old ref.
+
+        The trusted host authorizes this exact operation only while actual
+        affected-resource coordination excludes conflicting authorized effects
+        through the final read, close and readback. The Connector close itself
+        does not provide expected-head CAS.
+        """
+        number, pr_number, head, branch = (
+            selected.issue_number,
+            selected.pr_number,
+            selected.head,
+            selected.ref,
+        )
+        if (
+            selected.role != "lead"
+            or selected.skill not in ("openspec-explore", "openspec-change")
+            or selected.change is None
+            or number is None
+            or pr_number is None
+            or not _valid_sha(head)
+            or branch is None
+            or not _valid_branch(branch)
+            or type(decision_id) is not int
+            or decision_id <= 0
+        ):
+            return NativeWriteResult("held")
+        governance = self._read_governance()
+        if governance is None:
+            return NativeWriteResult("unknown")
+
+        def observe() -> NativeWriteResult:
+            return observe_candidate_withdrawal(
+                self.reader,
+                selected.repository,
+                number,
+                pr_number,
+                cast(str, head),
+                branch,
+                decision_id,
+                governance,
+            )
+
+        def observe_source(
+            source: tuple[CurrentGovernance, Native, CurrentEvidence],
+        ) -> NativeWriteResult:
+            result = observe()
+            facts = source[2]
+            if result.status == "absent" and (
+                (facts.pr_number, facts.head, facts.ref) != (pr_number, head, branch)
+                or facts.native_ref_sha != head
+                or facts.merged is not False
+            ):
+                return NativeWriteResult("unknown")
+            return result
+
+        params: dict[str, object] = {
+            "repository_full_name": selected.repository,
+            "pr_number": pr_number,
+            "state": "closed",
+        }
+        result = self._perform(
+            selected,
+            "update_pull_request",
+            params,
+            observe,
+            observe_source=observe_source,
+            authority_data={
+                **params,
+                "decision_id": decision_id,
+                "head": head,
+                "ref": branch,
+                "base": selected.base,
+            },
+            expected_base=governance.revision,
+            before_write=observe,
+            withdrawal_readback=RejectedCandidate(pr_number, cast(str, head), branch, decision_id),
+        )
+        if result.status == "absent" and (
+            result.response is None or result.error_kind in ("transient", "unknown")
+        ):
+            return replace(result, status="unknown")
+        return result
 
     def update_candidate_pr(
         self,
