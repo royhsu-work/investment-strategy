@@ -695,6 +695,7 @@ def current_reviews(
     def has_correction(prior: tuple[str, int, ReviewSource]) -> bool:
         if prior[2].pr_review is not None:
             return False
+        covered: set[str] = set()
         for evidence in corrections:
             if (
                 evidence.issue,
@@ -706,19 +707,13 @@ def current_reviews(
                 continue
             row = _native_bound(reader, comments, number, evidence.comment_id, evidence.body)
             if row is not None and (cast(str, row["created_at"]), evidence.comment_id) > prior[:2]:
-                # T2.1 binds a complete correction to every explicit key.
-                # A partial record cannot imply whole-comment correction.
-                # T2.2 separately develops cumulative partial reassessment.
                 report = prior[2]
                 if not report.typed:
                     if not evidence.finding_keys:
                         return True
-                elif (
-                    evidence.refers_to(report)
-                    and set(evidence.finding_keys) == report.blocking_keys
-                ):
-                    return True
-        return False
+                elif evidence.refers_to(report):
+                    covered.update(evidence.finding_keys)
+        return prior[2].typed and prior[2].blocking_keys <= covered
 
     sem_finding = (
         selected is not None and selected[2].verdict == "FINDINGS" and not has_correction(selected)
