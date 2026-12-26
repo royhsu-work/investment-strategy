@@ -345,16 +345,30 @@ class NativeWorkWriter:
             return None
         return governance, row, facts
 
-    def _depends_clear(self, governance: CurrentGovernance, number: int) -> bool:
-        comments = self.reader.comments(number)
-        blockers = declared_blockers(governance.repository, number, comments)
+    def _depends_clear(
+        self,
+        governance: CurrentGovernance,
+        number: int,
+        *,
+        dependent_source: tuple[Native, CurrentEvidence] | None = None,
+    ) -> bool:
+        declaration = _dependency_declaration(
+            governance.repository, number, self.reader.comments(number)
+        )
+        if declaration is None:
+            return True
+        blockers = parse_dependency_command(cast(str, declaration["body"]), number)
         if not blockers:
             return True
-        dependent = self.reader.issue(number)
-        if dependent is None:
-            return False
-        dependent_facts = self.reader.evidence(dependent)
-        declaration = _dependency_declaration(governance.repository, number, comments)
+        if dependent_source is None:
+            dependent = self.reader.issue(number)
+            if dependent is None:
+                return False
+            dependent_facts = self.reader.evidence(dependent)
+        else:
+            # Reuse only the affected source observed by this immediate
+            # object write, not the selection or a previous effect's facts.
+            dependent, dependent_facts = dependent_source
         for target in blockers:
             if target is None:
                 return False
@@ -1019,7 +1033,9 @@ class NativeWorkWriter:
                         or facts.head != selected.head
                     )
                 )
-                or not self._depends_clear(gov, selected.issue_number)
+                or not self._depends_clear(
+                    gov, selected.issue_number, dependent_source=(row, facts)
+                )
                 or not self.authorize(selected, row, facts, operation, {**params, **intent})
             ):
                 return NativeWriteResult("held")
@@ -1106,6 +1122,28 @@ class NativeWorkWriter:
         message: str,
         test_only: bool = False,
         integration: NativeIntegration | None = None,
+    ) -> NativeWriteResult:
+        with invocation_reads(self.reader):
+            return self._materialize_candidate(
+                selected,
+                parent=parent,
+                tree=tree,
+                files=files,
+                message=message,
+                test_only=test_only,
+                integration=integration,
+            )
+
+    def _materialize_candidate(
+        self,
+        selected: WorkSelection,
+        *,
+        parent: str,
+        tree: str,
+        files: tuple[NativeFileEdit, ...],
+        message: str,
+        test_only: bool,
+        integration: NativeIntegration | None,
     ) -> NativeWriteResult:
         branch = _candidate_branch(selected)
         if branch is None or not message.strip() or not _valid_sha(parent) or not _valid_sha(tree):
@@ -1294,6 +1332,26 @@ class NativeWorkWriter:
         commit: str,
         test_only: bool = False,
         integration: NativeIntegration | None = None,
+    ) -> NativeWriteResult:
+        with invocation_reads(self.reader):
+            return self._save_candidate(
+                selected,
+                parent=parent,
+                tree=tree,
+                commit=commit,
+                test_only=test_only,
+                integration=integration,
+            )
+
+    def _save_candidate(
+        self,
+        selected: WorkSelection,
+        *,
+        parent: str,
+        tree: str,
+        commit: str,
+        test_only: bool,
+        integration: NativeIntegration | None,
     ) -> NativeWriteResult:
         if _candidate_branch(selected) is None:
             return NativeWriteResult("held")
