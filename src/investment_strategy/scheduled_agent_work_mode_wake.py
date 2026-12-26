@@ -152,6 +152,11 @@ class ConnectorCurrentReader:
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
 
+    def review_evidence(
+        self, issue: Native
+    ) -> tuple[tuple[ReviewSource, ...], tuple[CorrectionSource, ...]]:
+        return self._review_sources(issue, self) if self._review_sources else ((), ())
+
     @contextmanager
     def immutable_reads(self) -> Iterator[None]:
         if self._objects is not None:
@@ -424,9 +429,7 @@ class ConnectorCurrentReader:
                 and facts.merged is False
                 and facts.pr_number is not None
             ):
-                reviews, corrections = (
-                    self._review_sources(issue, self) if self._review_sources else ((), ())
-                )
+                reviews, corrections = self.review_evidence(issue)
                 facts = current_reviews(self, number, facts, comments, reviews, corrections)
             if facts.merged is True and facts.identity_qualified is True:
                 from investment_strategy.scheduled_agent_archive_freshness import (
@@ -439,7 +442,7 @@ class ConnectorCurrentReader:
                 def review_sources() -> tuple[
                     tuple[ReviewSource, ...], tuple[CorrectionSource, ...]
                 ]:
-                    return self._review_sources(issue, self) if self._review_sources else ((), ())
+                    return self.review_evidence(issue)
 
                 facts = qualify_native_completion(
                     self, issue, facts, comments, review_sources, gov=gov

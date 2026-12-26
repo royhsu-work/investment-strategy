@@ -17,6 +17,7 @@ from typing import Any, Literal
 from investment_strategy.native_lead_work import LeadWork, complete_change_paths
 from investment_strategy.native_review_work import (
     CorrectionSource,
+    Finding,
     ReviewSource,
     current_quality_attempt,
     persist_correction,
@@ -413,9 +414,26 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
                 host.head,
                 phase,
                 verdict,
-                findings=("Verify negative values too.",) if verdict == "FINDINGS" else (),
+                findings=(
+                    Finding(
+                        "Return value",
+                        "Preserve negatives",
+                        "Negative behavior unproven",
+                        "src/sample.py",
+                        "Verify negative values too",
+                        "implementation",
+                    ),
+                )
+                if verdict == "FINDINGS"
+                else (),
             )
-            posted = persist_review(writer, selected, report)
+            posted = persist_review(
+                writer,
+                selected,
+                report,
+                author_source="author-source",
+                reviewer_source="independent-review-source",
+            )
             assert posted.status == "observed" and isinstance(posted.identity, int)
             host.reviews += (replace(report, comment_id=posted.identity),)
 
@@ -503,8 +521,12 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             503,
             "candidate",
             host.head,
+            finding_keys=tuple(finding.blocking_keys),
+            phase="implementation",
+            disposition="counterevidence",
+            author_source="author-source",
         )
-        posted = persist_correction(w, s, source)
+        posted = persist_correction(w, s, source, author_source="author-source")
         assert posted.status == "observed" and isinstance(posted.identity, int)
         host.corrections = (replace(source, comment_id=posted.identity),)
 

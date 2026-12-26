@@ -600,8 +600,23 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         "semantic",
         "PASS",
     )
-    assert persist_review(consumer, reviewer, replace(report, base=initial)).status == "held"
-    observed = persist_review(consumer, reviewer, report)
+    assert (
+        persist_review(
+            consumer,
+            reviewer,
+            replace(report, base=initial),
+            author_source="lead-source",
+            reviewer_source="independent-review-source",
+        ).status
+        == "held"
+    )
+    observed = persist_review(
+        consumer,
+        reviewer,
+        report,
+        author_source="lead-source",
+        reviewer_source="independent-review-source",
+    )
     assert observed.status == "observed" and isinstance(observed.identity, int)
     host.reviews = (replace(report, comment_id=observed.identity),)
     executor = manual_wake("manual", host.reader()).selected
@@ -625,7 +640,13 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     reviewer = manual_wake("manual", host.reader()).selected
     assert reviewer and reviewer.skill == "openspec-review" and reviewer.base == base
     report = replace(report, revision=archive_head)
-    observed = persist_review(consumer, reviewer, report)
+    observed = persist_review(
+        consumer,
+        reviewer,
+        report,
+        author_source="lead-source",
+        reviewer_source="independent-review-source",
+    )
     assert observed.status == "observed" and isinstance(observed.identity, int)
     host.reviews += (replace(report, comment_id=observed.identity),)
     reviewer = manual_wake("manual", host.reader()).selected
@@ -636,7 +657,13 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         reviewer_source="distinct-implementation-review",
         integration_tree=archive_expected,
     )
-    observed = persist_review(consumer, reviewer, implementation)
+    observed = persist_review(
+        consumer,
+        reviewer,
+        implementation,
+        author_source="lead-source",
+        reviewer_source="distinct-implementation-review",
+    )
     assert observed.status == "observed" and isinstance(observed.identity, int)
     host.reviews += (replace(implementation, comment_id=observed.identity),)
     executor = manual_wake("manual", host.reader()).selected

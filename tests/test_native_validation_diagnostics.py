@@ -161,7 +161,13 @@ def test_incomplete_candidate_owner_receives_exact_quality_and_preserves_complet
                 "semantic",
                 "PASS",
             )
-            posted = persist_review(writer, selected, report)
+            posted = persist_review(
+                writer,
+                selected,
+                report,
+                author_source="author-source",
+                reviewer_source="independent-source",
+            )
             assert isinstance(posted.identity, int)
             host.reviews = (replace(report, comment_id=posted.identity),)
         elif phase in ("save-red", "save-green"):
