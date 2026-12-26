@@ -197,3 +197,83 @@ def test_selected_native_typed_review_and_correction_roundtrip() -> None:
     wake("implementation-review", lambda *_: None)
     assert host.head == original
     assert len(reviews) == 1 and len(corrections) == 1
+
+
+def test_same_head_partial_corrections_preserve_unanswered_findings() -> None:
+    host, prior = _current_review_host()
+    host.reviews = host.reviews[:1]
+    author = _execution("original-implementation")
+    reviewer = _execution("independent-assessment")
+    corrector = _execution("same-head-corrector")
+    a = review.Finding(
+        "A", "Correct value", "Unproven", "src/sample.py", "Show A", "implementation"
+    )
+    b = replace(a, criterion="B", closure="Show B")
+    advisory = replace(a, criterion="C", blocking=False)
+
+    def wake(skill: str, callback: Callable[[WorkSelection, NativeWorkWriter], None]) -> None:
+        def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+            assert wake.selected is not None and wake.selected.skill == skill
+            callback(wake.selected, writer)
+
+        result = run_normal_wake(
+            "manual",
+            source_revision=host.base,
+            get=host.get,
+            execute=host.execute,
+            qualify=host.assess,
+            idle_policy=lambda _: False,
+            authorize=lambda *_: True,
+            review_sources=host.source,
+            perform=perform,
+        )
+        assert result.selected is not None and result.selected.skill == skill
+
+    def post_review(selected: WorkSelection, writer: NativeWorkWriter) -> None:
+        report = replace(
+            prior,
+            comment_id=0,
+            verdict="FINDINGS",
+            findings=(a, b, advisory),
+            author_source=author,
+            reviewer_source=reviewer,
+        )
+        posted = review.persist_review(
+            writer, selected, report, author_source=author, reviewer_source=reviewer
+        )
+        assert posted.status == "observed" and isinstance(posted.identity, int)
+        host.reviews += (replace(report, comment_id=posted.identity),)
+
+    def correct(item: review.Finding) -> Callable[[WorkSelection, NativeWorkWriter], None]:
+        def callback(selected: WorkSelection, writer: NativeWorkWriter) -> None:
+            correction = CorrectionSource(
+                0,
+                f"Exact same-head counterevidence for {item.criterion}",
+                host.reviews[-1].comment_id,
+                1,
+                503,
+                "candidate",
+                host.head,
+                (item.key,),
+                "implementation",
+                "counterevidence",
+                corrector,
+            )
+            posted = review.persist_correction(
+                writer, selected, correction, author_source=corrector
+            )
+            assert posted.status == "observed" and isinstance(posted.identity, int)
+            host.corrections += (replace(correction, comment_id=posted.identity),)
+
+        return callback
+
+    original = host.head
+    wake("implementation-review", post_review)
+    wake("implementation", correct(a))
+    # B is still unanswered; A's correction cannot dispose of it.
+    wake("implementation", correct(b))
+    assert host.head == original
+    # The two individually bound corrections now permit independent assessment,
+    # not another author correction, a dummy commit, or independent PASS.
+    wake("implementation-review", lambda *_: None)
+    assert host.head == original
