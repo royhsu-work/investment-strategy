@@ -692,7 +692,9 @@ def current_reviews(
 
     strict = False if isinstance(strict_attempt, NativeValidationDiagnostic) else strict_attempt
 
-    def has_correction(prior: tuple[str, int, ReviewSource]) -> bool:
+    def has_correction(
+        prior: tuple[str, int, ReviewSource], keys: frozenset[str] | None = None
+    ) -> bool:
         if prior[2].pr_review is not None:
             return False
         covered: set[str] = set()
@@ -713,7 +715,8 @@ def current_reviews(
                         return True
                 elif evidence.refers_to(report):
                     covered.update(evidence.finding_keys)
-        return prior[2].typed and prior[2].blocking_keys <= covered
+        required = prior[2].blocking_keys if keys is None else keys
+        return prior[2].typed and required <= covered
 
     sem_finding = (
         selected is not None and selected[2].verdict == "FINDINGS" and not has_correction(selected)
@@ -753,11 +756,13 @@ def current_reviews(
         prior = current("implementation")
     if prior is not None and prior[2].verdict == "FINDINGS":
         record = prior[2]
-        corrected = has_correction(prior)
         if record.material_question and (selected is None or selected[:2] <= prior[:2]):
-            if corrected:
+            if has_correction(prior, record.material_keys if record.typed else None):
                 return replace(facts, semantic_review_pass=False)
             return replace(facts, material_revision_required=True)
+        corrected = has_correction(
+            prior, record.blocking_keys - record.material_keys if record.typed else None
+        )
         # A new exact head is independently assessed without carrying an old
         # head finding as a progress gate. Same-head evidence can resolve the
         # author-side investigation without a dummy commit.
