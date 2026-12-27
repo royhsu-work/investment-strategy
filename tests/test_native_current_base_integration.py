@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 import subprocess
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -39,6 +39,8 @@ from tests.test_native_review_current import Host
         "lead-materialize",
         "lead-dirty-resolution",
         "lead-dirty-tree-missing",
+        "lead-dirty-tree-missing-ref-denied",
+        "save-dirty-tree-missing-ref-denied",
         "lead-current-raw-base",
         "reject-diverged-one-parent",
     ],
@@ -46,9 +48,10 @@ from tests.test_native_review_current import Host
 def test_current_linked_archive_integrates_actual_default_without_force(
     tmp_path: Path, mode: str
 ) -> None:
-    materialize = mode != "save"
-    dirty = mode.startswith("lead-dirty")
-    missing = mode == "lead-dirty-tree-missing"
+    materialize = not mode.startswith("save")
+    dirty = "-dirty" in mode
+    missing = "-tree-missing" in mode
+    denied = mode.endswith("-ref-denied")
     raw_base_current = mode in ("lead-current-raw-base", "reject-diverged-one-parent")
     executable = shutil.which("git")
     assert executable
@@ -469,6 +472,14 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             assert args["branch_name"] == branch and args["force"] is False
             assert args["expected_sha"] == git("rev-parse", f"refs/heads/{branch}")
             target = str(args["sha"])
+            if denied:
+                self.calls.append((operation, args))
+                return {
+                    "isError": True,
+                    "status": 403,
+                    "body": "Resource not accessible by integration",
+                    "headers": {"x-github-request-id": "fixture-integration-ref-denial"},
+                }
             git("merge-base", "--is-ancestor", str(args["expected_sha"]), target)
             git("update-ref", f"refs/heads/{branch}", target, str(args["expected_sha"]))
             self.calls.append((operation, args))
@@ -540,7 +551,38 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             integration=resolution,
         )
     else:
-        saved = writer.save_candidate(selected, parent=head, tree=expected, commit=commit)
+        saved = writer.save_candidate(
+            selected, parent=head, tree=expected, commit=commit, integration=resolution
+        )
+    if denied:
+        assert saved.status == "absent"
+        assert saved.response is not None
+        assert saved.response["headers"] == {
+            "x-github-request-id": "fixture-integration-ref-denial"
+        }
+        assert git("rev-parse", f"refs/heads/{branch}") == head
+        assert git("rev-parse", "refs/heads/main") == base
+        assert host.integration_visible
+        assert host.visible_blobs == set(new_blobs)
+        effects: list[dict[str, object]] = [
+            {"operation": "create_blob", "identity": next(iter(new_blobs))},
+            {"operation": "create_tree", "identity": integration},
+        ]
+        if materialize:
+            created = str(host.calls[-1][1]["sha"])
+            assert git("rev-parse", f"{created}^{{tree}}") == expected
+            effects.append({"operation": "create_commit", "identity": created})
+        assert [op for op, _ in host.calls] == [
+            *(str(effect["operation"]) for effect in effects),
+            "update_ref",
+        ]
+        observation = asdict(saved)["observation"]
+        assert isinstance(observation, dict)
+        assert observation["operation"] == "update_ref"
+        assert observation["entered"] is True
+        assert observation["authority_data"]["observed_ref"] == head
+        assert observation["authority_data"]["completed_effects"] == tuple(effects)
+        return
     assert saved.status == "observed"
     assert isinstance(saved.identity, str)
     commit = saved.identity
