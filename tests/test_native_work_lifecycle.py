@@ -10,7 +10,8 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
@@ -390,6 +391,40 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
     proposal_head = host.head
 
     def relink(s: WorkSelection, w: NativeWorkWriter) -> None:
+        path = "openspec/changes/candidate/proposal.md"
+        actual = git("rev-parse", f"{proposal_head}:{path}")
+        expected = "f" * 40
+        desired = proposal[path] + "\n"
+        intended = tree(dict(proposal_files, **{path: desired}))
+        writes = len(host.calls)
+        refused = LeadWork(w, s).persist_candidate(
+            parent=proposal_head,
+            tree=intended,
+            files=(NativeFileEdit(path, expected, desired),),
+            message="Corrected proposal",
+            title="Observation",
+            body="Refs #1",
+        )
+        assert refused.status == "held" and len(host.calls) == writes
+        assert host.ref() == proposal_head
+        observation = asdict(refused).get("observation")
+        assert observation is not None
+        assert observation["operation"] == "materialize_candidate"
+        assert observation["predicate"] == "file_preimage"
+        assert not observation["entered"]
+        assert observation["request"]["parent"] == proposal_head
+        assert observation["request"]["tree"] == intended
+        assert observation["authority_data"]["observed"] == {
+            "path": path,
+            "leaf": ("blob", "100644", actual),
+        }
+        assert observation["request"]["files"] == (
+            {
+                "path": path,
+                "expected_blob": expected,
+                "intended_content_sha256": sha256(desired.encode()).hexdigest(),
+            },
+        )
         assert (
             LeadWork(w, s).link_existing_candidate(title="Observation", body="Refs #1").status
             == "observed"
