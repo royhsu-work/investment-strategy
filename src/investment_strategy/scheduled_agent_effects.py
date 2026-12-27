@@ -436,8 +436,8 @@ class NativeWorkWriter:
                 return False
             dependent_facts = self.reader.evidence(dependent)
         else:
-            # Reuse only the affected source observed by this immediate
-            # object write, not the selection or a previous effect's facts.
+            # Reuse only the affected source observed for this qualification,
+            # not the selection or an earlier consequential effect's facts.
             dependent, dependent_facts = dependent_source
         for target in blockers:
             if target is None:
@@ -956,6 +956,7 @@ class NativeWorkWriter:
         changed: tuple[str, ...],
         test_only: bool,
         completed_effects: list[dict[str, object]],
+        prepared: tuple[Native, CurrentEvidence],
     ) -> NativeWriteResult:
         if not preimage.pending_edits:
             return NativeWriteResult("observed", preimage.tree)
@@ -974,7 +975,7 @@ class NativeWorkWriter:
         for edit in preimage.pending_edits:
             if edit.content is not None and edit.after is not None:
                 result = self._ensure_blob(
-                    selected, edit.after[2], edit.content, intent, completed_effects
+                    selected, edit.after[2], edit.content, intent, completed_effects, prepared
                 )
                 if result.status != "observed":
                     return result
@@ -998,6 +999,7 @@ class NativeWorkWriter:
                 "tree_elements": elements,
             },
             intent,
+            prepared,
         )
         if result.status == "held":
             return result
@@ -1118,33 +1120,38 @@ class NativeWorkWriter:
             ):
                 raise ValueError("candidate outside permitted scope")
 
+    def _prepare_candidate_objects(
+        self,
+        selected: WorkSelection,
+        expected_base: str,
+        integration_base: str | None,
+    ) -> tuple[Native, CurrentEvidence] | None:
+        """Qualify the finite validated candidate preparation, not publication."""
+        source = self._source(selected)
+        if source is None or selected.issue_number is None:
+            return None
+        gov, row, facts = source
+        if (
+            gov.revision != expected_base
+            or facts.human_decision_clear is not True
+            or (integration_base is not None and facts.head != selected.head)
+            or not self._depends_clear(gov, selected.issue_number, dependent_source=(row, facts))
+        ):
+            return None
+        return row, facts
+
     def _object_write(
         self,
         selected: WorkSelection,
         operation: str,
         params: dict[str, object],
         intent: Native,
+        prepared: tuple[Native, CurrentEvidence],
     ) -> NativeWriteResult:
-        """Immutable object write, not a mutable ref effect or a permission probe."""
+        """Check the exact prepared payload; immutable construction cannot move a ref."""
         try:
-            source = self._source(selected)
-            if source is None or selected.issue_number is None:
-                return NativeWriteResult("held")
-            gov, row, facts = source
-            if (
-                facts.human_decision_clear is not True
-                or (
-                    intent.get("integration_base") is not None
-                    and (
-                        intent.get("integration_base") != gov.revision
-                        or facts.head != selected.head
-                    )
-                )
-                or not self._depends_clear(
-                    gov, selected.issue_number, dependent_source=(row, facts)
-                )
-                or not self.authorize(selected, row, facts, operation, {**params, **intent})
-            ):
+            row, facts = prepared
+            if not self.authorize(selected, row, facts, operation, {**params, **intent}):
                 return NativeWriteResult("held")
             response = self.execute(operation, params)
         except (OSError, ValueError):
@@ -1164,6 +1171,7 @@ class NativeWorkWriter:
         content: str,
         intent: Native,
         completed_effects: list[dict[str, object]],
+        prepared: tuple[Native, CurrentEvidence],
     ) -> NativeWriteResult:
         def matches() -> bool:
             value = self.reader.read_object(f"/git/blobs/{sha}")
@@ -1184,6 +1192,7 @@ class NativeWorkWriter:
             "create_blob",
             {"repository_full_name": selected.repository, "content": content, "encoding": "utf-8"},
             intent,
+            prepared,
         )
         if result.status == "held":
             return result
@@ -1376,6 +1385,9 @@ class NativeWorkWriter:
                 selected, branch, current
             ):
                 return NativeWriteResult("held")
+            prepared = self._prepare_candidate_objects(selected, gov.revision, integration_base)
+            if prepared is None:
+                return NativeWriteResult("held")
             if preimage is not None and integration_base is not None:
                 ready = self._materialize_integration_preimage(
                     selected,
@@ -1386,6 +1398,7 @@ class NativeWorkWriter:
                     changed,
                     test_only,
                     completed_effects,
+                    prepared,
                 )
                 if ready.status != "observed":
                     return ready
@@ -1414,7 +1427,9 @@ class NativeWorkWriter:
                     tree_elements.append(entry)
             else:
                 for sha, content in blobs.items():
-                    result = self._ensure_blob(selected, sha, content, intent, completed_effects)
+                    result = self._ensure_blob(
+                        selected, sha, content, intent, completed_effects, prepared
+                    )
                     last_response = result.response
                     if result.status != "observed":
                         return result
@@ -1431,6 +1446,7 @@ class NativeWorkWriter:
                         "tree_elements": tree_elements,
                     },
                     intent,
+                    prepared,
                 )
                 last_response = result.response
                 if result.status == "held":
@@ -1462,7 +1478,7 @@ class NativeWorkWriter:
             }
             if integration_base is not None:
                 params["additional_parent_shas"] = [integration_base]
-            result = self._object_write(selected, "create_commit", params, intent)
+            result = self._object_write(selected, "create_commit", params, intent, prepared)
             last_response = result.response
             if result.status != "observed" or not isinstance(result.identity, str):
                 # A lost commit response cannot prove an unattached object SHA.
@@ -1533,7 +1549,12 @@ class NativeWorkWriter:
             if isinstance(checked, NativeWriteResult):
                 return checked
             changes, integration_base, preimage = checked
-            if preimage is not None and integration_base is not None:
+            if preimage is not None and integration_base is not None and preimage.pending_edits:
+                prepared = self._prepare_candidate_objects(
+                    selected, integration_base, integration_base
+                )
+                if prepared is None:
+                    return NativeWriteResult("held")
                 ready = self._materialize_integration_preimage(
                     selected,
                     parent,
@@ -1543,6 +1564,7 @@ class NativeWorkWriter:
                     changes,
                     test_only,
                     completed_effects,
+                    prepared,
                 )
                 if ready.status != "observed":
                     return ready
