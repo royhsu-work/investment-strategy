@@ -76,6 +76,6 @@ def test_openspec_actions_consume_singular_current_boundary_in_phase_order() -> 
         assert "remove -> reuse -> consolidate -> existing ownership layer" in procedure
     assert owner in review
     assert "current requirement, concrete safety property, or demonstrated failure mode" in review
-    assert "not a competing authority" in review
+    assert "agents/proportionality.md" in review
     assert "approved scope and material decisions before authoring" in change
     assert "exact material research gap" in explore
