@@ -4,7 +4,7 @@ Each checkbox is an independently verifiable project outcome. Apply the configur
 
 ## 1. Localizable native validation failure (G1; R2/R4; D1)
 
-- [ ] 1.1 A selected Work identifies the exact failed native validation obligation and its lawful correcting owner. Acceptance: the selected owner receives qualified Strict/Quality diagnostics; product failure is distinguished from static/setup failure, pending and unqualified evidence, including on an incomplete test-only candidate. A corrected revision can qualify on actual applicable passing evidence without implying premature completion.
+- [x] 1.1 A selected Work identifies the exact failed native validation obligation and its lawful correcting owner. Acceptance: the selected owner receives qualified Strict/Quality diagnostics; product failure is distinguished from static/setup failure, pending and unqualified evidence, including on an incomplete test-only candidate. A corrected revision can qualify on actual applicable passing evidence without implying premature completion.
 
 ## 2. Individually addressable review correction (G2; R1/R3; D2)
 
