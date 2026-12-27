@@ -119,6 +119,48 @@ class NativeFileEdit:
     content: str | None
 
 
+def candidate_file_request(files: tuple[NativeFileEdit, ...]) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {
+            "path": item.path,
+            "expected_blob": item.expected_blob,
+            "intended_content_sha256": (
+                hashlib.sha256(item.content.encode()).hexdigest()
+                if item.content is not None
+                else None
+            ),
+        }
+        for item in files
+    )
+
+
+def candidate_refusal(
+    selected: WorkSelection,
+    operation: str,
+    predicate: str,
+    request: Mapping[str, object],
+    authority_data: Mapping[str, object],
+    *,
+    result: NativeWriteResult | None = None,
+    entered: bool = False,
+) -> NativeWriteResult:
+    """Preserve established local facts on the existing public return contract."""
+    return replace(
+        result if result is not None else NativeWriteResult("held"),
+        observation=NativeWriteObservation(
+            operation=operation,
+            predicate=predicate,
+            entered=entered,
+            request=request,
+            authority_data={
+                "selected": asdict(selected),
+                "branch": _candidate_branch(selected),
+                **authority_data,
+            },
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class NativeTreeEdit:
     """Exact immutable Git leaf delta; optional bytes for a newly merged blob."""
@@ -514,11 +556,21 @@ class NativeWorkWriter:
             response = self.execute(operation, parameters)
         try:
             result = observe()
-            kind = (
-                connector_failure(response)[0]
-                if response is not None and response.get("isError") is True
-                else None
-            )
+            kind = None
+            if response is not None and response.get("isError") is True:
+                diagnostic = response
+                body = response.get("body")
+                if (
+                    operation in ("create_branch", "update_ref")
+                    and isinstance(body, str)
+                    and body
+                    and not body.lstrip().startswith(("{", "[", '"'))
+                ):
+                    # The native ref response may expose the diagnostic as
+                    # plain text. Normalize only this classifier input; retain
+                    # the original response and its request identity unchanged.
+                    diagnostic = {**response, "body": {"message": body}}
+                kind = connector_failure(diagnostic)[0]
             if (
                 result.status == "absent"
                 and response is not None
@@ -635,10 +687,24 @@ class NativeWorkWriter:
         commit: str,
         test_only: bool,
         integration: NativeIntegration | None,
-    ) -> tuple[tuple[str, ...], str | None, _IntegrationPreimage | None]:
+    ) -> tuple[tuple[str, ...], str | None, _IntegrationPreimage | None] | NativeWriteResult:
         if not all(_valid_sha(value) for value in (parent, tree, commit)):
             raise ValueError("invalid candidate identity")
         revision = self.reader.read_object(f"/git/commits/{commit}")
+        actual_tree = revision.get("tree")
+        if (
+            revision.get("sha") == commit
+            and isinstance(actual_tree, Mapping)
+            and _valid_sha(actual_tree.get("sha"))
+            and actual_tree["sha"] != tree
+        ):
+            return candidate_refusal(
+                selected,
+                "save_candidate",
+                "candidate_commit_tree",
+                {"parent": parent, "tree": tree, "commit": commit, "test_only": test_only},
+                {"observed": {"tree": actual_tree["sha"]}},
+            )
         previous = self.reader.read_object(f"/git/commits/{parent}")
         parent_tree = previous.get("tree")
         if (
@@ -1162,6 +1228,7 @@ class NativeWorkWriter:
             return NativeWriteResult("held")
         repo = selected.repository
         last_response: Native | None = None
+        completed_effects: list[dict[str, object]] = []
         try:
             gov = self.reader.governance()
             current = self._branch_head(branch)
@@ -1209,38 +1276,22 @@ class NativeWorkWriter:
                     or existing is not None
                     and existing[:2] != ("blob", "100644")
                 ):
-                    return NativeWriteResult(
-                        "held",
-                        observation=NativeWriteObservation(
-                            operation="materialize_candidate",
-                            predicate="file_preimage",
-                            entered=False,
-                            request={
-                                "parent": parent,
-                                "tree": tree,
-                                "files": tuple(
-                                    {
-                                        "path": item.path,
-                                        "expected_blob": item.expected_blob,
-                                        "intended_content_sha256": (
-                                            hashlib.sha256(item.content.encode()).hexdigest()
-                                            if item.content is not None
-                                            else None
-                                        ),
-                                    }
-                                    for item in files
-                                ),
-                                "message": message,
-                                "test_only": test_only,
-                            },
-                            authority_data={
-                                "selected": asdict(selected),
-                                "branch": branch,
-                                "observed_ref": current,
-                                "preimage_tree": old_tree,
-                                "observed": {"path": edit.path, "leaf": existing},
-                            },
-                        ),
+                    return candidate_refusal(
+                        selected,
+                        "materialize_candidate",
+                        "file_preimage",
+                        {
+                            "parent": parent,
+                            "tree": tree,
+                            "files": candidate_file_request(files),
+                            "message": message,
+                            "test_only": test_only,
+                        },
+                        {
+                            "observed_ref": current,
+                            "preimage_tree": old_tree,
+                            "observed": {"path": edit.path, "leaf": existing},
+                        },
                     )
                 if edit.content is None:
                     if existing is None:
@@ -1293,6 +1344,10 @@ class NativeWorkWriter:
                 )
                 if ready.status != "observed":
                     return ready
+                if ready.response is not None:
+                    completed_effects.append(
+                        {"operation": "create_tree", "identity": ready.identity}
+                    )
             intent = {
                 "branch": branch,
                 "parent": parent,
@@ -1322,6 +1377,9 @@ class NativeWorkWriter:
                     last_response = result.response
                     if result.status != "observed":
                         return result
+                    if result.response is not None:
+                        completed_effects.append({"operation": "create_blob", "identity": sha})
+            tree_entered = False
             try:
                 observed_tree = self._tree(tree)
             except (OSError, ValueError):
@@ -1341,8 +1399,11 @@ class NativeWorkWriter:
                 if result.identity not in (None, tree):
                     return NativeWriteResult("unknown", response=result.response)
                 observed_tree = self._tree(tree)
+                tree_entered = result.response is not None
             if observed_tree != expected:
                 return NativeWriteResult("unknown")
+            if tree_entered:
+                completed_effects.append({"operation": "create_tree", "identity": tree})
             if preimage is None:
                 for sha, content in blobs.items():
                     value = self.reader.read_object(f"/git/blobs/{sha}")
@@ -1375,11 +1436,13 @@ class NativeWorkWriter:
                 native, commit, parent, tree, integration_base
             ):
                 return NativeWriteResult("unknown", response=result.response)
+            completed_effects.append({"operation": "create_commit", "identity": commit})
             return self._save_candidate_ref(
                 selected,
                 parent=parent,
                 tree=tree,
                 commit=commit,
+                completed_effects=tuple(completed_effects),
                 test_only=test_only,
                 changes=changed,
                 integration_base=integration_base,
@@ -1422,9 +1485,12 @@ class NativeWorkWriter:
         if _candidate_branch(selected) is None:
             return NativeWriteResult("held")
         try:
-            changes, integration_base, preimage = self._candidate_changes(
+            checked = self._candidate_changes(
                 selected, parent, tree, commit, test_only, integration
             )
+            if isinstance(checked, NativeWriteResult):
+                return checked
+            changes, integration_base, preimage = checked
             if preimage is not None and integration_base is not None:
                 ready = self._materialize_integration_preimage(
                     selected, parent, integration_base, preimage, integration, changes, test_only
@@ -1458,6 +1524,7 @@ class NativeWorkWriter:
         integration_base: str | None = None,
         integrated_tree: str | None = None,
         integration: NativeIntegration | None = None,
+        completed_effects: tuple[dict[str, object], ...] = (),
     ) -> NativeWriteResult:
         """Advance only the affected ref after actual immutable object qualification."""
         branch = _candidate_branch(selected)
@@ -1515,7 +1582,7 @@ class NativeWorkWriter:
         operation = "create_branch" if existing is None else "update_ref"
         if operation == "update_ref":
             params.update(expected_sha=existing, force=False)
-        return self._perform(
+        result = self._perform(
             selected,
             operation,
             params,
@@ -1532,6 +1599,24 @@ class NativeWorkWriter:
             },
             expected_base=governance.revision,
         )
+        if result.status == "absent" and result.error_kind in ("access", "policy"):
+            # _perform entered the primitive; its observed absence includes
+            # the existing exact ref protection and unchanged affected target.
+            return candidate_refusal(
+                selected,
+                operation,
+                "explicit_negative_response",
+                params,
+                {
+                    "parent": parent,
+                    "tree": tree,
+                    "observed_ref": existing,
+                    "completed_effects": completed_effects,
+                },
+                result=result,
+                entered=True,
+            )
+        return result
 
     def _candidate_pr_target(
         self,

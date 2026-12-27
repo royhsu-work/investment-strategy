@@ -456,11 +456,18 @@ def current_authoring_config(source: Callable[[str, str], str], revision: str) -
     return config
 
 
+def _missing_required_change_paths(paths: Mapping[str, str], change: str) -> tuple[str, ...]:
+    prefix = f"openspec/changes/{change}/"
+    return tuple(
+        prefix + name
+        for name in ("proposal.md", "design.md", "tasks.md")
+        if not paths.get(prefix + name, "").strip()
+    )
+
+
 def complete_change_paths(paths: Mapping[str, str], change: str) -> bool:
     prefix = f"openspec/changes/{change}/"
-    if not all(
-        paths.get(prefix + name, "").strip() for name in ("proposal.md", "design.md", "tasks.md")
-    ):
+    if _missing_required_change_paths(paths, change):
         return False
     specs = [
         body
@@ -551,11 +558,13 @@ class LeadWork:
         """Withdraw only the exact candidate under the existing writer's authority."""
         return self.writer.withdraw_rejected_candidate(self.selected, decision_id=decision_id)
 
-    def _candidate_context(self, parent: str, files: tuple[NativeFileEdit, ...]) -> bool:
+    def _candidate_context(
+        self, parent: str, files: tuple[NativeFileEdit, ...]
+    ) -> tuple[bool, tuple[str, ...]]:
         reader = self.writer.reader
         source = getattr(reader, "read_source", None)
         if not callable(source) or self.selected.change is None:
-            return False
+            return False, ()
         gov = reader.governance()
         current_authoring_config(source, gov.revision)
         commit = reader.read_object(f"/git/commits/{parent}")
@@ -565,7 +574,7 @@ class LeadWork:
             or not isinstance(tree, Mapping)
             or not isinstance(tree.get("sha"), str)
         ):
-            return False
+            return False, ()
         known_paths = self.writer._tree(cast(str, tree["sha"]))
         prefix = f"openspec/changes/{self.selected.change}/"
         edits = {item.path: item.content for item in files}
@@ -590,13 +599,13 @@ class LeadWork:
                     for relative in contents
                 }
         if not complete_change_paths(paths, self.selected.change):
-            return False
+            return False, _missing_required_change_paths(paths, self.selected.change)
         # Read canonical input for every affected existing capability from
         # the actual current default tree. New ones have no canonical baseline.
         base_commit = reader.read_object(f"/git/commits/{gov.revision}")
         base_tree = base_commit.get("tree")
         if not isinstance(base_tree, Mapping) or not isinstance(base_tree.get("sha"), str):
-            return False
+            return False, ()
         base_paths = (
             known_paths
             if gov.revision == parent
@@ -607,7 +616,7 @@ class LeadWork:
                 canonical = "openspec/" + path.removeprefix(prefix)
                 if canonical in base_paths:
                     source(gov.revision, canonical)
-        return True
+        return True, ()
 
     def link_existing_candidate(self, *, title: str, body: str) -> NativeWriteResult:
         """Resume a physically persisted branch whose linked Draft was not observed."""
@@ -621,7 +630,8 @@ class LeadWork:
         ):
             return NativeWriteResult("held")
         try:
-            if not self._candidate_context(self.selected.head, ()):
+            complete, _ = self._candidate_context(self.selected.head, ())
+            if not complete:
                 return NativeWriteResult("held")
         except (ValueError, OSError, yaml.YAMLError):
             return NativeWriteResult("unknown")
@@ -649,14 +659,34 @@ class LeadWork:
         Strict and independent semantic review remain separate actual evidence;
         this method never claims either from a successful candidate write.
         """
-        from investment_strategy.scheduled_agent_effects import NativeWriteResult
+        from investment_strategy.scheduled_agent_effects import (
+            NativeWriteResult,
+            candidate_file_request,
+            candidate_refusal,
+        )
 
         if not self._owns_authoring() or self.selected.skill != "openspec-change":
             return NativeWriteResult("held")
         if self.selected.change is None:
             return NativeWriteResult("held")
         try:
-            if not self._candidate_context(parent, files):
+            complete, missing_paths = self._candidate_context(parent, files)
+            if not complete:
+                if missing_paths:
+                    return candidate_refusal(
+                        self.selected,
+                        "persist_candidate",
+                        "candidate_context",
+                        {
+                            "parent": parent,
+                            "tree": tree,
+                            "files": candidate_file_request(files),
+                            "message": message,
+                            "title": title,
+                            "body": body,
+                        },
+                        {"observed": {"missing_paths": missing_paths}},
+                    )
                 return NativeWriteResult("held")
         except (ValueError, OSError, yaml.YAMLError):
             return NativeWriteResult("unknown")
