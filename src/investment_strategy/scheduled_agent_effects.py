@@ -110,6 +110,22 @@ class NativeWriteResult:
     error_kind: str | None = None
     evidence_ids: tuple[int, ...] = ()
     observation: NativeWriteObservation | None = None
+    # Verified effects from this call, even when the next effect is held or unknown.
+    completed_effects: tuple[dict[str, object], ...] = ()
+
+
+def with_completed_effects(
+    result: NativeWriteResult, effects: tuple[dict[str, object], ...]
+) -> NativeWriteResult:
+    """Carry observed partial effects through the existing result and refusal packet."""
+    completed = effects + result.completed_effects
+    observation = result.observation
+    if observation is not None and (completed or "completed_effects" in observation.authority_data):
+        observation = replace(
+            observation,
+            authority_data={**observation.authority_data, "completed_effects": completed},
+        )
+    return replace(result, completed_effects=completed, observation=observation)
 
 
 @dataclass(frozen=True)
@@ -579,7 +595,16 @@ class NativeWorkWriter:
                 # A reported success contradicts an absent postcondition.
                 # Do not replay a potentially delayed or reversed write.
                 result = NativeWriteResult("unknown")
-            return replace(result, response=response, error_kind=kind)
+            result = replace(result, response=response, error_kind=kind)
+            if result.status == "observed" and operation in (
+                "create_branch",
+                "update_ref",
+                "create_pull_request",
+            ):
+                return with_completed_effects(
+                    result, ({"operation": operation, "identity": result.identity},)
+                )
+            return result
         except (OSError, ValueError):
             return NativeWriteResult("unknown", response=response)
 
@@ -930,6 +955,7 @@ class NativeWorkWriter:
         integration: NativeIntegration | None,
         changed: tuple[str, ...],
         test_only: bool,
+        completed_effects: list[dict[str, object]],
     ) -> NativeWriteResult:
         if not preimage.pending_edits:
             return NativeWriteResult("observed", preimage.tree)
@@ -947,7 +973,9 @@ class NativeWorkWriter:
         elements = []
         for edit in preimage.pending_edits:
             if edit.content is not None and edit.after is not None:
-                result = self._ensure_blob(selected, edit.after[2], edit.content, intent)
+                result = self._ensure_blob(
+                    selected, edit.after[2], edit.content, intent, completed_effects
+                )
                 if result.status != "observed":
                     return result
             entry = edit.after or edit.before
@@ -981,6 +1009,7 @@ class NativeWorkWriter:
                 return NativeWriteResult("unknown", response=result.response)
         except (OSError, ValueError):
             return NativeWriteResult("unknown", response=result.response)
+        completed_effects.append({"operation": "create_tree", "identity": preimage.tree})
         return NativeWriteResult("observed", preimage.tree, result.response)
 
     @staticmethod
@@ -1129,7 +1158,12 @@ class NativeWorkWriter:
         )
 
     def _ensure_blob(
-        self, selected: WorkSelection, sha: str, content: str, intent: Native
+        self,
+        selected: WorkSelection,
+        sha: str,
+        content: str,
+        intent: Native,
+        completed_effects: list[dict[str, object]],
     ) -> NativeWriteResult:
         def matches() -> bool:
             value = self.reader.read_object(f"/git/blobs/{sha}")
@@ -1158,6 +1192,7 @@ class NativeWorkWriter:
                 return NativeWriteResult("unknown", response=result.response)
         except (OSError, ValueError):
             return NativeWriteResult("unknown", response=result.response)
+        completed_effects.append({"operation": "create_blob", "identity": sha})
         return NativeWriteResult("observed", sha, result.response)
 
     def _remaining_candidate(
@@ -1202,7 +1237,8 @@ class NativeWorkWriter:
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
         with invocation_reads(self.reader):
-            return self._materialize_candidate(
+            completed_effects: list[dict[str, object]] = []
+            result = self._materialize_candidate(
                 selected,
                 parent=parent,
                 tree=tree,
@@ -1210,7 +1246,9 @@ class NativeWorkWriter:
                 message=message,
                 test_only=test_only,
                 integration=integration,
+                completed_effects=completed_effects,
             )
+            return with_completed_effects(result, tuple(completed_effects))
 
     def _materialize_candidate(
         self,
@@ -1222,13 +1260,13 @@ class NativeWorkWriter:
         message: str,
         test_only: bool,
         integration: NativeIntegration | None,
+        completed_effects: list[dict[str, object]],
     ) -> NativeWriteResult:
         branch = _candidate_branch(selected)
         if branch is None or not message.strip() or not _valid_sha(parent) or not _valid_sha(tree):
             return NativeWriteResult("held")
         repo = selected.repository
         last_response: Native | None = None
-        completed_effects: list[dict[str, object]] = []
         try:
             gov = self.reader.governance()
             current = self._branch_head(branch)
@@ -1340,14 +1378,17 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
             if preimage is not None and integration_base is not None:
                 ready = self._materialize_integration_preimage(
-                    selected, parent, integration_base, preimage, integration, changed, test_only
+                    selected,
+                    parent,
+                    integration_base,
+                    preimage,
+                    integration,
+                    changed,
+                    test_only,
+                    completed_effects,
                 )
                 if ready.status != "observed":
                     return ready
-                if ready.response is not None:
-                    completed_effects.append(
-                        {"operation": "create_tree", "identity": ready.identity}
-                    )
             intent = {
                 "branch": branch,
                 "parent": parent,
@@ -1373,12 +1414,10 @@ class NativeWorkWriter:
                     tree_elements.append(entry)
             else:
                 for sha, content in blobs.items():
-                    result = self._ensure_blob(selected, sha, content, intent)
+                    result = self._ensure_blob(selected, sha, content, intent, completed_effects)
                     last_response = result.response
                     if result.status != "observed":
                         return result
-                    if result.response is not None:
-                        completed_effects.append({"operation": "create_blob", "identity": sha})
             tree_entered = False
             try:
                 observed_tree = self._tree(tree)
@@ -1399,7 +1438,7 @@ class NativeWorkWriter:
                 if result.identity not in (None, tree):
                     return NativeWriteResult("unknown", response=result.response)
                 observed_tree = self._tree(tree)
-                tree_entered = result.response is not None
+                tree_entered = True
             if observed_tree != expected:
                 return NativeWriteResult("unknown")
             if tree_entered:
@@ -1442,7 +1481,6 @@ class NativeWorkWriter:
                 parent=parent,
                 tree=tree,
                 commit=commit,
-                completed_effects=tuple(completed_effects),
                 test_only=test_only,
                 changes=changed,
                 integration_base=integration_base,
@@ -1463,14 +1501,17 @@ class NativeWorkWriter:
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
         with invocation_reads(self.reader):
-            return self._save_candidate(
+            completed_effects: list[dict[str, object]] = []
+            result = self._save_candidate(
                 selected,
                 parent=parent,
                 tree=tree,
                 commit=commit,
                 test_only=test_only,
                 integration=integration,
+                completed_effects=completed_effects,
             )
+            return with_completed_effects(result, tuple(completed_effects))
 
     def _save_candidate(
         self,
@@ -1481,6 +1522,7 @@ class NativeWorkWriter:
         commit: str,
         test_only: bool,
         integration: NativeIntegration | None,
+        completed_effects: list[dict[str, object]],
     ) -> NativeWriteResult:
         if _candidate_branch(selected) is None:
             return NativeWriteResult("held")
@@ -1493,7 +1535,14 @@ class NativeWorkWriter:
             changes, integration_base, preimage = checked
             if preimage is not None and integration_base is not None:
                 ready = self._materialize_integration_preimage(
-                    selected, parent, integration_base, preimage, integration, changes, test_only
+                    selected,
+                    parent,
+                    integration_base,
+                    preimage,
+                    integration,
+                    changes,
+                    test_only,
+                    completed_effects,
                 )
                 if ready.status != "observed":
                     return ready
@@ -1524,7 +1573,6 @@ class NativeWorkWriter:
         integration_base: str | None = None,
         integrated_tree: str | None = None,
         integration: NativeIntegration | None = None,
-        completed_effects: tuple[dict[str, object], ...] = (),
     ) -> NativeWriteResult:
         """Advance only the affected ref after actual immutable object qualification."""
         branch = _candidate_branch(selected)
@@ -1611,7 +1659,7 @@ class NativeWorkWriter:
                     "parent": parent,
                     "tree": tree,
                     "observed_ref": existing,
-                    "completed_effects": completed_effects,
+                    "completed_effects": (),
                 },
                 result=result,
                 entered=True,

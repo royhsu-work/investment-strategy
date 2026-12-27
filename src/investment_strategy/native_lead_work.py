@@ -663,6 +663,7 @@ class LeadWork:
             NativeWriteResult,
             candidate_file_request,
             candidate_refusal,
+            with_completed_effects,
         )
 
         if not self._owns_authoring() or self.selected.skill != "openspec-change":
@@ -703,10 +704,11 @@ class LeadWork:
         if self.selected.pr_number is not None:
             # The writer verified actual current PR head during the ref write.
             return saved
-        return self.writer.candidate_pr(
+        linked = self.writer.candidate_pr(
             self.selected,
             head=saved.identity,
             base=self.selected.base or self.selected.revision,
             title=title,
             body=body,
         )
+        return with_completed_effects(linked, saved.completed_effects)
