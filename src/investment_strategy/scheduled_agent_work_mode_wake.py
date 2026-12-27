@@ -626,6 +626,10 @@ def run_normal_wake(
     runs once with exact pinned Role/Skill and can only qualify the selected
     source, including legal same-Issue Change activation. A subsequent wake
     re-observes actual results; no successor, generic receipt or state write.
+    The host qualifier supplies candidate_refusal only from exact, source-qualified
+    and currently applicable definitive refusal evidence, never from an uncertain
+    effect or an unverified comment. The selected callback receives that result
+    unchanged; fresh writer authority still applies to any correction.
     """
     from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 
