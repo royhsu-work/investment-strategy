@@ -10,7 +10,8 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
@@ -120,6 +121,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             self.merge_sha: str | None = None
             self.ci: dict[str, str] = {}
             self.link_attempts = 0
+            self.deny_ref = False
 
         def ref(self) -> str | None:
             try:
@@ -274,6 +276,14 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             if operation in ("create_branch", "update_ref"):
                 sha = str(args["sha"])
                 before = self.ref()
+                if self.deny_ref:
+                    self.calls.append((operation, args))
+                    return {
+                        "isError": True,
+                        "status": 403,
+                        "body": "Resource not accessible by integration",
+                        "headers": {"x-github-request-id": "fixture-ref-denial"},
+                    }
                 if operation == "update_ref":
                     assert before == args["expected_sha"] and args["force"] is False
                 git("update-ref", "refs/heads/agent/candidate", sha, before or "0" * 40)
@@ -372,10 +382,51 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
     proposal_files = dict(base_files, **proposal)
     proposal_tree = tree(proposal_files)
 
+    refusal_observations: list[tuple[str, object]] = []
+
     def author(selected: WorkSelection, writer: NativeWorkWriter) -> None:
         lead = LeadWork(writer, selected)
         bound = lead.activate(before=str(host.rows[0]["body"]), change="candidate")
         assert bound
+        edits = tuple(NativeFileEdit(p, None, c) for p, c in proposal.items())
+        missing_path = "openspec/changes/candidate/proposal.md"
+        writes = len(host.calls)
+        incomplete = LeadWork(writer, bound).persist_candidate(
+            parent=initial,
+            tree=proposal_tree,
+            files=tuple(edit for edit in edits if edit.path != missing_path),
+            message="Incomplete proposal",
+            title="Observation",
+            body="Refs #1",
+        )
+        assert incomplete.status == "held" and len(host.calls) == writes and host.ref() is None
+        refusal_observations.append(("lead", asdict(incomplete)["observation"]))
+
+        # The exact tree already exists, but the candidate commit is genuinely
+        # created by this request. A protected, explicit permission refusal at
+        # ref creation cannot erase that observed earlier immutable effect.
+        host.deny_ref = True
+        denied = LeadWork(writer, bound).persist_candidate(
+            parent=initial,
+            tree=proposal_tree,
+            files=edits,
+            message="Ref refused candidate",
+            title="Observation",
+            body="Refs #1",
+        )
+        host.deny_ref = False
+        assert denied.status != "observed" and host.ref() is None
+        assert [operation for operation, _ in host.calls[writes:]] == [
+            "create_commit",
+            "create_branch",
+        ]
+        denied_commit = str(host.calls[-1][1]["sha"])
+        assert git("rev-parse", f"{denied_commit}^{{tree}}") == proposal_tree
+        assert denied.response is not None
+        assert denied.response["body"] == "Resource not accessible by integration"
+        assert denied.response["headers"] == {"x-github-request-id": "fixture-ref-denial"}
+        refusal_observations.append(("primitive", asdict(denied)["observation"]))
+
         saved = LeadWork(writer, bound).persist_candidate(
             parent=initial,
             tree=proposal_tree,
@@ -385,12 +436,17 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             body="Refs #1",
         )
         assert saved.status == "absent" and host.ref() == host.head and not host.linked
+        # The existing later lost PR reply is not an independently attributable
+        # definitive primitive refusal simply because no linked PR is visible.
+        assert saved.response is not None and saved.response["status"] == 503
+        assert saved.observation is None
 
     wake("openspec-change", author)
     proposal_head = host.head
 
     def relink(s: WorkSelection, w: NativeWorkWriter) -> None:
         path = "openspec/changes/candidate/proposal.md"
+        actual = git("rev-parse", f"{proposal_head}:{path}")
         expected = "f" * 40
         desired = proposal[path] + "\n"
         intended = tree(dict(proposal_files, **{path: desired}))
@@ -405,6 +461,24 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         )
         assert refused.status == "held" and len(host.calls) == writes
         assert host.ref() == proposal_head
+        observation = asdict(refused).get("observation")
+        assert observation is not None
+        assert observation["operation"] == "materialize_candidate"
+        assert observation["predicate"] == "file_preimage"
+        assert not observation["entered"]
+        assert observation["request"]["parent"] == proposal_head
+        assert observation["request"]["tree"] == intended
+        assert observation["authority_data"]["observed"] == {
+            "path": path,
+            "leaf": ("blob", "100644", actual),
+        }
+        assert observation["request"]["files"] == (
+            {
+                "path": path,
+                "expected_blob": expected,
+                "intended_content_sha256": sha256(desired.encode()).hexdigest(),
+            },
+        )
         assert (
             LeadWork(w, s).link_existing_candidate(title="Observation", body="Refs #1").status
             == "observed"
@@ -474,7 +548,56 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             == "observed"
         )
 
-    wake("implementation", lambda s, w: save(s, w, red_sha, red_tree, True))
+    def save_red(s: WorkSelection, w: NativeWorkWriter) -> None:
+        writes = len(host.calls)
+        # Same correct commit and parent, deliberately incorrect requested tree.
+        mismatch = w.save_candidate(
+            s, parent=host.head, tree=proposal_tree, commit=red_sha, test_only=True
+        )
+        assert mismatch.status != "observed" and len(host.calls) == writes
+        assert host.ref() == proposal_head
+        refusal_observations.append(("save", asdict(mismatch)["observation"]))
+        save(s, w, red_sha, red_tree, True)
+
+    wake("implementation", save_red)
+
+    # One shared caller-return contract across the three actual boundaries;
+    # assert after all requests and the original safety/positive controls ran.
+    assert [boundary for boundary, _ in refusal_observations] == ["lead", "primitive", "save"]
+    lead_observation, primitive_observation, save_observation = [
+        value for _, value in refusal_observations
+    ]
+    assert isinstance(lead_observation, dict), "Lead preflight missing exact refusal observation"
+    assert lead_observation["operation"] == "persist_candidate"
+    assert lead_observation["predicate"] == "candidate_context"
+    assert lead_observation["entered"] is False
+    assert lead_observation["request"]["parent"] == initial
+    assert lead_observation["request"]["tree"] == proposal_tree
+    assert (
+        "openspec/changes/candidate/proposal.md"
+        in lead_observation["authority_data"]["observed"]["missing_paths"]
+    )
+
+    assert isinstance(primitive_observation, dict), "primitive denial missing refusal observation"
+    assert primitive_observation["operation"] == "create_branch"
+    assert primitive_observation["predicate"]
+    assert primitive_observation["entered"] is True
+    assert primitive_observation["request"]["branch_name"] == "agent/candidate"
+    refused_commit = primitive_observation["request"]["sha"]
+    assert git("rev-parse", f"{refused_commit}^{{tree}}") == proposal_tree
+    assert primitive_observation["authority_data"]["observed_ref"] is None
+    assert primitive_observation["authority_data"]["completed_effects"] == (
+        {"operation": "create_commit", "identity": refused_commit},
+    )
+
+    assert isinstance(save_observation, dict), "save preflight missing exact refusal observation"
+    assert save_observation["operation"] == "save_candidate"
+    assert save_observation["predicate"] == "candidate_commit_tree"
+    assert save_observation["entered"] is False
+    assert save_observation["request"]["parent"] == proposal_head
+    assert save_observation["request"]["tree"] == proposal_tree
+    assert save_observation["request"]["commit"] == red_sha
+    assert save_observation["authority_data"]["observed"]["tree"] == red_tree
 
     def actual_quality(sha: str, expected: int) -> None:
         check = tmp_path / ("checkout-" + sha[:12])

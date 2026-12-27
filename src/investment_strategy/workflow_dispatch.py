@@ -23,6 +23,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
 
 if TYPE_CHECKING:
     from investment_strategy.native_review_work import CurrentReviewContext
+    from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
 
 class ObservationProvenance(StrEnum):
@@ -126,6 +127,9 @@ class CurrentEvidence:
     rejected_candidate: RejectedCandidate | None = None
     validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
     review_context: CurrentReviewContext | None = None
+    # Exact refusal already qualified by the trusted host for this current Work.
+    # This is diagnostic input, never eligibility or mutation authority.
+    candidate_refusal: NativeWriteResult | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +272,7 @@ class WakeResult:
     skill_context: tuple[str, str] | None = None
     validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
     review_context: CurrentReviewContext | None = None
+    candidate_refusal: NativeWriteResult | None = None
 
 
 def _valid_timestamp(value: str) -> bool:
@@ -820,4 +825,5 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         "selected",
         validation_diagnostics=open_facts[number].validation_diagnostics,
         review_context=open_facts[number].review_context,
+        candidate_refusal=open_facts[number].candidate_refusal,
     )
