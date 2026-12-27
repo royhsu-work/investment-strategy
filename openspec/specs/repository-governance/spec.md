@@ -380,6 +380,8 @@ OpenSpec Review and Implementation Review SHALL consume the repository-owned sha
 
 Within the affected scope, tests SHALL be retained, rewritten, consolidated or retired according to the existing authoring and review ownership rules. Retirement or replacement SHALL preserve still-applicable behavior, unique regression, supported compatibility and safety guarantees through verified equivalent or stronger coverage, or authoritative evidence of contract retirement. Tests MUST NOT be weakened, skipped or redefined merely to achieve GREEN, and obsolete implementation need not be preserved solely to satisfy obsolete assertions. The existing delivery evidence SHALL identify the affected guarantee, rationale and replacement or retirement evidence for independent review, without a new test registry or repository-wide cleanup obligation.
 
+Author verification SHALL evaluate completeness, correctness and consistency of the actual approved outcome: Lead checks the full material artifacts and independently observable caller/owner slices against the applicable contract; Executor verifies actual behavior, affected design responsibilities, safety and required retirement using current source and evidence, including actual archive content when applicable. A checked task or green mechanical gate alone SHALL NOT establish complete behavior. Author verification SHALL localize omitted or incorrect criteria and missing or contradictory evidence to the appropriate existing correction responsibility before claiming completion; it does not create independent Review PASS or an extra gate. An independent Reviewer SHALL derive expectation from approved meaning and exact subject in a distinct trusted clean execution, rather than treating author conclusions or tests as the oracle. For changed material procedures use discriminating actual before/after cases and controls at the real adapted responsibility, preserving known valid alternatives and existing ownership.
+
 #### Scenario: A focused behavior establishes genuine Test First
 
 - GIVEN an approved Slice requires multiple observable behaviors
@@ -433,6 +435,18 @@ Within the affected scope, tests SHALL be retained, rewritten, consolidated or r
 - THEN the obsolete assertion may be retired with verified replacement coverage or authoritative contract retirement
 - AND the unique applicable guarantee remains verified
 - AND deleting or weakening a valid expectation merely to achieve GREEN is not accepted
+
+#### Scenario: Green checked implementation omits a requirement
+- GIVEN approved behaviors include an observable outcome absent from a green candidate whose tasks are checked
+- WHEN the author verifies and an independent Reviewer assesses the actual current caller against approved meaning
+- THEN the omitted requirement is localized with expected and observed evidence and an observable closure condition
+- AND the responsible owner corrects within approved scope rather than treating markers as completion.
+
+#### Scenario: Practical slice and archive verification
+- GIVEN an authored plan has a slice that cannot independently prove its outcome on N-1, or a final archive omits an applicable canonical scenario
+- WHEN the existing author and independent reviewer assess the actual respective artifacts
+- THEN the affected criterion and feasible correction are identified before acceptance
+- AND a verified valid alternative or a complete preserved archive is not rejected merely for different implementation or presentation.
 
 ### Requirement: Governance authority has one owner per native work responsibility
 
@@ -509,6 +523,8 @@ For independent implementation review, every blocking Finding SHALL identify (1)
 
 For Executor, a Reviewer Finding SHALL be independently checked against approved meaning, exact evidence and the applicable delivery stage before code or Skill changes. Executor SHALL correct only substantiated, in-scope defects with the smallest sufficient implementation and SHALL verify the original failure/counterexample or equivalent evidence. Executor MUST retain contradictory evidence or a demonstrated alternative in the existing review record for independent Reviewer adjudication and MUST NOT self-clear Reviewer PASS. If correction requires materially changing approved semantics, responsibility or scope, Executor MUST stop and return the material question to Lead for authorized semantic correction and renewed independent semantic acceptance before implementation resumes. Existing exact-head review, required downstream checks, non-idempotent no-replay, and mutation authorization remain in force.
 
+The same evidence and closure semantics SHALL apply to independent OpenSpec review and conditional archive scope within the existing review phases, with the appropriate semantic author or Executor owning correction. For every blocking finding the independent Reviewer SHALL identify the approved criterion, expected and observed behavior or explicit missing evidence, precise reviewed source, applicable review boundary and observable closure. The author SHALL assess and address each associated claim without self-clearing it; independent adjudication SHALL distinguish accepted evidence, unapplied or unresolved claims, material questions and advisory suggestions. Material meaning remains Lead-owned under current authorization; no new review authority or gate is introduced.
+
 #### Scenario: Current materialization preimage contradicts the requested write
 
 - GIVEN the currently reviewed materialization requests a path whose intended exact preimage does not match current observed content, as in PR #455
@@ -542,3 +558,9 @@ For Executor, a Reviewer Finding SHALL be independently checked against approved
 - THEN the Reviewer adjudicates against the original closure condition, not a newly preferred mechanism
 - AND Executor does not mark its own Finding resolved or expand the scope
 - AND any material spec or approved-scope change is returned to Lead for authorized semantic correction and renewed independent semantic review
+
+#### Scenario: Shared correction respects subject ownership
+- GIVEN a proposal contains an unsupported delivery slice and an implementation or archive contains an independently demonstrated missing approved behavior
+- WHEN the corresponding independent review identifies the exact evidence and closure condition
+- THEN the existing Lead corrects proposal meaning and the existing Executor corrects in-scope implementation or archive content
+- AND neither author can self-accept or silently downgrade a material question, and independent Reviewer accepts valid alternatives against the original condition.
