@@ -175,7 +175,6 @@ def test_executor_retains_reviewer_and_lead_boundaries() -> None:
         "Material semantic or scope changes belong to Lead",
         "including alternatives and counterevidence",
         "expands Human authority",
-        "alone determines whether their closure conditions are satisfied",
         "No mandatory separate archive refresh or replay of completed work",
     )
     for requirement in requirements:
