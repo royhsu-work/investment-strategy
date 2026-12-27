@@ -1262,11 +1262,22 @@ class NativeWorkWriter:
             # Blobs and trees are immutable content-addressed data. Rewriting
             # equivalent bytes cannot move a ref or publish an extra semantic
             # effect; after response loss read their known content identity.
-            for sha, content in blobs.items():
-                result = self._ensure_blob(selected, sha, content, intent)
-                last_response = result.response
-                if result.status != "observed":
-                    return result
+            tree_elements = elements
+            if preimage is None:
+                tree_elements = []
+                for element in elements:
+                    entry = dict(element)
+                    entry_sha = entry.get("sha")
+                    if isinstance(entry_sha, str) and entry_sha in blobs:
+                        del entry["sha"]
+                        entry["content"] = blobs[entry_sha]
+                    tree_elements.append(entry)
+            else:
+                for sha, content in blobs.items():
+                    result = self._ensure_blob(selected, sha, content, intent)
+                    last_response = result.response
+                    if result.status != "observed":
+                        return result
             try:
                 observed_tree = self._tree(tree)
             except (OSError, ValueError):
@@ -1276,7 +1287,7 @@ class NativeWorkWriter:
                     {
                         "repository_full_name": repo,
                         "base_tree_sha": old_tree,
-                        "tree_elements": elements,
+                        "tree_elements": tree_elements,
                     },
                     intent,
                 )
@@ -1288,6 +1299,17 @@ class NativeWorkWriter:
                 observed_tree = self._tree(tree)
             if observed_tree != expected:
                 return NativeWriteResult("unknown")
+            if preimage is None:
+                for sha, content in blobs.items():
+                    value = self.reader.read_object(f"/git/blobs/{sha}")
+                    encoded = value.get("content")
+                    if (
+                        value.get("sha") != sha
+                        or value.get("encoding") != "base64"
+                        or not isinstance(encoded, str)
+                        or base64.b64decode(encoded) != content.encode()
+                    ):
+                        return NativeWriteResult("unknown")
             params: dict[str, object] = {
                 "repository_full_name": repo,
                 "parent_sha": parent,
