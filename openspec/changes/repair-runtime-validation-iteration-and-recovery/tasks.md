@@ -4,7 +4,7 @@ Each checkbox is an independently verifiable project outcome. Apply the configur
 
 ## 1. Localizable native validation failure (G1; R2/R4; D1)
 
-- [x] 1.1 A selected Work identifies the exact failed native validation obligation and its lawful correcting owner. Acceptance: the selected owner receives qualified Strict/Quality diagnostics; product failure is distinguished from static/setup failure, pending and unqualified evidence, including on an incomplete test-only candidate. A corrected revision can qualify on actual applicable passing evidence without implying premature completion.
+- [ ] 1.1 A selected Work identifies the exact failed native validation obligation and its lawful correcting owner. Acceptance: the selected owner receives qualified Strict/Quality diagnostics; product failure is distinguished from static/setup failure, pending and unqualified evidence, including on an incomplete test-only candidate. A corrected revision can qualify on actual applicable passing evidence without implying premature completion.
 
 ## 2. Individually addressable review correction (G2; R1/R3; D2)
 
@@ -14,7 +14,7 @@ Each checkbox is an independently verifiable project outcome. Apply the configur
 
 ## 3. Actual authored outcome verification (G3; R1/R3/R4; D3)
 
-- [ ] 3.1 Actual proposal authorship and independent semantic assessment distinguish an independently provable N-1 outcome from a coupled, oversized or vague task. Acceptance: actual decisions on fixed identical before/after inputs and held-out valid controls distinguish infeasible slices from a valid alternative with complete caller-visible behavior, and evidence justifies the procedural replacement or consolidation (no improvement claim for NO-DELTA). Include the actual public-preflight omission and a valid equivalent design.
+- [x] 3.1 Actual proposal authorship and independent semantic assessment distinguish an independently provable N-1 outcome from a coupled, oversized or vague task. Acceptance: actual decisions on fixed identical before/after inputs and held-out valid controls distinguish infeasible slices from a valid alternative with complete caller-visible behavior, and evidence justifies the procedural replacement or consolidation (no improvement claim for NO-DELTA). Include the actual public-preflight omission and a valid equivalent design.
 - [ ] 3.2 Actual author Verify and independent implementation/conditional archive assessment distinguish complete approved outcomes from omitted or incorrect criteria. Acceptance: actual decisions on fixed paired cases distinguish green checked but missing behavior and omitted canonical scenarios from valid alternatives or a complete archive; localize the criterion, exact source and observable closure, with material ambiguity returned to Lead. Preserve applicable exact CI, independent adjudication and refactoring ownership.
 
 ## 4. Recoverable current-native continuation (G4/G1; R2/R4; D4)
