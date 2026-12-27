@@ -149,6 +149,8 @@ class MaterialDelivery(RealGitDelivery):
             self.branch = "3" * 40
         elif self.interrupt == "main":
             self.base = self.original_base
+        elif self.interrupt == "unrelated":
+            self.rows += (issue(3),)
 
     def execute(self, operation: str, args: dict[str, object]) -> Native:
         if not self.materializing:
@@ -186,7 +188,8 @@ class MaterialDelivery(RealGitDelivery):
             if self.interrupt == "tree_reply_loss":
                 return {"isError": True}
         elif operation == "create_commit":
-            assert args["parent_sha"] == self.base and args["tree_sha"] == self.material_tree
+            assert args["parent_sha"] == self.data["merge"]["sha"]
+            assert args["tree_sha"] == self.material_tree
             self.commit_created = True
             sha = self.material_commit
             if self.interrupt == "commit_reply_loss":
@@ -236,6 +239,10 @@ def materialize(interrupt: str | None = None, n: int = 2) -> tuple[MaterialDeliv
         NativeFileEdit(f"openspec/changes/followup/{i}.md", None, f"新增 content {i}\n")
         for i in range(n)
     )
+    if interrupt == "out_of_scope":
+        files = (NativeFileEdit("src/unapproved.py", None, "unapproved\n"),)
+    elif interrupt == "duplicate_path":
+        files = (files[0], files[0])
     prior_rows = cast(list[dict[str, str]], host.data["merge"]["rows"])
     assert tree_hash(prior_rows) == host.data["merge"]["tree"]
     expected_rows = [row for row in prior_rows if row["type"] != "tree"]
@@ -287,7 +294,9 @@ def materialize(interrupt: str | None = None, n: int = 2) -> tuple[MaterialDeliv
             assert data["sha"] == host.material_commit
         else:
             raise AssertionError(operation)
-        return host.interrupt != "authority" or not host.created_blobs
+        return host.interrupt != "authority_preparation" and (
+            host.interrupt != "authority" or not host.created_blobs
+        )
 
     writer = NativeWorkWriter(
         reader,
@@ -301,9 +310,11 @@ def materialize(interrupt: str | None = None, n: int = 2) -> tuple[MaterialDeliv
     return host, result.status
 
 
-def test_materialization_reuses_exact_history_not_current_dependency_evidence() -> None:
+def test_materialization_bounds_preparation_and_refreshes_publication() -> None:
     history_reads = []
     native_reads = []
+    current_binding_counts = []
+    current_source_counts = []
     for n in (1, 2, 8):
         host, status = materialize(n=n)
         assert status == "observed"
@@ -320,11 +331,15 @@ def test_materialization_reuses_exact_history_not_current_dependency_evidence() 
             history,
             "current bindings",
             len(host.bindings),
+            "current source assessments",
+            dict(host.assessments),
             "writes",
             operations,
         )
         assert host.callback_ops == operations == ["create_tree", "create_commit", "create_branch"]
-        assert len(host.bindings) == len(operations)
+        current_binding_counts.append(len(host.bindings))
+        current_source_counts.append(host.assessments[2])
+        assert host.assessments[1] == len(host.bindings)
         assert len(set(host.bindings)) == 1
         assert host.created_blobs == {
             blob(f"新增 content {i}\n"): f"新增 content {i}\n" for i in range(n)
@@ -338,8 +353,12 @@ def test_materialization_reuses_exact_history_not_current_dependency_evidence() 
         history_reads.append(history)
         native_reads.append(len(host.native_reads))
     # Exact reviewed historical source is identical throughout each invocation.
-    # Fresh authority and current dependency binding still occur at every effect.
+    # One finite immutable preparation and one fresh publication dependency
+    # acquisition; host payload checks remain at each actual primitive. The
+    # publication boundary can separately acquire the current dependent source.
     assert history_reads == [1, 1, 1]
+    assert current_binding_counts == [2, 2, 2]
+    assert all(count <= 3 for count in current_source_counts)
     assert native_reads[2] - native_reads[0] <= 7
     host, status = materialize("unsupported")
     assert status == "unknown"
@@ -354,8 +373,26 @@ def test_changed_or_unavailable_binding_after_partial_candidate_is_held(reason: 
     host, status = materialize(reason)
     assert status != "observed"
     assert host.branch is None
-    assert not host.commit_created
-    assert all(op not in ("create_commit", "create_branch", "update_ref") for op, _ in host.calls)
+    # Changed mutable facts do not retroactively invalidate finite prepared
+    # objects. Known authority denial or corrupt bytes must still stop preparation.
+    if reason in ("authority", "corrupt_blob"):
+        assert not host.commit_created
+    assert all(op not in ("create_branch", "update_ref") for op, _ in host.calls)
+
+
+@pytest.mark.parametrize("reason", ["out_of_scope", "duplicate_path", "authority_preparation"])
+def test_invalid_preparation_cannot_upload_content(reason: str) -> None:
+    host, status = materialize(reason)
+    assert status != "observed"
+    assert not host.calls and not host.created_blobs
+    assert host.branch is None and not host.commit_created
+
+
+def test_unrelated_work_does_not_revoke_qualified_preparation() -> None:
+    host, status = materialize("unrelated")
+    assert status == "observed" and host.branch == host.material_commit
+    assert host.issue(3) == issue(3)
+    assert [op for op, _ in host.calls] == ["create_tree", "create_commit", "create_branch"]
 
 
 def test_competing_ref_is_not_overwritten_after_partial_candidate() -> None:
@@ -368,7 +405,8 @@ def test_competing_ref_is_not_overwritten_after_partial_candidate() -> None:
 def test_changed_declaration_binding_cannot_reuse_old_current_relation() -> None:
     host, status = materialize("new_binding")
     assert status != "observed"
-    assert host.branch is None and not host.commit_created
+    assert host.branch is None
+    assert all(op not in ("create_branch", "update_ref") for op, _ in host.calls)
     assert {binding.declaration_id for binding in host.bindings} == {10, 11}
     assert len({binding.identity for binding in host.bindings}) == 2
 
