@@ -91,6 +91,17 @@ def _candidate_branch(selected: WorkSelection) -> str | None:
 
 
 @dataclass(frozen=True)
+class NativeWriteObservation:
+    """Exact affected request and actual evidence of its refusal."""
+
+    operation: str
+    predicate: str
+    entered: bool
+    request: Mapping[str, object]
+    authority_data: Mapping[str, object]
+
+
+@dataclass(frozen=True)
 class NativeWriteResult:
     status: Literal["observed", "absent", "unknown", "held"]
     identity: str | int | None = None
@@ -98,6 +109,7 @@ class NativeWriteResult:
     response: Mapping[str, object] | None = None
     error_kind: str | None = None
     evidence_ids: tuple[int, ...] = ()
+    observation: NativeWriteObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -1197,7 +1209,39 @@ class NativeWorkWriter:
                     or existing is not None
                     and existing[:2] != ("blob", "100644")
                 ):
-                    return NativeWriteResult("held")
+                    return NativeWriteResult(
+                        "held",
+                        observation=NativeWriteObservation(
+                            operation="materialize_candidate",
+                            predicate="file_preimage",
+                            entered=False,
+                            request={
+                                "parent": parent,
+                                "tree": tree,
+                                "files": tuple(
+                                    {
+                                        "path": item.path,
+                                        "expected_blob": item.expected_blob,
+                                        "intended_content_sha256": (
+                                            hashlib.sha256(item.content.encode()).hexdigest()
+                                            if item.content is not None
+                                            else None
+                                        ),
+                                    }
+                                    for item in files
+                                ),
+                                "message": message,
+                                "test_only": test_only,
+                            },
+                            authority_data={
+                                "selected": asdict(selected),
+                                "branch": branch,
+                                "observed_ref": current,
+                                "preimage_tree": old_tree,
+                                "observed": {"path": edit.path, "leaf": existing},
+                            },
+                        ),
+                    )
                 if edit.content is None:
                     if existing is None:
                         return NativeWriteResult("held")
