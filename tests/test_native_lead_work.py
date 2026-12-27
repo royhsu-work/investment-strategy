@@ -388,6 +388,18 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
                 sha = blob
             elif operation == "create_tree":
                 assert args["base_tree_sha"] == base["tree"]
+                elements = args["tree_elements"]
+                assert isinstance(elements, list)
+                for element in elements:
+                    content = element.get("content")
+                    if isinstance(content, str):
+                        assert content == changed[element["path"]] and "sha" not in element
+                        assert element["type"] == "blob" and element["mode"] == "100644"
+                        raw = content.encode()
+                        digest = sha1(
+                            f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False
+                        ).hexdigest()
+                        self.blobs[digest] = content
                 assert len(self.blobs) == 4
                 self.tree_created = True
                 sha = head["tree"]
@@ -526,9 +538,9 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
         == "observed"
     )
     assert host.pr
-    assert [op for op, _ in host.calls] == ["add_comment_to_issue", "update_issue"] + [
-        "create_blob"
-    ] * 4 + [
+    assert [op for op, _ in host.calls if op != "create_blob"] == [
+        "add_comment_to_issue",
+        "update_issue",
         "create_tree",
         "create_commit",
         "create_branch",

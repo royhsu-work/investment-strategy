@@ -18,12 +18,12 @@ description: Author or materially correct complete OpenSpec meaning on the same 
    contradictory schema/baseline/context blocks affected work. Author the complete artifact set
    in the supported DAG: keep why, what and scope in proposal; observable requirements in deltas
    (or justify zero-delta); ownership, alternatives and trade-offs in design; implementable,
-   independently verifiable project outcomes in tasks. For material interface or slice choices,
-   use `codebase-design/SKILL.md`: trace the real caller to the owner and choose the smallest
-   observable increment. Try its verification before later work: if it cannot establish the
-   outcome, revise the slice or identify the necessary dependency. Record the design choice and
-   why, including any needed new interface. Check the whole set against the configured artifact
-   rules, canonical requirements and actual N-1 delivery feasibility before handoff. Carry exact source evidence, affected
+   independently verifiable project outcomes in tasks. Before settling tasks, use
+   `codebase-design/SKILL.md` to work the actual caller example and its independent proof on N-1.
+   Derive tasks from proposal → specs → design; trace them back to their actual outcomes and
+   check full coverage and feasibility before handoff. Revise the design or slice when the example
+   cannot prove the outcome; retain the necessary dependency and design choice in the artifacts.
+   Carry exact source evidence, affected
    capability and requirement traceability, required follow-up and remaining scope. Never use
    optional/non-goals as admission. A required tracker uses the exact source Issue and
    durable defer decision reference, not a matching title; preserve the existing activated target.

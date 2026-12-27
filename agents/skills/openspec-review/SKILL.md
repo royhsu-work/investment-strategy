@@ -25,7 +25,7 @@ the same complete Change in its actual archive path and canonical delta. Use
 
 When reviewing material interface, feasibility, testability, or slice design, load
 `agents/skills/codebase-design/SKILL.md` and apply its OpenSpec Review guidance in CHALLENGE.
-Use the existing requirement and evidence criteria for a finding.
+Derive the caller example from approved meaning before accepting the author's proof.
 
 Run one compact proof loop for every material semantic boundary before returning PASS:
 
@@ -34,14 +34,8 @@ Run one compact proof loop for every material semantic boundary before returning
 3. **REALIZE** — Classify each claimed proof by its observable substrate: current default/review execution, exact candidate revision, staged/future state, or unavailable/unverified evidence. Match current claims to current evidence; use candidate/staged/future evidence for claims about those states. Reconstruct history when the claim depends on ordering, provenance, replay, supersession, or review-time knowledge.
 4. **CLOSE** — For reuse, consolidation, one-owner, removal, or no-delta claims, state the decided consequence and intended semantic owner, then disposition competing authority and affected boundaries enough to establish closure. OpenSpec review closes design/spec/task-level meaning; `review-implementation` closes exact code-level removal, consumer coverage, and runtime postconditions.
 
-Before accepting the proposal, independently reconstruct the current decision boundary from current
-Human-approved intent, applicable canonical specs, current default-branch governance/config, and
-current repository evidence. Preserve decided outcomes, invariants, constraints, architecture
-decisions, safety properties, and scope boundaries. Consume the existing project-wide proportionality
-owner (`openspec/specs/repository-governance/spec.md`, referenced by `agents/proportionality.md`);
-this reference is not a competing authority.
-
-Apply remove -> reuse -> consolidate -> existing ownership layer before retaining or adding any mechanism.
+Apply remove -> reuse -> consolidate -> existing ownership layer under the existing proportionality
+owner (`openspec/specs/repository-governance/spec.md`, referenced by `agents/proportionality.md`).
 
 Review reverse-first and forward traceability:
 tasks -> design -> specs -> proposal
@@ -60,9 +54,11 @@ current requirement, concrete safety property, or demonstrated failure mode is a
 `FINDINGS`. A removal, reuse, consolidation, or existing ownership layer that is sufficient while
 a new mechanism remains is a substantiated finding. Lead evaluates and corrects material meaning in the same Issue and Change.
 
-Record the independent assessment of the exact current Issue/Change/PR, base, reviewed revision,
-full scope and findings in the existing native review evidence through the narrow writer
-(`native_review_work.persist_review`). The trusted host that obtains the independent clean Reviewer
+For a blocking finding, record approved criterion, expected/observed or missing evidence, precise
+reviewed source, applicable review boundary and observable closure. Independently reassess each
+addressed finding against that closure (including alternatives) and applicable remaining claims;
+material correction remains Lead-owned. Record exact assessment through the repository-owned
+Finding/ReviewSource construction and existing `native_review_work.persist_review` writer. The trusted host that obtains the independent clean Reviewer
 execution binds the actual reviewed source and report to its author and reviewer sources; shared
 Connector login does not prove or disprove independence. No author can manufacture this provenance.
 Mechanical Strict evidence is separate. A bookkeeping-only change retains semantic applicability,

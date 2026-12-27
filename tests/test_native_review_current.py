@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from investment_strategy.native_review_work import (
     CorrectionSource,
+    Finding,
     ReviewSource,
     current_quality_attempt,
     persist_correction,
@@ -352,8 +353,23 @@ def test_native_review_and_same_head_correction_then_fresh_exact_review() -> Non
         "PASS",
     )
     forged = replace(report, reviewer_source=report.author_source)
-    assert persist_review(writer, selected, forged).status == "held"
-    posted = persist_review(writer, selected, report)
+    assert (
+        persist_review(
+            writer,
+            selected,
+            forged,
+            author_source="author-execution",
+            reviewer_source="independent-review-execution",
+        ).status
+        == "held"
+    )
+    posted = persist_review(
+        writer,
+        selected,
+        report,
+        author_source="author-execution",
+        reviewer_source="independent-review-execution",
+    )
     assert posted.status == "observed" and isinstance(posted.identity, int)
     # A connector comment alone does not prove review independence.
     assert manual_wake("manual", reader).selected == selected
@@ -384,10 +400,25 @@ def test_native_review_and_same_head_correction_then_fresh_exact_review() -> Non
         revision=host.head,
         phase="implementation",
         verdict="FINDINGS",
-        findings=("Criterion needs a counterexample",),
+        findings=(
+            Finding(
+                "Return value",
+                "Preserve negative value",
+                "Not proven for negatives",
+                "src/sample.py",
+                "Prove negative counterexample",
+                "implementation",
+            ),
+        ),
         evidence="Actual behavior concern.",
     )
-    posted = persist_review(writer, selected, finding)
+    posted = persist_review(
+        writer,
+        selected,
+        finding,
+        author_source="author-execution",
+        reviewer_source="independent-review-execution",
+    )
     assert posted.status == "observed" and isinstance(posted.identity, int)
     finding = replace(finding, comment_id=posted.identity)
     host.reviews += (finding,)
@@ -401,9 +432,13 @@ def test_native_review_and_same_head_correction_then_fresh_exact_review() -> Non
         503,
         "candidate",
         host.head,
+        finding_keys=tuple(finding.blocking_keys),
+        phase="implementation",
+        disposition="counterevidence",
+        author_source="author-execution",
     )
     writes_before = len(host.calls)
-    posted = persist_correction(writer, correction, counter)
+    posted = persist_correction(writer, correction, counter, author_source="author-execution")
     assert posted.status == "observed" and isinstance(posted.identity, int)
     host.corrections = (replace(counter, comment_id=posted.identity),)
     rereview = manual_wake("manual", reader).selected
@@ -416,7 +451,13 @@ def test_native_review_and_same_head_correction_then_fresh_exact_review() -> Non
         findings=(),
         evidence="Independent exact re-review of evidence.",
     )
-    posted = persist_review(writer, rereview, clean)
+    posted = persist_review(
+        writer,
+        rereview,
+        clean,
+        author_source="author-execution",
+        reviewer_source="independent-review-execution",
+    )
     assert posted.status == "observed" and isinstance(posted.identity, int)
     host.reviews += (replace(clean, comment_id=posted.identity),)
     merge = manual_wake("manual", reader).selected
@@ -436,7 +477,13 @@ def test_native_review_and_same_head_correction_then_fresh_exact_review() -> Non
     # A subsequent current finding can need a real content correction.
     selected = replace(rereview, head=host.head)
     again = replace(finding, comment_id=0, evidence="New independent counterexample")
-    posted = persist_review(writer, selected, again)
+    posted = persist_review(
+        writer,
+        selected,
+        again,
+        author_source="author-execution",
+        reviewer_source="independent-review-execution",
+    )
     assert posted.status == "observed" and isinstance(posted.identity, int)
     host.reviews += (replace(again, comment_id=posted.identity),)
     correction = manual_wake("manual", reader).selected
@@ -460,9 +507,18 @@ def test_native_review_and_same_head_correction_then_fresh_exact_review() -> Non
         comment_id=0,
         revision=host.head,
         material_question=True,
+        findings=tuple(
+            replace(item, material=True) for item in again.findings if isinstance(item, Finding)
+        ),
         evidence="A new meaning decision, not a code-only fix",
     )
-    posted = persist_review(writer, selected, question)
+    posted = persist_review(
+        writer,
+        selected,
+        question,
+        author_source="author-execution",
+        reviewer_source="independent-review-execution",
+    )
     assert posted.status == "observed" and isinstance(posted.identity, int)
     host.reviews += (replace(question, comment_id=posted.identity),)
     lead = manual_wake("manual", reader).selected
@@ -482,7 +538,13 @@ def test_native_review_and_same_head_correction_then_fresh_exact_review() -> Non
         revision=host.head,
         evidence="Fresh independent review of complete corrected material meaning.",
     )
-    posted = persist_review(writer, review_again, material_pass)
+    posted = persist_review(
+        writer,
+        review_again,
+        material_pass,
+        author_source="author-execution",
+        reviewer_source="independent-review-execution",
+    )
     assert isinstance(posted.identity, int)
     host.reviews += (replace(material_pass, comment_id=posted.identity),)
     selected = manual_wake("manual", reader).selected
@@ -514,7 +576,13 @@ def test_native_test_only_save_and_exact_attempt_evidence() -> None:
         "semantic",
         "PASS",
     )
-    posted = persist_review(writer, selected, report)
+    posted = persist_review(
+        writer,
+        selected,
+        report,
+        author_source="author-source",
+        reviewer_source="independent-source",
+    )
     assert isinstance(posted.identity, int)
     host.reviews = (replace(report, comment_id=posted.identity),)
     selected = manual_wake("manual", reader).selected

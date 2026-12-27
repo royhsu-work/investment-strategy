@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -455,15 +456,25 @@ def read_native_quality_attempt(
                 or file.get("sha") != workflow_blob
             ):
                 return unknown
-        if verdict is None:
-            return no_verdict
+        # At this point the definition, exact checkout, attempt and job
+        # are independently bound. Setup failure after checkout remains a
+        # non-verdict, but its actual executed failing step is inspectable.
+        steps = _NATIVE_QUALITY_SETUP_STEPS + _NATIVE_QUALITY_STEPS
+        outcomes = _native_quality_step_outcomes(job)
+        failed_step = (
+            steps[outcomes.index("failure")]
+            if outcomes is not None and "failure" in outcomes
+            else None
+        )
         result = NativeQualityAttempt(
             run_id,
             run_attempt,
-            verdict,
+            verdict if verdict is not None else "NO_VERDICT",
             job_id=job_id,
             checkout_revision=revision,
             definition_revision=definition_sha,
+            failed_step=failed_step,
+            log_path=f"/actions/jobs/{job_id}/logs",
         )
         if observe_terminal_job is not None:
             timing = native_quality_job_timing(result, job)
@@ -530,6 +541,16 @@ class NativeQualityAttempt:
     checkout_revision: str | None = None
     definition_revision: str | None = None
     source_comment_id: int | None = None
+    failed_step: str | None = None
+    log_path: str | None = None
+
+    @property
+    def gate_verdict(self) -> bool | None:
+        if self.outcome == "PASS":
+            return True
+        if self.outcome in ("STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
+            return False
+        return None
 
 
 @dataclass(frozen=True)
@@ -586,16 +607,60 @@ def _native_strict_checkout_matches(
     )
 
 
+def _strict_aggregate(log: str) -> tuple[int, int] | None:
+    """Read the executed OpenSpec report's aggregate (passed, failed) counts."""
+    _, command, output = log.partition(
+        "Run openspec validate --all --strict --json --no-interactive"
+    )
+    if not command:
+        return None
+    output = re.sub(r"(?m)^\d{4}-\d\d-\d\dT\S+Z ", "", output)
+    starts = list(re.finditer(r"(?m)^\{", output))
+    if len(starts) != 1:
+        return None
+
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        fields: dict[str, object] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError("Ambiguous OpenSpec report field")
+            fields[key] = value
+        return fields
+
+    report_text = output[starts[0].start() :]
+    try:
+        value, end = json.JSONDecoder(object_pairs_hook=unique_fields).raw_decode(report_text)
+    except ValueError:
+        return None
+    if report_text[end:].split("\n", 1)[0].strip():
+        return None
+    report = _as_mapping(value)
+    if report is None or ("summary" in report and "totals" in report):
+        return None
+    # Bulk OpenSpec reports place totals inside summary. Retain the existing
+    # direct totals representation; per-type counters never determine verdict.
+    summary = _as_mapping(report.get("summary", report))
+    totals = _as_mapping(summary.get("totals")) if summary is not None else None
+    if totals is None:
+        return None
+    passed, failed = totals.get("passed"), totals.get("failed")
+    if type(passed) is not int or type(failed) is not int or min(passed, failed) < 0:
+        return None
+    if "items" in totals and (
+        type(totals["items"]) is not int or totals["items"] != passed + failed
+    ):
+        return None
+    return passed, failed
+
+
 def native_strict_checkout_witness(
     log: str, repository: str, revision: str, *, target_field: str = "validation_target_sha"
 ) -> bool:
     """Require executed checkout identity and successful Strict validation output."""
-    return (
-        _native_strict_checkout_matches(log, repository, revision, target_field=target_field)
-        and re.search(r'"totals"\s*:\s*\{', log) is not None
-        and re.search(r'"passed"\s*:\s*[1-9]\d*', log) is not None
-        and re.search(r'"failed"\s*:\s*0\b', log) is not None
-    )
+    if not _native_strict_checkout_matches(log, repository, revision, target_field=target_field):
+        return False
+    aggregate = _strict_aggregate(log)
+    return aggregate is not None and aggregate[0] > 0 and aggregate[1] == 0
 
 
 class CurrentStrictReader(Protocol):
@@ -612,6 +677,19 @@ STRICT_GATE_INPUTS = (
 )
 
 
+@dataclass(frozen=True)
+class NativeValidationDiagnostic:
+    """One source-qualified executed validation failure, scoped to its revision."""
+
+    revision: str
+    definition_revision: str
+    run_id: int
+    run_attempt: int
+    job_id: int
+    failed_step: str
+    log_path: str
+
+
 def current_native_strict(
     reader: CurrentStrictReader,
     *,
@@ -621,6 +699,22 @@ def current_native_strict(
     branch: str,
     historical: tuple[HistoricalGateAttempt, str] | None = None,
 ) -> bool | None:
+    """Retain the exact gate verdict interface."""
+    attempt = current_native_strict_attempt(
+        reader, repository=repository, base=base, head=head, branch=branch, historical=historical
+    )
+    return False if isinstance(attempt, NativeValidationDiagnostic) else attempt
+
+
+def current_native_strict_attempt(
+    reader: CurrentStrictReader,
+    *,
+    repository: str,
+    base: str,
+    head: str,
+    branch: str,
+    historical: tuple[HistoricalGateAttempt, str] | None = None,
+) -> Literal[True] | NativeValidationDiagnostic | None:
     """Read the exact native Strict attempt, current or independently approved historical."""
     path = ".github/workflows/openspec-validate.yml"
     try:
@@ -709,16 +803,25 @@ def current_native_strict(
             (required[-1], conclusion),
         ):
             return None
-        log = reader.read_text(f"/actions/jobs/{job['id']}/logs")
+        log_path = f"/actions/jobs/{job['id']}/logs"
+        log = reader.read_text(log_path)
         if conclusion == "success":
             return True if native_strict_checkout_witness(log, repository, head) else None
+        aggregate = _strict_aggregate(log)
         if (
             _native_strict_checkout_matches(log, repository, head)
-            and re.search(r'"totals"\s*:\s*\{', log) is not None
-            and re.search(r'"failed"\s*:\s*[1-9]\d*', log) is not None
-            and re.search(r'"failed"\s*:\s*0\b', log) is None
+            and aggregate is not None
+            and aggregate[1] > 0
         ):
-            return False
+            return NativeValidationDiagnostic(
+                revision=head,
+                definition_revision=head,
+                run_id=run_id,
+                run_attempt=attempt,
+                job_id=job["id"],
+                failed_step=required[-1],
+                log_path=log_path,
+            )
         return None
     except (KeyError, AttributeError, TypeError, ValueError, OSError):
         return None

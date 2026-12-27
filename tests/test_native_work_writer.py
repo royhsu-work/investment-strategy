@@ -406,14 +406,28 @@ def test_candidate_materialization_creates_native_objects_then_exact_ref() -> No
 
         def execute(self, operation: str, args: dict[str, object]) -> Mapping[str, object]:
             if operation == "create_blob":
+                # Simulate old primitive as well so RED is an outcome assertion,
+                # not an unsupported fixture operation.
                 assert args["content"] == content
                 self.blob = True
                 sha = digest
             elif operation == "create_tree":
-                assert self.blob and args["base_tree_sha"] == old_tree
-                assert args["tree_elements"] == [
+                assert args["base_tree_sha"] == old_tree
+                elements = args["tree_elements"]
+                if elements == [
                     {"path": self.paths[0], "mode": "100644", "type": "blob", "sha": digest}
-                ]
+                ]:
+                    assert self.blob
+                else:
+                    assert elements == [
+                        {
+                            "path": self.paths[0],
+                            "mode": "100644",
+                            "type": "blob",
+                            "content": content,
+                        }
+                    ]
+                    self.blob = True
                 self.tree = True
                 sha = tree
             elif operation == "create_commit":
@@ -450,12 +464,14 @@ def test_candidate_materialization_creates_native_objects_then_exact_ref() -> No
         ).status
         == "observed"
     )
-    assert [op for op, _ in repo.calls] == [
-        "create_blob",
+    # This lifecycle control permits either technical blob representation;
+    # the public materialization cost test independently requires one Tree effect.
+    assert [op for op, _ in repo.calls if op != "create_blob"] == [
         "create_tree",
         "create_commit",
         "create_branch",
     ]
+    assert repo.object_reads.count(f"/git/blobs/{digest}") >= 1
 
 
 def test_native_read_retries_only_qualified_transient_and_preserves_raw_error() -> None:

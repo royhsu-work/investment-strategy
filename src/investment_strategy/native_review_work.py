@@ -21,8 +21,9 @@ from investment_strategy.scheduled_agent_validation_resource import (
     HistoricalGateAttempt,
     NativeQualityAttempt,
     NativeQualityJobTiming,
+    NativeValidationDiagnostic,
     _task_marker_update_is_checkbox_only,
-    current_native_strict,
+    current_native_strict_attempt,
     historical_job_precedes,
     read_native_quality_attempt,
 )
@@ -50,6 +51,59 @@ class HistoricalGateApproval:
     quality: HistoricalGateAttempt
 
 
+def _positive_identity(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _carrier_identity(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _nonempty(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _revision(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Semantic values from the independent reviewer; key is program-owned."""
+
+    criterion: str
+    expected: str
+    observed: str
+    locator: str
+    closure: str
+    subject: Literal["semantic", "implementation", "archive"]
+    blocking: bool = True
+    material: bool = False
+
+    def valid(self) -> bool:
+        return (
+            all(
+                isinstance(value, str) and value.strip()
+                for value in (
+                    self.criterion,
+                    self.expected,
+                    self.observed,
+                    self.locator,
+                    self.closure,
+                )
+            )
+            and self.subject in ("semantic", "implementation", "archive")
+            and type(self.blocking) is bool
+            and type(self.material) is bool
+            and (not self.material or self.blocking)
+        )
+
+    @property
+    def key(self) -> str:
+        encoded = json.dumps(asdict(self), sort_keys=True, ensure_ascii=False).encode()
+        return sha256(encoded).hexdigest()
+
+
 @dataclass(frozen=True)
 class ReviewSource:
     """Existing trusted host's independently established assessment.
@@ -70,7 +124,7 @@ class ReviewSource:
     revision: str
     phase: Literal["semantic", "implementation"]
     verdict: Literal["PASS", "FINDINGS"]
-    findings: tuple[str, ...] = ()
+    findings: tuple[str | Finding, ...] = ()
     material_question: bool = False
     integration_tree: str | None = None
     pr_review: NativePRReview | None = None
@@ -78,14 +132,41 @@ class ReviewSource:
 
     def valid(self) -> bool:
         return (
-            bool(self.evidence.strip() and self.author_source and self.reviewer_source)
+            _carrier_identity(self.comment_id)
+            and _positive_identity(self.issue)
+            and _positive_identity(self.pr_number)
+            and all(
+                _nonempty(value)
+                for value in (self.evidence, self.author_source, self.reviewer_source, self.change)
+            )
             and self.author_source != self.reviewer_source
-            and re.fullmatch(r"[0-9a-f]{40}", self.revision) is not None
+            and _revision(self.base)
+            and _revision(self.revision)
+            and type(self.material_question) is bool
+            and isinstance(self.findings, tuple)
             and self.verdict in ("PASS", "FINDINGS")
-            and (self.verdict == "PASS") == (not self.findings)
+            and (self.verdict == "FINDINGS")
+            == any(
+                isinstance(item, str) or (isinstance(item, Finding) and item.blocking)
+                for item in self.findings
+            )
             and self.phase in ("semantic", "implementation")
             and (not self.material_question or self.verdict == "FINDINGS")
-            and all(item.strip() for item in self.findings)
+            and (
+                all(isinstance(item, str) and item.strip() for item in self.findings)
+                or (
+                    all(
+                        isinstance(item, Finding)
+                        and item.valid()
+                        and ((self.phase == "semantic") == (item.subject == "semantic"))
+                        for item in self.findings
+                    )
+                    and len({item.key for item in self.findings if isinstance(item, Finding)})
+                    == len(self.findings)
+                    and self.material_question
+                    == any(isinstance(item, Finding) and item.material for item in self.findings)
+                )
+            )
             and (
                 self.pr_review is None
                 or (
@@ -96,16 +177,33 @@ class ReviewSource:
             )
             and (
                 self.integration_tree is None
-                or (
-                    self.phase == "implementation"
-                    and re.fullmatch(r"[0-9a-f]{40}", self.integration_tree) is not None
-                )
+                or (self.phase == "implementation" and _revision(self.integration_tree))
             )
+        )
+
+    @property
+    def typed(self) -> bool:
+        return all(isinstance(item, Finding) for item in self.findings)
+
+    @property
+    def blocking_keys(self) -> frozenset[str]:
+        return frozenset(
+            item.key for item in self.findings if isinstance(item, Finding) and item.blocking
+        )
+
+    @property
+    def material_keys(self) -> frozenset[str]:
+        return frozenset(
+            item.key for item in self.findings if isinstance(item, Finding) and item.material
         )
 
     @property
     def body(self) -> str:
         record = asdict(self)
+        record["findings"] = [
+            dict(asdict(item), key=item.key) if isinstance(item, Finding) else item
+            for item in self.findings
+        ]
         del record["comment_id"]
         del record["pr_review"]
         del record["historical_gate_approval"]
@@ -125,16 +223,126 @@ class CorrectionSource:
     pr_number: int
     change: str
     revision: str
+    finding_keys: tuple[str, ...] = ()
+    phase: Literal["semantic", "implementation"] | None = None
+    disposition: Literal["partial", "alternative", "counterevidence"] | None = None
+    author_source: str | None = None
+
+    def valid(self) -> bool:
+        return (
+            _carrier_identity(self.comment_id)
+            and _positive_identity(self.finding_comment_id)
+            and _positive_identity(self.issue)
+            and _positive_identity(self.pr_number)
+            and _nonempty(self.evidence)
+            and _nonempty(self.change)
+            and _revision(self.revision)
+            and self.phase in ("semantic", "implementation")
+            and self.disposition in ("partial", "alternative", "counterevidence")
+            and _nonempty(self.author_source)
+            and isinstance(self.finding_keys, tuple)
+            and bool(self.finding_keys)
+            and all(
+                isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) is not None
+                for key in self.finding_keys
+            )
+            and len(set(self.finding_keys)) == len(self.finding_keys)
+        )
+
+    def refers_to(self, report: ReviewSource) -> bool:
+        return (
+            self.valid()
+            and report.typed
+            and (self.finding_comment_id, self.issue, self.pr_number, self.change, self.phase)
+            == (report.comment_id, report.issue, report.pr_number, report.change, report.phase)
+            and set(self.finding_keys) <= report.blocking_keys
+            and self.author_source != report.reviewer_source
+        )
 
     @property
     def body(self) -> str:
         record = asdict(self)
         del record["comment_id"]
+        if (
+            not self.finding_keys
+            and self.phase is None
+            and self.disposition is None
+            and self.author_source is None
+        ):
+            for key in ("finding_keys", "phase", "disposition", "author_source"):
+                del record[key]
         return json.dumps(record, sort_keys=True, ensure_ascii=False)
 
 
+@dataclass(frozen=True)
+class CurrentReviewContext:
+    """Qualified source context for the selected owner, not current PASS."""
+
+    reviews: tuple[ReviewSource, ...]
+    corrections: tuple[CorrectionSource, ...]
+    unavailable_review_ids: tuple[int, ...] = ()
+
+
+def decode_review(
+    body: str, *, comment_id: int, author_source: str, reviewer_source: str
+) -> ReviewSource | None:
+    """Decode exact native body using separately established source identities."""
+    try:
+        fields = json.loads(body)
+        if not _positive_identity(comment_id) or not isinstance(fields, dict):
+            return None
+        if (
+            fields.get("author_source") != author_source
+            or fields.get("reviewer_source") != reviewer_source
+        ):
+            return None
+        items = fields["findings"]
+        findings: list[Finding | str] = []
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if isinstance(item, str):
+                findings.append(item)
+                continue
+            key = item.pop("key")
+            finding = Finding(**item)
+            if not finding.valid() or key != finding.key:
+                return None
+            findings.append(finding)
+        fields["findings"] = tuple(findings)
+        report = ReviewSource(comment_id=comment_id, **fields)
+        return report if report.valid() and report.body == body else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def decode_correction(body: str, *, comment_id: int, author_source: str) -> CorrectionSource | None:
+    """Decode a typed correction, without treating carrier actor as author proof."""
+    try:
+        fields = json.loads(body)
+        if (
+            not _positive_identity(comment_id)
+            or not isinstance(fields, dict)
+            or fields.get("author_source") != author_source
+        ):
+            return None
+        keys = fields["finding_keys"]
+        if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+            return None
+        fields["finding_keys"] = tuple(keys)
+        result = CorrectionSource(comment_id=comment_id, **fields)
+        return result if result.valid() and result.body == body else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
 def persist_review(
-    writer: NativeWorkWriter, selected: WorkSelection, report: ReviewSource
+    writer: NativeWorkWriter,
+    selected: WorkSelection,
+    report: ReviewSource,
+    *,
+    author_source: str | None = None,
+    reviewer_source: str | None = None,
 ) -> NativeWriteResult:
     """Persist only the host-authorized independent assessment of this candidate."""
     from investment_strategy.scheduled_agent_effects import NativeWriteResult
@@ -142,6 +350,9 @@ def persist_review(
     phase = {"openspec-review": "semantic", "implementation-review": "implementation"}
     if (
         selected.role != "reviewer"
+        or not _nonempty(author_source)
+        or not _nonempty(reviewer_source)
+        or (author_source, reviewer_source) != (report.author_source, report.reviewer_source)
         or phase.get(selected.skill) != report.phase
         or (
             selected.issue_number,
@@ -153,6 +364,7 @@ def persist_review(
         != (report.issue, report.pr_number, report.change, report.base, report.revision)
         or report.pr_review is not None
         or report.historical_gate_approval is not None
+        or not report.typed
         or not report.valid()
     ):
         return NativeWriteResult("held")
@@ -160,7 +372,11 @@ def persist_review(
 
 
 def persist_correction(
-    writer: NativeWorkWriter, selected: WorkSelection, evidence: CorrectionSource
+    writer: NativeWorkWriter,
+    selected: WorkSelection,
+    evidence: CorrectionSource,
+    *,
+    author_source: str | None = None,
 ) -> NativeWriteResult:
     """Publish author counterevidence for fresh review, never independent acceptance."""
     from investment_strategy.scheduled_agent_effects import NativeWriteResult
@@ -170,8 +386,41 @@ def persist_correction(
         not in (("executor", "implementation"), ("lead", "openspec-change"))
         or (selected.issue_number, selected.pr_number, selected.change, selected.head)
         != (evidence.issue, evidence.pr_number, evidence.change, evidence.revision)
-        or not evidence.evidence.strip()
-        or evidence.finding_comment_id <= 0
+        or not _nonempty(author_source)
+        or author_source != evidence.author_source
+        or not evidence.valid()
+        or (selected.role == "executor" and evidence.phase != "implementation")
+    ):
+        return NativeWriteResult("held")
+    # Use the same independently qualified review-source callback as the reader;
+    # a syntactically valid reference alone confers no authority.
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader
+
+    reader = writer.reader
+    if not isinstance(reader, ConnectorCurrentReader):
+        return NativeWriteResult("held")
+    row = reader.issue(evidence.issue)
+    if row is None:
+        return NativeWriteResult("held")
+    reviews, _ = reader.review_evidence(row)
+    matches = [report for report in reviews if report.comment_id == evidence.finding_comment_id]
+    if len(matches) != 1:
+        return NativeWriteResult("held")
+    report = matches[0]
+    if (
+        not report.valid()
+        or not evidence.refers_to(report)
+        or report.base != selected.base
+        or _native_bound(
+            reader, reader.comments(evidence.issue), evidence.issue, report.comment_id, report.body
+        )
+        is None
+        or (
+            selected.role == "lead"
+            and report.phase == "implementation"
+            and not set(evidence.finding_keys) <= report.material_keys
+        )
+        or (selected.role == "executor" and bool(set(evidence.finding_keys) & report.material_keys))
     ):
         return NativeWriteResult("held")
     return writer.evidence(selected, evidence.body, candidate_bound=True)
@@ -354,6 +603,42 @@ def current_reviews(
             and sha256(body.encode()).hexdigest() == record.pr_review.body_sha256
         )
 
+    if historical_base is None:
+        # Preserve source-bound prior assessments at their original revision.
+        # They are context for fresh review, not current eligibility or PASS.
+        context_reviews: dict[int, ReviewSource] = {}
+        unavailable: set[int] = set()
+        for record in review_sources:
+            if (record.issue, record.pr_number, record.change) != (
+                number,
+                facts.pr_number,
+                change,
+            ) or record.pr_review is not None:
+                continue
+            if not record.valid() or not bound(record):
+                unavailable.add(record.comment_id)
+                continue
+            previous = context_reviews.get(record.comment_id)
+            if previous is not None and previous != record:
+                unavailable.add(record.comment_id)
+            context_reviews[record.comment_id] = record
+        for identity in unavailable:
+            context_reviews.pop(identity, None)
+        context_corrections = tuple(
+            evidence
+            for evidence in corrections
+            if (report := context_reviews.get(evidence.finding_comment_id)) is not None
+            and evidence.refers_to(report)
+            and _native_bound(reader, comments, number, evidence.comment_id, evidence.body)
+            is not None
+        )
+        facts = replace(
+            facts,
+            review_context=CurrentReviewContext(
+                tuple(context_reviews.values()), context_corrections, tuple(sorted(unavailable))
+            ),
+        )
+
     for record in review_sources:
         if (record.issue, record.pr_number, record.change, record.base) != (
             number,
@@ -441,7 +726,7 @@ def current_reviews(
         ):
             return replace(facts, independent_review_pass=False, exact_checks_pass=None)
         original = approval, prior[0]
-    strict = current_native_strict(
+    strict_attempt = current_native_strict_attempt(
         reader,
         repository=reader.repository,
         base=base,
@@ -450,9 +735,14 @@ def current_reviews(
         historical=(original[0].strict, original[1]) if original is not None else None,
     )
 
-    def has_correction(prior: tuple[str, int, ReviewSource]) -> bool:
+    strict = False if isinstance(strict_attempt, NativeValidationDiagnostic) else strict_attempt
+
+    def has_correction(
+        prior: tuple[str, int, ReviewSource], keys: frozenset[str] | None = None
+    ) -> bool:
         if prior[2].pr_review is not None:
             return False
+        covered: set[str] = set()
         for evidence in corrections:
             if (
                 evidence.issue,
@@ -464,8 +754,14 @@ def current_reviews(
                 continue
             row = _native_bound(reader, comments, number, evidence.comment_id, evidence.body)
             if row is not None and (cast(str, row["created_at"]), evidence.comment_id) > prior[:2]:
-                return True
-        return False
+                report = prior[2]
+                if not report.typed:
+                    if not evidence.finding_keys:
+                        return True
+                elif evidence.refers_to(report):
+                    covered.update(evidence.finding_keys)
+        required = prior[2].blocking_keys if keys is None else keys
+        return prior[2].typed and required <= covered
 
     sem_finding = (
         selected is not None and selected[2].verdict == "FINDINGS" and not has_correction(selected)
@@ -478,6 +774,9 @@ def current_reviews(
         exact_checks_pass=False,
         implementation_correction_required=False,
         verification_pending=strict is None,
+        validation_diagnostics=(
+            (strict_attempt,) if isinstance(strict_attempt, NativeValidationDiagnostic) else ()
+        ),
         material_revision_required=(
             True if sem_finding or strict is False else facts.material_revision_required
         ),
@@ -485,15 +784,30 @@ def current_reviews(
     if not sem_pass or strict is not True or facts.material_revision_required is not False:
         return facts
 
+    # Observe an applicable attempt even before implementation completion.
+    # Incomplete candidates retain their existing eligibility and gate state;
+    # the attempt supplies evidence to the selected owner, never completion.
+    quality_attempt = current_quality_attempt(
+        reader,
+        base=base,
+        head=head,
+        branch=branch,
+        historical=(original[0].quality, original[1]) if original is not None else None,
+    )
+    if quality_attempt is not None:
+        facts = replace(facts, validation_diagnostics=(quality_attempt,))
+
     if not original_gate_required:
         prior = current("implementation")
     if prior is not None and prior[2].verdict == "FINDINGS":
         record = prior[2]
-        corrected = has_correction(prior)
         if record.material_question and (selected is None or selected[:2] <= prior[:2]):
-            if corrected:
+            if has_correction(prior, record.material_keys if record.typed else None):
                 return replace(facts, semantic_review_pass=False)
             return replace(facts, material_revision_required=True)
+        corrected = has_correction(
+            prior, record.blocking_keys - record.material_keys if record.typed else None
+        )
         # A new exact head is independently assessed without carrying an old
         # head finding as a progress gate. Same-head evidence can resolve the
         # author-side investigation without a dummy commit.
@@ -501,13 +815,7 @@ def current_reviews(
             return replace(facts, implementation_correction_required=True)
     if facts.implementation_complete is not True:
         return facts
-    quality = current_quality(
-        reader,
-        base=base,
-        head=head,
-        branch=branch,
-        historical=(original[0].quality, original[1]) if original is not None else None,
-    )
+    quality = quality_attempt.gate_verdict if quality_attempt is not None else None
     passed = prior is not None and prior[2].verdict == "PASS"
     conflict = facts.native_pr is not None and facts.native_pr.get("mergeable") is False
     return replace(
@@ -619,9 +927,4 @@ def current_quality(
     attempt = current_quality_attempt(
         reader, base=base, head=head, branch=branch, historical=historical
     )
-    if attempt is not None:
-        if attempt.outcome == "PASS":
-            return True
-        if attempt.outcome in ("STATIC_STEP_FAILURE", "PYTEST_STEP_FAILURE"):
-            return False
-    return None
+    return attempt.gate_verdict if attempt is not None else None

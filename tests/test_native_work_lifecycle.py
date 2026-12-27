@@ -17,6 +17,7 @@ from typing import Any, Literal
 from investment_strategy.native_lead_work import LeadWork, complete_change_paths
 from investment_strategy.native_review_work import (
     CorrectionSource,
+    Finding,
     ReviewSource,
     current_quality_attempt,
     persist_correction,
@@ -389,6 +390,21 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
     proposal_head = host.head
 
     def relink(s: WorkSelection, w: NativeWorkWriter) -> None:
+        path = "openspec/changes/candidate/proposal.md"
+        expected = "f" * 40
+        desired = proposal[path] + "\n"
+        intended = tree(dict(proposal_files, **{path: desired}))
+        writes = len(host.calls)
+        refused = LeadWork(w, s).persist_candidate(
+            parent=proposal_head,
+            tree=intended,
+            files=(NativeFileEdit(path, expected, desired),),
+            message="Corrected proposal",
+            title="Observation",
+            body="Refs #1",
+        )
+        assert refused.status == "held" and len(host.calls) == writes
+        assert host.ref() == proposal_head
         assert (
             LeadWork(w, s).link_existing_candidate(title="Observation", body="Refs #1").status
             == "observed"
@@ -413,9 +429,26 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
                 host.head,
                 phase,
                 verdict,
-                findings=("Verify negative values too.",) if verdict == "FINDINGS" else (),
+                findings=(
+                    Finding(
+                        "Return value",
+                        "Preserve negatives",
+                        "Negative behavior unproven",
+                        "src/sample.py",
+                        "Verify negative values too",
+                        "implementation",
+                    ),
+                )
+                if verdict == "FINDINGS"
+                else (),
             )
-            posted = persist_review(writer, selected, report)
+            posted = persist_review(
+                writer,
+                selected,
+                report,
+                author_source="author-source",
+                reviewer_source="independent-review-source",
+            )
             assert posted.status == "observed" and isinstance(posted.identity, int)
             host.reviews += (replace(report, comment_id=posted.identity),)
 
@@ -503,8 +536,12 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             503,
             "candidate",
             host.head,
+            finding_keys=tuple(finding.blocking_keys),
+            phase="implementation",
+            disposition="counterevidence",
+            author_source="author-source",
         )
-        posted = persist_correction(w, s, source)
+        posted = persist_correction(w, s, source, author_source="author-source")
         assert posted.status == "observed" and isinstance(posted.identity, int)
         host.corrections = (replace(source, comment_id=posted.identity),)
 

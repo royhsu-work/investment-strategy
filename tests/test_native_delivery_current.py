@@ -566,7 +566,13 @@ def review_current(host: RealGitDelivery, writer: NativeWorkWriter) -> None:
             cast(Literal["semantic", "implementation"], phase),
             "PASS",
         )
-        saved = persist_review(writer, selected, report)
+        saved = persist_review(
+            writer,
+            selected,
+            report,
+            author_source="author-execution",
+            reviewer_source="review-source-" + phase,
+        )
         assert saved.status == "observed" and isinstance(saved.identity, int)
         host.reviews += (replace(report, comment_id=saved.identity),)
 

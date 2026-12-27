@@ -10,12 +10,19 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
 from hashlib import sha256
-from typing import Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from investment_strategy.native_github_facts import (
     github_comment_has_app_provenance,
     github_pr_identity_is_coherent,
 )
+from investment_strategy.scheduled_agent_validation_resource import (
+    NativeQualityAttempt,
+    NativeValidationDiagnostic,
+)
+
+if TYPE_CHECKING:
+    from investment_strategy.native_review_work import CurrentReviewContext
 
 
 class ObservationProvenance(StrEnum):
@@ -117,6 +124,8 @@ class CurrentEvidence:
     # Host qualification is a read pointer, not replacement/close authority.
     # The native reader observes the actual retired target before using it.
     rejected_candidate: RejectedCandidate | None = None
+    validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
+    review_context: CurrentReviewContext | None = None
 
 
 @dataclass(frozen=True)
@@ -257,6 +266,8 @@ class WakeResult:
     reason: Literal["selected", "blocked", "incomplete", "idle", "no-work"]
     revision: str | None = None
     skill_context: tuple[str, str] | None = None
+    validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
+    review_context: CurrentReviewContext | None = None
 
 
 def _valid_timestamp(value: str) -> bool:
@@ -803,5 +814,10 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         return WakeResult(
             None, "idle" if governance.idle_allowed else "no-work", governance.revision
         )
-    selected = min(candidates, key=lambda candidate: candidate[:3])[3]
-    return WakeResult(selected, "selected")
+    _, _, number, selected = min(candidates, key=lambda candidate: candidate[:3])
+    return WakeResult(
+        selected,
+        "selected",
+        validation_diagnostics=open_facts[number].validation_diagnostics,
+        review_context=open_facts[number].review_context,
+    )

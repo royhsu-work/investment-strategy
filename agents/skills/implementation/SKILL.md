@@ -38,10 +38,16 @@ merged but real approved work remains, base a same-Change follow-up on the curre
 preserving prior merged evidence and using the same native writer and independent exact gates.
 No mandatory separate archive refresh or replay of completed work.
 
-Task checkboxes reflect currently satisfied criteria. Clear/correct any no longer satisfied;
-do not require an earlier delivery proof or evidence a checkbox was historically wrong. A changed
-head requires the actual applicable gates for that head. Readiness uses native Draft/Ready only
-where needed for actual native gates. Requalify substantive Human inputs before consequential writes.
+Before readiness, Verify the complete applicable approved outcome, deriving expected cases from
+proposal/spec/design (including already checked tasks), then exercise the real caller using
+`codebase-design/SKILL.md`. Compare observed behavior and source against each applicable design
+owner, safety and transition/retirement obligation; for archive compare the original approved
+delta with actual canonical projection and preserved history. Separate an actual omission or
+contradiction from missing evidence. Correct in-scope behavior or evidence, localizing criterion,
+expected/observed and observable closure; route changed meaning to Lead. A green test suite or
+checked task is not proof of an untested criterion. Clear/correct unsatisfied markers from current
+evidence, without requiring historical error proof. A changed head needs applicable exact gates;
+Draft/Ready only when needed. Requalify substantive Human input before consequential writes.
 
 ## Correct independent findings
 
@@ -52,10 +58,9 @@ to Lead and require new applicable independent semantic review. Neither a findin
 expands Human authority.
 
 If correction is evidence-only, use `native_review_work.persist_correction` through the existing
-writer to persist the exact-current-head disposition and associated finding; no dummy commit or ref
-write. For content correction use the existing exact candidate save boundary and fresh appropriate
-gates. Preserve the findings and dispositions; a fresh independent implementation review alone
-determines whether their closure conditions are satisfied. The current-work chooser consumes
+writer for the exact-current-head evidence associated with its individual finding reference(s);
+no dummy commit. Content correction uses the existing save boundary and applicable exact gates.
+Retain unresolved claims; only fresh independent implementation review closes them. The current-work chooser consumes
 actual evidence; no formal result, successor or prior-occurrence delivery is authored here.
 
 Independent Implementation Review owns proactive refactoring assessment. Executor owns minimal

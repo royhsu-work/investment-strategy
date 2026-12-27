@@ -36,6 +36,10 @@ from investment_strategy.workflow_dispatch import (
 )
 
 if TYPE_CHECKING:
+    from investment_strategy.scheduled_agent_archive_freshness import (
+        HistoricalArchiveBinding,
+        OriginalApplicationBinding,
+    )
     from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 
 
@@ -151,6 +155,14 @@ class ConnectorCurrentReader:
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
+        self._settled_archives: (
+            set[HistoricalArchiveBinding | OriginalApplicationBinding] | None
+        ) = None
+
+    def review_evidence(
+        self, issue: Native
+    ) -> tuple[tuple[ReviewSource, ...], tuple[CorrectionSource, ...]]:
+        return self._review_sources(issue, self) if self._review_sources else ((), ())
 
     @contextmanager
     def immutable_reads(self) -> Iterator[None]:
@@ -158,10 +170,48 @@ class ConnectorCurrentReader:
             yield
             return
         self._objects, self._sources, self._settled_reviews = {}, {}, {}
+        self._settled_archives = set()
         try:
             yield
         finally:
             self._objects = self._sources = self._settled_reviews = None
+            self._settled_archives = None
+
+    def historical_archive(self, binding: HistoricalArchiveBinding) -> bool | None:
+        """Consume positively qualified immutable archive proof in this operation."""
+        from investment_strategy.scheduled_agent_archive_freshness import qualify_archive
+
+        if self._settled_archives is not None and binding in self._settled_archives:
+            return True
+        result = qualify_archive(self, binding, settled=True)
+        if result is True and self._settled_archives is not None:
+            self._settled_archives.add(binding)
+        return result
+
+    def historical_application(
+        self,
+        archive: HistoricalArchiveBinding,
+        merged_at: str,
+        closed_at: str,
+        comments: tuple[Native, ...],
+    ) -> bool:
+        """Reuse original semantic ACCEPT evidence only for the fresh exact source."""
+        from investment_strategy.scheduled_agent_archive_freshness import (
+            OriginalApplicationBinding,
+            _original_application_settlement,
+            original_application_sources,
+        )
+
+        sources = original_application_sources(comments)
+        binding = OriginalApplicationBinding(
+            archive, merged_at, closed_at, json.dumps(sources, sort_keys=True)
+        )
+        if self._settled_archives is not None and binding in self._settled_archives:
+            return True
+        result = _original_application_settlement(self, binding, sources)
+        if result and self._settled_archives is not None:
+            self._settled_archives.add(binding)
+        return result
 
     def historical_reviews(
         self,
@@ -424,9 +474,7 @@ class ConnectorCurrentReader:
                 and facts.merged is False
                 and facts.pr_number is not None
             ):
-                reviews, corrections = (
-                    self._review_sources(issue, self) if self._review_sources else ((), ())
-                )
+                reviews, corrections = self.review_evidence(issue)
                 facts = current_reviews(self, number, facts, comments, reviews, corrections)
             if facts.merged is True and facts.identity_qualified is True:
                 from investment_strategy.scheduled_agent_archive_freshness import (
@@ -439,7 +487,7 @@ class ConnectorCurrentReader:
                 def review_sources() -> tuple[
                     tuple[ReviewSource, ...], tuple[CorrectionSource, ...]
                 ]:
-                    return self._review_sources(issue, self) if self._review_sources else ((), ())
+                    return self.review_evidence(issue)
 
                 facts = qualify_native_completion(
                     self, issue, facts, comments, review_sources, gov=gov
