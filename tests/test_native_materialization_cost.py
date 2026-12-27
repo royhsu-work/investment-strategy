@@ -164,11 +164,22 @@ class MaterialDelivery(RealGitDelivery):
             assert args["base_tree_sha"] == self.data["merge"]["tree"]
             elements = args["tree_elements"]
             assert isinstance(elements, list)
+            if self.interrupt == "unsupported" and any("content" in e for e in elements):
+                return {"isError": True}
             entries: list[dict[str, str]] = []
             for element in elements:
                 entry = cast(dict[str, str], dict(element))
-                assert "sha" in entry and "content" not in entry
+                if "content" in entry:
+                    assert "sha" not in entry
+                    content = entry.pop("content")
+                    digest = blob(content)
+                    self.created_blobs[digest] = content
+                    entry["sha"] = digest
+                else:
+                    assert "sha" in entry
                 entries.append(entry)
+            if all("content" in element for element in elements):
+                self.interrupt_after_object()
             self.material_rows = self.data["merge"]["rows"] + entries
             assert tree_hash(self.material_rows) == self.material_tree
             sha = self.material_tree
@@ -260,10 +271,13 @@ def materialize(interrupt: str | None = None, n: int = 2) -> tuple[MaterialDeliv
         if operation == "create_tree":
             assert data["base_tree_sha"] == host.data["merge"]["tree"]
             elements = cast(list[dict[str, str]], data["tree_elements"])
-            assert elements == [
-                dict(path=e["path"], type=e["type"], mode=e["mode"], sha=blob(e["content"]))
-                for e in expected_entries
-            ]
+            if all("sha" in element for element in elements):
+                assert elements == [
+                    dict(path=e["path"], type=e["type"], mode=e["mode"], sha=blob(e["content"]))
+                    for e in expected_entries
+                ]
+            else:
+                assert elements == expected_entries
         elif operation == "create_blob":
             assert data["content"] in [entry["content"] for entry in expected_entries]
         elif operation == "create_commit":
@@ -289,6 +303,7 @@ def materialize(interrupt: str | None = None, n: int = 2) -> tuple[MaterialDeliv
 
 def test_materialization_reuses_exact_history_not_current_dependency_evidence() -> None:
     history_reads = []
+    native_reads = []
     for n in (1, 2, 8):
         host, status = materialize(n=n)
         assert status == "observed"
@@ -308,11 +323,7 @@ def test_materialization_reuses_exact_history_not_current_dependency_evidence() 
             "writes",
             operations,
         )
-        assert (
-            host.callback_ops
-            == operations
-            == ["create_blob"] * n + ["create_tree", "create_commit", "create_branch"]
-        )
+        assert host.callback_ops == operations == ["create_tree", "create_commit", "create_branch"]
         assert len(host.bindings) == len(operations)
         assert len(set(host.bindings)) == 1
         assert host.created_blobs == {
@@ -320,10 +331,20 @@ def test_materialization_reuses_exact_history_not_current_dependency_evidence() 
         }
         assert host.material_rows is not None
         assert tree_hash(host.material_rows) == host.material_tree
+        assert all(
+            sum(count for path, count in counts.items() if path.endswith(f"/git/blobs/{sha}")) == 1
+            for sha in host.created_blobs
+        )
         history_reads.append(history)
+        native_reads.append(len(host.native_reads))
     # Exact reviewed historical source is identical throughout each invocation.
     # Fresh authority and current dependency binding still occur at every effect.
     assert history_reads == [1, 1, 1]
+    assert native_reads[2] - native_reads[0] <= 7
+    host, status = materialize("unsupported")
+    assert status == "unknown"
+    assert host.branch is None and not host.commit_created
+    assert [op for op, _ in host.calls] == ["create_tree"]
 
 
 @pytest.mark.parametrize(
@@ -350,3 +371,22 @@ def test_changed_declaration_binding_cannot_reuse_old_current_relation() -> None
     assert host.branch is None and not host.commit_created
     assert {binding.declaration_id for binding in host.bindings} == {10, 11}
     assert len({binding.identity for binding in host.bindings}) == 2
+
+
+@pytest.mark.parametrize("reason", ["tree_reply_loss", "ref_reply_loss"])
+def test_observed_exact_native_reply_loss_does_not_replay(reason: str) -> None:
+    host, status = materialize(reason)
+    assert status == "observed"
+    assert host.branch == host.material_commit
+    operations = [op for op, _ in host.calls]
+    assert operations.count("create_tree") == operations.count("create_commit") == 1
+    assert operations.count("create_branch") == 1
+
+
+def test_lost_commit_reply_stays_unknown_and_does_not_publish_ref() -> None:
+    host, status = materialize("commit_reply_loss")
+    assert status == "unknown"
+    assert host.commit_created and host.branch is None
+    operations = [op for op, _ in host.calls]
+    assert operations.count("create_tree") == operations.count("create_commit") == 1
+    assert "create_branch" not in operations
