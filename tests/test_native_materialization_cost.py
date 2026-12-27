@@ -15,7 +15,7 @@ from investment_strategy.workflow_dispatch import (
     Native,
     WorkSelection,
 )
-from tests.test_native_current_work import blocker, issue
+from tests.test_native_current_work import REPO, blocker, issue
 from tests.test_native_delivery_current import RealGitDelivery, review_current
 
 
@@ -53,6 +53,7 @@ class MaterialDelivery(RealGitDelivery):
         super().__init__()
         self.materializing = False
         self.branch: str | None = None
+        self.followup_pr: Native | None = None
         self.material_tree = "1" * 40
         self.material_commit = "2" * 40
         self.created_blobs: dict[str, str] = {}
@@ -95,15 +96,19 @@ class MaterialDelivery(RealGitDelivery):
     def read_native(self, path: str) -> object:
         if self.materializing:
             if path.startswith("/pulls?") and "agent/followup" in path:
-                return []
+                return [] if self.followup_pr is None else [self.followup_pr]
+            if path == "/pulls/504" and self.followup_pr is not None:
+                return self.followup_pr
             if path == "/git/ref/heads/agent/followup":
-                if self.branch is None:
+                if self.branch is None or self.interrupt == "ref_readback_loss":
                     raise ValueError(path)
                 return {
                     "ref": "refs/heads/agent/followup",
                     "object": {"sha": self.branch, "type": "commit"},
                 }
             if path.startswith("/branches?"):
+                if self.branch is not None and self.interrupt == "ref_readback_loss":
+                    raise ValueError(path)
                 return (
                     []
                     if self.branch is None
@@ -197,7 +202,20 @@ class MaterialDelivery(RealGitDelivery):
         elif operation == "create_branch":
             assert self.branch is None and args["sha"] == self.material_commit
             self.branch = self.material_commit
-            return {"isError": self.interrupt == "ref_reply_loss"}
+            return {"isError": self.interrupt in ("ref_reply_loss", "ref_readback_loss")}
+        elif operation == "create_pull_request":
+            assert self.followup_pr is None and self.branch == self.material_commit
+            self.followup_pr = {
+                "number": 504,
+                "state": "open",
+                "merged": False,
+                "draft": True,
+                "title": args["title"],
+                "body": args["body"],
+                "head": {"ref": args["head"], "sha": self.branch, "repo": {"full_name": REPO}},
+                "base": {"ref": args["base"], "sha": self.base, "repo": {"full_name": REPO}},
+            }
+            return {"isError": True}
         else:
             raise AssertionError(operation)
         return {"isError": False, "structuredContent": {"sha": sha}}
@@ -428,3 +446,116 @@ def test_lost_commit_reply_stays_unknown_and_does_not_publish_ref() -> None:
     operations = [op for op, _ in host.calls]
     assert operations.count("create_tree") == operations.count("create_commit") == 1
     assert "create_branch" not in operations
+
+
+def test_interrupted_checkpoint_converges_from_fresh_native_observations() -> None:
+    expected_files = tuple(
+        NativeFileEdit(f"openspec/changes/followup/{i}.md", None, f"新增 content {i}\n")
+        for i in range(2)
+    )
+
+    def fresh(host: MaterialDelivery) -> tuple[WorkSelection, NativeWorkWriter]:
+        reader = host.reader()
+        selected = manual_wake("wake", reader).selected
+        assert selected and selected.issue_number == 2
+
+        def authorize(
+            current: WorkSelection,
+            row: Native,
+            facts: CurrentEvidence,
+            operation: str,
+            data: Native,
+        ) -> bool:
+            assert current == selected and row["number"] == 2
+            host.callback_ops.append(operation)
+            if operation == "create_commit":
+                assert data["tree_sha"] == host.material_tree
+                assert data["parent_sha"] == host.base
+            elif operation == "create_branch":
+                assert data["sha"] == host.material_commit
+            elif operation == "create_pull_request":
+                assert data["head"] == host.material_commit and data["base"] == host.base
+            return facts.scope_qualified is True
+
+        return selected, NativeWorkWriter(
+            reader,
+            host.execute,
+            authorize,
+            ref_update_protected=lambda _, _branch, before: before is None,
+        )
+
+    outputs = []
+    for interruption in (None, "commit_reply_loss", "ref_readback_loss"):
+        host, status = materialize(interruption)
+        if interruption is None:
+            assert status == "observed"
+        else:
+            assert status == "unknown"
+        if interruption == "commit_reply_loss":
+            assert host.branch is None and host.commit_created
+            host.interrupt = None
+            selected, writer = fresh(host)
+            assert selected.head is None
+            saved = writer.materialize_candidate(
+                selected,
+                parent=host.base,
+                tree=host.material_tree,
+                files=expected_files,
+                message="Follow-up",
+            )
+            assert saved.status == "observed" and saved.identity == host.material_commit
+        elif interruption == "ref_readback_loss":
+            assert host.branch == host.material_commit
+            before = list(host.calls)
+            assert manual_wake("wake", host.reader()).selected is None
+            assert host.calls == before
+            host.interrupt = None
+        selected, writer = fresh(host)
+        assert selected.head == host.branch == host.material_commit
+        assert selected.pr_number is None
+        linked = writer.candidate_pr(
+            selected,
+            head=host.material_commit,
+            base=host.base,
+            title="Follow-up",
+            body="Refs #2",
+        )
+        assert linked.status == "observed" and linked.identity == 504
+        before = list(host.calls)
+        selected, writer = fresh(host)
+        assert selected.head == host.material_commit and selected.pr_number == 504
+        linked = writer.candidate_pr(
+            selected,
+            head=host.material_commit,
+            base=host.base,
+            title="Follow-up",
+            body="Refs #2",
+        )
+        assert linked.status == "observed" and linked.identity == 504
+        assert host.calls == before
+
+        assert host.material_rows is not None
+        assert tree_hash(host.material_rows) == host.material_tree
+        assert host.created_blobs == {
+            blob(f"新增 content {i}\n"): f"新增 content {i}\n" for i in range(2)
+        }
+        assert host.followup_pr is not None
+        outputs.append((host.branch, host.material_tree, host.followup_pr))
+        operations = Counter(op for op, _ in host.calls)
+        assert operations == {
+            "create_tree": 1,
+            "create_commit": 2 if interruption == "commit_reply_loss" else 1,
+            "create_branch": 1,
+            "create_pull_request": 1,
+        }
+        print(
+            "checkpoint",
+            interruption,
+            "native reads",
+            len(host.native_reads),
+            "current bindings",
+            len(host.bindings),
+            "effects",
+            dict(operations),
+        )
+    assert outputs[0] == outputs[1] == outputs[2]
