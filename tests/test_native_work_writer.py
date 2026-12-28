@@ -28,6 +28,8 @@ class NativeRepository(Repository):
     def read_collection(self, path: str, identity: str) -> tuple[Mapping[str, object], ...]:
         if path == "/issues?state=open&":
             return tuple(row for row in self.rows if row.get("state") == "open")
+        if path == "/issues?state=all&":
+            return self.rows
         raise ValueError(path)
 
     def execute(self, operation: str, args: dict[str, object]) -> Mapping[str, object]:
@@ -604,7 +606,10 @@ def test_same_selected_activation_and_source_qualified_intake() -> None:
     selected = manual_wake("wake", repo).selected
     assert selected is not None
     writer = NativeWorkWriter(repo, repo.execute, lambda *_: repo.authorized)
-    decision = writer.evidence(selected, "Approved required follow-up: preserve separate audit.")
+    decision = writer.evidence(
+        selected,
+        "Required-Defer: preserve separate audit.\nAffected-Dependents: none\nPrerequisites: none",
+    )
     assert decision.status == "observed"
     body = f"Change: unset\nSource: #1\nDefer-Decision: issuecomment:{decision.identity}"
     repo.mode = "lost"
@@ -621,7 +626,10 @@ def test_same_selected_activation_and_source_qualified_intake() -> None:
     assert "Source: #1" in str(tracker["body"]) and "Change: active" in str(tracker["body"])
     # A distinct approved source decision at the same parent is separate,
     # even with the same title. A conflicting same decision is not a new target.
-    second = writer.evidence(selected, "Approved required follow-up: separate reporting.")
+    second = writer.evidence(
+        selected,
+        "Required-Defer: separate reporting.\nAffected-Dependents: none\nPrerequisites: none",
+    )
     assert second.status == "observed"
     body2 = f"Change: unset\nSource: #1\nDefer-Decision: issuecomment:{second.identity}"
     assert (

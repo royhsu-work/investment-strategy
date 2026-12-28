@@ -32,9 +32,12 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
     CurrentGovernance,
+    FollowUpRelation,
     Native,
     NativeReader,
     RejectedCandidate,
+    RequiredDefer,
+    TrackerObservation,
     WakeResult,
     WorkSelection,
     _dependency_declaration,
@@ -42,10 +45,15 @@ from investment_strategy.workflow_dispatch import (
     _source_qualified,
     _split_dependency_command,
     _target_qualified,
+    declared_blockers,
+    missing_followup_edges,
+    observe_required_trackers,
     parse_dependency_command,
     parse_issue_change,
     qualified_dependency_completion,
     qualified_terminal_delivery,
+    required_defers,
+    required_population,
 )
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -421,9 +429,12 @@ class NativeWorkWriter:
         number: int,
         *,
         dependent_source: tuple[Native, CurrentEvidence] | None = None,
+        observed_comments: tuple[Native, ...] | None = None,
     ) -> bool:
         declaration = _dependency_declaration(
-            governance.repository, number, self.reader.comments(number)
+            governance.repository,
+            number,
+            self.reader.comments(number) if observed_comments is None else observed_comments,
         )
         if declaration is None:
             return True
@@ -462,6 +473,7 @@ class NativeWorkWriter:
         authority_data: Native | None = None,
         allow_closed: bool = False,
         dependency_command: bool = False,
+        followup_relation: bool = False,
         activation_after: str | None = None,
         expected_base: str | None = None,
         expected_candidate: bool = False,
@@ -544,15 +556,27 @@ class NativeWorkWriter:
             number = selected.issue_number
             if number is None:
                 return NativeWriteResult("held")
-            if not dependency_command and facts.human_decision_clear is not True:
+            if (
+                not dependency_command or followup_relation
+            ) and facts.human_decision_clear is not True:
                 return NativeWriteResult("held")
             # The qualified owner may have used additional current observations;
             # verify the exact affected preimage again, never a different winner.
             latest = observe()
             if latest.status != "absent":
                 return latest
-            if not dependency_command and not self._depends_clear(governance, number):
-                return NativeWriteResult("held")
+            if not dependency_command or followup_relation:
+                consequential = operation in (
+                    "mark_pull_request_ready_for_review",
+                    "merge_pull_request",
+                )
+                comments = self.reader.comments(number) if consequential else None
+                if not self._depends_clear(governance, number, observed_comments=comments):
+                    return NativeWriteResult("held")
+                if consequential and not self._required_followups_complete(
+                    governance, number, observed_comments=comments
+                ):
+                    return NativeWriteResult("held")
             if before_write is not None:
                 boundary = before_write()
                 if boundary.status != "absent":
@@ -1922,9 +1946,84 @@ class NativeWorkWriter:
     def declare_dependency(
         self, selected: WorkSelection, body: str, *, external_clearance: str | None = None
     ) -> NativeWriteResult:
-        number = selected.issue_number
+        return self._declare_dependency(selected, body, external_clearance=external_clearance)
+
+    def _declare_dependency(
+        self,
+        selected: WorkSelection,
+        body: str,
+        *,
+        external_clearance: str | None = None,
+        followup: tuple[RequiredDefer, FollowUpRelation] | None = None,
+    ) -> NativeWriteResult:
+        number = selected.issue_number if followup is None else followup[1].dependent
         if number is None or selected.role != "lead":
             return NativeWriteResult("held")
+
+        def relation_context(governance: CurrentGovernance) -> Native | None:
+            if followup is None:
+                return {}
+            decision, relation = followup
+            if (
+                decision.source != selected.issue_number
+                or relation.required_outcome != decision.outcome
+                or not relation.scope_evidence.strip()
+                or decision
+                not in required_defers(
+                    selected.repository, decision.source, self.reader.comments(decision.source)
+                )
+            ):
+                return None
+            dependent = self.reader.issue(relation.dependent)
+            prerequisite = self.reader.issue(relation.prerequisite)
+            if dependent is None or prerequisite is None or dependent.get("state") != "open":
+                return None
+            dependent_facts = self.reader.evidence(dependent)
+            prerequisite_facts = self.reader.evidence(prerequisite)
+            if not (
+                _source_qualified(governance, dependent, dependent_facts)
+                and _source_qualified(governance, prerequisite, prerequisite_facts)
+                and dependent_facts.affected_resource_clear is True
+                and prerequisite_facts.affected_resource_clear is True
+                and _target_qualified(governance, relation.dependent, dependent_facts)
+                and _target_qualified(governance, relation.prerequisite, prerequisite_facts)
+            ):
+                return None
+            tracker = (
+                prerequisite
+                if relation.dependent in decision.dependents
+                else dependent
+                if relation.prerequisite in decision.prerequisites
+                else None
+            )
+            if (
+                tracker is None
+                or observe_required_trackers(
+                    self.reader,
+                    governance,
+                    decision,
+                    (tracker,),
+                    {
+                        relation.dependent: dependent_facts,
+                        relation.prerequisite: prerequisite_facts,
+                    },
+                ).status
+                != "observed"
+            ):
+                return None
+            return {
+                "source_decision": asdict(decision),
+                "followup_relation": asdict(relation),
+                "dependent_scope": dependent.get("body"),
+                "dependent_source": dependent_facts.source,
+                "dependent_change": dependent_facts.change,
+                "dependent_head": dependent_facts.head,
+                "prerequisite_scope": prerequisite.get("body"),
+                "prerequisite_source": prerequisite_facts.source,
+                "prerequisite_change": prerequisite_facts.change,
+                "prerequisite_head": prerequisite_facts.head,
+            }
+
         try:
             desired = parse_dependency_command(body, number)
             command, basis = _split_dependency_command(body)
@@ -1947,6 +2046,19 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
             if None in before and None not in desired and not external_clearance:
                 return NativeWriteResult("held")
+            relation_data: Native = {}
+            if followup is not None:
+                # This narrow source responsibility can only add the one
+                # explicitly justified edge; it cannot clear or replace others.
+                _, relation = followup
+                if set(desired) != set(before) | {relation.prerequisite}:
+                    return NativeWriteResult("held")
+                context = relation_context(self.reader.governance())
+                if context is None:
+                    return NativeWriteResult("held")
+                relation_data = context
+                if relation.prerequisite in before:
+                    return NativeWriteResult("observed", number)
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
 
@@ -1969,6 +2081,8 @@ class NativeWorkWriter:
             added = {edge for edge in desired if edge is not None and edge not in before}
             if not self._dependency_targets_valid(governance, number, added):
                 return NativeWriteResult("held")
+            if followup is not None and relation_context(governance) != relation_data:
+                return NativeWriteResult("held")
             return observe()
 
         params = {"repo_full_name": selected.repository, "pr_number": number, "comment": body}
@@ -1978,12 +2092,14 @@ class NativeWorkWriter:
             params,
             observe,
             dependency_command=True,
+            followup_relation=followup is not None,
             authority_data={
                 **params,
                 "prior_dependencies": before,
                 "desired_dependencies": desired,
                 "external_clearance_source": external_clearance,
                 "declaration_basis": basis,
+                **relation_data,
             },
             before_write=validate_targets,
         )
@@ -2023,26 +2139,17 @@ class NativeWorkWriter:
         )
 
     def _observe_intake(
-        self,
-        repository: str,
-        source: str,
-        source_line: str,
-        title: str,
-        body: str,
-        *,
-        defer_decision: str | None = None,
+        self, repository: str, source: str, source_line: str, title: str, body: str
     ) -> NativeWriteResult:
-        # Exact source decision is the durable identity for required follow-up.
-        # The idle intake path still uses its separately qualified exact source.
+        """Idle research intake retains its own exact source qualification."""
         rows = self.reader.read_collection("/issues?state=open&", "number")
-        identity_line = source_line if defer_decision is None else defer_decision
         matches = [
             row
             for row in rows
             if "pull_request" not in row
             and isinstance(row.get("body"), str)
-            and identity_line in cast(str, row["body"]).splitlines()
-            and (defer_decision is not None or row.get("title") == title)
+            and source_line in cast(str, row["body"]).splitlines()
+            and row.get("title") == title
         ]
         if not matches:
             return NativeWriteResult("absent")
@@ -2051,40 +2158,27 @@ class NativeWorkWriter:
         row = matches[0]
         actual = row.get("number")
         gov = self.reader.governance()
-        actual_body = cast(str, row["body"])
+        facts = self.reader.evidence(row)
         if (
             gov.repository != repository
             or type(actual) is not int
             or not _native_issue_matches(gov, row, actual)
-        ):
-            return NativeWriteResult("unknown")
-        if defer_decision is not None:
-            source_lines = [line for line in actual_body.splitlines() if line.startswith("Source:")]
-            decisions = [
-                line for line in actual_body.splitlines() if line.startswith("Defer-Decision:")
-            ]
-            if decisions != [defer_decision] or not github_comment_has_app_provenance(
-                row, actor=repository.split("/")[0], app_slug="chatgpt-codex-connector"
-            ):
-                return NativeWriteResult("unknown")
-            if not source_lines:
-                # An exact unique native tracker is identifiable, but its
-                # missing source must be repaired through the same writer.
-                return NativeWriteResult("held", actual)
-            if source_lines != [source_line]:
-                return NativeWriteResult("unknown")
-        facts = self.reader.evidence(row)
-        if (
-            not _source_qualified(gov, row, facts)
+            or not _source_qualified(gov, row, facts)
             or facts.repository_source_qualified is not True
             or facts.source != source
-            or (defer_decision is None and (actual_body != body or facts.change is not None))
+            or row.get("body") != body
+            or facts.change is not None
         ):
             return NativeWriteResult("unknown")
         return NativeWriteResult("observed", actual)
 
     def create_related_issue(
-        self, selected: WorkSelection, *, title: str, body: str
+        self,
+        selected: WorkSelection,
+        *,
+        title: str,
+        body: str,
+        relations: tuple[FollowUpRelation, ...] = (),
     ) -> NativeWriteResult:
         number = selected.issue_number
         line = f"Source: #{number}"
@@ -2103,33 +2197,70 @@ class NativeWorkWriter:
             or sum(item.startswith("Source:") for item in body.splitlines()) != 1
         ):
             return NativeWriteResult("held")
-        decision = decisions[0]
         decision_id = int(match[1])
+
+        def source_decision() -> RequiredDefer | None:
+            return next(
+                (
+                    item
+                    for item in required_defers(
+                        selected.repository, number, self.reader.comments(number)
+                    )
+                    if item.decision_id == decision_id
+                ),
+                None,
+            )
+
         try:
-            if parse_issue_change(body) is not None:
+            decision = source_decision()
+            if parse_issue_change(body) is not None or decision is None:
                 return NativeWriteResult("held")
-            # Verify native exact parent decision, not a title or guessed
-            # scope. Existing domain authority qualifies its approved meaning.
-            if not qualified_owner_decision_source(
-                self.reader, selected.repository, number, decision_id
+            proposed = {relation.dependent: relation for relation in relations}
+            if len(proposed) != len(relations) or any(
+                relation.dependent not in decision.dependents
+                or relation.required_outcome != decision.outcome
+                or not relation.scope_evidence.strip()
+                for relation in relations
             ):
-                return NativeWriteResult("unknown")
+                return NativeWriteResult("held")
+
+            def population() -> tuple[CurrentGovernance, tuple[Native, ...]]:
+                governance = self.reader.governance()
+                if (
+                    governance.repository != selected.repository
+                    or governance.revision != selected.revision
+                    or governance.revision != governance.source_revision
+                    or source_decision() != decision
+                ):
+                    raise ValueError("required source changed")
+                return governance, required_population(self.reader)
+
+            captured: tuple[CurrentGovernance, tuple[Native, ...], TrackerObservation] | None = None
 
             def observe() -> NativeWriteResult:
-                if not qualified_owner_decision_source(
-                    self.reader, selected.repository, number, decision_id
-                ):
-                    return NativeWriteResult("unknown")
-                return self._observe_intake(
-                    selected.repository,
-                    f"issue:{number}",
-                    line,
-                    title,
-                    body,
-                    defer_decision=decision,
+                nonlocal captured
+                gov, rows = population()
+                result = observe_required_trackers(self.reader, gov, decision, rows)
+                captured = (gov, rows, result)
+                identity = (
+                    result.repair
+                    if result.status == "held"
+                    else (result.matches[0] if len(result.matches) == 1 else None)
                 )
+                return NativeWriteResult(result.status, identity)
 
-            found = observe()
+            params: dict[str, object] = {
+                "repository_full_name": selected.repository,
+                "title": title,
+                "body": body,
+            }
+            found = self._perform(
+                selected,
+                "create_issue",
+                params,
+                observe,
+                authority_data={**params, "source_decision": asdict(decision)},
+            )
             if found.status == "held" and type(found.identity) is int:
                 target = found.identity
                 row = self.reader.issue(target)
@@ -2137,7 +2268,7 @@ class NativeWorkWriter:
                 if (
                     row is None
                     or not isinstance(before, str)
-                    or decision not in before.splitlines()
+                    or decision.reference not in before.splitlines()
                     or any(item.startswith("Source:") for item in before.splitlines())
                 ):
                     return NativeWriteResult("unknown")
@@ -2156,27 +2287,105 @@ class NativeWorkWriter:
                         result = observe()
                         if result.status == "observed" and result.identity == target:
                             return result
-                        return NativeWriteResult("unknown")
-                    if actual.get("body") == before:
+                    elif actual.get("body") == before:
                         result = observe()
                         if result.status == "held" and result.identity == target:
                             return NativeWriteResult("absent")
                     return NativeWriteResult("unknown")
 
-                return self._perform(
+                found = self._perform(
                     selected,
                     "update_issue",
                     params,
                     observe_repair,
-                    authority_data={**params, "expected_body": before, "defer_decision": decision},
+                    authority_data={
+                        **params,
+                        "expected_body": before,
+                        "source_decision": asdict(decision),
+                    },
                 )
-            return self._perform(
-                selected,
-                "create_issue",
-                {"repository_full_name": selected.repository, "title": title, "body": body},
-                observe,
-            )
-        except (ValueError, OSError):
+            if found.status != "observed":
+                return found
+            if captured is None:
+                return NativeWriteResult("unknown")
+            gov, rows, actual = captured
+            if actual.status != "observed":
+                return NativeWriteResult("unknown")
+            matches = set(actual.matches)
+            identity = actual.matches[0] if len(actual.matches) == 1 else None
+            if not decision.dependents and not decision.prerequisites:
+                return replace(found, identity=identity)
+
+            def add_edge(relation: FollowUpRelation) -> NativeWriteResult:
+                current = _dependency_declaration(
+                    selected.repository,
+                    relation.dependent,
+                    self.reader.comments(relation.dependent),
+                )
+                before = (
+                    ()
+                    if current is None
+                    else parse_dependency_command(cast(str, current["body"]), relation.dependent)
+                )
+                if relation.prerequisite in before:
+                    return NativeWriteResult("observed", relation.dependent)
+                basis = "none" if current is None else f"issuecomment:{current['id']}"
+                edges = sorted(
+                    {edge for edge in before if edge is not None} | {relation.prerequisite}
+                )
+                labels = [f"#{edge}" for edge in edges]
+                if None in before:
+                    labels.append("external")
+                command = f"Blocked by: {', '.join(labels)}\nBasis: {basis}"
+                return self._declare_dependency(selected, command, followup=(decision, relation))
+
+            # Every still-open matching tracker independently retains its
+            # applicable prerequisites, irrespective of physical duplication.
+            for row in rows:
+                tracker_number = row.get("number")
+                if (
+                    type(tracker_number) is int
+                    and tracker_number in matches
+                    and row.get("state") == "open"
+                ):
+                    for prerequisite in decision.prerequisites:
+                        result = add_edge(
+                            FollowUpRelation(
+                                tracker_number, prerequisite, decision.outcome, decision.reference
+                            )
+                        )
+                        if result.status != "observed":
+                            return result
+            for dependent in decision.dependents:
+                current = declared_blockers(
+                    selected.repository, dependent, self.reader.comments(dependent)
+                )
+                if matches.intersection(current):
+                    continue
+                relation = proposed.get(dependent)
+                if relation is None and identity is not None:
+                    relation = FollowUpRelation(
+                        dependent, identity, decision.outcome, decision.reference
+                    )
+                if relation is None or relation.prerequisite not in matches:
+                    return NativeWriteResult("held")
+                result = add_edge(relation)
+                if result.status != "observed":
+                    return result
+            # Reconstruct effective suffix from current evidence, rather than
+            # relying on any earlier physical receipt.
+            gov, rows = population()
+            actual = observe_required_trackers(self.reader, gov, decision, rows)
+            declarations = {
+                target: declared_blockers(selected.repository, target, self.reader.comments(target))
+                for target in set(decision.dependents) | set(actual.matches)
+            }
+            if actual.status != "observed" or missing_followup_edges(
+                decision, actual, rows, declarations
+            ):
+                return NativeWriteResult("unknown")
+            return replace(found, identity=actual.matches[0] if len(actual.matches) == 1 else None)
+        except (ValueError, OSError, KeyError):
             return NativeWriteResult("unknown")
 
     def create_idle_intake(
@@ -2478,6 +2687,35 @@ class NativeWorkWriter:
             except (ValueError, OSError, KeyError, TypeError):
                 return NativeWriteResult("unknown")
 
+    def _required_followups_complete(
+        self,
+        governance: CurrentGovernance,
+        number: int,
+        *,
+        observed_comments: tuple[Native, ...] | None = None,
+    ) -> bool:
+        decisions = required_defers(
+            governance.repository,
+            number,
+            self.reader.comments(number) if observed_comments is None else observed_comments,
+        )
+        if not decisions:
+            return True
+        rows = required_population(self.reader)
+        for decision in decisions:
+            actual = observe_required_trackers(self.reader, governance, decision, rows)
+            if actual.status != "observed":
+                return False
+            declarations = {
+                target: declared_blockers(
+                    governance.repository, target, self.reader.comments(target)
+                )
+                for target in set(decision.dependents) | set(actual.matches)
+            }
+            if missing_followup_edges(decision, actual, rows, declarations):
+                return False
+        return True
+
     def close_formal(self, selected: WorkSelection) -> NativeWriteResult:
         """Only actual canonical completion and qualified cleanup allow closure."""
         with invocation_reads(self.reader):
@@ -2496,7 +2734,9 @@ class NativeWorkWriter:
                 if not qualified_terminal_delivery(gov, row, facts, number):
                     return NativeWriteResult("held")
                 if row.get("state") == "open":
-                    return NativeWriteResult("absent")
+                    return NativeWriteResult(
+                        "absent" if self._required_followups_complete(gov, number) else "held"
+                    )
                 if row.get("state_reason") == "completed":
                     return NativeWriteResult("observed", number)
                 return NativeWriteResult("unknown")
@@ -2548,7 +2788,10 @@ class NativeWorkWriter:
             ):
                 return NativeWriteResult("unknown")
             if row["state"] == "open":
-                return NativeWriteResult("absent", evidence_ids=evidence.evidence_ids)
+                return NativeWriteResult(
+                    "absent" if self._required_followups_complete(source[0], number) else "held",
+                    evidence_ids=evidence.evidence_ids,
+                )
             if row.get("state_reason") == "not_planned":
                 return NativeWriteResult("observed", number, evidence_ids=evidence.evidence_ids)
             return NativeWriteResult("unknown")

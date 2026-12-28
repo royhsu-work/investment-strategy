@@ -584,7 +584,9 @@ def test_required_tracker_is_same_source_and_ambiguous_duplicate_does_not_write(
     # Optional suggestion lacks an approved separate source, and cannot create work.
     assert lead.required_tracker(title="Maybe later", body="Optional non-goal").status == "held"
     assert not repo.calls
-    decision = lead.research("Required separate audit, source-backed approved obligation")
+    decision = lead.research(
+        "Required-Defer: separate audit\nAffected-Dependents: none\nPrerequisites: none"
+    )
     assert isinstance(decision.identity, int)
     body = f"Change: unset\nSource: #1\nDefer-Decision: issuecomment:{decision.identity}"
     created = lead.required_tracker(title="Required audit", body=body)
