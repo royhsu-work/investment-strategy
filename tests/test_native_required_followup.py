@@ -231,3 +231,85 @@ def test_pending_follow_up_selects_bounded_lead_not_ordinary_readiness() -> None
     blocked.declarations[1] = (blocker(1, 1, "Blocked by: #4"),)
     next_work = manual_wake("wake", blocked).selected
     assert next_work is not None and next_work.issue_number != 1
+
+
+@pytest.mark.parametrize(
+    "retirement", ["qualified", "contradictory", "unavailable", "no-successor"]
+)
+def test_required_follow_up_reuses_delivery_after_protected_tracker_retirement(
+    retirement: str,
+) -> None:
+    repo = FollowUpRepository()
+    lead, body = _record(repo)
+    repo.tracker(5, body, closed=True)
+    retired = repo.issue(5)
+    assert isinstance(retired, dict)
+    retired.update(
+        body=body.replace("Change: unset", "Change: redundant"),
+        state_reason="not_planned",
+        closed_at="2026-01-06T00:00:00Z",
+        closed_by={"login": "royhsu-work"},
+    )
+    repo.facts[5] = replace(
+        repo.facts[5],
+        change="redundant",
+        pr_number=25,
+        head="b" * 40,
+        base=REV,
+        ref="agent/redundant",
+        native_pr={
+            **native_pr(25, 5, "redundant"),
+            "state": "closed",
+            "merged_at": None,
+            "closed_at": "2026-01-05T00:00:00Z",
+        },
+        native_ref_sha="c" * 40 if retirement == "contradictory" else "b" * 40,
+        cleanup_clear=True,
+        affected_resource_clear=None if retirement == "unavailable" else True,
+    )
+    repo.declarations[5] = (
+        blocker(
+            5,
+            20,
+            f"no-change: original scope covered by deployed main {REV}; retain exact history."
+            f"\n\nCandidate PR #25, head `{'b' * 40}`, ref `agent/redundant`.",
+        ),
+    )
+    if retirement != "no-successor":
+        repo.tracker(6, body, closed=True, delivered=True)
+    target = 5 if retirement == "no-successor" else 6
+    repo.declarations[2] += (blocker(2, 21, f"Blocked by: #3, #{target}\nBasis: issuecomment:1"),)
+    before = list(repo.calls)
+    result = lead.required_tracker(title=TITLE, body=body)
+    if retirement == "qualified":
+        assert result.status == "observed", result
+    elif retirement == "no-successor":
+        assert result.status != "observed"
+    else:
+        assert result.status == "unknown", result
+    assert repo.calls == before
+    source = repo.issue(1)
+    assert isinstance(source, dict) and source["state"] == "open"
+    source["body"] = str(source["body"]).replace("Change: unset", "Change: source")
+    repo.facts[1] = replace(
+        repo.facts[1],
+        change="source",
+        research_adequate=True,
+        proposal_complete=True,
+        pr_number=30,
+        head="b" * 40,
+        base=REV,
+        ref="agent/source",
+        native_ref_sha="b" * 40,
+        native_pr=native_pr(30, 1, "source"),
+    )
+    selected = manual_wake("wake", repo).selected
+    if retirement == "qualified":
+        assert selected is not None and selected.issue_number == 1 and selected.role == "reviewer"
+    else:
+        assert selected is not None and selected.issue_number == 3
+    repo.facts[1] = replace(repo.facts[1], human_decision_clear=False)
+    # The separate independent #3 prerequisite must remain; neither tracker retirement
+    # nor the qualified replacement may release D ahead of it.
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None and selected.issue_number == 3
