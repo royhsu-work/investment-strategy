@@ -19,6 +19,7 @@ _SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
 _TASK_LINE = re.compile(r"^- \[(?P<state>[ x])\] (?P<id>\d+(?:\.\d+)+)\b")
+_TASK_FENCE = re.compile(r" {0,3}(?P<delimiter>`{3,}|~{3,})(?P<tail>.*)")
 
 
 def _valid_sha(value: object) -> bool:
@@ -82,7 +83,39 @@ def _task_marker_delta(current: str, candidate: str) -> _TaskMarkerDelta | None:
 def _task_marker_update_is_checkbox_only(current: str, candidate: str) -> bool:
     """Accept only a non-empty update confined to task checkbox bytes."""
 
-    return _task_marker_delta(current, candidate) is not None
+    current_lines = current.splitlines(keepends=True)
+    candidate_lines = candidate.splitlines(keepends=True)
+    if len(current_lines) != len(candidate_lines):
+        return False
+
+    fence: str | None = None
+    changed = False
+    markers = ("- [ ] ", "- [x] ")
+    for before, after in zip(current_lines, candidate_lines, strict=True):
+        if before == after:
+            match = _TASK_FENCE.fullmatch(before.rstrip("\r\n"))
+            if match is not None:
+                delimiter, tail = match.group("delimiter", "tail")
+                if fence is None:
+                    if delimiter[0] == "~" or "`" not in tail:
+                        fence = delimiter
+                elif (
+                    delimiter[0] == fence[0]
+                    and len(delimiter) >= len(fence)
+                    and not tail.strip(" \t")
+                ):
+                    fence = None
+            continue
+        if (
+            fence is not None
+            or not before.startswith(markers)
+            or not after.startswith(markers)
+            or before[3] == after[3]
+            or before[5:] != after[5:]
+        ):
+            return False
+        changed = True
+    return changed
 
 
 _NATIVE_QUALITY_SETUP_STEPS = (

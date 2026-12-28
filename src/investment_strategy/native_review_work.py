@@ -410,7 +410,6 @@ def persist_correction(
     if (
         not report.valid()
         or not evidence.refers_to(report)
-        or report.base != selected.base
         or _native_bound(
             reader, reader.comments(evidence.issue), evidence.issue, report.comment_id, report.body
         )
@@ -423,6 +422,15 @@ def persist_correction(
         or (selected.role == "executor" and bool(set(evidence.finding_keys) & report.material_keys))
     ):
         return NativeWriteResult("held")
+    if report.base != selected.base:
+        if report.phase != "semantic" or selected.base is None:
+            return NativeWriteResult("held")
+        try:
+            equivalent = _same_meaning(reader, report.base, selected.base, report.change)
+        except ValueError:
+            return NativeWriteResult("held")
+        if not equivalent:
+            return NativeWriteResult("held")
     return writer.evidence(selected, evidence.body, candidate_bound=True)
 
 
@@ -432,19 +440,21 @@ def _files(
     *,
     known_tree: tuple[str, dict[str, str]] | None = None,
 ) -> dict[str, str]:
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorReadUnavailable
+
     commit = reader.read_object(f"/git/commits/{revision}")
     tree = commit.get("tree")
     if commit.get("sha") != revision or not isinstance(tree, Mapping):
-        raise ValueError("unknown commit")
+        raise ConnectorReadUnavailable("unknown commit")
     oid = tree.get("sha")
     if not isinstance(oid, str) or re.fullmatch(r"[0-9a-f]{40}", oid) is None:
-        raise ValueError("unknown tree")
+        raise ConnectorReadUnavailable("unknown tree")
     if known_tree is not None and oid == known_tree[0]:
         return known_tree[1]
     raw = reader.read_object(f"/git/trees/{oid}?recursive=1")
     files = archive_tree_blobs(raw)
     if raw.get("sha") != oid or files is None:
-        raise ValueError("incomplete tree")
+        raise ConnectorReadUnavailable("incomplete tree")
     return files
 
 
@@ -536,16 +546,28 @@ def current_reviews(
             exact_checks_pass=None,
             reviewed_tree=None,
         )
-    # Exact implementation review belongs only to the current head. Semantic
-    # review can also apply from a meaning-equivalent revision. Neither needs
-    # settled historical comments or source trees before an actual fresh review.
+    # Implementation review binds the exact base and head. Semantic review
+    # binds the meaning at both reviewed inputs, including applicable base
+    # context absent from an unintegrated candidate. Fresh exact assessments
+    # do not require reconstructing older ordered sources.
     candidates: dict[str, list[tuple[str, int, ReviewSource]]] = {
         "semantic": [],
         "implementation": [],
     }
     unordered: dict[str, list[ReviewSource]] = {"semantic": [], "implementation": []}
-    meanings: dict[str, bool] = {head: True}
+    meanings: dict[tuple[str, str], bool] = {}
     pr_rows: dict[int, Native] = {}
+
+    def exact(record: ReviewSource) -> bool:
+        return (record.base, record.revision) == (base, head)
+
+    def same(old: str, new: str) -> bool:
+        if old == new:
+            return True
+        pair = (old, new)
+        if pair not in meanings:
+            meanings[pair] = _same_meaning(reader, old, new, change)
+        return meanings[pair]
 
     def carrier(record: ReviewSource) -> tuple[Native, str] | None:
         if record.pr_review is None:
@@ -640,16 +662,15 @@ def current_reviews(
         )
 
     for record in review_sources:
-        if (record.issue, record.pr_number, record.change, record.base) != (
+        if (record.issue, record.pr_number, record.change) != (
             number,
             facts.pr_number,
             change,
-            base,
         ) or record.phase not in candidates:
             continue
-        if record.phase == "implementation" and record.revision != head:
+        if record.phase == "implementation" and not exact(record):
             continue
-        if record.pr_review is not None and (historical_base is None or record.revision != head):
+        if record.pr_review is not None and (historical_base is None or not exact(record)):
             continue
         observed = carrier(record)
         if observed is None:
@@ -659,10 +680,8 @@ def current_reviews(
 
     def applicable(record: ReviewSource) -> bool:
         if record.phase == "implementation":
-            return record.revision == head
-        if record.revision not in meanings:
-            meanings[record.revision] = _same_meaning(reader, record.revision, head, change)
-        return meanings[record.revision]
+            return exact(record)
+        return same(record.revision, head) and same(record.base, base)
 
     def current(phase: str) -> tuple[str, int, ReviewSource] | None:
         # Evaluate newest observed sources first. A fresh complete current
@@ -695,8 +714,7 @@ def current_reviews(
             # review does not depend on missing old-head comments without an
             # observed later applicable assessment.
             if any(
-                item.revision == head or (record.revision != head and applicable(item))
-                for item in unordered[phase]
+                exact(item) or (not exact(record) and applicable(item)) for item in unordered[phase]
             ):
                 return None
             return (*order, record)
@@ -715,7 +733,7 @@ def current_reviews(
         # qualified original review, never by the candidate's own workflow.
         if (
             selected is None
-            or selected[2].revision != head
+            or not exact(selected[2])
             or selected[2].pr_review is None
             or prior is None
             or prior[2].pr_review is None
