@@ -1,0 +1,45 @@
+{
+  "commit_objects": {
+    "base": {
+      "sha": "c3e7b2d10e2bc8a7d0ebb4551f2bbe878dc64f07",
+      "tree": "0d6c99ee1f2ed04254a00afedfe73bebc38ae876",
+      "parents": []
+    },
+    "implementation": {
+      "sha": "1f1cbd2e4a1933aac4a619cbd5171568e5cf4531",
+      "tree": "da9fe13cfb63ae1e5024c33723adae8a13356659",
+      "parents": [
+        {
+          "sha": "c3e7b2d10e2bc8a7d0ebb4551f2bbe878dc64f07"
+        }
+      ]
+    },
+    "head": {
+      "sha": "c4a001c92a5f53918b86b550db36e55fffa3734c",
+      "tree": "be4e8596f17111d7517af39cdeba886bb5de8ea8",
+      "parents": [
+        {
+          "sha": "1f1cbd2e4a1933aac4a619cbd5171568e5cf4531"
+        }
+      ]
+    },
+    "merge": {
+      "sha": "2b7746a8d4ff5d3eaad7939667abb80c77ed1206",
+      "tree": "be4e8596f17111d7517af39cdeba886bb5de8ea8",
+      "parents": [
+        {
+          "sha": "c3e7b2d10e2bc8a7d0ebb4551f2bbe878dc64f07"
+        },
+        {
+          "sha": "c4a001c92a5f53918b86b550db36e55fffa3734c"
+        }
+      ]
+    }
+  },
+  "changed_blobs": {
+    ".github/scripts/openspec_archive.py": "cd72acc674dbda7ce6e60dfcbe962955ca90f0f5",
+    ".github/workflows/openspec-validate.yml": "9b80bbb631e441e8eacd60a8e33ebb3ec9104409",
+    ".github/workflows/quality.yml": "9be874eecee8c7df7a5f80dd13c893dee9ee6274"
+  },
+  "append": "\n# Independently reviewed replacement gate definition\n"
+}

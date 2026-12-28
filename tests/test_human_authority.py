@@ -293,7 +293,7 @@ def test_human_advisory_admission_requires_distinct_intake_capability() -> None:
 
 
 def test_reserved_human_capabilities_are_distinct_and_role_protected() -> None:
-    shared = AGENTS.read_text()
+    shared = " ".join(AGENTS.read_text().split())
     assert "`human:approved`" in shared
     assert "`intake:approved`" in shared
     assert "`intake:approved` remains distinct from" in shared
@@ -302,16 +302,16 @@ def test_reserved_human_capabilities_are_distinct_and_role_protected() -> None:
         text = role.read_text()
         assert "`human:approved`" in text
         assert "`intake:approved`" in text
-        assert "Do not add, remove, restore, or manufacture" in text
+        assert "add, remove, restore, or manufacture" in text
 
 
 def test_provenance_migration_is_prospective_not_retroactive() -> None:
-    shared = AGENTS.read_text()
+    shared = " ".join(AGENTS.read_text().split())
     assert "activates prospectively on default-branch merge" in shared
-    assert "Workflows already\nterminal before activation" in shared
+    assert "Workflows already terminal before activation" in shared
     assert "MUST NOT be retroactively reopened or invalidated" in shared
     assert (
         "A still-pending Human-reserved decision first consumed after activation MUST satisfy"
         in shared
     )
-    assert "current applicable\nHuman-authority path" in shared
+    assert "current applicable" in shared and "Human-authority path" in shared

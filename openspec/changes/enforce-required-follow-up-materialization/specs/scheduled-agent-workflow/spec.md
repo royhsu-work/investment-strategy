@@ -2,346 +2,259 @@
 
 ### Requirement: Explicit required deferred follow-up becomes durable before lifecycle completion
 
-An approved decision explicitly classifying bounded work as necessary separate follow-up SHALL persist its exact source Issue/Change, decision reference, scope and affected dependents under existing authority. The Application SHALL derive tracker and dependency completeness from that source independently of worker-requested effects. Optional, out-of-scope or unregistered prose MUST NOT grant admission. Independent Reviewer SHALL find a missing necessary tracker or dependency at review; lifecycle finalization MUST verify the same postcondition or an exact authoritative supersession.
+When an approved Lead-owned specification or scope decision explicitly classifies work as required separate follow-up or work that MUST still be handled later, the workflow SHALL treat that decision as a durable tracking obligation.
+
+Ordinary out-of-scope statements, non-goals, optional future ideas, and work merely not selected for the current change MUST NOT create this obligation by themselves.
+
+Lead SHALL create or reuse a durable tracking Issue at the defer-decision boundary and SHALL link it to reconstructable source evidence identifying the source coordination Issue/Change and the exact defer decision. Creation of that tracker MUST NOT itself supply Human-reserved authority; the approved source-linked obligation may qualify ordinary bounded research under admission rules. Reuse an independently qualified source-linked tracker or qualified delivered successor when possible; repair only precisely authorized missing source/admission facts. Multiple independently qualified physical trackers may coexist and do not elect an owner or transfer review, completion or authority. An observed contradiction or incomplete relevant population cannot authorize a write.
+
+Independent semantic Reviewer SHALL treat an approved required-defer decision without reconstructable durable tracker/linkage as a material finding. Lead SHALL reconstruct still-applicable required-defer obligations before the source can advance to independent semantic review or complete its lifecycle. A durable qualified decision SHALL identify the required bounded work, its affected dependent Issues and applicable prerequisites before materialization; the existing responsibility SHALL derive completeness from that source rather than optional worker operations or free prose. Source readiness or review PASS MUST NOT mask an incomplete required tracker or necessary declaration. Necessary tracker/admission and dependency effects SHALL be observed before releasing the affected boundary. If the obligation and intended tracker are unambiguous and only the tracker write was missed, Lead MAY perform an idempotent repair; it MUST NOT reinterpret ambiguous scope or auto-admit the tracker.
+
+Tracker idempotency SHALL rely on durable source linkage rather than title similarity alone. A lawful fresh observation of the complete relevant open and closed population with no reusable or precisely repairable target and still-current source and authority MAY authorize a new necessary creation, including after an uncertain previous POST. A delayed previous POST may therefore produce duplicates; its physical outcome remains uncertain until observed. Reuse actual completed effects; do not replay semantic decisions, fabricate artifacts, or silently recreate closed/delivered work. Each duplicate independently satisfies its own applicable admission, prerequisites and review. Later lawful wakes SHALL reconstruct the pending materialization from the same durable decision without depending on a prior failure receipt or the source winning an unrelated semantic dispatch. Necessary independent prerequisites SHALL remain in force.
 
 #### Scenario: Ordinary scope exclusion creates no tracker obligation
 
-- GIVEN only optional ideas or exclusions
-- WHEN Application reconstructs the decision
-- THEN no Issue or dependency is inferred
+- GIVEN an approved change marks an idea as out of scope without saying it must be handled later
+- WHEN Reviewer and Lead reconstruct deferred work
+- THEN no required follow-up tracker is demanded for that statement
 
 #### Scenario: Required deferred work must have a durable tracker
 
-- GIVEN a qualified decision explicitly defers required work
-- WHEN the worker omits all requested effects
-- THEN the existing Application still materializes the source-linked Issue and verifies its applicable edges
+- GIVEN an approved Lead decision explicitly says work W must be handled in a separate later change
+- WHEN Lead records that defer decision
+- THEN Lead creates or reuses a tracker linked to the source Change/Issue and decision evidence
+- AND the tracker is not automatically Human-admitted; its current source-linked research eligibility is independently qualified
 
 #### Scenario: OpenSpec review catches a missing required tracker
 
-- GIVEN a required decision lacks verified tracker or dependencies
-- WHEN the worker reports readiness or PASS
-- THEN Reviewer identifies the gap and readiness cannot complete
+- GIVEN the OpenSpec artifacts contain an approved required-defer obligation
+- AND no reconstructable linked tracker exists
+- WHEN Reviewer reviews the material OpenSpec meaning
+- THEN Reviewer records a material finding
+- AND does not treat ordinary unrelated scope exclusions as missing trackers
 
 #### Scenario: Lifecycle completion fails safe on missing required tracker
 
-- GIVEN required evidence remains missing
-- WHEN terminal archive qualification runs
-- THEN advance only after positive completion or qualified supersession
-
-
-### Requirement: Operational execution eligibility remains orthogonal to lifecycle state
-
-A Scheduled-Agent work item SHALL derive whether its next legal action is currently executable from the durable preconditions and evidence owned by that action without introducing a parallel lifecycle state for ordinary waits or blockers.
-
-A formal workflow with a qualified unsatisfied Issue prerequisite or declared external prerequisite SHALL remain the same formal workflow, but SHALL be suspended and consume no execution slot. Other runnable work MAY progress under the existing admission, independent review, merge and mutation boundaries. WIP is not a count of unfinished Changes. A generic BLOCKED result or a transient/unknown observation alone is not proof of a persistent prerequisite; existing action-specific result, wait, exception, escalation and recovery evidence remains authoritative and MUST NOT be bypassed. An external declaration is operational and reversible by a qualified Lead/maintainer after fresh evidence that the actual condition clears; no universal external-condition evaluator, new lifecycle label, or Human approval per dependency is introduced.
-
-#### Scenario: Active workflow waits for an exact external gate
-
-- GIVEN one formal workflow has a qualified external prerequisite declaration based on an observed nonterminal exact gate
-- WHEN the scheduler evaluates other queued runnable work
-- THEN the suspended workflow retains its formal identity and Action but consumes no execution slot
-- AND another qualified runnable workflow may advance without bypassing its own gates
-- AND the suspended workflow resumes only after a fresh qualified correction based on actual cleared gate evidence and current action reauthorization
-- AND the wait does not create a new lifecycle state
-
-#### Scenario: Multiple and shared prerequisites release independently
-
-- GIVEN formal A depends on B and C, and B and C depend on D
-- AND each is coherently routed and D has no outstanding prerequisite
-- WHEN dispatch reconstructs current prerequisites
-- THEN D is runnable while A, B and C are suspended
-- AND after D's qualified completion, B and C are runnable and one is selected deterministically
-- AND after B and C both qualify as completed, A resumes its original Action
-- AND no completed work is replayed or historical Change identity rewritten
-
-#### Scenario: All routed workflows are suspended
-
-- GIVEN every routed workflow is suspended by a valid outstanding prerequisite
-- WHEN complete current dispatch reconstructs eligibility
-- THEN dispatch returns NO_WORK with reason `dependencies-unsatisfied`
-- AND this result is not the idle-discovery `no-routed-work` envelope
-- AND a later fresh dispatch recomputes readiness from current evidence
-- AND closure without qualified successful completion does not satisfy an Issue prerequisite
-
-#### Scenario: Cyclic declarations are invalid, not completed prerequisites
-
-- GIVEN current qualified Issue declarations form a cycle
-- WHEN dispatch reconstructs dependencies
-- THEN no Action is authorized from that invalid graph
-- AND a qualified corrected declaration may restore selection on a later fresh wake without a Human-reserved decision
-
-#### Scenario: Human authority is genuinely required
-
-- GIVEN the next legal action cannot continue without a Human-reserved decision
-- WHEN Lead persists the governed Human escalation
-- THEN the workflow remains the same active workflow
-- AND the Human boundary is represented by the existing provenance-bound escalation/resume contract
-- AND optional advice that is not legally required does not create equivalent blocking semantics
-
-Dispatch and Application SHALL hold only affected work while required materialization or dependency effects remain outstanding. Only the exact accepted producer suffix MAY finish its own pending effect without ordinary reselection; independently established prerequisites and structural cycle/target checks remain mandatory.
-
-#### Scenario: Missing target and producer self-dependency
-
-- GIVEN a required source is durable before any tracker exists
-- WHEN the subsequent producer work depends on that tracker
-- THEN ordinary dependent work is held and the exact authorized Application suffix can create and attach the tracker without running another semantic Action
-- AND independent blockers, including an independently declared edge to that same target, remain binding
-
-
-### Requirement: Required separate follow-up is directly queueable for fresh Explore revalidation
-
-An explicitly approved required separate follow-up SHALL authorize source-bound creation, reuse or repair as action-only preactivation work. Each admitted carrier participates in the existing formal-first WIP=1 queue subject to its own applicable prerequisites. A paused workflow consumes no WIP. No carrier SHALL acquire exclusive execution rights by age or existence.
-
-#### Scenario: Required follow-up is created at the defer boundary
-
-- GIVEN explicit required work and no qualified existing tracker
-- WHEN the defer decision becomes durable
-- THEN Application observes a queueable Issue with exact source, Change: unset and action:explore-change, or qualifies its valid advanced state
-
-#### Scenario: Optional future work is mentioned
-
-- GIVEN an optional idea appears in a document
-- WHEN eligibility is reconstructed
-- THEN no Issue gains admission from that text
-
-#### Scenario: A suspended duplicate does not reserve execution
-
-- GIVEN two authorized carriers cover the same work and one is suspended
-- WHEN the dispatcher selects work
-- THEN the other remains eligible only when its own prerequisites and ordinary gates permit
-
-
-### Requirement: Required separate follow-up work is materialized as one routing-complete postcondition
-
-Required follow-up materialization SHALL complete only after qualified read-back of at least one source-linked routing-complete tracker or lawful descendant and all still-required dependency effects. Before any write, Application SHALL reobserve complete authoritative tracker evidence, exact scope, current authority and source. It SHALL reuse a qualified existing match or repair authorized missing fields before creating. Physical duplicates are permitted after uncertain writes. Multiple verified matches SHALL NOT by themselves block progress or grant authority to choose an arbitrary dependency target. Contradictory provenance and insufficient observations MUST NOT authorize mutation.
-
-#### Scenario: Required follow-up is created and routed as one logical result
-
-- GIVEN an explicit qualified decision with no reusable tracker after complete fresh observation
-- WHEN the Application performs a necessary creation
-- THEN the source linkage, routing-complete Issue and applicable dependency effects must be observed before advancing the affected boundary
-
-#### Scenario: Ambiguous matching trackers fail closed
-
-- GIVEN observed trackers have contradictory or unverifiable source, scope or authority
-- WHEN the Application cannot establish the eligibility of a proposed mutation
-- THEN withhold that mutation and seek qualified evidence or an authorized correction
-- AND several individually verified legitimate trackers alone do not constitute this ambiguity or prevent their independently eligible work
-
-#### Scenario: Optional or ordinary deferred work creates no required tracker
-
-- GIVEN a source mentions optional or uncommitted work without an approved required decision
-- WHEN Application evaluates materialization
-- THEN no new tracker or dependency is authorized
-
-#### Scenario: Lifecycle preparation repairs one uniquely incomplete required tracker
-
-- GIVEN an exact existing tracker is missing only an authorized routing field
-- WHEN lifecycle preparation observes the pending approved decision
-- THEN the owning Application repairs the missing field, preserves unrelated content, and verifies tracking and dependency completeness before handoff
-
-#### Scenario: Interrupted create-before-route is repaired idempotently
-
-- GIVEN an existing exact tracker lacks only authorized routing
-- WHEN Application fresh-reads it
-- THEN repair only missing state and preserve unrelated labels and content
-
-#### Scenario: Accepted operation before any POST or failure artifact
-
-- GIVEN original accepted source and pending required effect can be qualified
-- WHEN a new legal wake reaches existing continuation ingress
-- THEN exact operation can reenter, reobserve and issue a necessary create without proof that the prior POST never ran
-
-#### Scenario: Delayed POST and lost response
-
-- GIVEN a previous write may yet commit
-- WHEN complete fresh evidence finds no reusable tracker and authority remains valid
-- THEN a necessary create is permitted and any resulting duplicates retain all applicable admission and dependency gates
-
-#### Scenario: Incomplete enumeration
-
-- GIVEN a page, field or required provenance is unavailable
-- WHEN recovery examines the target
-- THEN perform no guessed write and reobserve on a lawful opportunity
-
-#### Scenario: Already advanced tracker
-
-- GIVEN positive source-bound descendant evidence exists
-- WHEN reconstruction resumes
-- THEN adopt qualified current evidence without rewinding the carrier
-
-#### Scenario: Tracker prose does not create routing authority
-
-- GIVEN an unrelated or copied body resembles the work
-- WHEN admission or dispatch is evaluated
-- THEN no authoritative match is inferred from wording
-
-#### Scenario: Retirement is not delivery
-
-- GIVEN a former tracker is closed without qualified delivery and the necessary decision still applies
-- WHEN the exact authorized retirement and absence of a reusable carrier are verified
-- THEN complete remaining tracking through ordinary reconciliation without crediting the closure as successful delivery
-
-
-### Requirement: Explore-originated required follow-up decisions are materialized before Propose and preserved through formalization
-
-The exact durable Explore result SHALL preserve its explicit required defer decisions before their effects. The owning Application SHALL observe tracking and dependency completeness before completing the source successor. Propose SHALL dereference that exact result and preserve every still-applicable decision through formalization. Recovery SHALL reconstruct the accepted intent, retain historical uncertainty, skip completed effects and reauthorize only the missing suffix.
-
-#### Scenario: Explore materializes a newly required separate follow-up before successor routing
-
-- GIVEN a qualified Explore result explicitly defers necessary work
-- WHEN the source result is persisted
-- THEN the successor waits for observed tracker and dependency effects
-
-#### Scenario: Interrupted Explore materialization resumes from the same durable decision
-
-- GIVEN one or more independent writes have committed
-- WHEN reentry reconstructs the same accepted source
-- THEN finish only remaining authorized effects with read-back
-
-#### Scenario: Ordinary deferred wording creates no tracker obligation
-
-- GIVEN Explore mentions speculative later work
-- WHEN Propose reads the result
-- THEN no necessary work is inferred from prose
-
-#### Scenario: Propose preserves a required follow-up while keeping it outside current implementation scope
-
-- GIVEN required work falls outside current implementation scope
-- WHEN Lead prepares the proposal
-- THEN preserve source linkage and dependency disposition and verify the postcondition before readiness
-
-
-#### Scenario: Propose repairs only a unique incomplete required tracker
-
-- GIVEN the exact Explore source identifies a tracker whose missing fields are independently authorized
-- WHEN Propose observes incomplete materialization
-- THEN repair only the precisely qualified target and reobserve the postcondition before readiness
-- AND do not infer target-specific repair authority from similarity or require physical uniqueness across independently qualified trackers
-
-### Requirement: Persisted Change identity defines the single active workflow boundary
-
-An open coordination Issue with a valid routing tuple and persisted non-`unset` `Change:` SHALL be a formal workflow. The title is retained as the canonical requirement identity; formal workflow cardinality no longer defines execution capacity. WIP=1 SHALL bound selection to one runnable Action per wake, not the number of open formal workflows. A qualified unsatisfied prerequisite MUST suspend the affected workflow without changing its Issue state, immutable Change, current Action, accepted effects, or recovery obligations.
-
-Lead or the repository maintainer MAY declare or correct already admitted necessary prerequisites within approved scope based on actual blocking evidence. For a legacy declaration stream the latest qualified standalone comment `Blocked by: #<issue-number>, #<issue-number>` (one or more targets) on an open routed Issue SHALL define its complete prerequisite set; an independently observed external prerequisite not represented by an admitted Issue MAY be denoted by `external` in the same list. No additional Human-reserved decision, native Issue dependency, new work admission or routing mutation is implied. Qualification MUST require repository-owner authorship, OWNER association and explicit direct or approved chatgpt-codex-connector provenance; arbitrary commenters, other apps and ordinary prose MUST NOT grant selection authority. GitHub creation time and comment ID determine the current qualifying command. Correction MUST append a new command, not edit or delete one; `Blocked by: none` withdraws a set only when no prerequisite remains applicable. External resumption MUST use a fresh qualified correction based on the actual cleared condition, not a generic retry or automatic interpretation of a BLOCKED result.
-
-A managed complete-set correction SHALL cite the observed effective native declaration comment ID, or an explicit initial empty basis. Its first adoption SHALL preserve the qualified legacy prefix. Once managed, only a correction against the current effective basis may replace or clear that Issue’s set. Complete history in native creation time/ID order determines applicability. Stale/unbased writes SHALL NOT erase accepted independent edges. A native Application correction SHALL additionally prove the exact accepted decision, dependent, authorized edit, baseline, complete graph and read-back; ordinary bot comments cannot qualify. Maintainers can correct an affected downstream on current evidence while its old prerequisite is suspended. Conflicting same-edge decisions require explicit disposition. No dependency satisfaction by semantic equivalence is implied.
-
-Selection and Application reauthorization SHALL consume the same executable dependency graph and current observations. Multiple prerequisites, shared prerequisites and nested prerequisites SHALL be represented by the same graph, without fixed incident identities or pair exceptions. A referenced Issue satisfies a prerequisite only with qualified terminal formal `finalize-archive` / `lifecycle-complete` evidence and closed/no-routing retirement, not bare closure or NO_GO. All unsatisfied prerequisites exclude their source from runnable selection; a completed prerequisite releases only its own edge. Cycles, unknown or unrouted targets, malformed/edited current qualified commands, incomplete enumeration and provenance-invalid selection evidence MUST NOT authorize work. A valid but unsatisfied prerequisite is not an invalid repository. Suspended work SHALL NOT consume an execution slot, require full action-local formal qualification before another eligible workflow runs, or be rewound; structural current identity remains mandatory and formal frontier qualification resumes before that work is selected.
-
-Normal formal lifecycle work SHALL remain open through final Archive merge and `Lead / finalize-archive`. It remains active while open with a valid routing tuple and non-`unset` Change identity until terminal conditions are satisfied, `LIFECYCLE_COMPLETE` is durably persisted, and repository-owned terminal retirement completes the `closed + no workflow routing` postcondition.
-
-A closed coordination Issue retaining any repository-governed workflow routing label SHALL be current closed-routing debt rather than active workflow work. Its disposition MUST come only from bounded current debt classification: a qualifying unfinished premature closure MAY recover only under the existing recovery predicates, while proven terminal/retired routing residue MAY receive only narrow routing-retirement cleanup. Ambiguous, competing, contradictory, or incomplete debt MUST fail closed. A closed Issue with valid terminal completion and no workflow routing labels is terminal history and MUST NOT block later workflow admission.
-
-Open coherently routed `Lead / explore-change + Change: unset` and `Lead / propose-change + Change: unset` coordination Issues SHALL be queued pre-activation work based on current structural routing. Neither form counts as an active workflow before Propose persists an immutable Change identity. Dispatcher selection MUST NOT distinguish an unset Propose by origin, Human admission, comment provenance, or reconstructed semantic readiness.
-
-Lead MUST NOT activate a queued proposal unless fresh executable selection authorizes that exact current runnable Propose and current closed-routing debt is resolved. Every original same-Issue Explore-result, Application, review and merge precondition still applies. The existence of other suspended or queued formal Changes is not an activation veto. Deterministic selection SHALL prefer runnable formal workflows, then runnable pre-activation prerequisites (including transitive prerequisites) of formal workflows, then the ordinary runnable combined Explore/Propose queue. Each group uses earliest GitHub `created_at`, then lower Issue number. A `propose-change` runner MUST re-check that its Issue still matches current executable selection immediately before persisting a non-`unset` Change identity, and independently verify the post-write selection/identity.
-
-A proposal-ready Explore remains pre-activation until repository-owned application legally routes that same Issue to `Lead / propose-change`. The transition SHALL NOT require a generic Human proceed confirmation when the proposal-ready direction remains inside the bounded researched/canonical evidence and introduces no Human-reserved decision. After routing, the same Issue retains its original queue position. Propose SHALL reconstruct the exact durable same-Issue `PROPOSAL_READY` semantic baseline and independently validate its material source/evidence and feasibility basis before activation. An absent/invalid/incomplete but researchable basis routes the same Issue back to Explore without changing queue identity; it does not change dispatcher eligibility or authorize later work. If formalization would introduce a new Human-reserved product/project direction, material externally observable behavior or scope trade-off, explicit risk acceptance, or materially different security/privacy/cost/operational commitment, Lead MUST use the existing `HUMAN_DECISION_REQUIRED` boundary instead of treating routing or Explore execution as Human authority.
-
-#### Scenario: Queued pre-activation work exists while another workflow is active
-
-- GIVEN Change A is an active workflow
-- AND Issue B is an open routed `Lead / explore-change` or `Lead / propose-change` Issue with `Change: unset`
-- WHEN workflow-dynamic dispatch reconstructs work
-- THEN if A is runnable, A is selected before pre-activation B
-- AND if A is suspended, it consumes no selection slot and B may be selected according to the runnable policy and existing Action/Result gates
-
-#### Scenario: Closed terminal handoff still blocks new activation
-
-- GIVEN Change A's coordination Issue is closed
-- AND it retains at least one repository-governed workflow routing label
-- AND queued Explore or Propose work exists with `Change: unset`
-- WHEN workflow-dynamic dispatch reconstructs work
-- THEN Change A is treated as current closed-routing debt rather than active workflow work
-- AND only bounded recovery/terminal-retirement handling may act on that debt
-- AND the queued pre-activation work is not activated until the debt is legally resolved or retired
-
-#### Scenario: Older Explore prevents later direct-Propose activation
-
-- GIVEN no open active workflow exists
-- AND current closed-routing debt is empty
-- AND an older coherently routed `Lead / explore-change + Change: unset` Issue exists
-- AND a newer coherently routed `Lead / propose-change + Change: unset` Issue exists
-- WHEN dispatch selects pre-activation work after direct-Propose admission has been removed
-- THEN the older Explore remains the deterministic combined-queue winner by creation order
-- AND the newer Propose remains queued because current routing participates in the same FIFO, not because a direct-Propose Human-admission predicate exists
-
-#### Scenario: Proposal-ready Explore keeps its queue position when Human authorizes Propose
-
-- GIVEN an Explore Issue is the deterministic combined-queue winner
-- AND Lead returns evidence-backed structured `PROPOSAL_READY` within the bounded current context
-- AND no new Human-reserved decision is introduced
-- WHEN repository-owned application routes the same Issue to `Lead / propose-change`
-- THEN no Human authorization is required for that normal transition under the new contract; the legacy scenario title is retained only as the canonical scenario identity
-- AND the same Issue retains its original GitHub `created_at` and queue position
-- AND Propose may persist the immutable Change identity only after re-checking queue ownership and independently validating its action-local source/evidence and feasibility basis
-
-#### Scenario: Oldest eligible Propose activates after older Explore terminates
-
-- GIVEN no open active workflow exists
-- AND current closed-routing debt is empty
-- AND an older Explore has legally reached terminal `NO_CHANGE_REQUIRED` or `NO_GO` and left pre-activation routing
-- AND at least one coherently routed `Lead / propose-change + Change: unset` Issue remains
-- WHEN dispatch selects pre-activation work
-- THEN the earliest remaining coherent candidate is selected by `created_at`, then Issue number
-- AND Propose may activate only after its action-local source/evidence, feasibility, and activation preconditions pass
-- AND no Human direct-Propose admission predicate is evaluated
-
-#### Scenario: Selected Propose evidence failure preserves Issue ownership without freezing the action
-
-- GIVEN the FIFO-selected pre-activation candidate is current `Lead / propose-change + Change: unset`
-- BUT the mapped Propose action cannot establish a sufficient material source/evidence/feasibility basis
-- WHEN Propose evaluates activation
-- THEN no Change identity is persisted
-- AND the current Issue remains the workflow/queue owner
-- AND, when the gap is researchable within the same bounded problem, the legal action changes to same-Issue `Lead / explore-change`
-- AND a later candidate is not silently authorized as fallback
-
-#### Scenario: Out-of-band coherent Propose routing is operational but not semantic authority
-
-- GIVEN an administrator or connector writes a structurally coherent `Lead / propose-change + Change: unset` tuple
-- WHEN dispatch reconstructs current pre-activation state
-- THEN the Issue participates in deterministic selection from current routing without label-writer provenance reconstruction
-- AND that routing does not manufacture a sufficient evidence-backed same-Issue Explore basis
-- AND consequential Propose activation still fails closed unless its action-local semantic preconditions are satisfied
-- AND a researchable pre-activation evidence gap may route the same Issue to Explore rather than disappearing from the queue
-
-#### Scenario: Two independent complete-set updates race
-
-- GIVEN two qualified writers read the same set and propose different necessary additions
-- WHEN the first update is read back and a stale update arrives later
-- THEN retain the effective set and reapply only the still-authorized disjoint edit against the new basis
-- AND a stale clear cannot remove either edge
-
-#### Scenario: Downstream replacement before old prerequisite resumes
-
-- GIVEN an authorized correction replaces one prerequisite while others remain
-- WHEN the exact downstream declaration is updated
-- THEN preserve every unrelated edge and qualify the replacement's delivery independently
-- AND bare closure or NO_GO of either Issue does not count as successful dependency completion
-
-## ADDED Requirements
-
-### Requirement: Revalidate remaining scope before non-delivery retirement
-
-At existing Explore or material resume/correction boundaries the responsible Role SHALL verify approved scope against current main and actual evidence. Fully satisfied work MAY terminate through preactivation NO_CHANGE_REQUIRED or justified formal Lead resolve-question/NO_GO. Terminal Application MUST preserve the original Change identity, settle independent accepted effects and cleanup obligations, and verify applicable PR disposition before recording terminal close/unroute. PR retirement MUST have exact type-specific authority, fresh repository/head/unmerged proof and read-back. Independent review and all delivery gates remain binding on outstanding work.
-
-#### Scenario: Fully satisfied formal Change has an unmerged PR
-
-- GIVEN deployed main meets every original acceptance condition, an unmerged PR exists and its retirement is authorized
-- WHEN Lead terminates obsolete work
-- THEN Application completes or adopts exact-head closed-unmerged retirement, verifies all required effects and branch dispositions, then verifies closed Issue and retired routing
-- AND interruption resumes the missing suffix without a forced replacement, merge, archive or LIFECYCLE_COMPLETE
-
-#### Scenario: Only partial or unmerged work exists
-
-- GIVEN main meets some or none of the acceptance conditions
-- WHEN another unmerged branch meets more of them
-- THEN retain the necessary remaining scope and existing review obligations; the branch cannot qualify delivery
-
-#### Scenario: Independent effects or cleanup remain
-
-- GIVEN deployed main satisfies the original feature but an accepted follow-up or branch disposition remains outstanding
-- WHEN non-delivery retirement is considered
-- THEN complete or authoritatively supersede those obligations before terminal close; incomplete authority holds the affected operation
+- GIVEN a Change is otherwise ready for actual closure
+- AND a still-applicable required-defer obligation lacks a durable tracker
+- WHEN Lead checks actual outstanding completion obligations
+- THEN lifecycle completion is blocked until the tracker is durably established or the obligation is authoritatively superseded
+
+#### Scenario: Required tracker and necessary prerequisites precede readiness
+- GIVEN an exact qualified required-defer decision identifies an affected dependent and necessary prerequisite effects
+- WHEN the selected Lead attempts to advance the source or a newly admitted tracker
+- THEN partial tracking or incomplete required declarations do not establish readiness or eligibility for affected ordinary work
+- AND a later lawful materialization responsibility can complete missing authorized effects from the existing decision without replaying semantic work or bypassing independent prerequisites.
+
+#### Scenario: Uncertain create with legitimate duplicates
+- GIVEN a qualified decision and interrupted create with no observable reusable target after complete current observation
+- WHEN a lawful later attempt is authorized and an earlier delayed POST also commits
+- THEN independently qualified matches satisfy tracker existence without electing a permanent owner or equating their delivery
+- AND contradictory identity, incomplete observations or stale authority do not authorize creation or repair.
+
+#### Scenario: Reuse qualified advanced tracking
+- GIVEN a required-defer decision has an independently qualified advanced tracker or actual delivered successor fulfilling the same required scope
+- WHEN the source reconstructs tracking obligations
+- THEN it reuses the observed state without rewinding or creating a replacement merely because the original tracker closed
+- AND bare closure, title similarity or an unqualified successor does not discharge the obligation.
+
+### Requirement: Current native work facts determine useful work
+
+Normal workflow SHALL derive useful work from current admitted Issue scope, actual prerequisite fulfillment, immutable Change identity when established, active/canonical OpenSpec artifacts, linked PR/ref/head, applicable independent reviews and findings, native exact verification and actual merge/archive/closure. One repository-owned deterministic selection per fresh wake SHALL choose at most one bounded useful work outcome, with formal-first and creation-order policy and actual prerequisites; it MUST NOT require persisted Action routing, successor, occurrence, checkpoint or historical transition qualification. Manual Human wake is a message-only trigger; existing schedule SHALL use the same path. A wake is not Human authority. Incomplete relevant evidence MUST NOT be guessed; actual blocked/ambiguous work stays isolated when other work can be safely selected. Idle discovery remains bounded and MUST NOT admit new work without existing authority. Current prerequisite declarations are standalone same-repository `Blocked by: #N, #M`, `Blocked by: external` (including mixed sets), or `Blocked by: none`; the latest effective qualifying repository-owner/OWNER direct or approved connector-provenance command establishes the complete set. Legacy standalone declarations retain their creation-time/comment-ID ordering until a basis-bound correction is established. A basis-bound complete-set correction SHALL cite the exact native effective declaration comment ID, or explicit empty initial basis. In the same ordered declaration stream the correction takes effect only when that basis matches the currently effective declaration; after the first basis-bound correction an unbased replacement cannot overwrite it. A stale writer SHALL reobserve and reapply only the still-authorized independent edge changes; an incompatible same-edge correction returns to the authorized semantic owner. All managed writers, including clear and dependency replacement, SHALL follow this rule. Lead or maintainer may declare only necessary admitted prerequisites supported by verified evidence within approved scope, and correct by appending a new qualifying command, not editing history or removing an unsatisfied requirement to obtain eligibility. An external condition requires actual fresh evidence before correction. Ordinary prose, agent results, or transport failure do not establish dependency authority. Relevant unknown targets, malformed declarations, unresolved graph cycles or incomplete evidence prevent affected eligibility; an incomplete global enumeration cannot establish the winner. Actual completion satisfies only the prerequisite it genuinely discharges. Additionally, previously settled work SHALL be recognized using actual attributable native source, authorized delivery, merge/archive, applicable cleanup and closure facts under the governance applicable to its original completion. A newer source format or later independently authorized canonical change MUST NOT invalidate that historical settlement. Current prerequisite satisfaction SHALL additionally establish that the actual approved outcome required by the current dependent Work remains fulfilled, including an independently reviewed legitimate successor that fulfills the required outcome, grounded in the approved current dependent scope, precise current declaration and exact applicable source evidence. Exact historical canonical text is neither necessary nor sufficient for present outcome fulfillment. Closed state, actor, prose, an old terminal marker or a globally reused assertion alone MUST NOT establish settlement or current fulfillment. Unknown source, contradictory native effects, missing current required outcome or unqualified applicable authority MUST NOT release that affected dependency. Actual historical settlement is neither rewritten nor replayed. Current active delivery remains subject to existing exact independent review, merge, canonical archive and cleanup qualification. A single selection per wake is not a global freeze on other authorized wakes. A qualified pending required-defer decision SHALL hold only affected ordinary work until necessary current tracker/dependency evidence is complete; its own incomplete materialization SHALL NOT make the exact remaining Lead responsibility unreachable. Independent prerequisites and global identity/graph integrity remain applicable. A qualified Lead or maintainer can correct an affected downstream dependency while its former prerequisite remains suspended; the replacement's actual fulfillment is separately qualified.
+
+#### Scenario: Lawful research return and independent correction
+- GIVEN an admitted work's proposal has a substantive research gap or a current review finding even after earlier completion
+- WHEN a new wake selects useful work
+- THEN it selects the currently missing research/correction without recreating a consumed occurrence or changing historical markers
+- AND independently applicable subsequent evidence can advance that same work.
+
+#### Scenario: Manual without transport or schedule
+- GIVEN normal scheduled ingress is disabled and current eligible work can be established
+- WHEN a direct Human Work Mode message initiates execution
+- THEN the repository chooser runs once, at most one bounded work outcome is selected and appropriate skill loaded
+- AND no shard, fixed ingress Issue, pre-role receipt, request ID or second winner selection is required.
+
+#### Scenario: Current prerequisites determine eligibility
+- GIVEN one formal Issue has an actually unsatisfied prerequisite or unqualified affected resource and another eligible Issue exists
+- WHEN the bounded current candidate set can be established
+- THEN only eligible work is selected using deterministic policy
+- AND genuine canonical completion plus actual closure releases a satisfied prerequisite without a routing command or historical terminal marker
+- AND neither canceled nor merely closed work is presumed to satisfy the requirement.
+
+#### Scenario: Dependency declaration and correction
+- GIVEN an owner-provenance prerequisite declaration and an unrelated prose claim that it is removed
+- WHEN the chooser reconstructs current applicable prerequisites
+- THEN only the latest qualified standalone declaration controls, actual terminal outcomes determine satisfaction and an external blocker remains until fresh evidence and a qualified correction
+- AND ambiguous or cyclic affected prerequisites do not prevent independently eligible work when the complete candidate set is known.
+
+#### Scenario: Preactivation research does not fabricate delivery
+- GIVEN bounded qualified research concludes decision-complete no change is required or no-go
+- WHEN Lead records the actual supported conclusion and its lawful terminal disposition
+- THEN the preactivation Issue may close without artificial Change, PR, archive, or merge
+- AND it does not satisfy an independently required implementation prerequisite merely because the Issue is closed.
+
+#### Scenario: Prior settlement and reviewed successor fulfill a current prerequisite
+- GIVEN an attributable originally completed prerequisite with actual authorized integration, intact archive, applicable cleanup and native closure under then-effective governance, and a legitimately reviewed successor to a changed canonical requirement
+- WHEN the dependent Work's actually required outcome and corresponding current source are independently qualified
+- THEN its satisfied relation releases the dependency without replay or historical byte identity
+- AND the original facts remain unchanged.
+
+#### Scenario: Same settlement has different dependent outcomes
+- GIVEN the same genuinely settled prerequisite is referenced by two dependent Works with different approved required outcomes
+- WHEN the chooser and the affected-effect authorization boundary qualify each relation on its current source
+- THEN only the relation with a fulfilled required outcome may proceed
+- AND an unchanged canonical requirement without the required actual outcome, an unrelated or unqualified successor, or a stale current pin does not establish fulfillment.
+
+#### Scenario: Incomplete historical facts and current active delivery
+- GIVEN canceled or premature closure, forged or unavailable original source, missing merge/archive/cleanup, contradictory effects, or a not-yet-settled current candidate
+- WHEN a prerequisite or current terminal effect is considered
+- THEN neither historical settlement nor current fulfillment is guessed
+- AND current exact review, merge, canonical archive, cleanup and authority remain mandatory for actual completion
+- AND uncertainty holds the affected relation, not independently eligible work.
+
+#### Scenario: Concurrent disjoint dependency corrections
+- GIVEN two writers observed the same complete-set declaration and each adds a different still-authorized necessary edge
+- WHEN both basis-bound corrections arrive in native order
+- THEN only the correction with the effective basis replaces the set; the stale correction cannot erase the first edge
+- AND a fresh scoped reapplication retains both and all unrelated required edges, even if the first writer already observed its own write.
+
+#### Scenario: Managed dependency stream preserves history and authority
+- GIVEN a legacy declaration prefix and an effective basis-bound correction
+- WHEN a stale clear, unbased replacement, incompatible same-edge edit, forged-provenance command or independent valid correction is observed
+- THEN the last qualified effective declaration remains reconstructable; incompatible changes return to the authorized owner
+- AND a valid scoped correction preserves every unrelated required edge and actual external-clearance, cycle and target requirements.
+
+#### Scenario: Pending required materialization remains reachable
+- GIVEN an exact qualified defer decision identifies unfinished tracker/dependency effects and its own affected ordinary work is held
+- WHEN a later lawful wake chooses useful work
+- THEN the same existing Lead responsibility may finish the remaining authorized materialization without considering the self-created hold an independent prerequisite
+- AND any independently declared applicable prerequisite remains binding; unrelated qualified work remains eligible.
+
+### Requirement: Native effects are narrowly authorized and recoverable
+
+A single trusted repository mutation boundary SHALL qualify the exact affected source, current scope/dependency/authority and native target/preimage for bounded candidate preparation, and freshly requalify the relevant current conditions immediately before each consequential mutation; it MUST NOT select global work again, require generic accepted-action history, or transfer authority to a skill or actuator. Safe native primitives SHALL use applicable exact preconditions and necessary resource-specific competition protection, including actual head and current base applicability for merge. No unverified atomicity, force overwrite, writer probe or unauthorized effect. Actual postconditions SHALL determine success. Candidate withdrawal and replacement SHALL use the existing trusted writer and actual effects. Before withdrawal, current qualified authority, exact repository/Work/Change/PR/ref/head, unmerged state, nonclosing native linkage, and demonstrable affected-resource competition protection against competing merge and advance MUST be established. A fresh read alone or a client-side guard is not proof of server CAS or competing-writer protection. If protection cannot be demonstrated, withdrawal remains held. Observed exact attributable closed-unmerged withdrawal qualifies the actual effect; a coherent still-open matching target establishes absence only when actual competing effects are excluded. Changed, unexpectedly reopened, merged, contradictory or unavailable evidence remains affected-target held. Exact unique equivalent replacement ref and PR effects SHALL be recognized after interruption; only proven missing effects may be performed under fresh authority. If main advances after partial creation, the replacement MUST be safely requalified and recoverable from current native facts without force, duplicate active carrier, replay or stale acceptance; if the relevant effect or authorization remains uncertain, hold until lawful recovery is established. Durable partial work is persistence, not acceptance or a freeze; later correction may revise it without erasing evidence. Known-completed effects are not replayed; known-missing effects may be safely performed with fresh applicable authority; UNKNOWN remains unknown and prohibits conflicting affected mutation, not unrelated normal work. The narrowly scoped exception for required follow-up Issue creation permits a new necessary create only after complete fresh relevant population observation finds no reusable or repairable tracker and current exact source and authority still qualify. This does not prove the earlier POST absent, permit another kind of retry, or grant authority to choose an arbitrary dependency target. Recoverable reads use bounded retry; preserve available actual tool response details, distinguish rate limit, transient, permissions/protection and unknown. Native object evidence plus necessary exact semantic evidence SHALL suffice; no generic protocol or hidden state. Overlapping wakes are permitted, not authority to overwrite or merge a conflicting target. For authorized preparation and before consequential publication as applicable, exact relevant preimages, full intended tree/parent/ancestry and current ref/head, protected content and approved scope (including test-only changes when the authority is test-only) SHALL be verified; no alternative mechanism may silently change scope or protected content. Preserve actual raw observable errors with relevant operation and identity, and re-read the awaited native resource before treating asynchronous work as still pending; a now-completed wait SHALL not repeatedly block work. No generic exception-result state. An independently authorized unaffected operation may proceed when a different resource is uncertain.
+
+The existing validation resource and current responsibility SHALL preserve qualified mechanical failure localization, including exact revision, trusted definition, run/attempt/job or equivalent native evidence, executed failing criterion or step and actual diagnostic source when available. A known correctable mechanical validation failure SHALL expose the affected obligation to its lawful semantic owner for correction or applicable existing material-question disposition. Pending, unqualified or unavailable diagnostic evidence SHALL remain distinct from a demonstrated product failure and from effect ambiguity. Later fresh qualified mechanical validation observation SHALL resume a correctable same Work without a date-based reset, extra approval solely for normal correction, or repeat of a known completed effect. Reuse applicable exact evidence and the existing effect and current-work owners; no separate failure lifecycle or retry system.
+
+The existing native Save SHALL qualify one finite authorized preparation for an exact complete edit set: source identity, current scope/dependency/authority, protected content, paths, modes, types, intended content identities and preimages, parent and intended tree. Reuse positive immutable historical proof only under unchanged exact binding. Supported complete text preparation SHALL use one native Tree operation rather than separate per-file effects. Native immutable content/tree/commit construction within that exact bounded preparation need not reconstruct complete Work/source/dependency/authority for each object; the actual payload MUST remain confined to the qualified scope and exact content identities, and known authorization loss, source invalidation, unsupported/conflicting observations or out-of-scope data MUST stop the affected preparation. No assumption that immutable uploads are harmless or privately held. A changed intent or newly necessary work cannot inherit preparation authority. Unattached intermediate objects are not accepted Work or a checkpoint; they may be abandoned or rebuilt lawfully.
+
+Before an actual consequential ref, PR, merge, close or other mutable lifecycle effect, the original responsibility SHALL freshly qualify relevant affected source identity, current scope/dependency/authority, target/preimage and applicable competition protection. Exact intended content/tree/parent and actual effect readback SHALL determine the observed outcome. Preserve nonforce updates, existing protected withdrawal/replacement/merge/closure constraints and native exact review/check applicability. A successful first write does not establish semantic acceptance. Preparation is not permission to publish. Unknown consequential effects SHALL first be reconciled from current actual native facts; known completed effects are reused, only proven missing lawful effects may execute under fresh authority, and conflicts/unknown hold only affected work. A Vertical Slice checkpoint is an independently verifiable intended outcome, not a guarantee of exactly-once primitive execution or lossless intermediate construction. The same Work can lawfully reconstruct and revise partial results to final consistency without replaying uncertain consequential effects or weakening final acceptance.
+
+A definitive refusal of an affected public persistence request or native primitive SHALL expose the exact owner-visible request, affected target/path, failed qualified predicate or attributable response, expected and observed preimage or intended identity where applicable, actual primitive-entry and postcondition evidence. The existing result and selected responsibility SHALL distinguish a request proven refused before entry or definitively negatively resolved under applicable protection from possible or unknown effects, even when current native snapshots are identical. Across interruption or calendar change, preserve or reconstruct only exact source-qualified applicable observations through existing evidence and responsibility owners. A proven refusal permits a different lawful in-scope correction or qualified material correction by Lead under fresh authority; uncertainty cannot authorize replay, completion or conflicting mutation. A refused primitive after partial work does not prove whole Save had zero effects. Forged, stale or unavailable evidence cannot manufacture refusal or acceptance. Preserve actual response/error details where available; no separate failure state, retry system, writer or gate.
+
+#### Scenario: Effect response lost after actual write
+- GIVEN actual authorized PR/ref update may have succeeded but its response is lost
+- WHEN current target is read
+- THEN observed equivalent effect is reused without replay or replacement acceptance marker
+- AND if absence is proven, only safe missing effect under fresh authorization is eligible
+- AND contradictory or unavailable evidence remains UNKNOWN for that target.
+
+#### Scenario: Other work changes after selection
+- GIVEN legitimate work is selected and a separate wake changes unrelated priority
+- WHEN the first work submits a candidate or native effect
+- THEN current applicability and exact affected source/target, not new global winner, determine authorization
+- AND a stale head, incompatible base or real competing affected write prevents unsafe mutation.
+
+#### Scenario: Known historical effects remain immutable
+- GIVEN an older accepted archive operation actually refreshed its PR and a nonmaterial routing write failed before entry
+- WHEN normal work is next considered
+- THEN existing actual PR head and relevant review/check state determine remaining work
+- AND neither distinct historical intents nor actual effects are conflated, replayed or fabricated.
+
+#### Scenario: Interrupted protected withdrawal
+- GIVEN an authorized exact withdrawal with applicable affected-resource coordination and a lost native response
+- WHEN fresh actual PR/ref/head and closure evidence are read
+- THEN observed equivalent exact closed-unmerged withdrawal is recognized without replay
+- AND proven absence permits only fresh authority for the missing effect, while changed, reopened, merged or contradictory effects hold the affected target.
+
+#### Scenario: Interrupted replacement with a stale partial base
+- GIVEN withdrawal is actually settled and a replacement ref or Draft creation may have succeeded, including a partial ref whose default-branch base has since advanced
+- WHEN current native evidence is reconstructed
+- THEN the unique exact matching effect is reused and proven missing effects may proceed only under fresh applicable authority and protection
+- AND a stale partial target is safely requalified for lawful current-base continuation without force, duplication or inherited old gate evidence
+- AND unresolved conflicting or unknown effects hold affected work without blocking unrelated authorized effects.
+
+#### Scenario: Exact mechanical failure and normal correction
+- GIVEN qualified exact native Strict or Quality evidence establishes a failing executed validation obligation
+- WHEN the current Work's applicable responsibility receives the failure
+- THEN the actual failing step or criterion, observed source and correctable obligation are identifiable, and the existing Lead or Executor can correct within current scope
+- AND the applicable selected owner receives the exact diagnostic through its actual responsibility interface, including an incomplete implementation candidate with a qualifying focused test run, without implying completion
+- AND a new actual revision with applicable passing verification may proceed without replay or generic reapproval.
+
+#### Scenario: Unqualified diagnostics do not manufacture RED
+- GIVEN a pending run, unavailable log, setup or checkout failure, or wrong source identity
+- WHEN the current validation obligation is assessed
+- THEN the observation is distinguished from demonstrated behavioral failure and acceptance
+- AND fresh qualifying observation can replace uncertainty without repeated unchanged requests or a new gate.
+
+#### Scenario: Exact historical proof reuse and supported native Save
+
+- GIVEN an authorized complete set of supported text edits, exact intended native content and tree, and unchanged positively qualified immutable historical proof
+- WHEN the current Work saves through its existing mutation boundary
+- THEN the exact applicable immutable proof is reused without repeated historical qualification, and the supported edit set is materialized through one qualified native Tree effect rather than separate per-file blob effects, with exact intended tree/content/commit/ref readback
+- AND exact bounded immutable preparation retains authorized payload and identity, while consequential publication freshly qualifies relevant current affected source, scope, relation/dependency, authority, target/preimage and applicable competition protection
+- AND changed, missing, contradictory or unknown proof does not qualify as unchanged positive proof, and invalid payload, denied or stale authority, competing target, unsupported Connector or ambiguous effect cannot manufacture completion, replay a possible effect or authorize a conflicting write.
+
+#### Scenario: Public preflight refusal is distinguishable from possible effect
+- GIVEN the actual candidate-persistence caller presents an affected path with a definite mismatch between its expected blob and observed current preimage before native primitive entry
+- WHEN the existing persistence request returns to the selected owner
+- THEN the owner receives the affected request/path, expected and observed blob, failed predicate and zero primitive entry, rather than a bare hold
+- AND an otherwise identical snapshot whose request may have entered a primitive cannot establish that definitive refusal from the snapshot alone.
+
+#### Scenario: Qualified refusal permits correction across interruption
+- GIVEN an owner-visible, exact definitive refusal of a public persistence preflight or primitive and a separate interrupted request with unknown effect
+- WHEN a fresh wake after interruption or calendar change qualifies applicable prior request and native evidence
+- THEN the lawful owner sees the refusal and can issue a different valid in-scope request or obtain qualified Lead correction
+- AND changed, forged or unavailable evidence and possible effects do not establish a definitive refusal, authorize replay or establish completion.
+
+#### Scenario: Bounded Save preparation and relevant fresh publication qualification
+- GIVEN one lawful complete authorized Save with supported text edits and exact intended tree, and no known authority loss during finite preparation
+- WHEN immutable objects are built and the candidate is ready for consequential ref or PR effect
+- THEN each exact immutable construction payload stays within preparation scope without repeated full Work qualification, and final mutation obtains relevant fresh affected authority, dependency, preimage and competition qualification and exact readback
+- AND malformed or out-of-scope content, known revocation or preparation invalidation stop affected effects, and revoked authority, changed dependency outcome, incompatible base or competing target at publication prevent unsafe mutation even if objects exist.
+
+#### Scenario: Reconstruct partial preparation and reconcile interrupted checkpoint
+- GIVEN incomplete or lost intermediate candidate construction, or a possible consequential effect with lost reply
+- WHEN the same Work resumes under current applicable authority
+- THEN the partial preparation may be abandoned or reconstructed to the same or corrected approved outcome without requiring every intermediate object to survive
+- AND actual equivalent consequential effects are reused, proven missing lawful effects may proceed, conflicting or unknown targets hold affected work only, and final exact outcome and review remain necessary.
+
+#### Scenario: Required tracker creation does not require exactly-once physical POST
+- GIVEN one required tracker create was interrupted and its previous physical result remains unknown
+- WHEN complete fresh relevant observations exclude any presently reusable or precisely repairable tracker and current authority qualifies a new necessary create
+- THEN the trusted writer may perform that creation, and subsequent actual qualified read-back determines current existence
+- AND other uncertain effects retain their existing no-replay constraints.
+
+### Requirement: Delivery establishes actual canonical and coordination completion
+
+The workflow SHALL retain approved implementation, actual native required exact gates, independent review, exact merge authority and actual canonical OpenSpec spec/history/archive content. Normal multi-PR implementation remains supported where approved. A genuine required follow-up tracker and necessary cleanup MUST be observed before closure; no optional idea is treated as a required obligation. Canonical archive SHALL be included in the last independently reviewed candidate when permitted, or completed by a genuine required reviewed same-Change follow-up, not a ceremonial separate stage. Verify actual merge/provenance and canonical content, ensure no required work/cleanup remains, then close the coordination Issue. Closed work is never reopened in normal selection merely because old history is incomplete. Linkage SHALL NOT automatically close the coordination Issue before required native merge/spec/history/cleanup and closure postconditions. Workflow-owned temporary refs SHALL be removed only when ownership and safe absence of active PR/use/unique required commits is established, or a justified applicable retention reason is recorded; unresolved cleanup must not be falsely claimed completed. Scope-required downstream work remains independently accountable. At a lawful material resume Lead SHALL reassess actual original acceptance against deployed main and preserve unmet approved scope. Full current coverage or a qualified authorized non-delivery decision may retire redundant admitted formal work through the existing Lead and trusted writer, without fabricating an implementation, merge or archive. Partial coverage alone does not authorize scope removal or retirement; it narrows remaining implementation only by actual verified coverage attributable to current main. An unmerged candidate is not delivery. Formal non-delivery retirement SHALL preserve the immutable Change and historical evidence, independently account for outstanding accepted effects, establish exact protected closed-unmerged PR disposition when applicable, observe safe cleanup or justified retention, and record actual native not-planned closure with exact attributable disposition. A dependent that still requires the retired Issue remains blocked until an independently qualified correction names a genuinely fulfilled prerequisite. No non-delivery retirement is formal delivery settlement.
+
+#### Scenario: Reviewed final integration
+- GIVEN all current approved obligations and gates are met and the intended final candidate incorporates correct canonical archive/history
+- WHEN the authorized exact merge actually succeeds
+- THEN actual merged tree and required cleanup are verified before closing the coordination Issue
+- AND dependent work becomes eligible based on observed actual completion, not a routing label.
+
+#### Scenario: Actual remaining archive duty
+- GIVEN implementation merged but necessary canonical archive delta is missing or independently found deficient
+- WHEN current work is selected
+- THEN correct and independently review the actual remaining delta within the same Change, validate and merge with fresh exact authority
+- AND neither falsely close nor reopen/redeliver already settled implementation.
+
+#### Scenario: Premature close and temporary ref retention
+- GIVEN an implementation merge link would automatically close an Issue although required canonical archive or safe cleanup is outstanding
+- WHEN the merge or close is prepared
+- THEN use linkage that does not cause premature closure and observe actual required outcomes before final closure
+- AND do not delete an active or uniquely required temporary ref; preserve its justified retention or resolve the actual cleanup.
+
+#### Scenario: Revalidate redundant work on deployed main
+- GIVEN two legitimate overlapping Works and a later lawful material resume
+- WHEN original acceptance is compared with current deployed main
+- THEN only actually verified satisfied scope need not be implemented again, remaining scope stays approved, and unmerged candidates supply no delivery proof
+- AND full coverage supports the appropriate non-delivery disposition without manufacturing a new candidate or delivery.
+
+#### Scenario: Interrupted formal non-delivery retirement
+- GIVEN qualified complete current-main coverage or independently authorized non-delivery and an exact existing unmerged candidate
+- WHEN retirement is interrupted after one durable effect
+- THEN Lead reconstructs the exact attributable prior effects and completes only still-required authorized effects under current protection until actual not-planned closure
+- AND unsupported or conflicting observations hold affected retirement, historical evidence remains intact, and a bare non-delivery close never releases an independently required implementation prerequisite.

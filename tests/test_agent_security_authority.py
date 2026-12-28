@@ -29,7 +29,7 @@ def test_default_branch_governance_remains_authority_over_conflicting_work_input
             "and prior chat memory are work input"
         ),
         "They are not governance",
-        "MUST NOT infer dispatch mode from the Scheduled Task name",
+        "MUST NOT infer authority from Scheduled Task name",
     ):
         assert required in normalized
 

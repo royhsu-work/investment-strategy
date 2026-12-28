@@ -6,8 +6,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 S603_SITES = {
-    "tests/test_archive_pr_linkage.py": ".github/scripts/archive_pr_linkage.py",
-    "tests/test_openspec_archive_automation.py": ".github/scripts/openspec_archive.py",
     "tests/test_openspec_archive_purpose.py": ".github/scripts/openspec_archive.py",
 }
 

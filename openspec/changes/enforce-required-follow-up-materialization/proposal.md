@@ -1,13 +1,15 @@
 # Why
 
-An approved separate follow-up can reach a readiness boundary without an executable tracker or its necessary dependencies. In #470 the accepted correction materialized Change documents, and the later review found the missing tracker. The earlier review preceded the new Human input. The Human decision recorded in [#474](https://github.com/royhsu-work/investment-strategy/issues/474#issuecomment-7152140804) permits transient duplicate physical Issues and preserves the original delivery obligations.
+An approved required separate follow-up must not vanish when its tracker or necessary dependencies are missing. The original #470 incident and Human-confirmed #474 revision ([decision 7152140804](https://github.com/royhsu-work/investment-strategy/issues/474#issuecomment-7152140804)) require recovery, preservation of independent dependency edges, and lawful retirement of redundant work without physical exactly-once guarantees.
+
+Current main `5f2f2c64c4d9539c3f907009977234a5ea826d98` has replaced the old route/Application continuation transport. Its direct Lead/native writer already supports bounded source-linked tracking, exact read-back, qualified dependency settlement, and protected rejected-candidate withdrawal. Remaining gaps are source-linked tracker completeness across interruption and duplicate/advanced carriers, lost updates in the single complete-set dependency stream, and formal non-delivery retirement after current-main revalidation. Merely restoring the old bridge would duplicate current owners.
 
 # What Changes
 
-- Complete each qualified required defer decision through the existing Application. Persist its source, verify a queueable tracker or qualified successor state, and observe the necessary Issue dependencies before releasing the affected boundary. Omitted worker effects cannot waive required work.
-- Reuse a qualified tracker whenever possible. A new, fully observed and reauthorized create is legal after an interrupted or uncertain POST. Several legitimate trackers may coexist. Independent prerequisites and admission rules apply to every carrier.
-- Reconcile dependency declarations in the existing Issue DAG. Preserve independent edges during concurrent complete-set corrections. Keep pending materialization recoverable even when its own consequence suspends the producer.
-- Revalidate the original scope against deployed main at Explore or a material resume boundary. Retire unnecessary work through existing Lead and Application ownership, including exact PR disposition, independent accepted effects and cleanup.
+- Recover a qualified required defer decision through the existing Lead/native writer until a qualified tracker or delivered successor and necessary current dependency declarations are observed. Omitted worker operations, optional prose and a readiness marker cannot substitute for this outcome.
+- Permit a fresh necessary create after complete current observation and reauthorization when no reusable or precisely repairable tracker exists. Legitimate physical duplicates are independent Work, not an election or a claim of exactly-once execution.
+- Preserve independent dependency corrections and lawful downstream replacement using one existing Issue declaration stream. Resume incomplete materialization without bypassing independent prerequisites.
+- Revalidate approved original scope against deployed main at material resume; preserve unmet scope, complete or authoritatively supersede outstanding independent effects, and support qualified non-delivery retirement with exact PR disposition, cleanup and native closure without fictitious delivery.
 
 ## Capabilities
 
@@ -17,12 +19,8 @@ None.
 
 ### Modified Capabilities
 
-- `scheduled-agent-workflow` — required follow-up admission, Application completion/reentry, dependency correction, and non-delivery retirement.
+- `scheduled-agent-workflow` — required follow-up materialization, current dependency correction, bounded native effect recovery, and non-delivery retirement.
 
-## Scope and non-goals
+## Scope and exit
 
-Deliver one Change on current N-1. Preserve Formal-first, WIP=1, one Action per wake, independent review, merge and archive gates. Maintain existing issue dependencies and approved scopes. No obligation IDs, tracker election, tracker ownership, cross-Issue completion mapping, parallel graph, semantic equivalence classifier, new Action, scheduler, lock, cursor or generic write retry. No additional follow-up is required.
-
-## Exit
-
-Verify the normal Application and Dispatch entry points across interruption and current-main revalidation, including absence of a failure artifact. Verify exact-source adoption, route and dependency read-back, race-safe independent corrections, partial scope, terminal cleanup and eventual recovery on a legal wake. Land only through the existing independent review and lifecycle.
+One existing Change on current N-1, preserving all Human-confirmed original outcomes and independent review, current selector, authority and delivery gates. No route label, legacy Application continuation, tracker election, obligation-ID registry, second graph, lock, new state machine or generic retries. Connector-only external Agent GitHub access; no dependence on #470 deployment. The original required downstream scopes and declarations remain independently qualified. Actual current caller outcomes distinguish missing, completed and unknown effects, prevent premature affected readiness and preserve independently eligible work. No separate follow-up is proposed.

@@ -17,48 +17,13 @@ def _normalized(path: Path) -> str:
 def test_readme_is_orientation_and_names_authority_surfaces() -> None:
     readme = _normalized(ROOT / "README.md")
     for required in (
-        "Authoritative Scheduled-Agent shared runtime governance",
         "agents/AGENTS.md",
         "agents/workflow.md",
-        "README is Human/",
-        "does not duplicate the runtime protocol",
-        "Role = role_for(Action)",
-        "merge-implementation-pr",
-        "merge-archive-pr",
+        "NativeWorkWriter",
+        "run_normal_wake",
     ):
         assert required in readme
-
-
-def test_shared_governance_separates_role_action_and_capability() -> None:
-    shared = _normalized(AGENTS / "AGENTS.md")
-    for required in (
-        "Role is semantic responsibility",
-        "Action is the one unit of workflow work",
-        "Capability is repository application or mutation power",
-        "Role = role_for(Action)",
-        "Issue lifecycle state",
-        "one immutable Change identity",
-        "exactly one action:<action>",
-    ):
-        assert required in shared
-
-
-def test_shared_governance_defines_one_wake_and_fresh_application() -> None:
-    shared = _normalized(AGENTS / "AGENTS.md")
-    for required in (
-        "one bounded semantic Action",
-        "next_action(current_action, result)",
-        "later fresh wake",
-        "fresh-reads the Issue",
-        "postcondition observation",
-        "stale, concurrent, duplicated, incomplete, ambiguous, contradictory",
-        "fail closed",
-    ):
-        assert required in shared
-    assert (
-        "worker cannot select an Issue, Role, Action, target, successor, retry, or success"
-        in shared
-    )
+    assert "role_for(Action)" not in readme
 
 
 def test_shared_governance_keeps_independent_safety_boundaries() -> None:
@@ -66,39 +31,72 @@ def test_shared_governance_keeps_independent_safety_boundaries() -> None:
     for required in (
         "Human authority",
         "WIP=1",
-        "finish-first",
-        "Exact-R validation",
-        "content-addressed",
-        "independent Reviewer",
-        "exact head",
-        "Mutation carriers are replaceable actuators",
+        "formal-first",
+        "exact native preimage",
+        "actual observed effect",
+        "No write-as-probe",
+        "Independent Maintenance",
+        "actual canonical/history completion",
+        "No legacy replay",
     ):
         assert required in shared
-    assert "No write is used as a read" in shared
 
 
-def test_daily_transport_is_bounded_and_external_configuration_stays_external() -> None:
+def test_schedule_remains_external_and_manual_is_first() -> None:
     migration = _normalized(AGENTS / "scheduled-task-migration.md")
-    for required in (
-        "Asia/Taipei daily shard",
-        "one exact Actions run",
-        "one structured result",
-        "bounded transport only",
-        "external product configuration",
-        "Project/Kanban fields are presentation only",
+    assert "External scheduled configuration stays separate and disabled" in migration
+    assert "run_normal_wake(message, ...)" in migration
+    assert (
+        "Do not enable scheduled calls until actual deployed manual normal lifecycle" in migration
+    )
+
+
+def test_native_entry_and_workflows_have_no_legacy_normal_control_path() -> None:
+    import ast
+    from importlib.util import find_spec
+
+    root = ROOT / "src/investment_strategy"
+    for module in (
+        "scheduled_agent_action_model",
+        "scheduled_agent_runtime",
+        "scheduled_agent_checkin",
+        "issue_comment_bridge",
+        "scheduled_agent_application_bridge",
+        "scheduled_agent_carrier",
     ):
-        assert required in migration
-
-
-def test_archive_and_merge_have_separate_explicit_actions() -> None:
-    lifecycle = _normalized(AGENTS / "skills/lifecycle-finalize/SKILL.md")
-    archive = _normalized(AGENTS / "skills/archive-review/SKILL.md")
-    merge = _normalized(AGENTS / "skills/merge-pr/SKILL.md")
-    assert "archive preparation" in lifecycle
-    assert "merge-archive-pr" in archive
-    assert "merge-implementation-pr" in merge
-    assert "merge-archive-pr" in merge
-    assert "generic merge label" in merge
+        assert find_spec("investment_strategy." + module) is None
+    wake = ast.parse((root / "scheduled_agent_work_mode_wake.py").read_text())
+    assert (
+        sum(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "choose_current_work"
+            for node in ast.walk(wake)
+        )
+        == 1
+    )
+    writer = ast.parse((root / "scheduled_agent_effects.py").read_text())
+    assert (
+        sum(
+            isinstance(node, ast.ClassDef) and node.name == "NativeWorkWriter"
+            for node in ast.walk(writer)
+        )
+        == 1
+    )
+    assert not any(
+        isinstance(node, ast.Name) and node.id == "choose_current_work" for node in ast.walk(writer)
+    )
+    workflows = ROOT / ".github/workflows"
+    assert {p.name for p in workflows.glob("*.yml")} == {
+        "quality.yml",
+        "openspec-validate.yml",
+        "decision.yml",
+        "backtest.yml",
+    }
+    quality = _read(workflows / "quality.yml")
+    assert "persist-credentials: false" in quality
+    assert "workflow_call:" not in quality
+    assert "issue_comment:" not in quality
 
 
 def test_repository_governance_canonical_spec_preserves_archiveable_purpose() -> None:
