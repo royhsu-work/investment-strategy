@@ -40,8 +40,8 @@ from investment_strategy.workflow_dispatch import (
     _dependency_declaration,
     _native_issue_matches,
     _source_qualified,
+    _split_dependency_command,
     _target_qualified,
-    declared_blockers,
     parse_dependency_command,
     parse_issue_change,
     qualified_dependency_completion,
@@ -1882,6 +1882,43 @@ class NativeWorkWriter:
             activation_after=after if selected.change is None and change is not None else None,
         )
 
+    def _dependency_targets_valid(
+        self, governance: CurrentGovernance, number: int, added: set[int]
+    ) -> bool:
+        """Qualify only newly introduced edges and their reachable active graph."""
+        visiting = {number}
+        visited: set[int] = set()
+
+        def visit(target: int) -> bool:
+            if target in visiting:
+                return False
+            if target in visited:
+                return True
+            row = self.reader.issue(target)
+            if (
+                row is None
+                or row.get("state") not in ("open", "closed")
+                or not _source_qualified(governance, row, self.reader.evidence(row))
+                or not _native_issue_matches(governance, row, target)
+            ):
+                return False
+            if row.get("state") == "open":
+                visiting.add(target)
+                declaration = _dependency_declaration(
+                    governance.repository, target, self.reader.comments(target)
+                )
+                if declaration is not None and not all(
+                    visit(edge)
+                    for edge in parse_dependency_command(cast(str, declaration["body"]), target)
+                    if edge is not None
+                ):
+                    return False
+                visiting.remove(target)
+            visited.add(target)
+            return True
+
+        return all(visit(target) for target in sorted(added))
+
     def declare_dependency(
         self, selected: WorkSelection, body: str, *, external_clearance: str | None = None
     ) -> NativeWriteResult:
@@ -1890,17 +1927,49 @@ class NativeWorkWriter:
             return NativeWriteResult("held")
         try:
             desired = parse_dependency_command(body, number)
-            before = declared_blockers(selected.repository, number, self.reader.comments(number))
+            command, basis = _split_dependency_command(body)
+            prior = _dependency_declaration(
+                selected.repository, number, self.reader.comments(number)
+            )
+            prior_body = None if prior is None else cast(str, prior["body"])
+            before = () if prior_body is None else parse_dependency_command(prior_body, number)
+            expected_basis = "none" if prior is None else f"issuecomment:{prior['id']}"
+            if basis is None:
+                # Legacy caller requests can establish the first managed
+                # declaration under fresh authority, never replace one.
+                if prior_body is not None and _split_dependency_command(prior_body)[1] is not None:
+                    return NativeWriteResult("held")
+                basis = expected_basis
+            body = f"{command}\nBasis: {basis}"
+            if prior_body != body and basis != expected_basis:
+                # The semantic owner must reobserve and submit a fresh scoped
+                # complete set. A stale full replacement is not an edge delta.
+                return NativeWriteResult("held")
             if None in before and None not in desired and not external_clearance:
                 return NativeWriteResult("held")
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
 
         def observe() -> NativeWriteResult:
-            current = declared_blockers(selected.repository, number, self.reader.comments(number))
-            if current == desired:
+            current = _dependency_declaration(
+                selected.repository, number, self.reader.comments(number)
+            )
+            if current is not None and current.get("body") == body:
                 return NativeWriteResult("observed", number)
-            return NativeWriteResult("absent" if current == before else "unknown")
+            return NativeWriteResult("absent" if current == prior else "unknown")
+
+        def validate_targets() -> NativeWriteResult:
+            governance = self.reader.governance()
+            if (
+                governance.repository != selected.repository
+                or governance.revision != selected.revision
+                or governance.revision != governance.source_revision
+            ):
+                return NativeWriteResult("held")
+            added = {edge for edge in desired if edge is not None and edge not in before}
+            if not self._dependency_targets_valid(governance, number, added):
+                return NativeWriteResult("held")
+            return observe()
 
         params = {"repo_full_name": selected.repository, "pr_number": number, "comment": body}
         return self._perform(
@@ -1914,7 +1983,9 @@ class NativeWorkWriter:
                 "prior_dependencies": before,
                 "desired_dependencies": desired,
                 "external_clearance_source": external_clearance,
+                "declaration_basis": basis,
             },
+            before_write=validate_targets,
         )
 
     def bind_current_change(self, selected: WorkSelection, change: str) -> WorkSelection | None:
