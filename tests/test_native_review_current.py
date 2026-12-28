@@ -850,3 +850,61 @@ def test_native_gate_current_run_inventory_requires_complete_unique_consistent_i
         )
         assert (quality is not None and quality.outcome == "PASS") == (variant == "valid"), variant
         assert strict is (True if variant == "valid" else None), variant
+
+
+def test_review_applicability_preserves_checkbox_only_markdown_task() -> None:
+    host = Host()
+    task = "openspec/changes/candidate/tasks.md"
+    variants = json.loads(
+        (Path(__file__).parent / "fixtures/native_review_marker_git.json").read_text()
+    )
+    # Only the task blob and ancestor trees differ from existing genuine Git
+    # snapshots. Reuse the unchanged rows rather than duplicating fixture trees.
+    for name, entry in variants.items():
+        source = host.data[entry["source"]]
+        host.blobs[entry["blob"]] = entry["body"]
+        host.data[name] = {
+            "sha": entry["sha"],
+            "tree": entry["tree"],
+            "parents": [{"sha": entry["parent"]}],
+            "files": {**source["files"], task: entry["blob"]},
+            "rows": [
+                {**row, "sha": entry["changed_rows"].get(row["path"], row["sha"])}
+                for row in source["rows"]
+            ],
+        }
+
+    host.head = host.data["markup_unchecked"]["sha"]
+    semantic = ReviewSource(
+        0,
+        "Independent approved task meaning",
+        "author-source",
+        "independent-source",
+        1,
+        503,
+        "candidate",
+        host.base,
+        host.head,
+        "semantic",
+        "PASS",
+    )
+    host.reviews = (_native_history(host, semantic),)
+    host.head = host.data["markup_checked"]["sha"]
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.skill == "implementation-review"
+
+    for variant in ("markup_malformed", "markup_material", "markup_added"):
+        host.head = host.data[variant]["sha"]
+        selected = manual_wake("manual", host.reader()).selected
+        assert selected and selected.skill == "openspec-review"
+
+    host.head = host.data["markup_example_before"]["sha"]
+    example = replace(
+        semantic, revision=host.head, evidence="Independent approved fenced example"
+    )
+    host.reviews += (_native_history(host, example),)
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.skill == "implementation-review"
+    host.head = host.data["markup_example_after"]["sha"]
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.skill == "openspec-review"

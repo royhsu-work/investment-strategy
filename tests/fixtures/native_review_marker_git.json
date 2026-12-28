@@ -1,0 +1,100 @@
+{
+  "markup_unchecked": {
+    "source": "head",
+    "sha": "053fafd4e5d6921e7f7e47db4f2ff2e8d1d4c6b7",
+    "tree": "4bc957c12fa78b9293d4d475826c1d5e14096595",
+    "parent": "0dc595051076cb943281b7d4d3339ac13537b5a0",
+    "blob": "faabfdd32dcc976498bfa3c0686cacba42aa5624",
+    "body": "## 1. Current observation\n- [ ] **1.** Return the observed value without changing it.\n",
+    "changed_rows": {
+      "openspec": "adcd635312e91d62d0c32850909b7e7aff37887b",
+      "openspec/changes": "364cdbe9e76f46581298e41769833897fc58428c",
+      "openspec/changes/candidate": "ac759164843d1f0e25c782c0b7d59a9328f60778",
+      "openspec/changes/candidate/tasks.md": "faabfdd32dcc976498bfa3c0686cacba42aa5624"
+    }
+  },
+  "markup_checked": {
+    "source": "checked",
+    "sha": "2202a4c666e1231a8b2b27d3eec983ab6841a312",
+    "tree": "ad51ece498b8f7c265e75ea7a2a2a5c7bb64c342",
+    "parent": "053fafd4e5d6921e7f7e47db4f2ff2e8d1d4c6b7",
+    "blob": "49240064f33c9673367357276854ca7cd27e748c",
+    "body": "## 1. Current observation\n- [x] **1.** Return the observed value without changing it.\n",
+    "changed_rows": {
+      "openspec": "8dc0330bcc10c9bfceb3947cad8ea8dc8697e8cc",
+      "openspec/changes": "81569d7ea48509e662cc2a2b5b691e34f6e0fb33",
+      "openspec/changes/candidate": "5a557c514cda7d13e0a91153aa17e986aea0f53b",
+      "openspec/changes/candidate/tasks.md": "49240064f33c9673367357276854ca7cd27e748c"
+    }
+  },
+  "markup_malformed": {
+    "source": "markup_checked",
+    "sha": "7410d6a7767401165952e5220a99a9d071344f7b",
+    "tree": "bf0a009a29709be394c4611eaa416af9bbd42cac",
+    "parent": "2202a4c666e1231a8b2b27d3eec983ab6841a312",
+    "blob": "6f55ed4ba89e66680021019f2406448b9e5077c2",
+    "body": "## 1. Current observation\n- [?] **1.** Return the observed value without changing it.\n",
+    "changed_rows": {
+      "openspec": "e65701ba817ddf763f72dad6e9a5ab4433c02189",
+      "openspec/changes": "bfde65394b12e011470004728b89e20c051334e6",
+      "openspec/changes/candidate": "530d064a18af20ac4bd2807b8d4b0c77a254bd97",
+      "openspec/changes/candidate/tasks.md": "6f55ed4ba89e66680021019f2406448b9e5077c2"
+    }
+  },
+  "markup_material": {
+    "source": "markup_checked",
+    "sha": "0250189c7eb9f8bc7440c836bf043fe128695f2a",
+    "tree": "634e50ac01294fd17b27d79606d2782918bbca53",
+    "parent": "2202a4c666e1231a8b2b27d3eec983ab6841a312",
+    "blob": "301d19fdeeea3298ce811b212814a30e90ddfd6e",
+    "body": "## 1. Current observation\n- [x] **1.** Return the observed value after changing it.\n",
+    "changed_rows": {
+      "openspec": "956b2091478ca9c75011e1b3e141537d87d4d435",
+      "openspec/changes": "f831dd3c93685f865a31582f86bcf9a79eff4c89",
+      "openspec/changes/candidate": "f5cd0cdd15b9b6178c3b0b6e07a07f7f32df2426",
+      "openspec/changes/candidate/tasks.md": "301d19fdeeea3298ce811b212814a30e90ddfd6e"
+    }
+  },
+  "markup_added": {
+    "source": "markup_checked",
+    "sha": "2ce4b38905ebf8e09302b7fa095873f8086bd2b6",
+    "tree": "7d343e8f507607136c997ff8b333ab0c9e187f33",
+    "parent": "2202a4c666e1231a8b2b27d3eec983ab6841a312",
+    "blob": "1dbe9abb2bb04df788636e80f9ec6109edf25a85",
+    "body": "## 1. Current observation\n- [x] **1.** Return the observed value without changing it.\n- [ ] Another intended outcome.\n",
+    "changed_rows": {
+      "openspec": "43f59115b34cdbcd0f767a9b0ffbb51932d91899",
+      "openspec/changes": "1d2c4d26d84b8dc693cf60407c0f856bcfb85d93",
+      "openspec/changes/candidate": "cdc5fc6234146cd8c9d59e327854423a18b52812",
+      "openspec/changes/candidate/tasks.md": "1dbe9abb2bb04df788636e80f9ec6109edf25a85"
+    }
+  },
+  "markup_example_before": {
+    "source": "markup_checked",
+    "sha": "dcb93bc17912f93876e70150112833af3e2b68b1",
+    "tree": "1731c515f68025a3467b9c2b3afee3490375f017",
+    "parent": "2202a4c666e1231a8b2b27d3eec983ab6841a312",
+    "blob": "9a80f8454622cbe417a4f6a3e96401bf7d78301a",
+    "body": "## 1. Current observation\n- [x] **1.** Return the observed value without changing it.\n\n```markdown\n- [ ] Literal example\n```\n",
+    "changed_rows": {
+      "openspec": "dd2b23662185959548a60a5b2879b61a6de543f1",
+      "openspec/changes": "835028cd31e63c8bb07011e72106636d0ef7bd6f",
+      "openspec/changes/candidate": "f49484c11a4b6ce057ec894a2a5cdb52901884ff",
+      "openspec/changes/candidate/tasks.md": "9a80f8454622cbe417a4f6a3e96401bf7d78301a"
+    }
+  },
+  "markup_example_after": {
+    "source": "markup_example_before",
+    "sha": "69c3e50ba76d464a2e4dfdb68a69dc36ac6a766d",
+    "tree": "d020b4d2c00ca13801934e02e7b21b6714f0a8c6",
+    "parent": "dcb93bc17912f93876e70150112833af3e2b68b1",
+    "blob": "479bfb8559a9024c18d6ca8e400514ad8ca4cf5f",
+    "body": "## 1. Current observation\n- [x] **1.** Return the observed value without changing it.\n\n```markdown\n- [x] Literal example\n```\n",
+    "changed_rows": {
+      "openspec": "a3ebec7a722af741cb60a742d578d47d389abfa7",
+      "openspec/changes": "926012994beaa0684a064d02f07eea0c5d5bc61c",
+      "openspec/changes/candidate": "5928631c8c790e6ae101bbbf0f10933b077d4cbd",
+      "openspec/changes/candidate/tasks.md": "479bfb8559a9024c18d6ca8e400514ad8ca4cf5f"
+    }
+  }
+}
