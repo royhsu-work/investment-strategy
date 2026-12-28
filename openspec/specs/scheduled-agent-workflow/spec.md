@@ -782,7 +782,9 @@ The repository SHALL activate replacement only prospectively on an independently
 - GIVEN qualifying deployment preparation
 - WHEN the replacement is qualified for release
 - THEN prior to deployment demonstrate controlled equivalent representative manual delivery/finding correction, recovery/competition, and retirement; independently review the exact candidate and obtain applicable trusted native CI and separate legitimate release authorization
-- AND after lawful activation observe actual deployed manual normal delivery, recovery and retirement before integrating the existing schedule through the same adapter, then observe deployed scheduled behavior
+- AND after lawful activation observe actual deployed manual normal delivery and retirement
+- AND independently establish applicable recovery correctness and safety on the exact activated public path, either by qualifying actual observed incidents or representative controlled fault injection on isolated resources with actual affected-resource effects and fresh readback; verify deployed native Connector/host compatibility, distinguish live observations from controlled evidence, and never manufacture production faults or report controlled injections as naturally occurring incidents
+- AND only after all applicable delivery, recovery and retirement acceptance is established integrate the existing schedule through the same adapter, then observe deployed scheduled behavior
 - AND isolated tests, revised specs, task count or RTM alone do not establish completion.
 
 ### Requirement: Human-reserved decisions require exact repository Human provenance
