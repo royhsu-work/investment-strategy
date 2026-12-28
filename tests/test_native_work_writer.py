@@ -971,3 +971,176 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
         repo.fail_mode = ""
     assert observed == ["unknown", "unknown", "unknown", None]
     assert len(repo.calls) == 3
+
+
+class DependencyRepository(NativeRepository):
+    """Representative ordered native comment stream with genuinely admitted targets."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows = tuple(issue(number) for number in range(1, 6))
+        self.facts = {
+            number: CurrentEvidence(True, f"issue:{number}", None) for number in range(1, 6)
+        }
+
+
+def test_managed_dependency_writer_preserves_independent_edges_in_both_orders() -> None:
+    from investment_strategy.workflow_dispatch import declared_blockers
+    from tests.test_native_current_work import blocker
+
+    for first, second in ((3, 4), (4, 3)):
+        repo = DependencyRepository()
+        chosen = manual_wake("wake", repo).selected
+        assert chosen is not None and chosen.issue_number == 1
+        writer = NativeWorkWriter(repo, repo.execute, lambda *_, repo=repo: repo.authorized)
+        repo.declarations[1] = (blocker(1, 9, "Blocked by: #2, external"),)
+        first_body = f"Blocked by: #2, #{first}, external\nBasis: issuecomment:9"
+        stale_body = f"Blocked by: #2, #{second}, external\nBasis: issuecomment:9"
+        assert writer.declare_dependency(chosen, first_body).status == "observed"
+        effective_id = repo.comments(1)[-1]["id"]
+        result = writer.declare_dependency(chosen, stale_body)
+        # A stale complete replacement cannot itself erase the first edge.
+        # If it was not reapplied by the owner, explicitly reobserve/reapply
+        # the still-authorized addition against the effective first basis.
+        if result.status != "observed":
+            assert (
+                writer.declare_dependency(
+                    chosen,
+                    f"Blocked by: #2, #3, #4, external\nBasis: issuecomment:{effective_id}",
+                ).status
+                == "observed"
+            )
+        assert declared_blockers(REPO, 1, repo.comments(1)) == (2, 3, 4, None)
+        selected = manual_wake("wake", repo).selected
+        assert selected is not None and selected.issue_number == 2
+        # A stale clear cannot clear externally bound work without fresh evidence.
+        assert (
+            writer.declare_dependency(chosen, "Blocked by: none\nBasis: issuecomment:9").status
+            != "observed"
+        )
+
+
+def test_managed_dependency_writer_establishes_exact_basis_even_for_unchanged_set() -> None:
+    from tests.test_native_current_work import blocker
+
+    repo = DependencyRepository()
+    chosen = manual_wake("wake", repo).selected
+    assert chosen is not None and chosen.issue_number == 1
+    writer = NativeWorkWriter(repo, repo.execute, lambda *_: repo.authorized)
+    repo.declarations[1] = (blocker(1, 9, "Blocked by: #2"),)
+
+    # Establishing the managed basis is an observable semantic effect even
+    # though the set is identical to the preceding legacy declaration.
+    assert (
+        writer.declare_dependency(chosen, "Blocked by: #2\nBasis: issuecomment:9").status
+        == "observed"
+    )
+    # A later unbased qualified command cannot overwrite a managed correction.
+    repo.declarations[1] += (
+        {
+            **blocker(1, 200, "Blocked by: none"),
+            "created_at": "2026-01-04T00:00:00Z",
+            "updated_at": "2026-01-04T00:00:00Z",
+        },
+    )
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None and selected.issue_number == 2
+
+    # A stale clear with a wrong basis cannot become an observed managed effect.
+    assert (
+        writer.declare_dependency(chosen, "Blocked by: none\nBasis: issuecomment:9").status
+        != "observed"
+    )
+
+
+def assert_dependency_writer_refuses_invalid_target(*, target: int) -> None:
+    from tests.test_native_current_work import blocker
+
+    repo = DependencyRepository()
+    chosen = manual_wake("wake", repo).selected
+    assert chosen is not None and chosen.issue_number == 1
+    if target == 2:
+        repo.declarations[2] = (blocker(2, 9, "Blocked by: #1"),)
+    writer = NativeWorkWriter(repo, repo.execute, lambda *_: repo.authorized)
+    assert (
+        writer.declare_dependency(chosen, f"Blocked by: #{target}\nBasis: none").status
+        != "observed"
+    )
+    assert not repo.comments(1)
+    repo.facts[1] = replace(repo.facts[1], human_decision_clear=False)
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None and selected.issue_number == (3 if target == 2 else 2)
+
+
+def test_dependency_writer_refuses_new_missing_target() -> None:
+    assert_dependency_writer_refuses_invalid_target(target=99)
+
+
+def test_dependency_writer_refuses_new_cyclic_target() -> None:
+    assert_dependency_writer_refuses_invalid_target(target=2)
+
+
+def test_managed_dependency_writer_lost_reply_reuses_exact_observed_effect() -> None:
+    repo = DependencyRepository()
+    chosen = manual_wake("wake", repo).selected
+    assert chosen is not None and chosen.issue_number == 1
+    writer = NativeWorkWriter(repo, repo.execute, lambda *_: repo.authorized)
+    body = "Blocked by: #2\nBasis: none"
+    repo.mode = "lost"
+    assert writer.declare_dependency(chosen, body).status == "observed"
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None and selected.issue_number == 2
+    assert writer.declare_dependency(chosen, body).status == "observed"
+    assert len(repo.comments(1)) == 1
+
+
+def test_stale_dependency_clear_does_not_reverse_a_fresh_same_edge_requirement() -> None:
+    from investment_strategy.workflow_dispatch import declared_blockers
+    from tests.test_native_current_work import blocker
+
+    repo = DependencyRepository()
+    chosen = manual_wake("wake", repo).selected
+    assert chosen is not None and chosen.issue_number == 1
+    writer = NativeWorkWriter(repo, repo.execute, lambda *_: repo.authorized)
+    # A concurrently corrected requirement has been removed and then
+    # reinstated under a new exact basis. The original clear is incompatible
+    # with the newly qualified requirement, not an independent edge change.
+    repo.declarations[1] = (
+        blocker(1, 9, "Blocked by: #2"),
+        blocker(1, 10, "Blocked by: none\nBasis: issuecomment:9"),
+        blocker(1, 11, "Blocked by: #2, #3\nBasis: issuecomment:10"),
+    )
+    stale_clear = "Blocked by: none\nBasis: issuecomment:9"
+    assert writer.declare_dependency(chosen, stale_clear).status != "observed"
+    assert declared_blockers(REPO, 1, repo.comments(1)) == (2, 3)
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None and selected.issue_number == 2
+
+
+def test_dependency_writer_unknown_readback_does_not_replay_observed_effect() -> None:
+    class UnknownReadback(DependencyRepository):
+        readback_unknown = False
+
+        def comments(self, number: int) -> tuple[Mapping[str, object], ...]:
+            if self.readback_unknown:
+                raise OSError("native comment read temporarily unavailable")
+            return super().comments(number)
+
+        def execute(self, operation: str, args: dict[str, object]) -> Mapping[str, object]:
+            response = super().execute(operation, args)
+            self.readback_unknown = True
+            return response
+
+    repo = UnknownReadback()
+    chosen = manual_wake("wake", repo).selected
+    assert chosen is not None and chosen.issue_number == 1
+    writer = NativeWorkWriter(repo, repo.execute, lambda *_: repo.authorized)
+    body = "Blocked by: #2\nBasis: none"
+    repo.mode = "lost"
+    assert writer.declare_dependency(chosen, body).status == "unknown"
+    # No authoritative readback is possible yet; a repeated call cannot
+    # manufacture proof of absence or repeat an uncertain effect.
+    assert writer.declare_dependency(chosen, body).status == "unknown"
+    repo.readback_unknown = False
+    assert writer.declare_dependency(chosen, body).status == "observed"
+    assert len(repo.comments(1)) == 1
