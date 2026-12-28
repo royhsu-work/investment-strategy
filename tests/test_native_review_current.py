@@ -899,9 +899,7 @@ def test_review_applicability_preserves_checkbox_only_markdown_task() -> None:
         assert selected and selected.skill == "openspec-review"
 
     host.head = host.data["markup_example_before"]["sha"]
-    example = replace(
-        semantic, revision=host.head, evidence="Independent approved fenced example"
-    )
+    example = replace(semantic, revision=host.head, evidence="Independent approved fenced example")
     host.reviews += (_native_history(host, example),)
     selected = manual_wake("manual", host.reader()).selected
     assert selected and selected.skill == "implementation-review"
