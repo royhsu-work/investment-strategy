@@ -833,12 +833,26 @@ def observe_required_trackers(
             if open_facts is not None and number in open_facts
             else reader.evidence(row)
         )
+        retired = (
+            row.get("state") == "closed"
+            and row.get("state_reason") == "not_planned"
+            and facts.change is not None
+        )
         if (
             not _source_qualified(governance, row, facts)
             or facts.source != f"issue:{decision.source}"
             or facts.repository_source_qualified is not True
             or facts.affected_resource_clear is not True
-            or not _target_qualified(governance, number, facts)
+            or not _target_qualified(governance, number, facts, retirement=retired)
+        ):
+            return TrackerObservation("unknown")
+        if retired and (
+            facts.merged is not False
+            or facts.formal_terminal is not False
+            or (facts.native_pr is not None and facts.native_pr.get("state") != "closed")
+            or (facts.ref is not None and facts.cleanup_clear is not True)
+            or retirement_disposition(governance.repository, number, facts, reader.comments(number))
+            is None
         ):
             return TrackerObservation("unknown")
         if row.get("state") == "closed" and (
