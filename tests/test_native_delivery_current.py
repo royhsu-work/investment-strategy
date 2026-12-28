@@ -1328,6 +1328,59 @@ def test_original_reviewed_settlement_survives_later_owned_requirement_evolution
     # settle the original Work. Current applicability is a different relation.
     assert observed.formal_terminal is True
 
+    # The trusted domain owner has independently assessed the still-required
+    # value observation. Exact historical and current requirement text differ;
+    # binding each source separately must not demand textual equality.
+    from investment_strategy.native_openspec_sections import _canonical_sections
+
+    title = "Current observation"
+    old_sections = _canonical_sections(old.encode())
+    current_sections = _canonical_sections(updated.encode())
+    assert old_sections is not None and current_sections is not None
+    old_digest = sha256(old_sections[1][title.encode()]).hexdigest()
+    current_digest = sha256(current_sections[1][title.encode()]).hexdigest()
+    assert old_digest != current_digest
+
+    def trusted_source(
+        binding: DependencyBinding,
+        dependent: Native,
+        prerequisite: Native,
+        reader: ConnectorCurrentReader,
+    ) -> str | None:
+        if dependent.get("body") != issue(2)["body"]:
+            return None
+        assessment = DependencyOutcome(
+            binding,
+            "Preserve current value",
+            "fulfilled",
+            (
+                OutcomeEvidence(
+                    canonical,
+                    old_digest,
+                    canonical,
+                    current_digest,
+                    binding.prerequisite,
+                    binding.prerequisite_merge,
+                    title,
+                    title,
+                ),
+            ),
+        )
+        return assessment.body
+
+    current = ConnectorCurrentReader(
+        REPO,
+        host.base,
+        host.get,
+        host.assess,
+        lambda _: False,
+        review_sources=host.source,
+        dependency_sources=trusted_source,
+    )
+    next_work = manual_wake("wake", current).selected
+    assert next_work is not None and next_work.issue_number == 2
+    assert not host.calls
+
 
 def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
     """A reviewed merge alone cannot settle a canceled or unobserved closure."""
