@@ -33,6 +33,7 @@ from investment_strategy.workflow_dispatch import (
     _target_qualified,
     choose_current_work,
     qualified_terminal_delivery,
+    retirement_disposition,
 )
 
 if TYPE_CHECKING:
@@ -447,8 +448,21 @@ class ConnectorCurrentReader:
             # Complete native absence is an ordinary unlinked current target;
             # a coherent current PR/ref is actual progress, not old route
             # completion. Preserve any independently qualified host hold.
+            comments = None
+            retirement = False
+            if (
+                gov is not None
+                and facts.identity_qualified is True
+                and facts.native_pr is not None
+                and facts.native_pr.get("state") == "closed"
+                and facts.merged is False
+            ):
+                comments = self.comments(number)
+                retirement = (
+                    retirement_disposition(self.repository, number, facts, comments) is not None
+                )
             if facts.identity_qualified is not True or (
-                gov is not None and not _target_qualified(gov, number, facts)
+                gov is not None and not _target_qualified(gov, number, facts, retirement=retirement)
             ):
                 facts = replace(facts, affected_resource_clear=None)
             if facts.human_decision_clear is not True or facts.affected_resource_clear is not True:
@@ -458,7 +472,7 @@ class ConnectorCurrentReader:
                     facts, formal_terminal=None, canonical_complete=None, cleanup_clear=None
                 )
             applies = self._question_applies
-            comments = self.comments(number)
+            comments = self.comments(number) if comments is None else comments
             question = current_question(
                 self,
                 issue,
