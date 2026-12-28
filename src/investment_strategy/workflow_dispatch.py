@@ -465,7 +465,52 @@ def _source_qualified(governance: CurrentGovernance, row: Native, facts: Current
     )
 
 
-def _target_qualified(governance: CurrentGovernance, number: int, facts: CurrentEvidence) -> bool:
+def retirement_candidate_context(
+    pr_number: int | None, head: str | None, branch: str | None
+) -> str:
+    # Exact native attribution in the existing Lead disposition, not a new receipt.
+    return (
+        f"\n\nCandidate PR #{pr_number}, head `{head}`, ref `{branch}`."
+        if pr_number is not None
+        else ""
+    )
+
+
+def retirement_disposition(
+    repository: str, number: int, facts: CurrentEvidence, comments: tuple[Native, ...]
+) -> str | None:
+    """Existing attributable Lead disposition, not authority to retire."""
+    bodies: set[str] = set()
+    for row in comments:
+        body = row.get("body")
+        if not isinstance(body, str) or not body.startswith(("no-change:", "no-go:")):
+            continue
+        identity = row.get("id")
+        if (
+            type(identity) is not int
+            or identity <= 0
+            or row.get("issue_url") != f"https://api.github.com/repos/{repository}/issues/{number}"
+            or row.get("author_association") != "OWNER"
+            or not isinstance(row.get("created_at"), str)
+            or row.get("created_at") != row.get("updated_at")
+            or not github_comment_has_app_provenance(
+                row, actor=repository.split("/")[0], app_slug="chatgpt-codex-connector"
+            )
+        ):
+            return None
+        if not body.endswith(retirement_candidate_context(facts.pr_number, facts.head, facts.ref)):
+            return None
+        bodies.add(body)
+    return next(iter(bodies)) if len(bodies) == 1 else None
+
+
+def _target_qualified(
+    governance: CurrentGovernance,
+    number: int,
+    facts: CurrentEvidence,
+    *,
+    retirement: bool = False,
+) -> bool:
     pr = facts.native_pr
     if pr is None:
         replacement = (
@@ -545,8 +590,16 @@ def _target_qualified(governance: CurrentGovernance, number: int, facts: Current
     return (
         pr.get("state") == "open"
         and facts.native_ref_sha == facts.head
-        and facts.base == governance.revision
-    )
+        or retirement
+        and pr.get("state") == "closed"
+        and pr.get("merged_at") is None
+        and "merged_at" in pr
+        and isinstance(pr.get("closed_at"), str)
+        and (
+            facts.native_ref_sha == facts.head
+            or (facts.native_ref_sha is None and facts.cleanup_clear is True)
+        )
+    ) and facts.base == governance.revision
 
 
 def qualified_terminal_delivery(
@@ -917,6 +970,7 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
     closed_targets: dict[int, tuple[Native, CurrentEvidence]] = {}
     declaration_sources: dict[int, Native | None] = {}
     followups: dict[int, tuple[RequiredDefer, ...]] = {}
+    retiring: set[int] = set()
     for number, row in indexed.items():
         if row.get("state") != "open":
             continue
@@ -928,6 +982,15 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             continue
         try:
             comments = reader.comments(number)
+            if (
+                facts.change is not None
+                and facts.native_pr is not None
+                and facts.native_pr.get("state") == "closed"
+                and facts.merged is False
+                and retirement_disposition(governance.repository, number, facts, comments)
+                is not None
+            ):
+                retiring.add(number)
             source = _dependency_declaration(governance.repository, number, comments)
             decisions = required_defers(governance.repository, number, comments)
             if decisions:
@@ -1087,12 +1150,12 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             or facts.human_decision_clear is not True
             or facts.affected_resource_clear is not True
             or facts.source is None
-            or not _target_qualified(governance, number, facts)
+            or not _target_qualified(governance, number, facts, retirement=number in retiring)
         ):
             continue
         needed = (
             ("lead", "openspec-change" if facts.change is not None else "openspec-explore")
-            if number in pending_followups
+            if number in pending_followups or number in retiring
             else _needed_skill(facts)
         )
         if needed is None:

@@ -54,6 +54,8 @@ from investment_strategy.workflow_dispatch import (
     qualified_terminal_delivery,
     required_defers,
     required_population,
+    retirement_candidate_context,
+    retirement_disposition,
 )
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -287,6 +289,8 @@ def observe_candidate_withdrawal(
     branch: str,
     decision_id: int,
     governance: CurrentGovernance,
+    *,
+    cleaned_ref: bool = False,
 ) -> NativeWriteResult:
     """Exact shared withdrawal preimage and native closed-unmerged observation."""
     if not qualified_owner_decision_source(reader, repository, number, decision_id):
@@ -302,15 +306,22 @@ def observe_candidate_withdrawal(
             default_branch=governance.default_branch,
         )
         != (branch, head)
-        or observe_native_branch(reader, branch) != head
         or pr.get("merged") is not False
         or "merged_at" not in pr
         or pr["merged_at"] is not None
     ):
         return NativeWriteResult("unknown")
+    actual_ref = observe_native_branch(reader, branch)
     if pr.get("state") == "closed" and _is_nonempty_string(pr.get("closed_at")):
-        return NativeWriteResult("observed", pr_number)
-    if pr.get("state") == "open" and "closed_at" in pr and pr["closed_at"] is None:
+        if actual_ref == head or (cleaned_ref and actual_ref is None):
+            return NativeWriteResult("observed", pr_number)
+        return NativeWriteResult("unknown")
+    if (
+        actual_ref == head
+        and pr.get("state") == "open"
+        and "closed_at" in pr
+        and pr["closed_at"] is None
+    ):
         return NativeWriteResult("absent")
     return NativeWriteResult("unknown")
 
@@ -633,13 +644,19 @@ class NativeWorkWriter:
             return NativeWriteResult("unknown", response=response)
 
     def _semantic_comments(
-        self, selected: WorkSelection, body: str, *, disposition: bool = False
+        self,
+        selected: WorkSelection,
+        body: str,
+        *,
+        disposition: bool = False,
+        observed_comments: tuple[Native, ...] | None = None,
     ) -> NativeWriteResult:
         number = selected.issue_number
         if number is None:
             return NativeWriteResult("held")
         ids: list[int] = []
-        for row in self.reader.comments(number):
+        comments = self.reader.comments(number) if observed_comments is None else observed_comments
+        for row in comments:
             actual = row.get("body")
             if (
                 disposition
@@ -2442,7 +2459,7 @@ class NativeWorkWriter:
             return NativeWriteResult("unknown")
 
     def withdraw_rejected_candidate(
-        self, selected: WorkSelection, *, decision_id: int
+        self, selected: WorkSelection, *, decision_id: int, disposition: str | None = None
     ) -> NativeWriteResult:
         """Retire the exact rejected candidate, never its Work or old ref.
 
@@ -2504,6 +2521,14 @@ class NativeWorkWriter:
             "pr_number": pr_number,
             "state": "closed",
         }
+
+        def before_write() -> NativeWriteResult:
+            if disposition is not None and not self._required_followups_complete(
+                governance, number
+            ):
+                return NativeWriteResult("held")
+            return observe()
+
         result = self._perform(
             selected,
             "update_pull_request",
@@ -2516,9 +2541,10 @@ class NativeWorkWriter:
                 "head": head,
                 "ref": branch,
                 "base": selected.base,
+                **({"disposition": disposition} if disposition is not None else {}),
             },
-            expected_base=governance.revision,
-            before_write=observe,
+            expected_base=selected.revision if disposition is not None else governance.revision,
+            before_write=before_write,
             withdrawal_readback=RejectedCandidate(pr_number, cast(str, head), branch, decision_id),
         )
         if result.status == "absent" and (
@@ -2758,6 +2784,183 @@ class NativeWorkWriter:
                 allow_closed=True,
                 observe_source=from_source,
             )
+
+    def retire_non_delivery(self, selected: WorkSelection, disposition: str) -> NativeWriteResult:
+        """Complete a qualified Lead non-delivery decision, never formal settlement.
+
+        The current domain authority compares the original acceptance with deployed main,
+        or qualifies an explicit authorized non-delivery decision. A candidate's contents
+        and the existence of a disposition are not substitutes for that qualification.
+        """
+        number = selected.issue_number
+        if (
+            number is None
+            or selected.change is None
+            or selected.role != "lead"
+            or selected.skill not in ("openspec-explore", "openspec-change")
+            or not disposition.startswith(("no-change:", "no-go:"))
+        ):
+            return NativeWriteResult("held")
+        close_params: dict[str, object] = {
+            "repository_full_name": selected.repository,
+            "issue_number": number,
+            "state": "closed",
+            "state_reason": "not_planned",
+        }
+        pr_number, head, branch = selected.pr_number, selected.head, selected.ref
+        body = disposition + retirement_candidate_context(pr_number, head, branch)
+        close_data = {
+            **close_params,
+            "disposition": disposition,
+            "base": selected.revision,
+            "change": selected.change,
+            "pr_number": pr_number,
+            "head": head,
+            "ref": branch,
+        }
+
+        def current_target(source: tuple[CurrentGovernance, Native, CurrentEvidence]) -> bool:
+            gov, _, facts = source
+            return (
+                gov.revision == selected.revision
+                and facts.human_decision_clear is True
+                and facts.formal_terminal is False
+                and facts.merged is False
+                and (facts.pr_number, facts.head, facts.ref) == (pr_number, head, branch)
+                and _target_qualified(gov, number, facts, retirement=True)
+            )
+
+        def obligations_clear(
+            source: tuple[CurrentGovernance, Native, CurrentEvidence],
+            comments: tuple[Native, ...],
+        ) -> bool:
+            gov, row, facts = source
+            return self._depends_clear(
+                gov, number, dependent_source=(row, facts), observed_comments=comments
+            ) and self._required_followups_complete(gov, number, observed_comments=comments)
+
+        with invocation_reads(self.reader):
+            try:
+                source = self._source(selected, allow_closed=True)
+                if source is None or not current_target(source):
+                    return NativeWriteResult("held")
+                gov, row, facts = source
+                comments = self.reader.comments(number)
+                proof = self._semantic_comments(
+                    selected, body, disposition=True, observed_comments=comments
+                )
+                if proof.status == "unknown":
+                    return proof
+                if (
+                    proof.status == "observed"
+                    and retirement_disposition(selected.repository, number, facts, comments) != body
+                ):
+                    return NativeWriteResult("unknown")
+                if row.get("state") == "open":
+                    if not obligations_clear(source, comments):
+                        return NativeWriteResult("held")
+                    # Qualify before recording a definitive disposition, using the
+                    # very same existing authority owner as the eventual effect.
+                    if proof.status == "absent":
+                        pending_pr = (
+                            facts.native_pr is not None and facts.native_pr.get("state") == "open"
+                        )
+                        data = (
+                            {**close_data, "state": "closed", "pr_number": pr_number}
+                            if pending_pr
+                            else close_data
+                        )
+                        if not self.authorize(
+                            selected,
+                            row,
+                            facts,
+                            "update_pull_request" if pending_pr else "update_issue",
+                            data,
+                        ):
+                            return NativeWriteResult("held")
+                        proof = self.evidence(selected, body)
+                if proof.status != "observed" or type(proof.identity) is not int:
+                    return NativeWriteResult("held") if proof.status == "absent" else proof
+                decision_id = proof.identity
+
+                def observe_pr(
+                    current: tuple[CurrentGovernance, Native, CurrentEvidence],
+                ) -> NativeWriteResult:
+                    if pr_number is None or not _valid_sha(head) or branch is None:
+                        return NativeWriteResult("unknown")
+                    return observe_candidate_withdrawal(
+                        self.reader,
+                        selected.repository,
+                        number,
+                        pr_number,
+                        cast(str, head),
+                        branch,
+                        decision_id,
+                        current[0],
+                        cleaned_ref=current[2].cleanup_clear is True,
+                    )
+
+                if pr_number is not None:
+                    observed = observe_pr(source)
+                    if observed.status == "absent":
+                        observed = self.withdraw_rejected_candidate(
+                            selected, decision_id=decision_id, disposition=disposition
+                        )
+                    if observed.status != "observed":
+                        return observed
+
+                def from_source(
+                    current: tuple[CurrentGovernance, Native, CurrentEvidence],
+                ) -> NativeWriteResult:
+                    if not current_target(current):
+                        return NativeWriteResult("unknown")
+                    _, current_row, current_facts = current
+                    current_comments = self.reader.comments(number)
+                    if (
+                        retirement_disposition(
+                            selected.repository, number, current_facts, current_comments
+                        )
+                        != body
+                    ):
+                        return NativeWriteResult("unknown")
+                    if pr_number is not None and observe_pr(current).status != "observed":
+                        return NativeWriteResult("unknown")
+                    if branch is not None and current_facts.cleanup_clear is not True:
+                        return NativeWriteResult("held")
+                    if current_row.get("state") == "open":
+                        return NativeWriteResult(
+                            "absent" if obligations_clear(current, current_comments) else "held"
+                        )
+                    return NativeWriteResult(
+                        "observed"
+                        if current_row.get("state_reason") == "not_planned"
+                        else "unknown",
+                        number,
+                        evidence_ids=proof.evidence_ids,
+                    )
+
+                def observe_close() -> NativeWriteResult:
+                    current = self._source(selected, allow_closed=True)
+                    return (
+                        from_source(current)
+                        if current is not None
+                        else NativeWriteResult("unknown")
+                    )
+
+                if row.get("state") == "closed":
+                    return from_source(source)
+                return self._perform(
+                    selected,
+                    "update_issue",
+                    close_params,
+                    observe_close,
+                    allow_closed=True,
+                    authority_data={**close_data, "decision_id": decision_id},
+                    expected_base=selected.revision,
+                    observe_source=from_source,
+                )
+            except (OSError, ValueError):
+                return NativeWriteResult("unknown")
 
     def close_nonformal(self, selected: WorkSelection, disposition: str) -> NativeWriteResult:
         number = selected.issue_number

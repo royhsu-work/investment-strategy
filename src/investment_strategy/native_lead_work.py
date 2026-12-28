@@ -507,8 +507,10 @@ class LeadWork:
     def close(self, disposition: str) -> NativeWriteResult:
         from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
-        if not self._owns_authoring() or self.selected.change is not None:
+        if not self._owns_authoring():
             return NativeWriteResult("held")
+        if self.selected.change is not None:
+            return self.writer.retire_non_delivery(self.selected, disposition)
         if not disposition.startswith(("no-go:", "no-change:")):
             return NativeWriteResult("held")
         number = self.selected.issue_number
