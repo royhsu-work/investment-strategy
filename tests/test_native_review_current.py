@@ -906,3 +906,280 @@ def test_review_applicability_preserves_checkbox_only_markdown_task() -> None:
     host.head = host.data["markup_example_after"]["sha"]
     selected = manual_wake("manual", host.reader()).selected
     assert selected and selected.skill == "openspec-review"
+
+
+def _with_git_file(
+    host: Host,
+    name: str,
+    source: str,
+    path: str,
+    body: str,
+    *,
+    parents: tuple[str, ...] | None = None,
+) -> str:
+    """Compact actual Git object construction, reusing unchanged fixture blobs."""
+
+    def oid(kind: str, raw: bytes) -> str:
+        return sha1(f"{kind} {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+
+    original = host.data[source]
+    files: dict[str, str] = dict(original["files"])
+    blob = oid("blob", body.encode())
+    files[path] = blob
+    host.blobs[blob] = body
+    rows: list[dict[str, str]] = []
+
+    def tree(directory: str) -> str:
+        entries: dict[str, tuple[bool, str]] = {}
+        for file, sha in files.items():
+            if file.startswith(directory):
+                part, _, remainder = file.removeprefix(directory).partition("/")
+                entries[part] = (bool(remainder), sha)
+        payload = b""
+        for part, (subtree, sha) in sorted(
+            entries.items(), key=lambda entry: entry[0] + ("/" if entry[1][0] else "")
+        ):
+            full_path = directory + part
+            if subtree:
+                sha = tree(full_path + "/")
+            mode = "040000" if subtree else "100644"
+            rows.append(
+                {"path": full_path, "mode": mode, "type": "tree" if subtree else "blob", "sha": sha}
+            )
+            payload += f"{mode.lstrip('0')} {part}\0".encode() + bytes.fromhex(sha)
+        return oid("tree", payload)
+
+    root = tree("")
+    parents = parents if parents is not None else (original["sha"],)
+    payload = (
+        f"tree {root}\n"
+        + "".join(f"parent {parent}\n" for parent in parents)
+        + "author Fixture <fixture@example.test> 1767225600 +0000\n"
+        + "committer Fixture <fixture@example.test> 1767225600 +0000\n\n"
+        + name
+        + "\n"
+    )
+    commit = oid("commit", payload.encode())
+    host.data[name] = {
+        "sha": commit,
+        "tree": root,
+        "parents": [{"sha": parent} for parent in parents],
+        "files": files,
+        "rows": rows,
+    }
+    return commit
+
+
+_UNRELATED_DOC = "Unrelated implementation documentation.\n"
+
+
+def _unrelated_base(host: Host) -> str:
+    return _with_git_file(host, "unrelated", "base", "README.md", _UNRELATED_DOC)
+
+
+def test_semantic_review_remains_applicable_after_unrelated_base_and_head_change() -> None:
+    host, implementation = _current_review_host()
+    # The prior semantic review concerned the same Change before a native
+    # default-branch update. Exact implementation acceptance must be fresh.
+    host.base = _unrelated_base(host)
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.skill == "implementation-review"
+    assert host.reader().evidence(host.rows[0]).semantic_review_pass is True
+    _with_git_file(
+        host, "integrated", "material", "README.md", _UNRELATED_DOC, parents=(host.base, host.head)
+    )
+    integrated_tree = host.data["integrated"]["tree"]
+    host.reviews += (
+        _native_history(
+            host, replace(implementation, base=host.base, integration_tree=integrated_tree)
+        ),
+    )
+    host.quality = "pending"
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.issue_number == 2
+    host.quality = "pass"
+    host.draft = True
+    reader = host.reader()
+    ready = manual_wake("manual", reader).selected
+    assert ready and ready.skill == "implementation"
+    writer = NativeWorkWriter(reader, host.execute, lambda *_: host.authorized)
+    assert writer.ready_candidate(ready, pr_number=503, head=host.head, base=host.base).status == (
+        "observed"
+    )
+    selected = manual_wake("manual", reader).selected
+    assert selected and selected.skill == "merge-pr"
+    assert host.reader().evidence(host.rows[0]).reviewed_tree == integrated_tree
+
+    # Separately, the actual checked head changes only task markers and code.
+    host = Host()
+    semantic = replace(implementation, phase="semantic", base=host.base, revision=host.head)
+    host.reviews = (_native_history(host, semantic),)
+    host.head = host.data["checked"]["sha"]
+    host.base = _unrelated_base(host)
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.skill == "implementation-review"
+
+
+def test_stale_head_cannot_hide_current_base_semantic_context_change() -> None:
+    for path, body in (
+        (
+            "openspec/specs/sample/spec.md",
+            "# Sample\n\n## Requirements\n\n### Requirement: Current context differs\n\n"
+            "Return current approved value.\n",
+        ),
+        ("openspec/config.yaml", "# Changed applicable configuration\n"),
+        ("agents/skills/openspec-semantic-adapter.md", "Changed applicable semantic context.\n"),
+    ):
+        host, _ = _current_review_host()
+        original = host.data["base"]["files"].get(path)
+        host.base = _with_git_file(
+            host, "changed-base", "base", path, host.blobs[original] + body if original else body
+        )
+        # The PR head hasn't moved. Current context, not equality of the old
+        # review's revision to that head, determines semantic applicability.
+        assert host.reader().evidence(host.rows[0]).semantic_review_pass is False, path
+
+
+def test_inherited_semantic_finding_can_receive_current_lead_correction() -> None:
+    host, implementation = _current_review_host()
+    finding = replace(
+        implementation,
+        phase="semantic",
+        verdict="FINDINGS",
+        evidence="Independent material concern",
+        findings=(
+            Finding(
+                "Return value",
+                "Preserve observed value",
+                "Meaning needs clarification",
+                "openspec/changes/candidate/proposal.md",
+                "Prove approved meaning",
+                "semantic",
+            ),
+        ),
+    )
+    host.reviews += (_native_history(host, finding),)
+    finding = host.reviews[-1]
+    host.base = _unrelated_base(host)
+    reader = host.reader()
+    selected = manual_wake("manual", reader).selected
+    assert selected and selected.role == "lead" and selected.skill == "openspec-change"
+    correction = CorrectionSource(
+        0,
+        "Current counterevidence of approved meaning",
+        finding.comment_id,
+        1,
+        503,
+        "candidate",
+        host.head,
+        finding_keys=tuple(finding.blocking_keys),
+        phase="semantic",
+        disposition="counterevidence",
+        author_source="author-source",
+    )
+    writer = NativeWorkWriter(reader, host.execute, lambda *_: host.authorized)
+    assert (
+        persist_correction(
+            writer,
+            selected,
+            replace(correction, finding_keys=("0" * 64,)),
+            author_source="author-source",
+        ).status
+        == "held"
+    )
+    result = persist_correction(writer, selected, correction, author_source="author-source")
+    assert result.status == "observed" and isinstance(result.identity, int)
+    host.corrections = (replace(correction, comment_id=result.identity),)
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.skill == "openspec-review"
+    assert host.reader().evidence(host.rows[0]).semantic_review_pass is False
+
+
+def test_inherited_semantic_evidence_cannot_bypass_missing_applicable_review() -> None:
+    host, implementation = _current_review_host()
+    previously_approved = host.reviews[0]
+    host.base = _unrelated_base(host)
+    newer = _native_history(host, replace(previously_approved, evidence="Later independent review"))
+    host.reviews += (newer,)
+    row = host.comments(1)[-1]
+    assert isinstance(row, dict)
+    row["body"] = "Edited older-base review"
+    assert host.reader().evidence(host.rows[0]).semantic_review_pass is not True
+
+    # A later fresh exact semantic and implementation assessment supersedes
+    # the invalid old ordered assessment without fetching old source trees.
+    fresh = replace(previously_approved, base=host.base, evidence="New exact semantic assessment")
+    host.reviews += (
+        _native_history(host, fresh),
+        _native_history(host, replace(implementation, base=host.base)),
+    )
+    host.native_reads.clear()
+    selected = manual_wake("manual", host.reader()).selected
+    assert selected and selected.skill == "merge-pr"
+    # The old base is needed by other native ancestry operations, so assert
+    # the absence of its obsolete review tree read rather than all old reads.
+    old_tree = host.data["base"]["tree"]
+    assert f"{host.root}/git/trees/{old_tree}?recursive=1" not in host.native_reads
+
+    host, _ = _current_review_host()
+    host.base = _unrelated_base(host)
+    # Prior base observation is unavailable, not evidence of equivalence.
+    old_commit = host.data["base"]["sha"]
+    get = host.get
+
+    def unavailable(url: str) -> Native:
+        if url == f"{host.root}/git/commits/{old_commit}":
+            return {"isError": True, "status": 404}
+        return get(url)
+
+    reader = ConnectorCurrentReader(
+        REPO, host.base, unavailable, host.assess, lambda _: False, review_sources=host.source
+    )
+    assert reader.evidence(host.rows[0]).semantic_review_pass is not True
+
+
+def test_historical_review_qualifies_actual_premerge_not_todays_default() -> None:
+    host, implementation = _current_review_host()
+    premerge = _unrelated_base(host)
+    merge = _with_git_file(
+        host, "actual-merge", "material", "README.md", _UNRELATED_DOC, parents=(premerge, host.head)
+    )
+    merged_tree = host.data["actual-merge"]["tree"]
+    assert merge != host.head
+    host.reviews = (
+        host.reviews[0],
+        _native_history(host, replace(implementation, base=premerge, integration_tree=merged_tree)),
+    )
+    facts = CurrentEvidence(
+        True,
+        "issue:1",
+        "candidate",
+        pr_number=503,
+        base=premerge,
+        head=host.head,
+        ref="agent/candidate",
+        implementation_complete=True,
+    )
+    for live_base in (
+        premerge,
+        _with_git_file(
+            host,
+            "later-context",
+            "actual-merge",
+            "openspec/specs/sample/spec.md",
+            "# Later canonical meaning\n",
+        ),
+    ):
+        host.base = live_base
+        qualified = host.reader().historical_reviews(
+            1,
+            facts,
+            tuple(host.comments(1)),
+            host.reviews,
+            (),
+            historical_base=premerge,
+            historical_merge_tree=merged_tree,
+        )
+        assert qualified.semantic_review_pass is True
+        assert qualified.independent_review_pass is True
+        assert qualified.exact_checks_pass is True and qualified.reviewed_tree == merged_tree
