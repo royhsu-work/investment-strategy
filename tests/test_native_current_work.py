@@ -486,3 +486,25 @@ def test_foreign_open_dependency_does_not_contradict_complete_same_repository_en
     repo.declarations[8] = (blocker(8, 1, "Blocked by: #999"),)
     result = manual_wake("wake", repo)
     assert result.selected is not None and result.selected.issue_number == 1
+
+
+def test_stale_dependency_correction_preserves_first_independent_prerequisite() -> None:
+    repo = Repository(
+        [issue(1), issue(2), issue(3), issue(4), issue(8, "candidate")],
+        {
+            1: CurrentEvidence(True, "issue:1", None),
+            2: CurrentEvidence(True, "issue:2", None, human_decision_clear=False),
+            3: CurrentEvidence(True, "issue:3", None),
+            4: CurrentEvidence(True, "issue:4", None),
+            8: CurrentEvidence(True, "issue:8", "candidate", research_adequate=True),
+        },
+    )
+    for first, stale in ((3, 4), (4, 3)):
+        repo.declarations[8] = (
+            blocker(8, 1, "Blocked by: #2"),
+            blocker(8, 2, f"Blocked by: #2, #{first}\nBasis: issuecomment:1"),
+            blocker(8, 3, f"Blocked by: #2, #{stale}\nBasis: issuecomment:1"),
+        )
+        result = manual_wake("wake", repo)
+        assert result.selected is not None
+        assert result.selected.issue_number == first
