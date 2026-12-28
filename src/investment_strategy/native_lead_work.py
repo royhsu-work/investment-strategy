@@ -26,6 +26,7 @@ from investment_strategy.native_github_facts import github_comment_has_app_prove
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
     CurrentGovernance,
+    FollowUpRelation,
     Native,
     WorkSelection,
     _existing_repository_admission,
@@ -506,8 +507,10 @@ class LeadWork:
     def close(self, disposition: str) -> NativeWriteResult:
         from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
-        if not self._owns_authoring() or self.selected.change is not None:
+        if not self._owns_authoring():
             return NativeWriteResult("held")
+        if self.selected.change is not None:
+            return self.writer.retire_non_delivery(self.selected, disposition)
         if not disposition.startswith(("no-go:", "no-change:")):
             return NativeWriteResult("held")
         number = self.selected.issue_number
@@ -522,20 +525,29 @@ class LeadWork:
         return self.writer.close_nonformal(self.selected, disposition)
 
     def research(self, evidence: str) -> NativeWriteResult:
-        """Preserve actual source-backed findings, not a progress marker."""
+        """Preserve actual source-backed findings, not a progress marker.
+
+        An explicit required defer uses three lines: Required-Defer: <bounded
+        outcome>, Affected-Dependents: <Issue set or none>, Prerequisites:
+        <Issue set or none>. Sets are comma-separated #N native Issues.
+        """
         from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
         if not self._owns_authoring() or not evidence.strip():
             return NativeWriteResult("held")
         return self.writer.evidence(self.selected, evidence)
 
-    def required_tracker(self, *, title: str, body: str) -> NativeWriteResult:
-        """The existing writer qualifies exact source scope and deduplicates."""
+    def required_tracker(
+        self, *, title: str, body: str, relations: tuple[FollowUpRelation, ...] = ()
+    ) -> NativeWriteResult:
+        """Recover this decision; explicitly qualify any ambiguous dependent relation."""
         from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
         if not self._owns_authoring():
             return NativeWriteResult("held")
-        return self.writer.create_related_issue(self.selected, title=title, body=body)
+        return self.writer.create_related_issue(
+            self.selected, title=title, body=body, relations=relations
+        )
 
     def activate(self, *, before: str, change: str) -> WorkSelection | None:
         """Retain the same selected work and bind only the actual native Change."""

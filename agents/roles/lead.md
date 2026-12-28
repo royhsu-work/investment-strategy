@@ -26,8 +26,12 @@ even before replacement readiness. The existing writer and trusted host qualify 
 decision, authority and protection; preserve the Work, old ref and actual candidate history.
 Only actual qualified closed-unmerged withdrawal permits subsequent fresh-main replacement.
 The author cannot supply their own independent review. For supported preactivation no-change/no-go,
-preserve the actual disposition and observe native nonformal closure. Required separate follow-up
-needs an exact durable source; optional/non-goal wording creates no work or admission.
+preserve the actual disposition and observe native nonformal closure. At a lawful material resume,
+apply the canonical **Delivery establishes actual canonical and coordination completion**
+requirement to the original acceptance against deployed main. Preserve unmet approved scope; for
+qualified formal non-delivery use the same `LeadWork.close` disposition and observe actual retirement,
+including its independent effects and exact native cleanup/retention. This is not formal settlement.
+Required separate follow-up needs an exact durable source; optional/non-goal wording creates no work or admission.
 
 For actual completion, observe canonical archive/history and all remaining obligations and
 use lifecycle-finalize. Never implement or publish the PR. A consequential boundary requires
