@@ -1341,6 +1341,8 @@ def test_original_reviewed_settlement_survives_later_owned_requirement_evolution
     current_digest = sha256(current_sections[1][title.encode()]).hexdigest()
     assert old_digest != current_digest
 
+    failure = ""
+
     def trusted_source(
         binding: DependencyBinding,
         dependent: Native,
@@ -1366,20 +1368,42 @@ def test_original_reviewed_settlement_survives_later_owned_requirement_evolution
                 ),
             ),
         )
+        item = assessment.evidence[0]
+        if failure == "incompatible":
+            assessment = replace(assessment, disposition="not-fulfilled")
+        elif failure == "unknown":
+            assessment = replace(assessment, disposition="unknown")
+        elif failure == "original":
+            assessment = replace(assessment, evidence=(replace(item, original_sha256="0" * 64),))
+        elif failure == "current":
+            assessment = replace(assessment, evidence=(replace(item, current_sha256="0" * 64),))
+        elif failure == "binding":
+            assessment = replace(assessment, binding=replace(binding, declaration_id=99))
+        elif failure == "unqualified-successor":
+            assessment = replace(assessment, evidence=(replace(item, successor_issue=2),))
         return assessment.body
 
-    current = ConnectorCurrentReader(
-        REPO,
-        host.base,
-        host.get,
-        host.assess,
-        lambda _: False,
-        review_sources=host.source,
-        dependency_sources=trusted_source,
-    )
-    next_work = manual_wake("wake", current).selected
-    assert next_work is not None and next_work.issue_number == 2
-    assert not host.calls
+    for failure in (
+        "",
+        "incompatible",
+        "unknown",
+        "original",
+        "current",
+        "binding",
+        "unqualified-successor",
+    ):
+        current = ConnectorCurrentReader(
+            REPO,
+            host.base,
+            host.get,
+            host.assess,
+            lambda _: False,
+            review_sources=host.source,
+            dependency_sources=trusted_source,
+        )
+        next_work = manual_wake("wake", current).selected
+        assert (next_work is not None and next_work.issue_number == 2) is (not failure), failure
+        assert not host.calls
 
 
 def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
@@ -1433,7 +1457,13 @@ def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
         host.outcome_source(replace(binding, prerequisite=1), dependent, successor, reader)
     )
     assert assessment is not None
-    source = replace(assessment, binding=binding)
+    source = replace(
+        assessment,
+        binding=binding,
+        evidence=tuple(
+            replace(item, successor_sha256=item.original_sha256) for item in assessment.evidence
+        ),
+    )
     observed: list[tuple[bool, bool]] = []
     for reason, lifecycle in (
         ("completed", events),
@@ -1458,3 +1488,20 @@ def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
         observed.append((settled, fulfilled))
     assert not host.calls
     assert observed == [(True, True), (False, False), (False, False)]
+    successor["state_reason"] = "completed"
+    host.lifecycle_events = events
+    for invalid in (
+        tuple(replace(item, successor_sha256=None) for item in source.evidence),
+        tuple(replace(item, successor_sha256="0" * 64) for item in source.evidence),
+    ):
+        current = ConnectorCurrentReader(
+            REPO,
+            host.base,
+            host.get,
+            host.assess,
+            lambda _: False,
+            review_sources=host.source,
+            dependency_sources=lambda *_, invalid=invalid: replace(source, evidence=invalid).body,
+        )
+        assert current.dependency_outcome(binding, dependent, prerequisite, prior_facts) is None
+    assert not host.calls

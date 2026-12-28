@@ -179,6 +179,9 @@ class OutcomeEvidence:
     successor_merge: str
     original_requirement: str | None = None
     current_requirement: str | None = None
+    # A separate qualified successor anchor has its own exact digest. When
+    # the original delivery itself is the anchor, original_sha256 binds it.
+    successor_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +221,8 @@ class DependencyOutcome:
                     or re.fullmatch(r"[0-9a-f]{40}", item.successor_merge) is None
                     or re.fullmatch(r"[0-9a-f]{64}", item.original_sha256) is None
                     or re.fullmatch(r"[0-9a-f]{64}", item.current_sha256) is None
+                    or item.successor_sha256 is not None
+                    and re.fullmatch(r"[0-9a-f]{64}", item.successor_sha256) is None
                     or not isinstance(item.original_path, str)
                     or not isinstance(item.current_path, str)
                     or item.original_requirement is not None
