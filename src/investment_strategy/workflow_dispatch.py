@@ -285,7 +285,7 @@ def _valid_timestamp(value: str) -> bool:
 def _dependency_declaration(
     repository: str, issue_number: int, comments: tuple[Mapping[str, object], ...]
 ) -> Native | None:
-    """The latest qualified declaration is the entire prerequisite set."""
+    """Fold qualified complete sets against their effective native comment basis."""
     owner = repository.split("/", 1)[0]
     commands: list[tuple[datetime, int, Mapping[str, object]]] = []
     seen: set[int] = set()
@@ -321,12 +321,36 @@ def _dependency_declaration(
             raise ValueError("maintenance declaration identity invalid")
         seen.add(comment_id)
         commands.append((datetime.fromisoformat(created.replace("Z", "+00:00")), comment_id, raw))
-    if not commands:
-        return None
-    _, _, current = max(commands, key=lambda item: (item[0], item[1]))
-    if current.get("created_at") != current.get("updated_at"):
+    current: Native | None = None
+    managed = False
+    for _, _, raw in sorted(commands):
+        command, basis = _split_dependency_command(cast(str, raw["body"]))
+        if basis is None:
+            if not managed:
+                current = raw
+            continue
+        expected = "none" if current is None else f"issuecomment:{current['id']}"
+        if basis != expected:
+            continue
+        if current is not None and current.get("created_at") != current.get("updated_at"):
+            raise ValueError("maintenance declaration was edited")
+        if raw.get("created_at") != raw.get("updated_at"):
+            raise ValueError("maintenance declaration was edited")
+        parse_dependency_command(command, issue_number)
+        current = raw
+        managed = True
+    if current is not None and current.get("created_at") != current.get("updated_at"):
         raise ValueError("maintenance declaration was edited")
     return current
+
+
+def _split_dependency_command(body: str) -> tuple[str, str | None]:
+    lines = body.strip().splitlines()
+    if len(lines) == 2:
+        match = re.fullmatch(r"Basis: (none|issuecomment:[1-9][0-9]*)", lines[1])
+        if match is not None:
+            return lines[0], match[1]
+    return body.strip(), None
 
 
 def declared_blockers(
@@ -339,7 +363,7 @@ def declared_blockers(
 
 
 def parse_dependency_command(body: str, issue_number: int) -> tuple[int | None, ...]:
-    command = body.strip()
+    command, _ = _split_dependency_command(body)
     if command == "Blocked by: none":
         return ()
     item_pattern = r"(?:#[1-9][0-9]*|external)"
