@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import exchange_calendars as xcals  # type: ignore[import-untyped]
 import pytest
 import yaml
 
@@ -86,8 +87,10 @@ def test_repository_override_wins_and_engine_is_used_without_override() -> None:
 def test_approved_official_regressions_record_engine_or_override_resolution() -> None:
     fixture_path = Path(__file__).parent / "fixtures" / "taiwan_calendar_regressions.yaml"
     payload = yaml.safe_load(fixture_path.read_text(encoding="utf-8"))
-    raw_engine_calendar = TaiwanTradingCalendar(overrides={})
-    final_calendar = TaiwanTradingCalendar()
+    engine = xcals.get_calendar("XTAI", start="2018-01-01", end="2028-01-10")
+    raw_engine_calendar = TaiwanTradingCalendar(engine=engine, overrides={})
+    final_calendar = TaiwanTradingCalendar(engine=engine)
+    expected_overrides: dict[date, bool] = {}
 
     for case in payload["cases"]:
         day = date.fromisoformat(case["date"])
@@ -100,10 +103,45 @@ def test_approved_official_regressions_record_engine_or_override_resolution() ->
         else:
             assert case["resolution"] == "override"
             assert raw_engine_result is not expected
-            assert day in PRODUCTION_OVERRIDES
+            expected_overrides[day] = expected
         assert final_result is expected
-        assert case["retrieval_date"] == "2026-08-11"
+        assert date.fromisoformat(case["retrieval_date"]).isoformat() == case["retrieval_date"]
         assert case["sources"]
         assert case["evidence_note"]
 
-    assert {date(2018, 3, 31): True} == PRODUCTION_OVERRIDES
+    assert expected_overrides == PRODUCTION_OVERRIDES
+
+
+def test_constitution_day_is_not_a_completed_eod_session() -> None:
+    calendar = TaiwanTradingCalendar()
+    holiday = date(2026, 12, 25)
+    now = datetime(2026, 12, 25, 6, 0, tzinfo=UTC)
+    assert not calendar.is_trading_day(holiday)
+    assert not calendar.is_session_complete(holiday, now)
+    assert calendar.latest_completed_trading_day(now) == date(2026, 12, 24)
+    assert calendar.trading_days(date(2026, 12, 24), date(2026, 12, 28)) == (
+        date(2026, 12, 24),
+        date(2026, 12, 28),
+    )
+
+
+def test_lunar_new_year_settlement_days_are_not_trading_days() -> None:
+    engine = xcals.get_calendar("XTAI", start="2027-01-01", end="2028-01-10")
+    calendar = TaiwanTradingCalendar(engine=engine)
+    assert calendar.trading_days(date(2027, 2, 1), date(2027, 2, 11)) == (
+        date(2027, 2, 1),
+        date(2027, 2, 11),
+    )
+    now = datetime(2027, 2, 3, 6, 0, tzinfo=UTC)
+    assert calendar.latest_completed_trading_day(now) == date(2027, 2, 1)
+
+
+def test_production_override_does_not_extend_engine_coverage() -> None:
+    calendar = TaiwanTradingCalendar(engine=FakeEngine(SESSIONS))
+    override_day = date(2027, 2, 2)
+    with pytest.raises(ApplicationFailure) as exc:
+        calendar.is_trading_day(override_day)
+    assert exc.value.failure.code == "CALENDAR_UNAVAILABLE"
+    with pytest.raises(ApplicationFailure) as exc:
+        calendar.trading_days(date(2026, 12, 31), override_day)
+    assert exc.value.failure.code == "CALENDAR_UNAVAILABLE"
