@@ -29,3 +29,129 @@ cases:
       - "https://www.twse.com.tw/zh/clearing/suspended.html"
       - "https://www.gov.taipei/News_Content.aspx?n=2044902FC839D045&s=D3217C15B96246EA&sms=72544237BBE4C5F6"
     evidence_note: "Taipei announced a full-day office closure for Typhoon Gaemi; TWSE rules close the centralized market for such a Taipei full-day closure."
+  - date: "2026-12-24"
+    expected_session: true
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/zh/announcement/announcement/detail.html?1406F680F50611F19A80005056BE3760="
+    evidence_note: "Regular prior trading day; the TWSE announcement specifies closure on December 25 only."
+  - date: "2026-12-25"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/zh/announcement/announcement/detail.html?1406F680F50611F19A80005056BE3760="
+    evidence_note: "TWSE notice 1150207467 announces a full-day Constitution Day market closure."
+  - date: "2027-02-01"
+    expected_session: true
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Last trading day before the Lunar New Year break."
+  - date: "2027-02-02"
+    expected_session: false
+    resolution: "override"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Settlement and clearing only; no market trading."
+  - date: "2027-02-03"
+    expected_session: false
+    resolution: "override"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Settlement and clearing only; no market trading."
+  - date: "2027-02-04"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Lunar New Year closure or compensatory holiday (February 4–10)."
+  - date: "2027-02-05"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Lunar New Year closure or compensatory holiday (February 4–10)."
+  - date: "2027-02-06"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Lunar New Year closure or compensatory holiday (February 4–10)."
+  - date: "2027-02-07"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Lunar New Year closure or compensatory holiday (February 4–10)."
+  - date: "2027-02-08"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Lunar New Year closure or compensatory holiday (February 4–10)."
+  - date: "2027-02-09"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Lunar New Year closure or compensatory holiday (February 4–10)."
+  - date: "2027-02-10"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Lunar New Year closure or compensatory holiday (February 4–10)."
+  - date: "2027-02-11"
+    expected_session: true
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "First trading day after Lunar New Year."
+  - date: "2027-04-06"
+    expected_session: false
+    resolution: "override"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Compensatory holiday for Children’s Day."
+  - date: "2027-04-30"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Compensatory holiday for Labor Day."
+  - date: "2027-09-28"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Teachers’ Day market holiday."
+  - date: "2027-10-25"
+    expected_session: false
+    resolution: "engine"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Taiwan Retrocession and Kinmen Guningtou Victory Memorial Day holiday."
+  - date: "2027-12-24"
+    expected_session: false
+    resolution: "override"
+    retrieval_date: "2026-12-28"
+    sources:
+      - "https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=116&response=html"
+    evidence_note: "Compensatory holiday for Constitution Day."
