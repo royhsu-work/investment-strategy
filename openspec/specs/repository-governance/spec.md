@@ -35,6 +35,8 @@ Repository design SHALL prefer the smallest sufficient design that preserves req
 
 Before adding a concept or mechanism, the change SHALL identify a current approved requirement, concrete safety property, or demonstrated failure mode that requires the added complexity. When an existing concept is within the current change scope, the design SHALL prefer removal, consolidation, or an existing ownership layer when required capabilities and safety properties still hold without that concept.
 
+For affected existing capabilities, the repository SHALL preserve or improve execution and delivery cost for comparable required outcomes and workloads. Acquire only the complete evidence needed for the applicable decision; positively established immutable facts with unchanged exact applicable bindings SHALL be reused rather than unnecessarily re-fetched or re-qualified, while relevant mutable facts and authority SHALL still be freshly qualified at their required boundaries. When a change materially affects cost, compare representative source-bound evidence for the complete outcome, including relevant native operations, computation, waiting, validation, model context and lifecycle maintenance, accounting for costs moved to other callers, roles or CI. A material increase in a cost dimension MAY be retained when justified by a current approved outcome, safety or recovery need, or a substantiated overall lifecycle trade-off, without weakening required behavior, safety, recoverability, authority or applicable verification. Independent Reviewer SHALL assess material cost evidence within the existing review and return a finding for a demonstrated unjustified material regression; incomparable or unavailable measurements SHALL be reported as unknown, not as demonstrated improvement or regression. This requirement does not impose a universal timing or operation-count ceiling, an extra validation gate, or a separate evidence system.
+
 This evaluation MUST remain bounded to the current change's relevant scope and MUST NOT turn ordinary change work into an unrelated repository-wide simplification audit.
 
 #### Scenario: New abstraction has no demonstrated need
@@ -51,6 +53,21 @@ This evaluation MUST remain bounded to the current change's relevant scope and M
 - WHEN removing it would violate a required capability or safety property
 - THEN the design may retain the concept
 - AND the requirement or safety property that justifies it is identifiable from current evidence
+
+#### Scenario: An equivalent outcome has an unnecessary cost regression
+
+- GIVEN a candidate and applicable baseline produce the same required outcome on a comparable representative workload and retain equivalent applicable safety and recovery properties
+- AND source-bound evidence shows a material cost increase from repeated qualification of an already positively established immutable fact with an unchanged binding, without a justified lifecycle trade-off
+- WHEN independent Reviewer assesses the exact candidate
+- THEN Reviewer records a substantiated finding under the existing review contract
+- AND the correction reuses the applicable proof while preserving necessary fresh mutable observations and required verification
+
+#### Scenario: A material cost increase has a necessary or justified trade-off
+
+- GIVEN an affected capability requires an approved new outcome, a demonstrated safety or recovery improvement, or a substantiated lifecycle trade-off
+- WHEN a material cost increase in one dimension is assessed against equivalent applicable obligations and the full outcome, including costs moved to other responsibilities and validation
+- THEN the necessary or justified increase may be retained without weakening required behavior or independent verification
+- AND non-comparable or unavailable measurements are identified as unknown rather than presented as demonstrated improvement or regression
 
 ### Requirement: Skill maintenance uses bounded progressive disclosure and existing authority layers
 
