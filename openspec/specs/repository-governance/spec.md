@@ -73,7 +73,7 @@ This evaluation MUST remain bounded to the current change's relevant scope and M
 
 Repository Skill authoring and maintenance SHALL keep each `SKILL.md` focused on the executable procedure for its bounded applicable work. Conditionally needed detail MAY be moved to clearly referenced bundled/shared resources when that improves progressive disclosure, and guidance reused by multiple Skills SHOULD be extracted to one reusable source when genuine cross-Skill reuse exists.
 
-Skill resources MUST NOT become a competing owner for shared Scheduled-Agent runtime invariants or role authority. Shared runtime invariants remain owned by `agents/AGENTS.md`; Lead, Reviewer and Executor semantic authority remains owned by repository governance; responsibility guidance may be provided in `agents/roles/*` without persistent routing authority; procedure for that work remains owned by the applicable Skill.
+Skill resources MUST NOT become a competing owner for shared Scheduled-Agent runtime invariants or role authority. Shared runtime invariants remain owned by `AGENTS.md`; Lead, Reviewer and Executor semantic authority remains owned by repository governance; responsibility guidance may be provided in `agents/roles/*` without persistent routing authority; procedure for that work remains owned by the applicable Skill.
 
 External mutable Skill-authoring references MAY inform a governed change, but scheduled runtime MUST NOT depend on fetching or obeying those external sources as authority. Adopted behavior SHALL be represented in current default-branch repository governance/artifacts before it can govern execution.
 
@@ -194,7 +194,7 @@ Executable baseline provenance MUST identify the selected OpenSpec release/versi
 
 ### Requirement: Repository Skill maintenance uses a pinned standard skill-creator baseline
 
-The repository SHALL provide `agents/skills/skill-creator/SKILL.md` as a reusable default-branch Skill-authoring and Skill-maintenance baseline derived from an immutable upstream Anthropic `skills/skill-creator/` revision. The adopted baseline SHALL preserve the complete upstream package resources required by the pinned Skill's advertised behavior rather than substituting a repository-authored prose approximation.
+The repository SHALL provide `.agents/skills/skill-creator/SKILL.md` as a reusable default-branch Skill-authoring and Skill-maintenance baseline derived from an immutable upstream Anthropic `skills/skill-creator/` revision. The adopted baseline SHALL preserve the complete upstream package resources required by the pinned Skill's advertised behavior rather than substituting a repository-authored prose approximation.
 
 The repository MUST record immutable source provenance sufficient to reconstruct the adopted upstream repository, path, commit, and package tree. Upstream files copied into the baseline MUST remain distinguishable from repository-authored changes. The provenance record MUST contain an explicit Added / Deleted / Modified ledger relative to the pinned upstream subtree; every non-empty entry MUST state the concrete repository reason, and an empty category MUST be recorded as `none` rather than omitted. A later mutable upstream change MUST NOT alter repository runtime behavior until a governed repository change deliberately adopts a new immutable baseline.
 
@@ -204,14 +204,14 @@ The upstream license/attribution file included with the pinned package MUST be p
 
 - GIVEN the pinned `skill-creator` package has been reviewed and merged to the default branch
 - WHEN a governed action needs the reusable Skill-authoring or Skill-maintenance procedure
-- THEN it loads the repository-owned default-branch `agents/skills/skill-creator/SKILL.md`
+- THEN it loads the repository-owned default-branch `.agents/skills/skill-creator/SKILL.md`
 - AND it does not fetch mutable upstream `main` as runtime authority
 
 #### Scenario: Upstream package contains bundled behavior resources
 
 - GIVEN the pinned upstream `skill-creator` uses bundled agents, references, assets, viewer code, or scripts for advertised behavior
 - WHEN the repository establishes the adopted baseline
-- THEN the required pinned resources are preserved under `agents/skills/skill-creator/`
+- THEN the required pinned resources are preserved under `.agents/skills/skill-creator/`
 - AND the repository does not silently narrow the baseline to only `SKILL.md`
 
 #### Scenario: Upstream changes after adoption
@@ -232,15 +232,15 @@ The upstream license/attribution file included with the pinned package MUST be p
 #### Scenario: Adopted package is redistributed in the repository
 
 - GIVEN the pinned upstream package includes its license or attribution artifact
-- WHEN the package is vendored into `agents/skills/skill-creator/`
+- WHEN the package is vendored into `.agents/skills/skill-creator/`
 - THEN that artifact remains present with the vendored package
 - AND repository provenance identifies the immutable upstream source
 
 ### Requirement: Repository-specific Skill governance remains explicit and separate from the vendored baseline
 
-Repository-specific authority and integration guidance needed when using the adopted `skill-creator` SHALL remain clearly identified as repository-authored local content and SHALL NOT be represented as unchanged Anthropic upstream content. The repository SHALL preserve the existing authority ownership boundaries: shared Scheduled-Agent runtime invariants remain owned by `agents/AGENTS.md`, semantic responsibility remains owned by repository governance, and applicable Skills own their bounded procedure and evidence meaning without selection or mutation authority.
+Repository-specific authority and integration guidance needed when using the adopted `skill-creator` SHALL remain clearly identified as repository-authored local content and SHALL NOT be represented as unchanged Anthropic upstream content. The repository SHALL preserve the existing authority ownership boundaries: shared Scheduled-Agent runtime invariants remain owned by `AGENTS.md`, semantic responsibility remains owned by repository governance, and applicable Skills own their bounded procedure and evidence meaning without selection or mutation authority.
 
-Repository-specific guidance MAY be a progressive-disclosure resource beneath `agents/skills/skill-creator/` when it is needed specifically while composing that reusable Skill. The repository MUST record such local additions in the Added ledger with their concrete repository reason. A root-level pseudo-skill document MUST NOT be retained solely as a duplicate general Skill-authoring baseline once its material repository-only guidance has a clear local owner under the adopted Skill.
+Repository-specific guidance MAY be a progressive-disclosure resource beneath `.agents/skills/skill-creator/` when it is needed specifically while composing that reusable Skill. The repository MUST record such local additions in the Added ledger with their concrete repository reason. A root-level pseudo-skill document MUST NOT be retained solely as a duplicate general Skill-authoring baseline once its material repository-only guidance has a clear local owner under the adopted Skill.
 
 #### Scenario: Local governance must accompany the upstream baseline
 
@@ -467,7 +467,7 @@ Author verification SHALL evaluate completeness, correctness and consistency of 
 
 ### Requirement: Governance authority has one owner per native work responsibility
 
-Normative governance SHALL be read from current default branch. Canonical OpenSpec and approved material artifacts own meaning; repository executable chooser owns deterministic selection; existing trusted writer owns exact native authorization and mutation; native work facts own observable progress, skills own procedures and Lead/Reviewer/Executor own semantic responsibility, Human owns reserved decisions. No prose topology, persisted route, second selector, mailbox, or carrier progress authority. Human-readable views SHALL remain derived/non-authoritative and cannot grant progress or authority. Quality and trusted exact review remain independent; external cadence is transport only. README is orientation, agents/AGENTS.md shared execution invariants, applicable Skill procedure, current default-branch executable chooser selection, trusted writer actual mutation authorization and observation, OpenSpec approved meaning, external product schedule cadence. A consumer MUST reuse the applicable authoritative evidence rather than reproduce the same normative decision; documentation SHALL link to owners and avoid copy synchronization. Source tests verify behavior rather than prose topology.
+Normative governance SHALL be read from current default branch. Canonical OpenSpec and approved material artifacts own meaning; repository executable chooser owns deterministic selection; existing trusted writer owns exact native authorization and mutation; native work facts own observable progress, skills own procedures and Lead/Reviewer/Executor own semantic responsibility, Human owns reserved decisions. No prose topology, persisted route, second selector, mailbox, or carrier progress authority. Human-readable views SHALL remain derived/non-authoritative and cannot grant progress or authority. Quality and trusted exact review remain independent; external cadence is transport only. README is orientation, AGENTS.md shared execution invariants, applicable Skill procedure, current default-branch executable chooser selection, trusted writer actual mutation authorization and observation, OpenSpec approved meaning, external product schedule cadence. A consumer MUST reuse the applicable authoritative evidence rather than reproduce the same normative decision; documentation SHALL link to owners and avoid copy synchronization. Source tests verify behavior rather than prose topology.
 
 #### Scenario: Skill, view and schedule do not select or authorize
 - GIVEN conflict among a rendered workflow, local skill advice, historical route or scheduling metadata and current default-branch authority and native facts
@@ -483,7 +483,7 @@ Normative governance SHALL be read from current default branch. Canonical OpenSp
 
 ### Requirement: Repository Skills preserve standard anatomy and bounded responsibility provenance
 
-Every repository-authored Skill package under `agents/skills/` that is consumed as a Skill SHALL provide a `SKILL.md` with YAML frontmatter containing at least a stable `name` and a trigger-oriented `description` consistent with the Skill's actual bounded responsibility. Adding standard Skill metadata MUST NOT itself expand selection, responsibility authority, Human authority, or approved work semantics.
+Every repository-authored Skill package under `.agents/skills/` that is consumed as a Skill SHALL provide a `SKILL.md` with YAML frontmatter containing at least a stable `name` and a trigger-oriented `description` consistent with the Skill's actual bounded responsibility. Adding standard Skill metadata MUST NOT itself expand selection, responsibility authority, Human authority, or approved work semantics.
 
 When a repository Skill materially derives from, adapts, decomposes, or composes behavior from an actual upstream Skill, the repository SHALL keep reproducible Skill-local provenance identifying the upstream repository, exact Skill path, and immutable upstream revision inspected. That provenance SHALL classify the local relationship and SHALL record every material local Add, Delete-or-omit, and Modify responsibility difference with a concrete repository policy, role split, environment/tool, or ownership reason and a maintenance implication.
 
