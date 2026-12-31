@@ -349,7 +349,7 @@ def test_normal_connector_adapter_uses_raw_native_responses_and_exact_default_sk
     observations: dict[str, object] = {
         root: {"full_name": REPO, "default_branch": "main"},
         root + "/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"sha": REV}},
-        raw + "/agents/AGENTS.md": "Current governance",
+        raw + "/AGENTS.md": "Current governance",
         root + "/issues?state=open&sort=created&direction=asc&per_page=100&page=1": [
             issue(8, "candidate"),
             issue(1),
@@ -359,7 +359,7 @@ def test_normal_connector_adapter_uses_raw_native_responses_and_exact_default_sk
         root + "/branches?per_page=100&page=1": [],
         root + "/issues/1/comments?per_page=100&page=1": [],
         raw + "/agents/roles/lead.md": "Exact Lead instructions",
-        raw + "/agents/skills/openspec-change/SKILL.md": "Exact OpenSpec skill",
+        raw + "/.agents/skills/openspec-change/SKILL.md": "Exact OpenSpec skill",
     }
     reads: list[str] = []
 
@@ -370,7 +370,7 @@ def test_normal_connector_adapter_uses_raw_native_responses_and_exact_default_sk
             return {
                 "isError": False,
                 "structuredContent": {
-                    "url": raw + "/agents/AGENTS.md",
+                    "url": raw + "/AGENTS.md",
                     "content": "Current governance",
                 },
             }

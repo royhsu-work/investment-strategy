@@ -3,7 +3,7 @@
 - Upstream repository: `mattpocock/skills`
 - Upstream revision: `6f7f7831a625f040a8e06a0e7954826b87ce775a`
 - Upstream source paths: `skills/engineering/codebase-design/SKILL.md`, `skills/engineering/codebase-design/DEEPENING.md`, `skills/engineering/codebase-design/DESIGN-IT-TWICE.md`, `skills/engineering/code-review/SKILL.md`, `LICENSE`.
-- Local Skill: `agents/skills/codebase-design/SKILL.md`
+- Local Skill: `.agents/skills/codebase-design/SKILL.md`
 - Relationship: compact adaptation of design vocabulary and comparative reasoning for existing independent review procedures.
 
 ## Added responsibilities

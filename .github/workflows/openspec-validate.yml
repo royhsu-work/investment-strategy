@@ -6,6 +6,8 @@ on:
     paths:
       - "openspec/**"
       - "agents/**"
+      - "AGENTS.md"
+      - ".agents/skills/**"
       - ".github/openspec-version"
       - ".github/scripts/openspec_compatibility.py"
       - ".github/workflows/openspec-validate.yml"
@@ -18,6 +20,8 @@ on:
     paths:
       - "openspec/**"
       - "agents/**"
+      - "AGENTS.md"
+      - ".agents/skills/**"
       - ".github/openspec-version"
       - ".github/scripts/openspec_compatibility.py"
       - ".github/workflows/openspec-validate.yml"

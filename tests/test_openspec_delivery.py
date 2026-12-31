@@ -4,20 +4,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "openspec/config.yaml"
-DELIVERY = ROOT / "agents/skills/openspec-delivery/SKILL.md"
+DELIVERY = ROOT / ".agents/skills/openspec-delivery/SKILL.md"
 
 STAGE_CONSUMERS = (
-    "agents/skills/openspec-explore/SKILL.md",
-    "agents/skills/openspec-change/SKILL.md",
-    "agents/skills/openspec-review/SKILL.md",
-    "agents/skills/implementation-review/SKILL.md",
-    "agents/skills/lifecycle-finalize/SKILL.md",
+    ".agents/skills/openspec-explore/SKILL.md",
+    ".agents/skills/openspec-change/SKILL.md",
+    ".agents/skills/openspec-review/SKILL.md",
+    ".agents/skills/implementation-review/SKILL.md",
+    ".agents/skills/lifecycle-finalize/SKILL.md",
 )
 
 NON_CONSUMERS = (
-    "agents/skills/implementation/SKILL.md",
-    "agents/skills/archive-review/SKILL.md",
-    "agents/AGENTS.md",
+    ".agents/skills/implementation/SKILL.md",
+    ".agents/skills/archive-review/SKILL.md",
+    "AGENTS.md",
     "agents/workflow.md",
 )
 
@@ -92,7 +92,7 @@ def test_only_the_approved_mapped_procedures_load_delivery_skill() -> None:
 
     for relative in NON_CONSUMERS:
         body = _normalized(ROOT / relative)
-        assert "agents/skills/openspec-delivery/SKILL.md" not in body
+        assert ".agents/skills/openspec-delivery/SKILL.md" not in body
 
 
 def test_consumer_references_do_not_copy_the_shared_evidence_contract() -> None:
@@ -110,7 +110,7 @@ def test_consumer_references_do_not_copy_the_shared_evidence_contract() -> None:
 
 def test_staged_delivery_does_not_own_normal_selection() -> None:
     workflow = _normalized(ROOT / "agents/workflow.md")
-    shared = _normalized(ROOT / "agents/AGENTS.md")
+    shared = _normalized(ROOT / "AGENTS.md")
     assert "run_normal_wake" in shared
-    assert "agents/skills/openspec-delivery/SKILL.md" not in workflow
-    assert "agents/skills/openspec-delivery/SKILL.md" not in shared
+    assert ".agents/skills/openspec-delivery/SKILL.md" not in workflow
+    assert ".agents/skills/openspec-delivery/SKILL.md" not in shared

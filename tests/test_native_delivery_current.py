@@ -27,7 +27,7 @@ from investment_strategy.workflow_dispatch import (
     WorkSelection,
 )
 from tests.test_native_current_work import REPO, blocker, issue, native_pr
-from tests.test_native_review_current import Host
+from tests.test_native_review_current import Host, current_authoring_history
 from tests.test_native_work_writer import NativeRepository
 
 BASE = "a" * 40
@@ -420,6 +420,9 @@ class MultiDelivery(RealGitDelivery):
 
     def __init__(self) -> None:
         super().__init__()
+        current_authoring_history(self)
+        self.base = self.data["base"]["sha"]
+        self.original_base = self.base
         self.head = self.data["implementation"]["sha"]
         self.pr_number = 503
         self.first_done = False

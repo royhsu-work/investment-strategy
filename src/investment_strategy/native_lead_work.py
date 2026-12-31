@@ -451,7 +451,7 @@ def current_authoring_config(source: Callable[[str, str], str], revision: str) -
     if not isinstance(parsed, Mapping) or parsed.get("schema") != "spec-driven":
         raise ValueError("unsupported OpenSpec schema")
     baseline = source(revision, ".github/openspec-version").strip()
-    adapter = source(revision, "agents/skills/openspec-semantic-adapter.md")
+    adapter = source(revision, ".agents/skills/openspec-semantic-adapter.md")
     if baseline != "1.9.0" or "2826b8889e5223a9a8095d4428b60b56597e1020" not in adapter:
         raise ValueError("unqualified semantic adapter")
     return config

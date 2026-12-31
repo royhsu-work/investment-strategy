@@ -54,7 +54,7 @@ def validate_trace_entry(entry: SkillTraceEntry) -> tuple[TraceFinding, ...]:
     """Validate fields whose necessity follows directly from the approved contract."""
 
     findings: list[TraceFinding] = []
-    if not entry.path.startswith("agents/skills/"):
+    if not entry.path.startswith(".agents/skills/"):
         findings.append(TraceFinding(entry.path, "trace path is not a repository Skill"))
     if not entry.source.strip():
         findings.append(TraceFinding(entry.path, "approved source/reference is required"))

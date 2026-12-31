@@ -107,9 +107,9 @@ def test_actual_connector_reader_qualifies_current_human_wait_from_native_source
         root + "/issues?state=open&sort=created&direction=asc&per_page=100&page=1": list(repo.rows),
         root + "/issues/1/comments?per_page=100&page=1": list(repo.comments(1)),
         root + "/issues/2/comments?per_page=100&page=1": [],
-        raw + "/agents/AGENTS.md": "Exact deployed governance",
+        raw + "/AGENTS.md": "Exact deployed governance",
         raw + "/agents/roles/lead.md": "Exact Lead",
-        raw + "/agents/skills/openspec-explore/SKILL.md": "Exact Explore",
+        raw + "/.agents/skills/openspec-explore/SKILL.md": "Exact Explore",
     }
     reads = []
 
@@ -432,10 +432,10 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
         try:
             if url.startswith(source_root):
                 revision, path = url.removeprefix(source_root).split("/", 1)
-                if path == "agents/AGENTS.md":
+                if path == "AGENTS.md":
                     value = "Exact current governance."
                 elif path.startswith("agents/roles/") or (
-                    path.startswith("agents/skills/openspec-") and path.endswith("/SKILL.md")
+                    path.startswith(".agents/skills/openspec-") and path.endswith("/SKILL.md")
                 ):
                     value = "Actual role or skill."
                 else:

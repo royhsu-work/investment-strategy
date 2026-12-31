@@ -18,6 +18,6 @@ holds only the affected resource. Do not select another responsibility.
 
 ## Skill maintenance and reserved capabilities
 
-For material Skill changes load agents/skills/skill-creator/SKILL.md and
-agents/skills/skill-creator/references/repository-governance.md.
+For material Skill changes load .agents/skills/skill-creator/SKILL.md and
+.agents/skills/skill-creator/references/repository-governance.md.
 Do not add, remove, restore, or manufacture `human:approved` or `intake:approved`.

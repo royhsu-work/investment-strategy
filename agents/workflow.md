@@ -1,6 +1,6 @@
 # Native current-work workflow (derived view)
 
-This overview is descriptive; agents/AGENTS.md and executable current-work selection own authority.
+This overview is descriptive; AGENTS.md and executable current-work selection own authority.
 
 Manual wake or later enabled schedule → run_normal_wake → current native observations and one chooser
 → the one useful Role/Skill → narrowly authorized native effect and actual readback. A subsequent

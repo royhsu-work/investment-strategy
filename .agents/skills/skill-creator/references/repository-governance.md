@@ -2,7 +2,7 @@
 
 Load this local resource together with the vendored `skill-creator` only when the current governed responsibility materially creates, modifies, maintains, or reviews repository Skills.
 
-The imported Anthropic Skill is reusable procedural guidance; it does not change repository authority. Current default-branch `agents/AGENTS.md` remains the owner of shared Scheduled-Agent runtime invariants, `agents/roles/*` remains the owner of role mission/authority/ownership, and the current selected Skill owns the responsibility-specific procedure, not shared authority or persistence.
+The imported Anthropic Skill is reusable procedural guidance; it does not change repository authority. Current default-branch `AGENTS.md` remains the owner of shared Scheduled-Agent runtime invariants, `agents/roles/*` remains the owner of role mission/authority/ownership, and the current selected Skill owns the responsibility-specific procedure, not shared authority or persistence.
 
 Apply progressive disclosure to repository Skills when conditionally needed detail would obscure the common procedural path. Keep reusable content shared only when there is demonstrated cross-Skill reuse; do not extract a shared resource for hypothetical future reuse or duplicate global governance/role authority into Skills.
 

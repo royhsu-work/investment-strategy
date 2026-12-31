@@ -1,7 +1,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENTS = ROOT / "agents/AGENTS.md"
+AGENTS = ROOT / "AGENTS.md"
 EXECUTOR = ROOT / "agents/roles/executor.md"
 REVIEWER = ROOT / "agents/roles/reviewer.md"
 

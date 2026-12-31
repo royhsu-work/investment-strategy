@@ -6,8 +6,8 @@ The default-branch merge is the activation boundary. An unmerged repair cannot a
 
 ## Authority and current state
 
-README is Human orientation; this file owns shared execution invariants; workflow.md is a derived,
-non-authoritative view. Role documents own semantic responsibility, Skills own procedure, and OpenSpec
+README is Human orientation; this file owns shared execution invariants; agents/workflow.md is a derived,
+non-authoritative view. Role documents (agents/roles/) own semantic responsibility, Skills (.agents/skills/) own procedure, and OpenSpec
 config/specs/approved Change own approved material meaning. The repository executable chooser in
 src/investment_strategy/workflow_dispatch.py owns current eligible work selection.
 src/investment_strategy/scheduled_agent_work_mode_wake.py:run_normal_wake is the single normal

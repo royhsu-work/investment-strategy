@@ -922,7 +922,7 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
                 content = json.dumps({"full_name": REPO, "default_branch": "main"})
             elif url == f"{root}/git/ref/heads/main":
                 content = json.dumps({"ref": "refs/heads/main", "object": {"sha": BASE}})
-            elif url == f"https://github.com/{REPO}/blob/{BASE}/agents/AGENTS.md":
+            elif url == f"https://github.com/{REPO}/blob/{BASE}/AGENTS.md":
                 content = "Qualified deployed governance"
             else:
                 raise AssertionError(url)

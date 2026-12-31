@@ -37,7 +37,7 @@ The upstream-origin files listed below are expected to remain byte-for-byte iden
 | Repository path | Reason | Maintenance implication |
 | --- | --- | --- |
 | `UPSTREAM.md` | Repository-owned immutable provenance and explicit local delta ledger are required so future refreshes can distinguish original upstream content from intentional repository additions without modifying upstream-origin files. | Preserve/re-evaluate this ledger on every governed upstream refresh. |
-| `references/repository-governance.md` | Repository-specific integration and authority constraints must remain separate from the unchanged Anthropic baseline while being progressively loadable by governed Skill work. These constraints belong with the adopted Skill integration rather than global runtime or role authority because they specialize how this reusable Skill is consumed in this repository. | Re-evaluate against current `agents/AGENTS.md`, role, and mapped-action owners whenever Skill governance changes. |
+| `references/repository-governance.md` | Repository-specific integration and authority constraints must remain separate from the unchanged Anthropic baseline while being progressively loadable by governed Skill work. These constraints belong with the adopted Skill integration rather than global runtime or role authority because they specialize how this reusable Skill is consumed in this repository. | Re-evaluate against current `AGENTS.md`, role, and mapped-action owners whenever Skill governance changes. |
 
 ## Deleted
 

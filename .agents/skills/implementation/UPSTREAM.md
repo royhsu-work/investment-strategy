@@ -3,7 +3,7 @@
 - Upstream repository: `Fission-AI/OpenSpec`
 - Upstream Skill path: `skills/openspec-apply-change/`
 - Upstream revision: `2826b8889e5223a9a8095d4428b60b56597e1020`
-- Local Skill: `agents/skills/implementation/SKILL.md`
+- Local Skill: `.agents/skills/implementation/SKILL.md`
 - Relationship: semantic adaptation of upstream Apply into the repository Executor implementation action.
 
 ## Relationship

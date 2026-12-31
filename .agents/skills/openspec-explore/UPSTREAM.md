@@ -3,7 +3,7 @@
 - Upstream repository: `Fission-AI/OpenSpec`
 - Upstream Skill path: `skills/openspec-explore/`
 - Upstream revision: `2826b8889e5223a9a8095d4428b60b56597e1020`
-- Local Skill: `agents/skills/openspec-explore/SKILL.md`
+- Local Skill: `.agents/skills/openspec-explore/SKILL.md`
 - Relationship: semantic adaptation for repository-scheduled Formal Explore.
 
 ## Current local delta (approved native-outcome replacement)

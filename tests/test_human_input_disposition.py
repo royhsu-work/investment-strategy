@@ -59,7 +59,7 @@ def _evaluate(fixture: BoundaryFixture) -> HumanInputFreshnessResult:
 
 
 def _governance() -> str:
-    return (ROOT / "agents" / "AGENTS.md").read_text()
+    return (ROOT / "AGENTS.md").read_text()
 
 
 def _human_input_section() -> str:

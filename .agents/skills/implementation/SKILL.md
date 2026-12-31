@@ -8,14 +8,14 @@ description: Implement an approved current Change and correct independent findin
 Load the current default-branch governance, exact current Issue/Change/PR/ref/base/head and
 closed OpenSpec Apply context (proposal/spec/design/tasks, affected canonical requirements and
 applicable config, independently reviewed actual meaning). When `schema: spec-driven`, load
-`agents/skills/openspec-semantic-adapter.md`. Check current Human authorization and scope.
+`.agents/skills/openspec-semantic-adapter.md`. Check current Human authorization and scope.
 A missing or conflicting material semantic requirement returns to Lead on the same Issue;
 do not invent new meaning or expand authorization.
 
 ## Implement and verify actual task criteria
 
 Choose the next observable incomplete or incorrect criterion in approved scope. For executable
-behavior load `agents/skills/tdd/SKILL.md`. For material procedure-only changes, evaluate fixed
+behavior load `.agents/skills/tdd/SKILL.md`. For material procedure-only changes, evaluate fixed
 discriminating inputs before and after against the actual consulted source and record the decisions;
 do not claim executable RED for a procedure evaluation. Ordinary wording-only edits do not need it.
 
@@ -65,5 +65,5 @@ actual evidence; no formal result, successor or prior-occurrence delivery is aut
 
 Independent Implementation Review owns proactive refactoring assessment. Executor owns minimal
 correct implementation, genuine regressions and substantiated findings. If a repository Skill is
-materially changed, load `agents/skills/skill-creator/SKILL.md` and its repository-governance
+materially changed, load `.agents/skills/skill-creator/SKILL.md` and its repository-governance
 reference; preserve upstream provenance, existing maintenance declaration and before/after evidence.

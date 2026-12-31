@@ -6,7 +6,7 @@ by native target before activating the exact integrated replacement. Do not repl
 messages or restart old writers after ambiguity. Keep unresolved source facts and obligations.
 
 Bootstrap in the existing trusted Chat/Work host: verify current default-branch checkout identity,
-load agents/AGENTS.md and call `run_normal_wake(message, ...)` in
+load AGENTS.md and call `run_normal_wake(message, ...)` in
 `investment_strategy.scheduled_agent_work_mode_wake`. Use the existing native Connector via
 temporary host execution, not a repository-hosted tool bridge or direct credentialed REST.
 Host qualification uses the actual source, scope, independent assessment source, applicable Human

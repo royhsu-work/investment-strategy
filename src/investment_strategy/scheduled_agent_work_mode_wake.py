@@ -407,7 +407,7 @@ class ConnectorCurrentReader:
 
     def governance(self) -> CurrentGovernance:
         branch, revision = self._pin()
-        text = self._source(revision, "agents/AGENTS.md")
+        text = self._source(revision, "AGENTS.md")
         return CurrentGovernance(
             self.repository, branch, revision, self.source_revision, self._idle_policy(text)
         )
@@ -604,7 +604,7 @@ class ConnectorCurrentReader:
             raise ConnectorReadUnavailable(self.root)
         return (
             self._source(revision, f"agents/roles/{role}.md"),
-            self._source(revision, f"agents/skills/{skill}/SKILL.md"),
+            self._source(revision, f".agents/skills/{skill}/SKILL.md"),
         )
 
 

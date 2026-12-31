@@ -27,7 +27,7 @@
 
 ## Project direction commitments
 
-本節是 README 中唯一可表達 **prospective project-direction commitment** 的明確 presentation surface。只有刻意放在本節、且同時是 **prospective、scoped、affirmative、non-contradictory** 的承諾，才可能作為 repository-authorized bounded Explore 的 project-direction evidence；實際 admission 與 runtime 判斷仍由 default-branch `agents/AGENTS.md` 擁有。
+本節是 README 中唯一可表達 **prospective project-direction commitment** 的明確 presentation surface。只有刻意放在本節、且同時是 **prospective、scoped、affirmative、non-contradictory** 的承諾，才可能作為 repository-authorized bounded Explore 的 project-direction evidence；實際 admission 與 runtime 判斷仍由 default-branch `AGENTS.md` 擁有。
 
 其他 README 內容，包括 descriptive/current-state 說明、example、non-goal，以及一般 `Deferred work` 清單，都不因出現在 README 就自動成為 workflow admission authority。Plain deferred / uncommitted 項目仍需後續明確治理決策後，才能升格為本節 commitment。
 
@@ -59,8 +59,8 @@ Taiwan EOD market-data infrastructure 已合併至 `main`，目前作為 reposit
 
 Repository 使用 OpenSpec + GitHub Issue/PR 進行規格驅動開發。README 只提供 Human/contributor 導覽，不複製 Scheduled-Agent runtime protocol 或 lifecycle topology。
 
-Current default-branch agents/AGENTS.md owns shared governance; agents/workflow.md is a
-derived overview, agents/roles and agents/skills own semantic responsibilities and procedures.
+Current default-branch AGENTS.md owns shared governance; agents/workflow.md is a
+derived overview, agents/roles and .agents/skills own semantic responsibilities and procedures.
 The normal host calls `scheduled_agent_work_mode_wake.run_normal_wake` once for a manual
 message or later enabled schedule. It observes actual current native work, selects at most one
 useful responsibility and uses the single NativeWorkWriter for qualified effects.

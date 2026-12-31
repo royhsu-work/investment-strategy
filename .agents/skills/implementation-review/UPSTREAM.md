@@ -3,7 +3,7 @@
 - Upstream repository: `Fission-AI/OpenSpec`
 - Upstream Skill path: `skills/openspec-verify-change/`
 - Upstream revision: `2826b8889e5223a9a8095d4428b60b56597e1020`
-- Local Skill: `agents/skills/implementation-review/SKILL.md`
+- Local Skill: `.agents/skills/implementation-review/SKILL.md`
 - Relationship: semantic adaptation of upstream Verify into an independent Reviewer implementation gate.
 
 ## Relationship
@@ -25,7 +25,7 @@ The local Skill preserves the upstream responsibility of verifying implementatio
 
 Reason: repository separation of duties requires implementation acceptance to be independent from the Executor that produced the change, and gate completion must not silently skip newer material Human input affecting correctness, scope, traceability, or validity.
 
-Maintenance implication: retain independent gate ownership and consequential-boundary consumption when comparing future upstream Verify behavior; new upstream checks may be adopted without collapsing Reviewer/Executor separation. The shared classifier remains owned by `agents/AGENTS.md`.
+Maintenance implication: retain independent gate ownership and consequential-boundary consumption when comparing future upstream Verify behavior; new upstream checks may be adopted without collapsing Reviewer/Executor separation. The shared classifier remains owned by `AGENTS.md`.
 
 ## Deleted or omitted responsibilities
 

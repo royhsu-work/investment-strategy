@@ -41,5 +41,5 @@ proof and current fulfilled obligations. Applicable remaining material correctio
 or required tracker prevents formal completion; hold only the affected prerequisite and never
 reopen as an automatic retry.
 
-For an approved staged parent outcome, use agents/skills/openspec-delivery/SKILL.md to verify
+For an approved staged parent outcome, use .agents/skills/openspec-delivery/SKILL.md to verify
 remaining mandatory scope before closure, not as a separate lifecycle or successor.

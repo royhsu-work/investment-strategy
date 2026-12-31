@@ -469,7 +469,11 @@ def _same_meaning(reader: ConnectorCurrentReader, old: str, head: str, change: s
     def relevant(path: str) -> bool:
         return path.startswith((prefix, "openspec/specs/")) or path in (
             "openspec/config.yaml",
+            # Retain the exact historical adapter address for pre-migration review evidence.
+            # No old path is loaded from the current layout. Cross-layout comparisons require
+            # a fresh semantic review because their relevant context keys differ.
             "agents/skills/openspec-semantic-adapter.md",
+            ".agents/skills/openspec-semantic-adapter.md",
         )
 
     left = {path: sha for path, sha in previous.items() if relevant(path)}

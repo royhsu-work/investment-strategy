@@ -17,7 +17,7 @@ def _normalized(path: Path) -> str:
 def test_readme_is_orientation_and_names_authority_surfaces() -> None:
     readme = _normalized(ROOT / "README.md")
     for required in (
-        "agents/AGENTS.md",
+        "AGENTS.md",
         "agents/workflow.md",
         "NativeWorkWriter",
         "run_normal_wake",
@@ -27,7 +27,7 @@ def test_readme_is_orientation_and_names_authority_surfaces() -> None:
 
 
 def test_shared_governance_keeps_independent_safety_boundaries() -> None:
-    shared = _normalized(AGENTS / "AGENTS.md")
+    shared = _normalized(ROOT / "AGENTS.md")
     for required in (
         "Human authority",
         "WIP=1",

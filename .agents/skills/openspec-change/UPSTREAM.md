@@ -3,7 +3,7 @@
 - Upstream repository: `Fission-AI/OpenSpec`
 - Upstream Skill path: `skills/openspec-propose/`
 - Upstream revision: `2826b8889e5223a9a8095d4428b60b56597e1020`
-- Local Skill: `agents/skills/openspec-change/SKILL.md`
+- Local Skill: `.agents/skills/openspec-change/SKILL.md`
 - Relationship: semantic adaptation of upstream Propose plus repository-original specification-resolution composition.
 
 ## Current local delta (approved native-outcome replacement)
@@ -36,7 +36,7 @@ The local Skill carries upstream Propose responsibility for creating the proposa
 
 Reason: OpenSpec authoring is embedded in a scheduled multi-role repository workflow with explicit Human/Lead authority and revision-bound gates, consequential handoffs must not silently skip newer material Human input, and an Explore-originated formalization must not silently reinterpret a decision-complete upstream result while remaining internally consistent.
 
-Maintenance implication: these additions are repository governance integrations; future upstream Propose changes must not erase them unless the owning repository contracts change. The shared Human-input classifier and Explore-to-Propose preservation invariant remain owned by `agents/AGENTS.md` / canonical workflow requirements rather than this provenance ledger.
+Maintenance implication: these additions are repository governance integrations; future upstream Propose changes must not erase them unless the owning repository contracts change. The shared Human-input classifier and Explore-to-Propose preservation invariant remain owned by `AGENTS.md` / canonical workflow requirements rather than this provenance ledger.
 
 ## Deleted or omitted responsibilities
 
