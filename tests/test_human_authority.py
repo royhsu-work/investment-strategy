@@ -20,7 +20,7 @@ from investment_strategy.human_authority import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENTS = ROOT / "agents" / "AGENTS.md"
+AGENTS = ROOT / "AGENTS.md"
 LEAD = ROOT / "agents" / "roles" / "lead.md"
 REVIEWER = ROOT / "agents" / "roles" / "reviewer.md"
 EXECUTOR = ROOT / "agents" / "roles" / "executor.md"

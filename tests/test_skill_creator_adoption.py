@@ -6,7 +6,7 @@ from types import ModuleType
 from typing import cast
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_ROOT = ROOT / "agents" / "skills" / "skill-creator"
+SKILL_ROOT = ROOT / ".agents" / "skills" / "skill-creator"
 
 UPSTREAM_BLOBS = {
     "LICENSE.txt": "4f881c52d1f72f4cfb720e339e2d35c3058d01a9",
@@ -74,21 +74,21 @@ def test_upstream_quick_validate_accepts_adopted_skill() -> None:
 
 
 def test_repository_governance_is_local_to_adopted_skill() -> None:
-    assert not (ROOT / "agents" / "skills" / "skill-maintenance.md").exists()
+    assert not (ROOT / ".agents" / "skills" / "skill-maintenance.md").exists()
     local = SKILL_ROOT / "references" / "repository-governance.md"
     text = local.read_text()
-    assert "agents/AGENTS.md" in text
+    assert "AGENTS.md" in text
     assert "agents/roles/" in text
     assert "selected Skill" in text
 
 
 def test_mapped_actions_conditionally_compose_skill_creator() -> None:
     paths = [
-        "agents/skills/openspec-explore/SKILL.md",
-        "agents/skills/openspec-change/SKILL.md",
-        "agents/skills/openspec-review/SKILL.md",
-        "agents/skills/implementation/SKILL.md",
-        "agents/skills/implementation-review/SKILL.md",
+        ".agents/skills/openspec-explore/SKILL.md",
+        ".agents/skills/openspec-change/SKILL.md",
+        ".agents/skills/openspec-review/SKILL.md",
+        ".agents/skills/implementation/SKILL.md",
+        ".agents/skills/implementation-review/SKILL.md",
     ]
     for path in paths:
         text = (ROOT / path).read_text()
@@ -96,5 +96,5 @@ def test_mapped_actions_conditionally_compose_skill_creator() -> None:
         assert "repository-governance" in text
         assert "Skill" in text
 
-    agents = (ROOT / "agents" / "AGENTS.md").read_text()
+    agents = (ROOT / "AGENTS.md").read_text()
     assert "action:skill-creator" not in agents

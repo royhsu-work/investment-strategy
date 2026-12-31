@@ -12,6 +12,8 @@ on:
       - "openspec/changes/*/tasks.md"
       - "README.md"
       - "agents/**"
+      - "AGENTS.md"
+      - ".agents/skills/**"
   pull_request:
     paths:
       - "src/**"
@@ -23,6 +25,8 @@ on:
       - "openspec/changes/*/tasks.md"
       - "README.md"
       - "agents/**"
+      - "AGENTS.md"
+      - ".agents/skills/**"
 
 jobs:
   quality:

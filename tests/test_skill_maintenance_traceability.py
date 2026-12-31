@@ -31,8 +31,8 @@ def _entry(
 
 def test_one_capability_change_can_declare_two_material_skills() -> None:
     changes = [
-        SkillChange("agents/skills/openspec-change/SKILL.md", SkillChangeClass.MODIFIED),
-        SkillChange("agents/skills/openspec-review/SKILL.md", SkillChangeClass.MODIFIED),
+        SkillChange(".agents/skills/openspec-change/SKILL.md", SkillChangeClass.MODIFIED),
+        SkillChange(".agents/skills/openspec-review/SKILL.md", SkillChangeClass.MODIFIED),
     ]
     declaration = [_entry(change.path) for change in changes]
 
@@ -40,7 +40,7 @@ def test_one_capability_change_can_declare_two_material_skills() -> None:
 
 
 def test_undeclared_material_skill_change_is_a_finding() -> None:
-    path = "agents/skills/implementation-review/SKILL.md"
+    path = ".agents/skills/implementation-review/SKILL.md"
     changes = [SkillChange(path, SkillChangeClass.MODIFIED)]
 
     findings = compare_skill_changes(changes, [])
@@ -53,7 +53,7 @@ def test_undeclared_material_skill_change_is_a_finding() -> None:
 def test_non_material_reference_only_edit_creates_no_trace_noise() -> None:
     changes = [
         SkillChange(
-            "agents/skills/openspec-review/SKILL.md",
+            ".agents/skills/openspec-review/SKILL.md",
             SkillChangeClass.MODIFIED,
             material=False,
         )
@@ -63,7 +63,7 @@ def test_non_material_reference_only_edit_creates_no_trace_noise() -> None:
 
 
 def test_changed_classification_is_a_finding() -> None:
-    path = "agents/skills/merge-pr/SKILL.md"
+    path = ".agents/skills/merge-pr/SKILL.md"
     changes = [SkillChange(path, SkillChangeClass.REMOVED)]
     declaration = [_entry(path, SkillChangeClass.MODIFIED)]
 
@@ -74,7 +74,7 @@ def test_changed_classification_is_a_finding() -> None:
 
 
 def test_retrospective_entry_is_current_provenance_not_rewritten_history() -> None:
-    path = "agents/skills/openspec-change/SKILL.md"
+    path = ".agents/skills/openspec-change/SKILL.md"
     changes = [SkillChange(path, SkillChangeClass.MODIFIED)]
     declaration = [_entry(path, retrospective=True)]
 
@@ -84,11 +84,11 @@ def test_retrospective_entry_is_current_provenance_not_rewritten_history() -> No
 
 def test_added_removed_and_decomposition_entries_carry_responsibility_data() -> None:
     entries = [
-        _entry("agents/skills/new-skill/SKILL.md", SkillChangeClass.ADDED),
+        _entry(".agents/skills/new-skill/SKILL.md", SkillChangeClass.ADDED),
         _entry(
-            "agents/skills/old-skill/SKILL.md",
+            ".agents/skills/old-skill/SKILL.md",
             SkillChangeClass.REMOVED,
-            replacement="agents/skills/new-skill/SKILL.md",
+            replacement=".agents/skills/new-skill/SKILL.md",
         ),
     ]
     changes = [
@@ -101,7 +101,7 @@ def test_added_removed_and_decomposition_entries_carry_responsibility_data() -> 
 
 
 def test_repository_authored_skill_requires_no_fictional_upstream_metadata() -> None:
-    entry = _entry("agents/skills/repository-authored/SKILL.md")
+    entry = _entry(".agents/skills/repository-authored/SKILL.md")
     change = SkillChange(entry.path, SkillChangeClass.MODIFIED)
 
     assert not hasattr(entry, "upstream")
@@ -125,14 +125,14 @@ def _record_skill_proposal() -> str:
 
 
 def test_openspec_authoring_owns_skill_maintenance_declaration() -> None:
-    text = _skill_text("agents/skills/openspec-change/SKILL.md")
+    text = _skill_text(".agents/skills/openspec-change/SKILL.md")
 
     assert "record affected responsibilities and replacements" in text
     assert "When materially modifying Skills" in text
 
 
 def test_openspec_review_checks_declaration_completeness() -> None:
-    text = _skill_text("agents/skills/openspec-review/SKILL.md")
+    text = _skill_text(".agents/skills/openspec-review/SKILL.md")
 
     assert "Skill maintenance traceability" in text
     assert "undeclared material Skill" in text
@@ -140,7 +140,7 @@ def test_openspec_review_checks_declaration_completeness() -> None:
 
 
 def test_implementation_review_compares_exact_head_with_declaration() -> None:
-    text = _skill_text("agents/skills/implementation-review/SKILL.md")
+    text = _skill_text(".agents/skills/implementation-review/SKILL.md")
 
     assert "Skill maintenance traceability" in text
     assert "current exact implementation candidate" in text

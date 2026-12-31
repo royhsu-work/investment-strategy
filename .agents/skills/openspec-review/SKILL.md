@@ -8,8 +8,8 @@ description: Reviewer procedure for independent exact-revision OpenSpec semantic
 Use when the current-work chooser selects independent semantic assessment of this Change.
 
 When openspec/config.yaml declares schema: spec-driven, load
-agents/skills/skill-creator/SKILL.md, agents/skills/skill-creator/references/repository-governance.md,
-and agents/skills/openspec-semantic-adapter.md as procedural input. None of these resources is
+.agents/skills/skill-creator/SKILL.md, .agents/skills/skill-creator/references/repository-governance.md,
+and .agents/skills/openspec-semantic-adapter.md as procedural input. None of these resources is
 runtime authority; Reviewer independence remains with default-branch governance.
 
 Fresh-read the current default branch, Issue/Change/PR, exact proposed revision, canonical specs,
@@ -19,12 +19,12 @@ alone does not create semantic acceptance, even when strict validation passes.
 
 When the approved final candidate contains the archive rather than active artifacts, evaluate
 the same complete Change in its actual archive path and canonical delta. Use
-`agents/skills/archive-review/SKILL.md` for applicable canonical evidence, without a separate gate.
+`.agents/skills/archive-review/SKILL.md` for applicable canonical evidence, without a separate gate.
 
 ## Semantic-proof loop
 
 When reviewing material interface, feasibility, testability, or slice design, load
-`agents/skills/codebase-design/SKILL.md` and apply its OpenSpec Review guidance in CHALLENGE.
+`.agents/skills/codebase-design/SKILL.md` and apply its OpenSpec Review guidance in CHALLENGE.
 Derive the caller example from approved meaning before accepting the author's proof.
 
 Run one compact proof loop for every material semantic boundary before returning PASS:
@@ -69,8 +69,8 @@ does not edit its own target, select work, or publish a candidate.
 ## Conditional repository Skill composition
 
 When the proposed work materially creates or modifies a repository Skill, conditionally compose:
-`agents/skills/skill-creator/SKILL.md`
-and `agents/skills/skill-creator/references/repository-governance.md`.
+`.agents/skills/skill-creator/SKILL.md`
+and `.agents/skills/skill-creator/references/repository-governance.md`.
 This repository Skill guidance is procedural input, not runtime authority.
 
 Reviewers must preserve every still-applicable scenario/content when evaluating a MODIFIED requirement.
@@ -83,6 +83,6 @@ treated as acceptance.
 ## Conditional staged-delivery composition
 
 When reviewing a staged OpenSpec plan, load
-`agents/skills/openspec-delivery/SKILL.md` as procedural input. Independently check that the reviewed
+`.agents/skills/openspec-delivery/SKILL.md` as procedural input. Independently check that the reviewed
 revision accounts for completed work, current delivery, and mandatory follow-up while preserving this
 Action's exact-revision semantic gate and non-mutation boundary.

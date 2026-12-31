@@ -39,14 +39,14 @@ def _frontmatter(path: Path) -> dict[str, object]:
 
 
 def _adopted_validator() -> Callable[[Path], tuple[bool, str]]:
-    namespace = runpy.run_path("agents/skills/skill-creator/scripts/quick_validate.py")
+    namespace = runpy.run_path(".agents/skills/skill-creator/scripts/quick_validate.py")
     validate = namespace["validate_skill"]
     assert callable(validate)
     return validate
 
 
 def test_mapped_repository_skills_have_standard_frontmatter() -> None:
-    root = Path("agents/skills")
+    root = Path(".agents/skills")
     names: list[str] = []
 
     for skill in MAPPED_REPOSITORY_SKILLS:
@@ -64,7 +64,7 @@ def test_mapped_repository_skills_have_standard_frontmatter() -> None:
 
 
 def test_mapped_repository_skills_pass_adopted_quick_validation() -> None:
-    root = Path("agents/skills")
+    root = Path(".agents/skills")
     validate = _adopted_validator()
 
     for skill in MAPPED_REPOSITORY_SKILLS:
@@ -73,7 +73,7 @@ def test_mapped_repository_skills_pass_adopted_quick_validation() -> None:
 
 
 def test_openspec_derived_skills_have_reconstructable_upstream_ledgers() -> None:
-    root = Path("agents/skills")
+    root = Path(".agents/skills")
 
     for skill, upstream_path in UPSTREAM_DERIVED_SKILLS.items():
         ledger_path = root / skill / "UPSTREAM.md"
@@ -92,11 +92,11 @@ def test_openspec_derived_skills_have_reconstructable_upstream_ledgers() -> None
 
 
 def test_repository_original_openspec_review_does_not_fabricate_upstream_mapping() -> None:
-    assert not Path("agents/skills/openspec-review/UPSTREAM.md").exists()
+    assert not Path(".agents/skills/openspec-review/UPSTREAM.md").exists()
 
 
 def test_standard_metadata_procedures_preserve_current_responsibility() -> None:
-    root = Path("agents/skills")
+    root = Path(".agents/skills")
     for skill in MAPPED_REPOSITORY_SKILLS:
         body = (root / skill / "SKILL.md").read_text(encoding="utf-8")
         assert "Mapped Action:" not in body
@@ -104,13 +104,13 @@ def test_standard_metadata_procedures_preserve_current_responsibility() -> None:
 
 
 def test_semantic_adapter_remains_a_separate_follow_up_resource() -> None:
-    root = Path("agents/skills")
+    root = Path(".agents/skills")
     assert (root / "openspec-semantic-adapter.md").is_file()
     assert not (root / "openspec-semantic-adapter" / "SKILL.md").exists()
 
 
 def test_openspec_review_exposes_compact_semantic_proof_loop() -> None:
-    text = Path("agents/skills/openspec-review/SKILL.md").read_text(encoding="utf-8")
+    text = Path(".agents/skills/openspec-review/SKILL.md").read_text(encoding="utf-8")
 
     markers = ("**DERIVE**", "**CHALLENGE**", "**REALIZE**", "**CLOSE**")
     positions = [text.index(marker) for marker in markers]
@@ -123,7 +123,7 @@ def test_openspec_review_exposes_compact_semantic_proof_loop() -> None:
 
 
 def test_review_findings_use_current_gate_and_evidence() -> None:
-    skill_path = Path("agents/skills/implementation-review/SKILL.md")
+    skill_path = Path(".agents/skills/implementation-review/SKILL.md")
     body = " ".join(skill_path.read_text(encoding="utf-8").split())
     requirements = (
         "violated approved requirement or invariant",
@@ -138,7 +138,7 @@ def test_review_findings_use_current_gate_and_evidence() -> None:
 
 
 def test_review_alternatives_preserve_original_closure() -> None:
-    skill_path = Path("agents/skills/implementation-review/SKILL.md")
+    skill_path = Path(".agents/skills/implementation-review/SKILL.md")
     body = " ".join(skill_path.read_text(encoding="utf-8").split())
     requirements = (
         "Distinguish the defect from any suggested implementation",
@@ -152,7 +152,7 @@ def test_review_alternatives_preserve_original_closure() -> None:
 
 
 def test_executor_independently_checks_review_findings() -> None:
-    skill_path = Path("agents/skills/implementation/SKILL.md")
+    skill_path = Path(".agents/skills/implementation/SKILL.md")
     body = " ".join(skill_path.read_text(encoding="utf-8").split())
     requirements = (
         "Read current exact finding",
@@ -167,7 +167,7 @@ def test_executor_independently_checks_review_findings() -> None:
 
 
 def test_executor_retains_reviewer_and_lead_boundaries() -> None:
-    skill_path = Path("agents/skills/implementation/SKILL.md")
+    skill_path = Path(".agents/skills/implementation/SKILL.md")
     body = " ".join(skill_path.read_text(encoding="utf-8").split())
     requirements = (
         "Assess all relevant findings",

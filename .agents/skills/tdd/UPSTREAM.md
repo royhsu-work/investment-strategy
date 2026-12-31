@@ -3,7 +3,7 @@
 - Upstream repository: `mattpocock/skills`
 - Upstream revision: `6f7f7831a625f040a8e06a0e7954826b87ce775a`
 - Upstream source paths: `skills/engineering/tdd/SKILL.md`, `skills/engineering/tdd/tests.md`, `skills/engineering/tdd/mocking.md`, `LICENSE`.
-- Local Skill: `agents/skills/tdd/SKILL.md`
+- Local Skill: `.agents/skills/tdd/SKILL.md`
 - Relationship: compact adaptation of test-first, public seams and representative mocking for approved implementation.
 
 ## Added responsibilities

@@ -36,7 +36,7 @@ tasks
 - Proposal capability declarations bind the specs phase: listed new/modified capabilities require corresponding delta specs.
 - A zero-delta Change is valid only through the explicit `skip_specs: true` path when no spec-level behavior changes.
 
-This graph describes OpenSpec artifact readiness only. `agents/AGENTS.md` remains the shared governance authority, with the repository-owned native chooser and writer owning executable selection and mutation.
+This graph describes OpenSpec artifact readiness only. `AGENTS.md` remains the shared governance authority, with the repository-owned native chooser and writer owning executable selection and mutation.
 
 ## Project, config, and artifact rules
 
@@ -95,7 +95,7 @@ Executor consumes a closed approved context set:
 5. canonical specs needed to interpret modified behavior; and
 6. materially applicable default-branch `openspec/config.yaml` context/rules.
 
-For approved work and applicable correction scope, follow the requirements **Scheduled roles preserve material OpenSpec semantics when CLI instructions are unavailable** and **Material work and its independent review remain authoritative** in `openspec/specs/scheduled-agent-workflow/spec.md`, together with **Correct independent findings** in `agents/skills/implementation/SKILL.md`. Missing, contradictory, materially ambiguous, or baseline-inconsistent required context is a specification blocker and returns through the governed Lead question path.
+For approved work and applicable correction scope, follow the requirements **Scheduled roles preserve material OpenSpec semantics when CLI instructions are unavailable** and **Material work and its independent review remain authoritative** in `openspec/specs/scheduled-agent-workflow/spec.md`, together with **Correct independent findings** in `.agents/skills/implementation/SKILL.md`. Missing, contradictory, materially ambiguous, or baseline-inconsistent required context is a specification blocker and returns through the governed Lead question path.
 
 Executor must not decide which upstream/config semantics count, invent omitted requirements, resolve material spec/design ambiguity, or reinterpret task meaning.
 

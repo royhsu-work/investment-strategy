@@ -5,7 +5,7 @@ description: Develop executable behavior test-first using public seams, one obse
 
 # Test-driven development
 
-Use the approved OpenSpec context to choose a caller-visible behavior and a public test seam. If the interface or seam is unclear, consult `agents/skills/codebase-design/SKILL.md`. Escalate any material change to the approved contract through the existing Lead path.
+Use the approved OpenSpec context to choose a caller-visible behavior and a public test seam. If the interface or seam is unclear, consult `.agents/skills/codebase-design/SKILL.md`. Escalate any material change to the approved contract through the existing Lead path.
 
 ## One behavior at a time
 

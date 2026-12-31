@@ -38,6 +38,7 @@ from investment_strategy.workflow_dispatch import (
 )
 from tests.test_native_current_work import REPO, blocker, issue, native_pr
 from tests.test_native_delivery_current import RealGitDelivery
+from tests.test_native_review_current import current_authoring_files
 
 
 def test_single_native_work_lifecycle(tmp_path: Path) -> None:
@@ -76,16 +77,16 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
     def files(fixture: dict[str, Any], key: str) -> dict[str, str]:
         return {p: fixture["blobs"][blob] for p, blob in fixture["commits"][key]["files"].items()}
 
-    base_files = files(review, "base")
+    base_files = current_authoring_files(files(review, "base"))
     broken = files(review, "broken")
     proposal = {p: c for p, c in files(review, "head").items() if p.startswith("openspec/changes/")}
     assert complete_change_paths(proposal, "candidate")
     base_files["src/sample.py"] = broken["src/sample.py"]
     source_root = Path(__file__).parents[1]
     for path in [
-        source_root / "agents/AGENTS.md",
+        source_root / "AGENTS.md",
         *(source_root / "agents/roles").glob("*.md"),
-        *(source_root / "agents/skills").glob("*/SKILL.md"),
+        *(source_root / ".agents/skills").glob("*/SKILL.md"),
     ]:
         base_files[str(path.relative_to(source_root))] = path.read_text()
 

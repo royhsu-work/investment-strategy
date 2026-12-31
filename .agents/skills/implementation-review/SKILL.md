@@ -13,7 +13,7 @@ stale/replay/no-rewind guards, effect authorization, carrier separation, and unr
 and current base, not its prior Ready or checkpoint status. A changed head needs independent current review.
 
 When the current candidate includes actual canonical archive scope, load
-`agents/skills/archive-review/SKILL.md` as conditional procedure within this independent exact
+`.agents/skills/archive-review/SKILL.md` as conditional procedure within this independent exact
 review. Verify archive/history semantics and actual scope, not an archive readiness marker.
 
 Check Skill maintenance traceability: every materially affected Skill has a declaration, and a
@@ -23,14 +23,14 @@ differently classified or undeclared Skill change is a finding.
 
 Derive the expected observable result independently from the approved contract before accepting
 author assertions or tests. For executable behavior or affected module responsibilities, test seams
-or protections, load `agents/skills/codebase-design/SKILL.md` and apply its Implementation Review
+or protections, load `.agents/skills/codebase-design/SKILL.md` and apply its Implementation Review
 guidance: trace the real affected caller/interface to its owner and challenge the candidate with the
 smallest contrasting input, boundary or failure case that could distinguish it from that expectation.
 Prefer a safe actual caller probe with a representative I/O substitute when available; otherwise
 inspect qualified exact source and evidence, distinguishing unsupported claims from demonstrated defects.
 
 Own proactive refactoring assessment of the exact implementation and test evidence. For executable
-behavior, consult `agents/skills/tdd/SKILL.md` to assess independently expected results, actual source-bound
+behavior, consult `.agents/skills/tdd/SKILL.md` to assess independently expected results, actual source-bound
 RED/GREEN chronology and test seam. For material procedural-only changes, assess actual before/after
 decisions and consulted inputs. Assess design and test quality through the existing approved
 requirement, evidence and closure criteria, including every affected test's replacement or retirement.
@@ -68,8 +68,8 @@ does not edit its target, merge, or derive a route.
 ## Skill maintenance and reserved capabilities
 
 When the current work materially creates or modifies a repository Skill, load
-agents/skills/skill-creator/SKILL.md and
-agents/skills/skill-creator/references/repository-governance.md. This repository Skill guidance is
+.agents/skills/skill-creator/SKILL.md and
+.agents/skills/skill-creator/references/repository-governance.md. This repository Skill guidance is
 procedural input, not runtime authority. The reserved capabilities `human:approved` and
 `intake:approved` are never added, removed, restored, or manufactured by a Scheduled Role.
 
@@ -79,6 +79,6 @@ this gate.
 ## Conditional staged-delivery composition
 
 When the implementation is one stage of an approved parent outcome, load
-agents/skills/openspec-delivery/SKILL.md as procedural input. Check exact-head stage coverage and
+.agents/skills/openspec-delivery/SKILL.md as procedural input. Check exact-head stage coverage and
 uncompleted mandatory work before PASS, while preserving this Skill's existing implementation-review
 scope and actual delivery readiness.

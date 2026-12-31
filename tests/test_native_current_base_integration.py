@@ -29,7 +29,7 @@ from investment_strategy.workflow_dispatch import (
     OutcomeEvidence,
 )
 from tests.test_native_current_work import REPO, blocker, issue, native_pr
-from tests.test_native_review_current import Host
+from tests.test_native_review_current import Host, current_authoring_files
 
 
 @pytest.mark.parametrize(
@@ -91,9 +91,9 @@ def test_current_linked_archive_integrates_actual_default_without_force(
 
     branch = "agent/archive-candidate"
     fixture = json.loads((Path(__file__).parent / "fixtures/native_review_git.json").read_text())
-    source_files = {
-        path: fixture["blobs"][blob] for path, blob in fixture["commits"]["base"]["files"].items()
-    }
+    source_files = current_authoring_files(
+        {path: fixture["blobs"][blob] for path, blob in fixture["commits"]["base"]["files"].items()}
+    )
     if missing:
         source_files["notes.txt"] = "Old first\nUnchanged middle\nOld last\n"
     authored = {

@@ -255,8 +255,8 @@ class Host(NativeRepository):
             if url.startswith(self.src):
                 revision, path = url.removeprefix(self.src).split("/", 1)
                 if (
-                    path == "agents/AGENTS.md"
-                    or path.startswith(("agents/roles/", "agents/skills/"))
+                    path == "AGENTS.md"
+                    or path.startswith(("agents/roles/", ".agents/skills/"))
                     and path.endswith("SKILL.md")
                 ):
                     value = "Current exact source"
@@ -908,6 +908,19 @@ def test_review_applicability_preserves_checkbox_only_markdown_task() -> None:
     assert selected and selected.skill == "openspec-review"
 
 
+def current_authoring_files(files: dict[str, str]) -> dict[str, str]:
+    """Build current authoring context without rewriting historical fixture objects."""
+    result = dict(files)
+    del result["agents/skills/openspec-semantic-adapter.md"]
+    path = ".agents/skills/openspec-semantic-adapter.md"
+    result[path] = (Path(__file__).parents[1] / path).read_text()
+    return result
+
+
+def _fixture_oid(kind: str, raw: bytes) -> str:
+    return sha1(f"{kind} {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+
+
 def _with_git_file(
     host: Host,
     name: str,
@@ -919,14 +932,18 @@ def _with_git_file(
 ) -> str:
     """Compact actual Git object construction, reusing unchanged fixture blobs."""
 
-    def oid(kind: str, raw: bytes) -> str:
-        return sha1(f"{kind} {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
-
     original = host.data[source]
     files: dict[str, str] = dict(original["files"])
-    blob = oid("blob", body.encode())
+    blob = _fixture_oid("blob", body.encode())
     files[path] = blob
     host.blobs[blob] = body
+    parents = parents if parents is not None else (original["sha"],)
+    return _with_git_snapshot(host, name, files, parents, name)
+
+
+def _with_git_snapshot(
+    host: Host, name: str, files: dict[str, str], parents: tuple[str, ...], message: str
+) -> str:
     rows: list[dict[str, str]] = []
 
     def tree(directory: str) -> str:
@@ -947,27 +964,42 @@ def _with_git_file(
                 {"path": full_path, "mode": mode, "type": "tree" if subtree else "blob", "sha": sha}
             )
             payload += f"{mode.lstrip('0')} {part}\0".encode() + bytes.fromhex(sha)
-        return oid("tree", payload)
+        return _fixture_oid("tree", payload)
 
     root = tree("")
-    parents = parents if parents is not None else (original["sha"],)
     payload = (
         f"tree {root}\n"
         + "".join(f"parent {parent}\n" for parent in parents)
         + "author Fixture <fixture@example.test> 1767225600 +0000\n"
         + "committer Fixture <fixture@example.test> 1767225600 +0000\n\n"
-        + name
+        + message
         + "\n"
     )
-    commit = oid("commit", payload.encode())
+    commit = _fixture_oid("commit", payload.encode())
     host.data[name] = {
         "sha": commit,
         "tree": root,
         "parents": [{"sha": parent} for parent in parents],
         "files": files,
         "rows": rows,
+        "message": message,
     }
     return commit
+
+
+def current_authoring_history(host: Host) -> None:
+    """Regenerate the current fixture DAG; preserve the historical JSON unchanged."""
+    revisions: dict[str, str] = {}
+    for name, original in tuple(host.data.items()):
+        content = current_authoring_files(
+            {path: host.blobs[blob] for path, blob in original["files"].items()}
+        )
+        files = {path: _fixture_oid("blob", body.encode()) for path, body in content.items()}
+        host.blobs.update({files[path]: body for path, body in content.items()})
+        parents = tuple(revisions[parent["sha"]] for parent in original["parents"])
+        revisions[original["sha"]] = _with_git_snapshot(
+            host, name, files, parents, original["message"]
+        )
 
 
 _UNRELATED_DOC = "Unrelated implementation documentation.\n"

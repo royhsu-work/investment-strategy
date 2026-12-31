@@ -4,10 +4,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENTS = ROOT / "agents"
-ADAPTER = AGENTS / "skills/openspec-semantic-adapter.md"
-CHANGE = AGENTS / "skills/openspec-change/SKILL.md"
-REVIEW = AGENTS / "skills/openspec-review/SKILL.md"
-IMPLEMENTATION = AGENTS / "skills/implementation/SKILL.md"
+ADAPTER = ROOT / ".agents/skills/openspec-semantic-adapter.md"
+CHANGE = ROOT / ".agents/skills/openspec-change/SKILL.md"
+REVIEW = ROOT / ".agents/skills/openspec-review/SKILL.md"
+IMPLEMENTATION = ROOT / ".agents/skills/implementation/SKILL.md"
 CONFIG = ROOT / "openspec/config.yaml"
 VERSION = ROOT / ".github/openspec-version"
 
@@ -25,7 +25,7 @@ def test_spec_driven_actions_share_one_adapter_without_new_runtime_authority() -
     adapter = _normalized(ADAPTER)
     assert "schema: spec-driven" in config
     assert "not runtime selection or mutation authority" in adapter
-    runtime_authority = "agents/AGENTS.md` remains the shared governance authority"
+    runtime_authority = "AGENTS.md` remains the shared governance authority"
     assert runtime_authority in adapter
 
     for skill in (CHANGE, REVIEW, IMPLEMENTATION):

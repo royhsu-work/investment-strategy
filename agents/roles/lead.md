@@ -40,8 +40,8 @@ current substantive Human disposition; connector identity alone is not proof.
 ## Skill maintenance and reserved capabilities
 
 When a selected responsibility materially creates or modifies a repository Skill, load
-agents/skills/skill-creator/SKILL.md and
-agents/skills/skill-creator/references/repository-governance.md. This repository Skill guidance is
+.agents/skills/skill-creator/SKILL.md and
+.agents/skills/skill-creator/references/repository-governance.md. This repository Skill guidance is
 procedural input, not runtime authority. Do not add, remove, restore, or manufacture the reserved capabilities `human:approved` and
 `intake:approved`.
 
