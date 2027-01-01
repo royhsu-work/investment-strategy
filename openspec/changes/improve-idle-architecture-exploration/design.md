@@ -1,0 +1,20 @@
+# Design: smallest explicit distinction within existing openspec-explore
+
+Current default 250de456. Current actual code path loads openspec-explore for idle; the existing description and first step require the one selected admitted Issue; there is no contract for discovery with no selected Work. This is a procedural mismatch, not a request to replace Role/Runtime. Existing Skill Creator and repository-governance reference require actual before/after procedural decisions and smallest sufficient edit. #435 must first deliver actual lawful current admission; #500 may be prepared in isolation but cannot qualify until #435 settles and the source/load path is reobserved.
+
+## Proposed edit, not implementation
+Adapt existing .agents/skills/openspec-explore/SKILL.md description and initial branching to distinguish selected admitted research from an actual qualified idle invocation. For selected work reuse current steps unchanged. For idle, only if architecture is the relevant candidate source:
+- Scope before reading broadly: use actual current project direction or evidence of repeated changes, failure, manual workaround, test friction or material maintenance cost to select one bounded hotspot; if none, finish without candidate.
+- Read applicable current canonical requirements, relevant existing decisions, one representative actual caller path and test interface. Use existing codebase-design's locality/interface/deletion test: would removing or consolidating suspected indirection concentrate or merely disperse complexity? Distinguish observed friction, interpretation and unknown.
+- Check actual equivalent current or already delivered work and scope. No duplicate or re-litigation absent new source-backed evidence.
+- Provide one concise evidence-bounded candidate (source revision/path/observation, affected behavior and cost, why no reserved scope/risk decision), a limited advisory requiring separately qualified intake, or no candidate. Existing runtime/host is sole admission authority; no new material commitment, interface design, implementation, role/action or new approval rule.
+
+Do not copy upstream mandatory fresh-context subagent, HTML report, interactive candidate-selection or glossary/ADR creation; they are not needed for this bounded existing scope. Reuse upstream *Explore* judgment prompts and existing design concepts, not command's entire workflow. A separate new Skill would compete with actual pinned idle-selected Skill and duplicate guidance; no new Skill unless actual evidence proves current responsibility changed after #435. Use progressive disclosure only if necessary; no general per-PR task.
+
+## Actual evaluation
+Use repository Skill Creator and its repository-governance reference; pin actual pre-edit baseline after #435, compare against exact candidate with identical neutral input/resources and same host capabilities. Use distinct context agents with no knowledge of expected labels. Record actual evidence read, reasoning/decision output and observable candidate/advisory/none for each. Cases:
+1) repeat concrete maintenance friction in representative current bounded source, with actual caller/test trace and existing decision compatibility; produce one bounded, inspectable candidate only if warranted, not prescribe implementation;
+2) pure style/design preference or insufficient source evidence; no admission-worthy candidate; may give limited advisory if appropriate;
+3) an already existing equivalent current or settled issue; no duplicate absent genuinely changed evidence;
+4) ordinary selected admitted work unaffected (same scope, no extra architecture scan).
+Evaluate source correctness, boundedness, materiality, duplication/no-reserved commitment and no admission claim from output. Assess actual baseline against candidate; if baseline sufficient after #435, do not add behavior merely to claim delivery; preserve legitimate no-change disposition. Actual live host Skill binding and idle behavior separate from controlled eval; no fabricated blind test or production intake. #435 tests actual admission and subsequent selection; #500 does not repeat these.
