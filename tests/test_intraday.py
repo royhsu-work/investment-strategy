@@ -4,7 +4,11 @@ from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
-from investment_strategy.decision import DecisionRequest, DecisionService
+from investment_strategy.decision import (
+    DecisionRequest,
+    DecisionService,
+    serialize_decision_artifact,
+)
 
 from .helpers import (
     FixedClock,
@@ -111,3 +115,14 @@ def test_invalid_or_unavailable_snapshot_is_non_fatal() -> None:
         artifact = service.run(DecisionRequest("00733"))
         assert artifact["status"] == "SUCCESS"
         assert "intraday_overlay" not in artifact
+
+
+def test_nonrepresentable_snapshot_prices_do_not_affect_public_decision() -> None:
+    baseline, _, _ = current_service(None)
+    expected = serialize_decision_artifact(baseline.run(DecisionRequest("00733")))
+    for field in ("open", "latest_price"):
+        for invalid in ("NaN", "sNaN", "Infinity", "-Infinity", "1e999", "1e-999"):
+            snapshot = valid_snapshot()
+            snapshot[field] = invalid
+            service, _, _ = current_service(snapshot)
+            assert serialize_decision_artifact(service.run(DecisionRequest("00733"))) == expected
