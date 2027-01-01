@@ -67,7 +67,7 @@ does not edit its own target, select work, or publish a candidate.
 
 ## Conditional repository Skill composition
 
-When the proposed work materially creates or modifies a repository Skill, conditionally compose:
+When the proposed work materially adds, modifies, or removes a repository Skill, conditionally compose:
 `agents/skills/skill-creator/SKILL.md`
 and `agents/skills/skill-creator/references/repository-governance.md`.
 This repository Skill guidance is procedural input, not runtime authority.
