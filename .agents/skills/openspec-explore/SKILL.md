@@ -1,9 +1,15 @@
 ---
 name: openspec-explore
-description: Investigate a current admitted Issue when native evidence shows insufficient research for a coherent material proposal.
+description: Investigate insufficient material research for a selected admitted Issue, or evaluate one bounded architecture hotspot when a qualified idle responsibility chooses architecture discovery.
 ---
 
 # OpenSpec Explore
+
+Use the actual current-work outcome: selected admitted Issue follows the existing research steps below.
+A qualified idle responsibility may instead use the bounded architecture-discovery procedure at the end;
+blocked or incomplete work selection is not idle. Other lawful discovery sources are unchanged.
+
+## Selected admitted Issue
 
 1. Use the existing message-only manual wake and current-work chooser. Work on the one selected
    Issue; read its actual scope, direct Human decisions, current dependency source, applicable
@@ -34,3 +40,24 @@ description: Investigate a current admitted Issue when native evidence shows ins
 When materially modifying Skills, load skill-creator/SKILL.md and its repository-governance
 reference. When staged delivery is relevant, load openspec-delivery/SKILL.md and preserve the
 approved parent outcome. These are procedures, never new authority.
+
+## Bounded idle architecture discovery
+
+When the current qualified idle responsibility chooses architecture discovery, start with actual
+project direction or concrete evidence of repeated change, failure, workaround, test friction or
+maintenance cost. Pick one relevant hotspot, not a repository-wide scan; when no such evidence
+exists, finish without a candidate.
+
+Read the applicable current requirements and decisions, a representative actual caller path and test
+interface. Use codebase-design/SKILL.md: would deleting or consolidating the abstraction concentrate
+complexity at its owner or disperse it into callers? Distinguish source observations from inference
+and uncertainty. For material external method or feasibility claims, consult relevant primary
+sources and distinguish them from repository observations. Check actual equivalent current or
+delivered work; do not duplicate or reopen it without new material evidence.
+
+Return at most one bounded candidate grounded in current revision/path, observed affected behavior
+and maintenance cost, and why no reserved scope/risk decision is implied. If the evidence is only
+advisory, a prerequisite is unresolved or qualification is unknown, retain the limited finding or
+return no candidate, naming the reason; preference alone warrants none. Discovery does not design an
+interface, implement a change, make a reserved commitment or admit work. Only the existing
+source-qualified intake authority may admit a candidate.

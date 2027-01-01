@@ -12,6 +12,10 @@ Current upstream semantic responsibility remains; use current admitted Issue, ac
 research/source evidence, exact current Human provenance, complete native candidate and independent
 semantic review. No historical READY/occurrence/Action routing authority, no duplicate Change or
 writer. Optional/non-goal creates no work; required separate source-bound follow-up is deduplicated.
+For qualified idle architecture discovery, bounded evidence of maintenance friction guides the
+existing local candidate/advisory/none disposition without assuming selection of an Issue or
+conferring admission authority. Ordinary admitted research is preserved; this does not import
+upstream interactive redesign or a new lifecycle.
 
 ## Historical ledger (pre-replacement, immutable comparison only)
 
