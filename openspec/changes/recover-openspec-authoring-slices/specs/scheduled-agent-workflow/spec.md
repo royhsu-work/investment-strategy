@@ -4,7 +4,7 @@
 
 For an admitted and currently authorized OpenSpec authoring responsibility, the existing native candidate persistence SHALL support recoverable partial authoring on the same immutable Work/Change and applicable native candidate. Required artifacts SHALL follow the configured artifact dependency and capability-coverage contract. The responsibility SHALL persist completed meaningful artifact or coherent artifact-group work with exact observed durable content, relevant dependency/input identity and applicable verification evidence, and report precisely which artifacts are completed. Multiple related artifacts MAY share one finite edit set and one durable save. An unreferenced blob, session-only output, an intermediate save, or an unverified report MUST NOT establish verified completion. Incomplete or unverified content MAY be saved for recovery under existing authorized scope; such content is not a successful artifact checkpoint.
 
-A later lawful authoring invocation SHALL reconstruct the same current candidate and distinguish qualified reusable completed work, missing or changed inputs, invalid/unverified work and uncertain native effects. It SHALL reuse applicable valid content/evidence, verify affected changes, and redo genuinely missing or unqualified work when safe. This SHALL NOT impose exactly-once intermediate construction or authorize replay of uncertain consequential effects. Recoverable artifact progress SHALL NOT be a formal proposal-complete decision, independent acceptance, new work selection, or mandatory invocation exit.
+A later lawful authoring invocation SHALL reconstruct the same current candidate and distinguish qualified reusable completed work, missing or changed inputs, invalid/unverified work and uncertain native effects. It SHALL reuse applicable valid content/evidence, verify affected changes, and redo genuinely missing or unqualified work when safe. This SHALL NOT impose exactly-once intermediate construction or authorize replay of uncertain consequential effects. Recoverable artifact progress SHALL NOT be a formal proposal-complete decision, independent acceptance, new work selection, or mandatory invocation exit. Successive lawful saves in the same responsibility SHALL use the current observed affected identity and applicable authority without requiring a fresh global selection or forced yield solely because a candidate head advanced.
 
 #### Scenario: Meaningful partial authoring is durable before a complete proposal
 
@@ -12,6 +12,13 @@ A later lawful authoring invocation SHALL reconstruct the same current candidate
 - WHEN it performs the existing authorized finite candidate save and verifies the actual durable identity
 - THEN the current candidate preserves the meaningful authoring result without requiring the complete future artifact set
 - AND a partial save does not create formal review readiness, grant authority, or imply verified completion of unverified content.
+
+#### Scenario: Successive coherent authoring saves in the same responsibility
+
+- GIVEN a selected authorized Lead authoring responsibility has observed one actual coherent candidate save and further own artifact work remains lawful
+- WHEN it completes and saves successive coherent artifact groups against the freshly observed same candidate head
+- THEN each authorized save uses the current affected preimage, identity and authority, with the same Issue/Change/Role/Skill and one selection
+- AND an advanced head alone does not force a new wake, while changed incompatible or uncertain authority/target holds the affected save.
 
 #### Scenario: Interruption resumes actual valid authoring
 

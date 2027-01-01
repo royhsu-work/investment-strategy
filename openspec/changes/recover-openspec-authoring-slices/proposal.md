@@ -2,14 +2,14 @@
 
 #473 is the required follow-up tracked from Human-confirmed #470 comment 7126303580 and later Propose Slice Validation; the goal is recoverable Propose authoring, not file-by-file persistence or a second workflow. The approved work requires meaningful completed artifact/group progress after applicable verification and fresh readback, lawful interruption recovery, final complete semantic and exact validation. Unverified partial work may be retained for recovery, but cannot be reported as a verified completed artifact. Loss of unfinished work and lawful redo are acceptable; do not require exactly-once intermediate object construction.
 
-Current direct native architecture removed Carrier/Application; current `LeadWork.persist_candidate` rejects any initially incomplete artifact set before native materialization, although its writer and current selector already recognize a persisted branch without a PR. The existing exact public caller test establishes this current limitation. Therefore #473 is not obsolete.
+Current direct native architecture removed Carrier/Application; current `LeadWork.persist_candidate` rejects any initially incomplete artifact set before native materialization, although its writer and current selector already recognize a persisted branch without a PR. The existing exact public caller test and a correct proposal-only real Git tree confirm this limitation. Actual pinned CLI stage experiments and local Git H1–H3 plus existing rebind feasibility support the correction; independent current-host execution remains unproven. Therefore #473 is not obsolete.
 
 ## What Changes
 
 - Preserve recoverable intermediate Propose content on the same Work's existing native candidate, at meaningful independently inspectable artifact or coherent artifact-group boundaries. Batch a complete meaningful edit set; do not require each file, blob or tool call as a checkpoint.
 - Verify completed artifact/group inputs when appropriate, preserve actual qualified validation and observed identity, and report which artifacts have truly completed. On interruption, recover from current observed content and pertinent input identities; reuse valid work, reverify changed or uncertain evidence, and lawfully redo missing work.
 - Maintain native proposal→specs/design→tasks readiness, capability coverage, valid zero-delta `skip_specs`, early applicable pinned CLI checks, and complete final consistency, traceability, exact Strict and independent semantic review. Intermediate save/report is not permission to review, implement or exit.
-- Reuse the actual current trusted Lead and native writer; retain one selector/Work, authority, exact preimages, no unsafe replay, and legitimate later continuation. Preserve #470's separate continuation outcome.
+- Reuse the actual current trusted Lead and native writer; after each observed save continue the same authorized responsibility using the existing affected-Change rebind when its head advances, without reselecting. Retain one selector/Work, authority, exact preimages, no unsafe replay, and legitimate later continuation. Preserve #470's separate continuation outcome.
 
 ## Capabilities
 
