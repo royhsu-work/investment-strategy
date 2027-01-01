@@ -196,7 +196,12 @@ def test_interrupted_exact_pr_retirement_reconstructs_only_remaining_suffix() ->
     repo = RetirementRepository(candidate=True)
     lead = _lead(repo)
     repo.interrupt_after = "update_pull_request"
-    assert lead.close(DISPOSITION).status != "observed"
+    interrupted = lead.close(DISPOSITION)
+    assert interrupted.status != "observed"
+    assert interrupted.technical_mutation is not None
+    assert interrupted.technical_mutation.operation == "update_pull_request"
+    assert interrupted.technical_mutation.kind == "transient"
+    assert {"operation": "add_comment_to_issue", "identity": 101} in interrupted.completed_effects
     assert repo.pr is not None and repo.pr["state"] == "closed"
     assert repo.rows[0]["state"] == "open"
     before = list(repo.calls)
@@ -209,3 +214,53 @@ def test_interrupted_exact_pr_retirement_reconstructs_only_remaining_suffix() ->
     assert repo.rows[0]["state_reason"] == "not_planned"
     assert repo.pr["merged"] is False and repo.ref == HEAD
     assert sum(op == "update_pull_request" for op, _ in repo.calls) == 1
+
+
+def test_retirement_preserves_prior_observed_effects_when_final_issue_close_is_held() -> None:
+    class RefuseIssueClose(RetirementRepository):
+        def authorize(
+            self,
+            selected: WorkSelection,
+            row: Native,
+            facts: CurrentEvidence,
+            op: str,
+            data: Native,
+        ) -> bool:
+            if op == "update_issue":
+                return False
+            return super().authorize(selected, row, facts, op, data)
+
+    repo = RefuseIssueClose(candidate=True)
+    result = _lead(repo).close(DISPOSITION)
+    assert result.status == "held"
+    current = result.technical_mutation
+    assert current is not None and current.entered is False
+    assert current.operation == "update_issue" and "issue_number=1" in current.target
+    assert result.completed_effects == (
+        {"operation": "add_comment_to_issue", "identity": 101},
+        {"operation": "update_pull_request", "identity": 7},
+    )
+    assert [operation for operation, _ in repo.calls] == [
+        "add_comment_to_issue",
+        "update_pull_request",
+    ]
+    assert tuple(item for item in result.diagnostics if item.outcome == "complete") == ()
+    assert repo.pr is not None and repo.pr["state"] == "closed"
+    assert repo.rows[0]["state"] == "open"
+
+
+def test_retirement_precondition_unknown_after_observed_comment_identifies_unentered_pr() -> None:
+    repo = RetirementRepository(candidate=True)
+    lead = _lead(repo)
+    repo.interrupt_after = "add_comment_to_issue"
+    result = lead.close(DISPOSITION)
+    assert result.status == "unknown"
+    current = result.technical_mutation
+    assert current is not None and current.entered is False
+    assert current.operation == "update_pull_request" and "pr_number=7" in current.target
+    assert result.completed_effects == ({"operation": "add_comment_to_issue", "identity": 101},)
+    prior = [item for item in result.diagnostics if item.operation == "add_comment_to_issue"]
+    assert len(prior) == 1 and prior[0].kind == "transient"
+    assert result.diagnostics.index(prior[0]) < result.diagnostics.index(current)
+    assert [operation for operation, _ in repo.calls] == ["add_comment_to_issue"]
+    assert repo.pr is not None and repo.pr["state"] == "open"

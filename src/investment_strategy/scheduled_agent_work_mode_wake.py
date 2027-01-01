@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 
 from investment_strategy.native_github_facts import (
     _GITHUB_GET_WAIT_BUDGET,
+    ConnectorAttempt,
     ConnectorObservation,
     _github_rate_delay,
     connector_attempt,
@@ -47,21 +48,29 @@ if TYPE_CHECKING:
     from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 
 
-def connector_failure(response: Native, attempt: int = 0) -> tuple[str, float | None]:
+def connector_failure(response: Native | HTTPError, attempt: int = 0) -> tuple[str, float | None]:
     """Use existing transport retry policy on observable Connector metadata.
 
     Missing status/body/headers remain unknown; no inferred permission or
     rate-limit diagnosis based on a bare number in a tool message.
     """
-    nested = response.get("structuredContent")
-    fields = {**response, **nested} if isinstance(nested, Mapping) else response
-    status = fields.get("status", fields.get("status_code"))
+    status: object
+    if isinstance(response, HTTPError):
+        status = response.code
+        fields: Native = {}
+    else:
+        nested = response.get("structuredContent")
+        fields = {**response, **nested} if isinstance(nested, Mapping) else response
+        status = fields.get("status", fields.get("status_code"))
     if type(status) is not int:
         return "unknown", None
     if status in (500, 502, 503, 504):
         return "transient", 0.25 * (2**attempt)
     if status not in (403, 429):
         return ("access" if status == 401 else "unknown"), None
+    if isinstance(response, HTTPError):
+        kind, delay, _, _ = _github_rate_delay(response, attempt)
+        return kind, delay
     headers = Message()
     raw_headers = fields.get("headers")
     if isinstance(raw_headers, Mapping):
@@ -93,6 +102,18 @@ class ConnectorReadUnavailable(ValueError):
     def __init__(self, target: str, diagnostic: ConnectorObservation | None = None) -> None:
         super().__init__(target)
         self.diagnostic = diagnostic
+
+    def retain_unattributed(self, diagnostics: list[ConnectorObservation], phase: str) -> None:
+        if self.diagnostic is None:
+            diagnostics.append(
+                ConnectorObservation(
+                    "GET",
+                    "unknown",
+                    "incomplete",
+                    "unattributed-source-failure",
+                    phase=phase,
+                )
+            )
 
 
 @contextmanager
@@ -130,16 +151,7 @@ def manual_wake(message: str, reader: NativeReader) -> WakeResult:
                 context = reader.load_skill(result.revision, "lead", "openspec-explore")
                 result = replace(result, skill_context=context)
         except ConnectorReadUnavailable as exc:
-            if exc.diagnostic is None:
-                diagnostics.append(
-                    ConnectorObservation(
-                        "GET",
-                        "unknown",
-                        "incomplete",
-                        "unattributed-source-failure",
-                        phase="selection",
-                    )
-                )
+            exc.retain_unattributed(diagnostics, "selection")
             result = WakeResult(None, "incomplete")
         return replace(result, diagnostics=tuple(diagnostics))
 
@@ -187,7 +199,7 @@ class ConnectorCurrentReader:
         self._diagnostics: list[ConnectorObservation] = []
         self._diagnostic_active = False
         self.diagnostic_phase = "read"
-        self._latest: ConnectorObservation | None = None
+        self._latest: ConnectorObservation | str | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
@@ -222,9 +234,21 @@ class ConnectorCurrentReader:
             self._diagnostics = []
         if target.startswith("/"):
             target = self.root + target
-        target = connector_read_target(target)
         prior = self._latest
-        if entered and prior is not None and prior.target == target:
+        target = connector_read_target(target)
+        if entered and isinstance(prior, str) and connector_read_target(prior) == target:
+            record = ConnectorObservation(
+                "GET",
+                target,
+                "incomplete",
+                reason,
+                (ConnectorAttempt(None, response_present=True),),
+                entered=True,
+                response_present=True,
+                phase=self.diagnostic_phase,
+            )
+            self._diagnostics.append(record)
+        elif entered and isinstance(prior, ConnectorObservation) and prior.target == target:
             record = replace(prior, outcome="incomplete", reason=reason)
             if self._diagnostics and self._diagnostics[-1] is prior:
                 self._diagnostics[-1] = record
@@ -356,59 +380,66 @@ class ConnectorCurrentReader:
         if not self._diagnostic_active:
             self._diagnostics = []
         self._latest = None
-        target = connector_read_target(url)
         waited = 0.0
         began = time.monotonic()
-        attempts = []
+        attempts: list[ConnectorAttempt] = []
         retry = "declined"
         reason = "transport-unavailable"
         for attempt in range(3):
             try:
                 response = self._get(url)
+            except HTTPError as exc:
+                kind, delay = connector_failure(exc, attempt)
+                attempts.append(connector_attempt(exc, kind))
+                reason = "http-error"
             except (OSError, ValueError):
                 attempts.append(connector_attempt(None, "unknown"))
                 reason = "callback-exception"
                 break
-            if not isinstance(response, Mapping):
-                attempts.append(connector_attempt(None, "unknown"))
-                reason = "malformed-envelope"
-                break
-            structured = response.get("structuredContent")
-            if (
-                response.get("isError") is False
-                and isinstance(structured, Mapping)
-                and structured.get("url") == url
-                and isinstance(content := structured.get("content"), str)
-                and response.get("truncated") is not True
-            ):
-                attempts.append(connector_attempt(response, None))
-                record = ConnectorObservation(
-                    "GET",
-                    target,
-                    "complete",
-                    "recovered" if attempt else "complete",
-                    tuple(attempts),
-                    "recovered" if attempt else "not-applicable",
-                    waited,
-                    time.monotonic() - began,
-                    True,
-                    True,
-                    phase=self.diagnostic_phase,
-                )
-                self._latest = record
-                if attempt:
+            else:
+                if not isinstance(response, Mapping):
+                    attempts.append(connector_attempt(None, "unknown"))
+                    reason = "malformed-envelope"
+                    break
+                structured = response.get("structuredContent")
+                if (
+                    response.get("isError") is False
+                    and isinstance(structured, Mapping)
+                    and structured.get("url") == url
+                    and isinstance(content := structured.get("content"), str)
+                    and response.get("truncated") is not True
+                ):
+                    if not attempts:
+                        self._latest = url
+                        return content
+                    attempts.append(connector_attempt(response, None))
+                    record = ConnectorObservation(
+                        "GET",
+                        connector_read_target(url),
+                        "complete",
+                        "recovered",
+                        tuple(attempts),
+                        "recovered",
+                        waited,
+                        time.monotonic() - began,
+                        True,
+                        True,
+                        phase=self.diagnostic_phase,
+                    )
+                    self._latest = record
                     self._diagnostics.append(record)
-                return content
-            kind, delay = connector_failure(response, attempt)
-            attempts.append(connector_attempt(response, kind))
-            if response.get("isError") is False:
-                reason = (
-                    "response-identity-mismatch"
-                    if isinstance(structured, Mapping) and structured.get("url") != url
-                    else "truncated-response"
-                    if response.get("truncated") is True
-                    else "malformed-envelope"
-                )
+                    return content
+                kind, delay = connector_failure(response, attempt)
+                attempts.append(connector_attempt(response, kind))
+                reason = "transport-unavailable"
+                if response.get("isError") is False:
+                    reason = (
+                        "response-identity-mismatch"
+                        if isinstance(structured, Mapping) and structured.get("url") != url
+                        else "truncated-response"
+                        if response.get("truncated") is True
+                        else "malformed-envelope"
+                    )
             if attempt >= 2:
                 retry = "attempt-budget-exhausted"
                 break
@@ -420,6 +451,7 @@ class ConnectorCurrentReader:
                 break
             self._wait(delay)
             waited += delay
+        target = connector_read_target(url)
         record = ConnectorObservation(
             "GET",
             target,
@@ -678,16 +710,7 @@ class ConnectorCurrentReader:
                     )
                 return facts
             except ConnectorReadUnavailable as exc:
-                if exc.diagnostic is None:
-                    self._diagnostics.append(
-                        ConnectorObservation(
-                            "GET",
-                            "unknown",
-                            "incomplete",
-                            "unattributed-source-failure",
-                            phase=self.diagnostic_phase,
-                        )
-                    )
+                exc.retain_unattributed(self._diagnostics, self.diagnostic_phase)
                 return CurrentEvidence(None, None, None, affected_resource_clear=None)
 
     def dependency_outcome(

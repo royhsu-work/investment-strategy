@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from pathlib import PurePosixPath
 from typing import Concatenate, Literal, ParamSpec, Protocol, cast
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from investment_strategy.native_closing_preflight import (
@@ -147,6 +148,7 @@ def _scoped_write(
     def invoke(
         writer: NativeWorkWriter, /, *args: _P.args, **kwargs: _P.kwargs
     ) -> NativeWriteResult:
+        writer._read_phase("precondition")
         return writer.scoped_result(lambda: method(writer, *args, **kwargs))
 
     return invoke
@@ -164,6 +166,21 @@ def with_completed_effects(
             authority_data={**observation.authority_data, "completed_effects": completed},
         )
     return replace(result, completed_effects=completed, observation=observation)
+
+
+def _completed_mutation(
+    result: NativeWriteResult, **identity: object
+) -> tuple[dict[str, object], ...]:
+    """Only an actually entered and observed effect is retained in composed results."""
+    current = result.technical_mutation
+    if (
+        result.status == "observed"
+        and current is not None
+        and current.entered is True
+        and result.identity is not None
+    ):
+        return ({"operation": current.operation, "identity": result.identity, **identity},)
+    return ()
 
 
 @dataclass(frozen=True)
@@ -395,15 +412,12 @@ class NativeWorkWriter:
                 try:
                     result = save()
                 except ConnectorReadUnavailable as exc:
-                    if exc.diagnostic is None:
-                        diagnostics.append(
-                            ConnectorObservation(
-                                "GET",
-                                "unknown",
-                                "incomplete",
-                                "unattributed-source-failure",
-                            )
-                        )
+                    phase = (
+                        self.reader.diagnostic_phase
+                        if isinstance(self.reader, ConnectorCurrentReader)
+                        else "precondition"
+                    )
+                    exc.retain_unattributed(diagnostics, phase)
                     result = NativeWriteResult("unknown")
                 current = result.technical_mutation
                 if (
@@ -422,13 +436,12 @@ class NativeWorkWriter:
                         phase="precondition",
                     )
                     diagnostics.append(current)
-                keep = tuple(
-                    item
-                    for item in diagnostics
-                    if item.outcome != "complete" or item.retry == "recovered" or item is current
-                )
+                keep = tuple(diagnostics)
                 if current is not None and not any(item is current for item in keep):
-                    keep += (current,)
+                    offset = current.preceding_observations
+                    if offset is None:
+                        offset = len(keep)
+                    keep = keep[:offset] + (current,) + keep[offset:]
                 index = next((i for i, item in enumerate(keep) if item is current), None)
                 diagnostics[:] = keep
                 return replace(result, diagnostics=keep, current_mutation=index)
@@ -759,6 +772,7 @@ class NativeWorkWriter:
         if operation == "create_tree" and intent is not None and _valid_sha(intent.get("tree")):
             target.append(f"tree={intent['tree']}")
         response = None
+        error: HTTPError | None = None
         reason = "missing-response"
         began = time.monotonic()
         try:
@@ -767,10 +781,15 @@ class NativeWorkWriter:
                 response = raw
             else:
                 reason = "malformed-envelope"
+        except HTTPError as exc:
+            error = exc
+            reason = "http-error"
         except (OSError, ValueError):
             reason = "callback-exception"
         kind = None
-        if response is None:
+        if error is not None:
+            kind = connector_failure(error)[0]
+        elif response is None:
             kind = "unknown"
         elif response.get("isError") is True:
             reason = "connector-error"
@@ -794,13 +813,16 @@ class NativeWorkWriter:
             ";".join(target),
             "complete" if kind is None else "unknown",
             reason,
-            (connector_attempt(response, kind),),
+            (connector_attempt(error if error is not None else response, kind),),
             entered=True,
-            response_present=response is not None,
+            response_present=error is not None or response is not None,
             phase="execute",
             elapsed=time.monotonic() - began,
+            preceding_observations=len(self._diagnostics)
+            if self._diagnostics is not None
+            else None,
         )
-        if self._diagnostics is not None:
+        if self._diagnostics is not None and record.outcome != "complete":
             self._diagnostics.append(record)
         self._read_phase("postcondition")
         return response, record
@@ -1393,6 +1415,7 @@ class NativeWorkWriter:
         expected_identity: str | None = None,
     ) -> NativeWriteResult:
         """Check the exact prepared payload; immutable construction cannot move a ref."""
+        self._read_phase("precondition")
         try:
             row, facts = prepared
             if not self.authorize(selected, row, facts, operation, {**params, **intent}):
@@ -1407,7 +1430,7 @@ class NativeWorkWriter:
         if record.kind is None and not _valid_sha(sha):
             updated = replace(record, outcome="incomplete", reason="missing-object-identity")
             if self._diagnostics is not None:
-                self._diagnostics[-1] = updated
+                self._diagnostics.append(updated)
             record = updated
         return self._with_mutation(
             NativeWriteResult(
@@ -1436,6 +1459,7 @@ class NativeWorkWriter:
                 and base64.b64decode(data) == content.encode()
             )
 
+        self._read_phase("precondition")
         try:
             return NativeWriteResult("observed", sha) if matches() else NativeWriteResult("unknown")
         except (OSError, ValueError):
@@ -1691,6 +1715,7 @@ class NativeWorkWriter:
                     if result.status != "observed":
                         return result
             tree_entered = False
+            self._read_phase("precondition")
             try:
                 observed_tree = self._tree(tree)
             except (OSError, ValueError):
@@ -1855,6 +1880,7 @@ class NativeWorkWriter:
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
         """Advance only the affected ref after actual immutable object qualification."""
+        self._read_phase("precondition")
         branch = _candidate_branch(selected)
         if branch is None:
             return NativeWriteResult("held")
@@ -2460,6 +2486,7 @@ class NativeWorkWriter:
             )
 
         affected: ConnectorObservation | None = None
+        completed: tuple[dict[str, object], ...] = ()
         try:
             decision = source_decision()
             if parse_issue_change(body) is not None or decision is None:
@@ -2556,38 +2583,58 @@ class NativeWorkWriter:
             if found.status != "observed":
                 return found
             affected = found.technical_mutation
+            completed += _completed_mutation(found)
             if captured is None:
-                return NativeWriteResult("unknown")
+                return with_completed_effects(NativeWriteResult("unknown"), completed)
             gov, rows, actual = captured
             if actual.status != "observed":
-                return NativeWriteResult("unknown")
+                return with_completed_effects(NativeWriteResult("unknown"), completed)
             matches = set(actual.matches)
             identity = actual.matches[0] if len(actual.matches) == 1 else None
             if not decision.dependents and not decision.prerequisites:
-                return replace(found, identity=identity)
+                return with_completed_effects(replace(found, identity=identity), completed)
 
             def add_edge(relation: FollowUpRelation) -> NativeWriteResult:
-                current = _dependency_declaration(
-                    selected.repository,
-                    relation.dependent,
-                    self.reader.comments(relation.dependent),
-                )
-                before = (
-                    ()
-                    if current is None
-                    else parse_dependency_command(cast(str, current["body"]), relation.dependent)
-                )
-                if relation.prerequisite in before:
-                    return NativeWriteResult("observed", relation.dependent)
-                basis = "none" if current is None else f"issuecomment:{current['id']}"
-                edges = sorted(
-                    {edge for edge in before if edge is not None} | {relation.prerequisite}
-                )
-                labels = [f"#{edge}" for edge in edges]
-                if None in before:
-                    labels.append("external")
-                command = f"Blocked by: {', '.join(labels)}\nBasis: {basis}"
-                return self._declare_dependency(selected, command, followup=(decision, relation))
+                self._read_phase("precondition")
+                try:
+                    current = _dependency_declaration(
+                        selected.repository,
+                        relation.dependent,
+                        self.reader.comments(relation.dependent),
+                    )
+                    before = (
+                        ()
+                        if current is None
+                        else parse_dependency_command(
+                            cast(str, current["body"]), relation.dependent
+                        )
+                    )
+                    if relation.prerequisite in before:
+                        return NativeWriteResult("observed", relation.dependent)
+                    basis = "none" if current is None else f"issuecomment:{current['id']}"
+                    edges = sorted(
+                        {edge for edge in before if edge is not None} | {relation.prerequisite}
+                    )
+                    labels = [f"#{edge}" for edge in edges]
+                    if None in before:
+                        labels.append("external")
+                    command = f"Blocked by: {', '.join(labels)}\nBasis: {basis}"
+                    result = self._declare_dependency(
+                        selected, command, followup=(decision, relation)
+                    )
+                except (OSError, ValueError):
+                    result = NativeWriteResult("unknown")
+                if result.status != "observed" and result.technical_mutation is None:
+                    return self._not_entered(
+                        result,
+                        "add_comment_to_issue",
+                        {
+                            "repository_full_name": selected.repository,
+                            "pr_number": relation.dependent,
+                        },
+                        selected,
+                    )
+                return result
 
             # Every still-open matching tracker independently retains its
             # applicable prerequisites, irrespective of physical duplication.
@@ -2605,13 +2652,26 @@ class NativeWorkWriter:
                             )
                         )
                         if result.status != "observed":
-                            return result
+                            return with_completed_effects(result, completed)
+                        completed += _completed_mutation(result, prerequisite=prerequisite)
                         if result.technical_mutation is not None:
                             affected = result.technical_mutation
             for dependent in decision.dependents:
-                current = declared_blockers(
-                    selected.repository, dependent, self.reader.comments(dependent)
-                )
+                self._read_phase("precondition")
+                try:
+                    current = declared_blockers(
+                        selected.repository, dependent, self.reader.comments(dependent)
+                    )
+                except (OSError, ValueError):
+                    return with_completed_effects(
+                        self._not_entered(
+                            NativeWriteResult("unknown"),
+                            "add_comment_to_issue",
+                            {"repository_full_name": selected.repository, "pr_number": dependent},
+                            selected,
+                        ),
+                        completed,
+                    )
                 if matches.intersection(current):
                     continue
                 relation = proposed.get(dependent)
@@ -2620,10 +2680,19 @@ class NativeWorkWriter:
                         dependent, identity, decision.outcome, decision.reference
                     )
                 if relation is None or relation.prerequisite not in matches:
-                    return NativeWriteResult("held")
+                    return with_completed_effects(
+                        self._not_entered(
+                            NativeWriteResult("held"),
+                            "add_comment_to_issue",
+                            {"repository_full_name": selected.repository, "pr_number": dependent},
+                            selected,
+                        ),
+                        completed,
+                    )
                 result = add_edge(relation)
                 if result.status != "observed":
-                    return result
+                    return with_completed_effects(result, completed)
+                completed += _completed_mutation(result, prerequisite=relation.prerequisite)
                 if result.technical_mutation is not None:
                     affected = result.technical_mutation
             # Reconstruct effective suffix from current evidence, rather than
@@ -2637,15 +2706,15 @@ class NativeWorkWriter:
             if actual.status != "observed" or missing_followup_edges(
                 decision, actual, rows, declarations
             ):
-                result = NativeWriteResult("unknown")
-            else:
-                result = replace(
-                    found, identity=actual.matches[0] if len(actual.matches) == 1 else None
-                )
-            return self._with_mutation(result, affected) if affected is not None else result
+                return with_completed_effects(NativeWriteResult("unknown"), completed)
+            result = replace(
+                found, identity=actual.matches[0] if len(actual.matches) == 1 else None
+            )
+            if affected is not None:
+                result = self._with_mutation(result, affected)
+            return with_completed_effects(result, completed)
         except (ValueError, OSError, KeyError):
-            result = NativeWriteResult("unknown")
-            return self._with_mutation(result, affected) if affected is not None else result
+            return with_completed_effects(NativeWriteResult("unknown"), completed)
 
     @_scoped_write
     def create_idle_intake(
@@ -3089,6 +3158,7 @@ class NativeWorkWriter:
                 gov, number, dependent_source=(row, facts), observed_comments=comments
             ) and self._required_followups_complete(gov, number, observed_comments=comments)
 
+        completed: tuple[dict[str, object], ...] = ()
         with invocation_reads(self.reader):
             try:
                 source = self._source(selected, allow_closed=True)
@@ -3131,6 +3201,7 @@ class NativeWorkWriter:
                         proof = self.evidence(selected, body)
                 if proof.status != "observed" or type(proof.identity) is not int:
                     return NativeWriteResult("held") if proof.status == "absent" else proof
+                completed += _completed_mutation(proof)
                 decision_id = proof.identity
 
                 def observe_pr(
@@ -3151,13 +3222,28 @@ class NativeWorkWriter:
                     )
 
                 if pr_number is not None:
-                    observed = observe_pr(source)
+                    self._read_phase("precondition")
+                    try:
+                        observed = observe_pr(source)
+                    except (OSError, ValueError):
+                        observed = NativeWriteResult("unknown")
                     if observed.status == "absent":
                         observed = self.withdraw_rejected_candidate(
                             selected, decision_id=decision_id, disposition=disposition
                         )
                     if observed.status != "observed":
-                        return observed
+                        if observed.technical_mutation is None:
+                            observed = self._not_entered(
+                                observed,
+                                "update_pull_request",
+                                {
+                                    "repository_full_name": selected.repository,
+                                    "pr_number": pr_number,
+                                },
+                                selected,
+                            )
+                        return with_completed_effects(observed, completed)
+                    completed += _completed_mutation(observed)
 
                 def from_source(
                     current: tuple[CurrentGovernance, Native, CurrentEvidence],
@@ -3198,8 +3284,8 @@ class NativeWorkWriter:
                     )
 
                 if row.get("state") == "closed":
-                    return from_source(source)
-                return self._perform(
+                    return with_completed_effects(from_source(source), completed)
+                result = self._perform(
                     selected,
                     "update_issue",
                     close_params,
@@ -3209,8 +3295,9 @@ class NativeWorkWriter:
                     expected_base=selected.revision,
                     observe_source=from_source,
                 )
+                return with_completed_effects(result, completed)
             except (OSError, ValueError):
-                return NativeWriteResult("unknown")
+                return with_completed_effects(NativeWriteResult("unknown"), completed)
 
     @_scoped_write
     def close_nonformal(self, selected: WorkSelection, disposition: str) -> NativeWriteResult:

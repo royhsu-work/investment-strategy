@@ -132,7 +132,21 @@ def test_required_follow_up_recovers_partial_effects_from_same_decision() -> Non
     assert first.status != "observed"
     # No result receipt is retained. Fresh native state contains the decision only.
     repo.fail_dependency_once = True
-    _lead(repo).required_tracker(title=TITLE, body=body)
+    interrupted = _lead(repo).required_tracker(title=TITLE, body=body)
+    assert interrupted.status != "observed"
+    assert interrupted.technical_mutation is not None
+    assert interrupted.technical_mutation.operation == "add_comment_to_issue"
+    assert "pr_number=2" in interrupted.technical_mutation.target
+    assert {"operation": "create_issue", "identity": 5} in interrupted.completed_effects
+    assert {
+        "operation": "add_comment_to_issue",
+        "identity": 5,
+        "prerequisite": 4,
+    } in interrupted.completed_effects
+    assert not any(
+        item.operation == "create_issue" and item.outcome == "complete"
+        for item in interrupted.diagnostics
+    )
     assert len(_writes(repo, "create_issue")) == 2
     assert repo.issue(5) is not None
     # Another independent owner added an edge after the interrupted operation.

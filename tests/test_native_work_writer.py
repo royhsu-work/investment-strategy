@@ -1255,3 +1255,74 @@ def test_native_wake_callback_failure_and_exact_second_page_are_attributed() -> 
     assert ("retry-after", "16") in attempt.headers
     assert ("x-github-request-id", "fixture:403") in attempt.headers
     assert "unexposed" not in repr(asdict(diagnostic))
+
+
+def test_http_error_metadata_is_classified_at_read_and_write_callback_boundary() -> None:
+    from email.message import Message
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader
+
+    calls: list[str] = []
+    waits: list[float] = []
+
+    def error(url: str) -> HTTPError:
+        headers = Message()
+        headers["Retry-After"] = "2"
+        headers["X-RateLimit-Remaining"] = "10"
+        headers["X-GitHub-Request-Id"] = "fixture:http-403"
+        headers["Authorization"] = "never-retain"
+        return HTTPError(
+            url,
+            403,
+            "denied",
+            headers,
+            BytesIO(b'{"message":"You have exceeded a secondary rate limit","secret":"hidden"}'),
+        )
+
+    def get(url: str) -> Mapping[str, object]:
+        calls.append(url)
+        if len(calls) == 1:
+            raise error(url)
+        return {"isError": False, "structuredContent": {"url": url, "content": '{"number":1}'}}
+
+    reader = ConnectorCurrentReader(
+        REPO,
+        BASE,
+        get,
+        lambda *_: CurrentEvidence(True, "src", None),
+        lambda _: False,
+        wait=waits.append,
+    )
+    assert reader.issue(1) == {"number": 1}
+    (diagnostic,) = reader.diagnostics
+    assert diagnostic.retry == "recovered" and diagnostic.waited == 2
+    attempt = diagnostic.attempts[0]
+    assert attempt.status == 403 and attempt.kind == "secondary-limit"
+    assert attempt.body == "You have exceeded a secondary rate limit"
+    assert set(attempt.headers) == {
+        ("retry-after", "2"),
+        ("x-ratelimit-remaining", "10"),
+        ("x-github-request-id", "fixture:http-403"),
+    }
+    assert len(calls) == 2 and waits == [2]
+    assert "hidden" not in repr(diagnostic) and "never-retain" not in repr(diagnostic)
+
+    repo = NativeRepository()
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None
+    mutations: list[str] = []
+
+    def execute(operation: str, params: dict[str, object]) -> Mapping[str, object]:
+        mutations.append(operation)
+        raise error("https://api.github.com/repos/" + REPO + "/issues/1/comments")
+
+    writer = NativeWorkWriter(repo, execute, lambda *_: True)
+    result = writer.evidence(selected, "Current approved material")
+    current = result.technical_mutation
+    assert result.status == "absent" and current is not None and current.entered is True
+    assert current.kind == "secondary-limit" and current.response_present is True
+    assert current.attempts[0] == attempt
+    assert mutations == ["add_comment_to_issue"] and waits == [2]
+    assert len(result.diagnostics) == 1

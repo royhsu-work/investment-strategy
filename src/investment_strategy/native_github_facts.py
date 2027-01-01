@@ -49,6 +49,7 @@ class ConnectorObservation:
     entered: bool | None = None
     response_present: bool | None = None
     phase: str = "read"
+    preceding_observations: int | None = None  # local chronological insertion point
 
     @property
     def kind(self) -> str | None:
@@ -88,17 +89,28 @@ def connector_read_target(url: str) -> str:
     return path + (separator + "&".join(safe) if separator else "")
 
 
-def connector_attempt(response: Mapping[str, object] | None, kind: str | None) -> ConnectorAttempt:
+def connector_attempt(
+    response: Mapping[str, object] | HTTPError | None, kind: str | None
+) -> ConnectorAttempt:
     """Retain only validated metadata and exact known-safe diagnostic messages."""
     if response is None:
         return ConnectorAttempt(kind)
-    nested = response.get("structuredContent")
-    fields = {**response, **nested} if isinstance(nested, Mapping) else response
-    status = fields.get("status", fields.get("status_code"))
-    raw = fields.get("headers")
+    status: object
+    raw: object
+    body: object
+    if isinstance(response, HTTPError):
+        status = response.code
+        raw = response.headers
+        body = _github_error_message(response, preserve_case=True)
+    else:
+        nested = response.get("structuredContent")
+        fields = {**response, **nested} if isinstance(nested, Mapping) else response
+        status = fields.get("status", fields.get("status_code"))
+        raw = fields.get("headers")
+        body = fields.get("body")
     headers: list[tuple[str, str]] = []
     headers_truncated = False
-    if isinstance(raw, Mapping):
+    if isinstance(raw, (Mapping, Message)):
         for key, value in raw.items():
             if not isinstance(key, str) or not isinstance(value, str):
                 continue
@@ -121,8 +133,7 @@ def connector_attempt(response: Mapping[str, object] | None, kind: str | None) -
                     headers.append((name, value))
                 else:
                     headers_truncated = True
-    body_available = fields.get("body") is not None
-    body = fields.get("body")
+    body_available = body is not None
     if isinstance(body, Mapping):
         body = body.get("message")
     elif isinstance(body, str) and len(body) <= _GITHUB_ERROR_PREVIEW_BYTES:
@@ -188,7 +199,7 @@ def _github_retry_after(value: str | None, now: float) -> float | None:
     return None
 
 
-def _github_error_message(error: HTTPError) -> str | None:
+def _github_error_message(error: HTTPError, *, preserve_case: bool = False) -> str | None:
     """Recognize an empty or complete bounded body without consuming the original fp."""
     try:
         body = error.fp
@@ -223,7 +234,7 @@ def _github_error_message(error: HTTPError) -> str | None:
     if not isinstance(document, Mapping):
         return None
     message = document.get("message", "")
-    return message.casefold() if isinstance(message, str) else None
+    return (message if preserve_case else message.casefold()) if isinstance(message, str) else None
 
 
 def _github_rate_delay(

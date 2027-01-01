@@ -602,12 +602,14 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         assert any(effect["operation"] == "create_blob" for effect in saved.completed_effects)
         if ref_unknown:
             assert saved.status == "unknown"
-            assert any(
-                item.operation == "GET"
+            suffix = [
+                item
+                for item in saved.diagnostics
+                if item.operation == "GET"
                 and item.phase == "postcondition"
                 and "/branches?" in item.target
-                for item in saved.diagnostics
-            )
+            ]
+            assert suffix and saved.diagnostics.index(current) < saved.diagnostics.index(suffix[0])
             assert git("rev-parse", f"refs/heads/{branch}") != head
             return
     if denied:
