@@ -89,10 +89,6 @@ openspec archive <change> --yes
 
 Pinned OpenSpec CLI 在本 repository 已觀察到：建立新的 canonical capability 時，archive 可能以 generated `Purpose: TBD ...` 取代 delta spec 已核准的 Purpose。Repository archive workflow 因此在 archive 前 snapshot Purpose contract，archive 後只針對已知 generated placeholder 做 deterministic preservation：new capability 的 canonical Purpose 必須精確等於 approved delta Purpose；existing canonical capability 的 Purpose 必須保持不變。未知 Purpose transformation、缺失／空白／重複／placeholder delta Purpose，或不符合預期 canonical section shape 都會 fail loudly，且不 push archive branch。這是 pinned CLI compatibility guard，不改寫 Requirements / Scenarios。
 
-### Archive automation orientation
-
-Merged-PR archive classifier 是 repository automation 的 project-level 行為摘要，不是 Scheduled-Agent routing authority。Implementation branch 使用 `agent/<change>` branch convention，但 normal archive routing 不依賴 branch name。Classifier 在 triggering merge snapshot 上依 merged PR changed files 與 active OpenSpec state 判斷 candidate：0 個 active candidate 或 incomplete change 為 successful no-op，`>1 active touched` fail ambiguous；`Complete` 是 repository-level implementation completion signal。Normal automatic path 只接受 same-repository PR；fork candidate fail `unsupported automatic source`。Explicit recovery 使用 `openspec-archive-recovery`，`workflow_dispatch` 保留為 recovery / migration fallback。Archive request path 使用 application-owned `workflow_dispatch` actuator，帶有 exact Change/Issue/revision/request_key inputs；不假設由 GITHUB_TOKEN 寫入的 issue-comment 會再次觸發 workflow。仍使用 bounded daily control transport 與 non-cancelling concurrency group (`cancel-in-progress: false`)，保留 in-flight request/run/result chain，不把 concurrency 或 archive Issue 當作 lifecycle state / response mailbox；`workflow_dispatch` 也保留給 recovery / migration fallback，詳細 deterministic archive mechanics 以 `.github/workflows/openspec-archive.yml` 與其 tests 為準。
-
 ## Architecture
 
 ```text
