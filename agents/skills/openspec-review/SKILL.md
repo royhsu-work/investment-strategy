@@ -8,9 +8,8 @@ description: Reviewer procedure for independent exact-revision OpenSpec semantic
 Use when the current-work chooser selects independent semantic assessment of this Change.
 
 When openspec/config.yaml declares schema: spec-driven, load
-agents/skills/skill-creator/SKILL.md, agents/skills/skill-creator/references/repository-governance.md,
-and agents/skills/openspec-semantic-adapter.md as procedural input. None of these resources is
-runtime authority; Reviewer independence remains with default-branch governance.
+agents/skills/openspec-semantic-adapter.md as procedural input. This resource is not runtime
+authority; Reviewer independence remains with default-branch governance.
 
 Fresh-read the current default branch, Issue/Change/PR, exact proposed revision, canonical specs,
 design, tasks, Human input, and exact-R validation. The semantic baseline B is the exact baseline, and the reviewed
