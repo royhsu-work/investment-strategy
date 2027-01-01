@@ -26,6 +26,8 @@ from investment_strategy.workflow_dispatch import (
     DependencyOutcome,
     EnumerationEvidence,
     Native,
+    NativeReadAttempt,
+    NativeReadDiagnostic,
     NativeReader,
     ObservationProvenance,
     WakeResult,
@@ -79,6 +81,69 @@ def connector_failure(response: Native, attempt: int = 0) -> tuple[str, float | 
     )
     kind, delay, _, _ = _github_rate_delay(err, attempt)
     return kind, delay
+
+
+def _read_attempt(response: Native, kind: str, attempt: int) -> NativeReadAttempt:
+    nested = response.get("structuredContent")
+    fields = {**response, **nested} if isinstance(nested, Mapping) else response
+    value = fields.get("status", fields.get("status_code"))
+    status = value if type(value) is int else None
+    raw = fields.get("headers")
+    headers: list[tuple[str, str]] = []
+    if isinstance(raw, Mapping):
+        for key, val in raw.items():
+            if not isinstance(key, str) or not isinstance(val, str):
+                continue
+            name = key.lower()
+            if (
+                name == "x-github-request-id"
+                and re.fullmatch(r"[A-Fa-f0-9:]{1,100}", val)
+                or name
+                in (
+                    "x-ratelimit-limit",
+                    "x-ratelimit-remaining",
+                    "x-ratelimit-reset",
+                    "x-ratelimit-used",
+                )
+                and re.fullmatch(r"[0-9]{1,20}", val)
+                or name == "retry-after"
+                and re.fullmatch(
+                    r"(?:[0-9]{1,20}|[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} "
+                    r"[0-9]{2}:[0-9]{2}:[0-9]{2} GMT)",
+                    val,
+                )
+            ):
+                headers.append((name, val))
+    body = fields.get("body")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = None
+    message = body.get("message") if isinstance(body, Mapping) else None
+    # Only recognized fixed provider messages are safe to expose. Do not
+    # serialize arbitrary error payloads, credentials or request contents.
+    safe_message = None
+    if isinstance(message, str):
+        for prefix in (
+            "Resource not accessible by integration",
+            "Resource not accessible by personal access token",
+            "Bad credentials",
+            "Must have admin rights",
+            "Branch protection",
+            "Protected branch",
+            "Repository rule violation",
+            "You have exceeded a secondary rate limit",
+            "API rate limit exceeded",
+            "Service unavailable",
+            "Temporarily unavailable",
+        ):
+            if message.casefold().startswith(prefix.casefold()):
+                safe_message = message[: len(prefix)]
+                if len(message) > len(prefix):
+                    safe_message += " [remainder redacted]"
+                break
+    return NativeReadAttempt(attempt, kind, status, tuple(headers), safe_message)
 
 
 class ConnectorReadUnavailable(ValueError):
@@ -153,6 +218,9 @@ class ConnectorCurrentReader:
         self._dependency_sources = dependency_sources
         self.root = f"https://api.github.com/repos/{repository}"
         self.errors: list[tuple[str, Native]] = []
+        self.read_diagnostics: list[NativeReadDiagnostic] = []
+        self.read_context: tuple[str, str | None] = ("selection", None)
+        self._latest_read: tuple[str, int, float, int | None, Native] | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
@@ -269,8 +337,27 @@ class ConnectorCurrentReader:
             self._settled_reviews[key] = result
         return result
 
+    def _record_read(
+        self,
+        url: str,
+        kind: str,
+        attempts: int,
+        outcome: str,
+        waited: float,
+        failures: tuple[NativeReadAttempt, ...],
+        observed: NativeReadAttempt | None = None,
+    ) -> int:
+        phase, operation = self.read_context
+        diagnostic = NativeReadDiagnostic(
+            url, kind, attempts, outcome, waited, phase, operation, failures, observed
+        )
+        self.read_diagnostics.append(diagnostic)
+        return len(self.read_diagnostics) - 1
+
     def _text(self, url: str) -> str:
         waited = 0.0
+        failures: list[NativeReadAttempt] = []
+        self._latest_read = None
         for attempt in range(3):
             response = self._get(url)
             structured = response.get("structuredContent")
@@ -279,16 +366,66 @@ class ConnectorCurrentReader:
                 and isinstance(structured, Mapping)
                 and structured.get("url") == url
                 and isinstance(content := structured.get("content"), str)
-                and response.get("truncated") is not True
+                and (response.get("truncated") is None or response.get("truncated") is False)
+                and (structured.get("truncated") is None or structured.get("truncated") is False)
             ):
+                index = None
+                if failures:
+                    index = self._record_read(
+                        url, failures[-1].kind, attempt + 1, "recovered", waited, tuple(failures)
+                    )
+                # Downstream JSON, identity and pagination validation can
+                # invalidate this same acquisition without inventing another read.
+                self._latest_read = (url, attempt + 1, waited, index, response)
                 return content
             self.errors.append((url, response))
-            _, delay = connector_failure(response, attempt)
+            if response.get("isError") is not True:
+                self._record_read(
+                    url,
+                    "invalid-evidence",
+                    attempt + 1,
+                    "invalid-evidence",
+                    waited,
+                    tuple(failures),
+                    _read_attempt(response, "invalid-evidence", attempt + 1),
+                )
+                raise ConnectorReadUnavailable(url)
+            kind, delay = connector_failure(response, attempt)
+            failures.append(_read_attempt(response, kind, attempt + 1))
             if attempt >= 2 or delay is None or delay > _GITHUB_GET_WAIT_BUDGET - waited:
+                outcome = (
+                    "not-retried"
+                    if delay is None
+                    else "exhausted"
+                    if attempt >= 2
+                    else "budget-stopped"
+                )
+                self._record_read(url, kind, attempt + 1, outcome, waited, tuple(failures))
                 break
             self._wait(delay)
             waited += delay
         raise ConnectorReadUnavailable(url)
+
+    def _invalid(self, path: str) -> ConnectorReadUnavailable:
+        url = path if path.startswith("https://") else self.root + path
+        latest = self._latest_read
+        self._latest_read = None
+        if latest is not None and latest[0] == url:
+            _, attempts, waited, index, response = latest
+            malformed = _read_attempt(response, "invalid-evidence", attempts)
+            if index is not None:
+                self.read_diagnostics[index] = replace(
+                    self.read_diagnostics[index],
+                    kind="invalid-evidence",
+                    outcome="invalid-evidence",
+                    malformed_response=malformed,
+                )
+                return ConnectorReadUnavailable(url)
+            self._record_read(
+                url, "invalid-evidence", attempts, "invalid-evidence", waited, (), malformed
+            )
+        # Only an actual latest acquisition can support an attributed diagnostic.
+        return ConnectorReadUnavailable(url)
 
     def _native(self, path: str) -> object:
         url = self.root + path
@@ -305,30 +442,38 @@ class ConnectorCurrentReader:
         try:
             return json.loads(content, object_pairs_hook=unique)
         except ValueError as exc:
-            raise ConnectorReadUnavailable(url) from exc
+            raise self._invalid(url) from exc
 
     def read_object(self, path: str) -> Native:
         """Read exact native domain evidence with the same Connector owner."""
+        self._latest_read = None
         if self._objects is not None and path in self._objects:
             return self._objects[path]
         value = self._native(path)
         if not isinstance(value, Mapping):
-            raise ConnectorReadUnavailable(path)
+            raise self._invalid(path)
         result = cast(Native, value)
-        if self._objects is not None:
-            oid = re.fullmatch(r"/git/(?:commits|trees)/([0-9a-f]{40})(?:\?recursive=1)?", path)
-            comparison = re.fullmatch(r"/compare/([0-9a-f]{40})\.\.\.[0-9a-f]{40}", path)
-            if (
-                oid
-                and result.get("sha") == oid[1]
-                and result.get("truncated") is not True
-                or (
-                    comparison
-                    and isinstance(base := result.get("base_commit"), Mapping)
-                    and base.get("sha") == comparison[1]
-                )
-            ):
-                self._objects[path] = result
+        oid = re.fullmatch(r"/git/(?:commits|trees|blobs)/([0-9a-f]{40})(?:\?recursive=1)?", path)
+        comparison = re.fullmatch(r"/compare/([0-9a-f]{40})\.\.\.[0-9a-f]{40}", path)
+        if oid and (
+            result.get("sha") != oid[1]
+            or result.get("truncated") is True
+            or path.startswith("/git/trees/")
+            and result.get("truncated") is not False
+        ):
+            raise self._invalid(path)
+        if comparison and (
+            not isinstance(base := result.get("base_commit"), Mapping)
+            or base.get("sha") != comparison[1]
+        ):
+            raise self._invalid(path)
+        issue = re.fullmatch(r"/issues/([1-9][0-9]*)", path)
+        if issue and (
+            type(result.get("number")) is not int or result.get("number") != int(issue[1])
+        ):
+            raise self._invalid(path)
+        if self._objects is not None and (oid and not path.startswith("/git/blobs/") or comparison):
+            self._objects[path] = result
         return result
 
     def _paged(self, path: str, identity: str) -> tuple[Native, ...]:
@@ -336,12 +481,13 @@ class ConnectorCurrentReader:
         seen: set[int | str] = set()
         page = 1
         while True:
-            value = self._native(f"{path}per_page=100&page={page}")
+            page_path = f"{path}per_page=100&page={page}"
+            value = self._native(page_path)
             if not isinstance(value, list) or len(value) > 100:
-                raise ConnectorReadUnavailable(path)
+                raise self._invalid(page_path)
             for row in value:
                 if not isinstance(row, Mapping):
-                    raise ConnectorReadUnavailable(path)
+                    raise self._invalid(page_path)
                 number = row.get(identity)
                 if identity in ("name", "sha"):
                     if (
@@ -350,9 +496,9 @@ class ConnectorCurrentReader:
                         or number in seen
                         or (identity == "sha" and re.fullmatch(r"[0-9a-f]{40}", number) is None)
                     ):
-                        raise ConnectorReadUnavailable(path)
+                        raise self._invalid(page_path)
                 elif type(number) is not int or number <= 0 or number in seen:
-                    raise ConnectorReadUnavailable(path)
+                    raise self._invalid(page_path)
                 rows.append(cast(Native, row))
                 seen.add(cast(int | str, number))
             if len(value) < 100:
@@ -371,7 +517,7 @@ class ConnectorCurrentReader:
             or not branch
             or branch.startswith("refs/")
         ):
-            raise ConnectorReadUnavailable(self.root)
+            raise self._invalid(self.root)
         ref = self.read_object(f"/git/ref/heads/{branch}")
         revision = ref.get("object")
         sha = revision.get("sha") if isinstance(revision, Mapping) else None
@@ -380,11 +526,12 @@ class ConnectorCurrentReader:
             or not isinstance(sha, str)
             or re.fullmatch(r"[0-9a-f]{40}", sha) is None
         ):
-            raise ConnectorReadUnavailable(self.root)
+            raise self._invalid(f"/git/ref/heads/{branch}")
         return branch, sha
 
     def _source(self, revision: str, path: str) -> str:
         key = (revision, path)
+        self._latest_read = None
         if self._sources is not None and key in self._sources:
             return self._sources[key]
         value = self._text(f"https://github.com/{self.repository}/blob/{revision}/{path}")
@@ -402,7 +549,8 @@ class ConnectorCurrentReader:
             or not path
             or any(part in ("", ".", "..") for part in path.split("/"))
         ):
-            raise ConnectorReadUnavailable(path)
+            self._latest_read = None
+            raise ConnectorReadUnavailable("invalid local source identity")
         return self._source(revision, path)
 
     def governance(self) -> CurrentGovernance:
@@ -440,7 +588,7 @@ class ConnectorCurrentReader:
             facts = qualify_current_native_target(self, issue, facts, gov=gov)
             number = issue.get("number")
             if type(number) is not int:
-                raise ConnectorReadUnavailable("issue identity")
+                raise self._invalid("/issues")
             # Actual native observations must qualify the affected target for
             # both selection and later writes. A formerly selected PR can
             # move or become unobservable before a write, even when a trusted
@@ -601,7 +749,7 @@ class ConnectorCurrentReader:
         # this invocation lacks current authority, not a second winner.
         _, current = self._pin()
         if current != revision or revision != self.source_revision:
-            raise ConnectorReadUnavailable(self.root)
+            raise ConnectorReadUnavailable("current governance revision changed")
         return (
             self._source(revision, f"agents/roles/{role}.md"),
             self._source(revision, f"agents/skills/{skill}/SKILL.md"),
@@ -658,6 +806,7 @@ def run_normal_wake(
         dependency_sources=dependency_sources,
     )
     wake = manual_wake(message, reader)
+    wake = replace(wake, read_diagnostics=tuple(reader.read_diagnostics))
     if wake.reason not in ("selected", "idle") or wake.skill_context is None:
         return wake
 

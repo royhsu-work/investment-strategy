@@ -265,6 +265,51 @@ class WorkSelection:
 
 
 @dataclass(frozen=True)
+class NativeReadAttempt:
+    attempt: int
+    kind: str
+    status: int | None
+    headers: tuple[tuple[str, str], ...]
+    body_message: str | None
+
+
+@dataclass(frozen=True)
+class NativeReadDiagnostic:
+    """Attributable, bounded observation of a native read, separate from semantic results."""
+
+    url: str
+    kind: str
+    attempts: int
+    outcome: str
+    waited_seconds: float = 0.0
+    phase: str = "selection"
+    effect_operation: str | None = None
+    transport_failures: tuple[NativeReadAttempt, ...] = ()
+    malformed_response: NativeReadAttempt | None = None
+
+    @property
+    def last_evidence(self) -> NativeReadAttempt | None:
+        if self.malformed_response is not None:
+            return self.malformed_response
+        return self.transport_failures[-1] if self.transport_failures else None
+
+    @property
+    def status(self) -> int | None:
+        evidence = self.last_evidence
+        return evidence.status if evidence is not None else None
+
+    @property
+    def headers(self) -> tuple[tuple[str, str], ...]:
+        evidence = self.last_evidence
+        return evidence.headers if evidence is not None else ()
+
+    @property
+    def body_message(self) -> str | None:
+        evidence = self.last_evidence
+        return evidence.body_message if evidence is not None else None
+
+
+@dataclass(frozen=True)
 class WakeResult:
     selected: WorkSelection | None
     reason: Literal["selected", "blocked", "incomplete", "idle", "no-work"]
@@ -273,6 +318,7 @@ class WakeResult:
     validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
     review_context: CurrentReviewContext | None = None
     candidate_refusal: NativeWriteResult | None = None
+    read_diagnostics: tuple[NativeReadDiagnostic, ...] = ()
 
 
 def _valid_timestamp(value: str) -> bool:
