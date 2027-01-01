@@ -514,6 +514,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
     lead = LeadWork(writer, bound)
     files = tuple(NativeFileEdit(p, None, c) for p, c in changed.items())
     incomplete = lead.persist_candidate(
+        operation="feature",
         parent=base_sha,
         tree=head["tree"],
         files=files[:-1],
@@ -523,6 +524,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
     )
     assert incomplete.status == "held" and len(host.calls) == 2
     result = lead.persist_candidate(
+        operation="feature",
         parent=base_sha,
         tree=head["tree"],
         files=files,

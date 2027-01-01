@@ -50,6 +50,45 @@ def native_contains(reader: NativeResourceReader, base: str, descendant: str) ->
     )
 
 
+def native_preview_tree(
+    reader: NativeResourceReader,
+    pr: Mapping[str, object],
+    *,
+    base: str,
+    head: str,
+) -> str | None:
+    """Exact native preview, bound to the actual current head and base."""
+    preview = pr.get("merge_commit_sha")
+    if pr.get("mergeable") is not True or not isinstance(preview, str) or not _valid_sha(preview):
+        return None
+    commit = reader.read_object(f"/git/commits/{preview}")
+    raw = commit.get("tree")
+    tree = raw.get("sha") if isinstance(raw, Mapping) else None
+    if not isinstance(tree, str) or not exact_merge_commit_matches(
+        commit, revision=preview, default=base, head=head, tree=tree
+    ):
+        return None
+    return tree
+
+
+def current_integration_tree(
+    reader: NativeResourceReader,
+    pr: Mapping[str, object],
+    *,
+    base: str,
+    head: str,
+) -> str | None:
+    """Exact current clean combined tree; absent/contradictory evidence stays unknown."""
+    if pr.get("mergeable") is not True:
+        return None
+    try:
+        if native_contains(reader, base, head):
+            return current_commit_tree(reader, head)
+        return native_preview_tree(reader, pr, base=base, head=head)
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+
+
 def observed_merged_commit(
     reader: NativeResourceReader,
     pr: Mapping[str, object],
@@ -145,24 +184,13 @@ def observe_current_merge(
             or observe_native_branch(reader, selected.ref) != selected.head
         ):
             return NativeWriteResult("unknown")
-        if native_contains(reader, selected.base, selected.head):
-            if current_commit_tree(reader, selected.head) != intended_tree:
-                return NativeWriteResult("held")
-        else:
-            # Disjoint advancement is not automatically a conflict. Reuse
-            # native merge preview only with exact current two-parent geometry
-            # and the independently reviewed intended integration tree.
-            preview = pr.get("merge_commit_sha")
-            if not isinstance(preview, str) or not _valid_sha(preview):
-                return NativeWriteResult("unknown")
-            if not exact_merge_commit_matches(
-                reader.read_object(f"/git/commits/{preview}"),
-                revision=preview,
-                default=selected.base,
-                head=selected.head,
-                tree=intended_tree,
-            ):
-                return NativeWriteResult("held")
+        combined = current_integration_tree(reader, pr, base=selected.base, head=selected.head)
+        if combined is None:
+            return NativeWriteResult("unknown")
+        # Exact head gates cannot validate a different tree, even if an
+        # independent review named that preview. Correct the same Work first.
+        if combined != intended_tree or combined != current_commit_tree(reader, selected.head):
+            return NativeWriteResult("held")
         return NativeWriteResult("absent")
     except (ValueError, OSError, KeyError, TypeError):
         return NativeWriteResult("unknown")

@@ -920,9 +920,15 @@ def _needed_skill(facts: CurrentEvidence) -> tuple[str, str] | None:
         return None
     if facts.semantic_review_pass is False:
         return ("reviewer", "openspec-review") if facts.verification_pending is False else None
-    if facts.semantic_review_pass is None or facts.verification_pending is not False:
+    if facts.semantic_review_pass is None:
         return None
-    if facts.implementation_complete is False or facts.implementation_correction_required is True:
+    # Review qualification emits a correction fact only after applicable
+    # semantic PASS and Strict. Old-head Quality pending must not starve it.
+    if facts.implementation_correction_required is True:
+        return ("executor", "implementation")
+    if facts.verification_pending is not False:
+        return None
+    if facts.implementation_complete is False:
         return ("executor", "implementation")
     if (
         facts.implementation_complete is None

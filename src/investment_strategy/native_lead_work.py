@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import quote
 
 import yaml
@@ -664,6 +664,7 @@ class LeadWork:
         message: str,
         title: str,
         body: str,
+        operation: Literal["feature", "integrate"],
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
         """Persist authored exact artifact bytes and native linked Draft.
@@ -709,6 +710,7 @@ class LeadWork:
             tree=tree,
             files=files,
             message=message,
+            operation=operation,
             integration=integration,
         )
         if saved.status != "observed" or not isinstance(saved.identity, str):

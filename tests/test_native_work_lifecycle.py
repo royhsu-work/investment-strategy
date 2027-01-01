@@ -393,6 +393,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         missing_path = "openspec/changes/candidate/proposal.md"
         writes = len(host.calls)
         incomplete = LeadWork(writer, bound).persist_candidate(
+            operation="feature",
             parent=initial,
             tree=proposal_tree,
             files=tuple(edit for edit in edits if edit.path != missing_path),
@@ -408,6 +409,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         # ref creation cannot erase that observed earlier immutable effect.
         host.deny_ref = True
         denied = LeadWork(writer, bound).persist_candidate(
+            operation="feature",
             parent=initial,
             tree=proposal_tree,
             files=edits,
@@ -429,6 +431,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         refusal_observations.append(("primitive", asdict(denied)["observation"]))
 
         saved = LeadWork(writer, bound).persist_candidate(
+            operation="feature",
             parent=initial,
             tree=proposal_tree,
             files=tuple(NativeFileEdit(p, None, c) for p, c in proposal.items()),
@@ -453,6 +456,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         intended = tree(dict(proposal_files, **{path: desired}))
         writes = len(host.calls)
         refused = LeadWork(w, s).persist_candidate(
+            operation="feature",
             parent=proposal_head,
             tree=intended,
             files=(NativeFileEdit(path, expected, desired),),

@@ -37,7 +37,11 @@ description: Author or materially correct complete OpenSpec meaning on the same 
    unprotected withdrawal holds that operation. Do not reuse rejected material or start replacement
    until actual qualified withdrawal is established.
 5. Save the exact complete artifact bytes through `LeadWork.persist_candidate`, using exact
-   parent/tree/file preimages and the existing narrow writer. It observes actual native ref/PR
+   parent/tree/file preimages and the existing narrow writer. Explicitly pass
+   `operation="feature"` for local authoring against the feature parent or
+   `operation="integrate"` for current-base integration using qualified combined-tree
+   preimages; only qualified conflict/partial-replacement integration needs a resolution
+   descriptor. It observes actual native ref/PR
    and preserves an existing equivalent target; unavailable or conflicting effects isolate that
    work. No separate message mailbox or plan, no force, and no assumption of live safe ref mutation
    without qualified primitive/exclusion. A saved native candidate is not semantic acceptance.

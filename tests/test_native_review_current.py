@@ -41,6 +41,7 @@ class Host(NativeRepository):
         self.strict = "pass"
         self.quality = "pass"
         self.draft = False
+        self.merge_preview: str | None = None
         self.reviews: tuple[ReviewSource, ...] = ()
         self.corrections: tuple[CorrectionSource, ...] = ()
         self.root = f"https://api.github.com/repos/{REPO}"
@@ -71,6 +72,7 @@ class Host(NativeRepository):
             pr["base"] = {"ref": "main", "sha": self.base, "repo": {"full_name": REPO}}
             pr["draft"] = self.draft
             pr["mergeable"] = True
+            pr["merge_commit_sha"] = self.merge_preview
             return pr
         if path.startswith("/compare/"):
             left, right = path.removeprefix("/compare/").split("...")
@@ -1014,16 +1016,36 @@ def test_semantic_review_remains_applicable_after_unrelated_base_and_head_change
     # The prior semantic review concerned the same Change before a native
     # default-branch update. Exact implementation acceptance must be fresh.
     host.base = _unrelated_base(host)
-    selected = manual_wake("manual", host.reader()).selected
-    assert selected and selected.skill == "implementation-review"
+    host.merge_preview = _with_git_file(
+        host, "preview", "material", "README.md", _UNRELATED_DOC, parents=(host.base, host.head)
+    )
+    reader = host.reader()
+    selected = manual_wake("manual", reader).selected
+    assert selected and selected.skill == "implementation"
     assert host.reader().evidence(host.rows[0]).semantic_review_pass is True
-    _with_git_file(
-        host, "integrated", "material", "README.md", _UNRELATED_DOC, parents=(host.base, host.head)
+    prior_head = host.head
+    integrated = _with_git_file(
+        host, "integrated", "material", "README.md", _UNRELATED_DOC, parents=(prior_head, host.base)
     )
     integrated_tree = host.data["integrated"]["tree"]
+    writer = NativeWorkWriter(
+        reader, host.execute, lambda *_: host.authorized, ref_update_protected=lambda *_: True
+    )
+    assert (
+        writer.save_candidate(
+            selected, parent=prior_head, tree=integrated_tree, commit=integrated
+        ).status
+        == "observed"
+    )
     host.reviews += (
         _native_history(
-            host, replace(implementation, base=host.base, integration_tree=integrated_tree)
+            host,
+            replace(
+                implementation,
+                base=host.base,
+                revision=integrated,
+                integration_tree=integrated_tree,
+            ),
         ),
     )
     host.quality = "pending"
@@ -1048,8 +1070,12 @@ def test_semantic_review_remains_applicable_after_unrelated_base_and_head_change
     host.reviews = (_native_history(host, semantic),)
     host.head = host.data["checked"]["sha"]
     host.base = _unrelated_base(host)
+    host.merge_preview = _with_git_file(
+        host, "preview", "checked", "README.md", _UNRELATED_DOC, parents=(host.base, host.head)
+    )
     selected = manual_wake("manual", host.reader()).selected
-    assert selected and selected.skill == "implementation-review"
+    assert selected and selected.skill == "implementation"
+    assert host.reader().evidence(host.rows[0]).semantic_review_pass is True
 
 
 def test_stale_head_cannot_hide_current_base_semantic_context_change() -> None:
@@ -1130,7 +1156,21 @@ def test_inherited_semantic_finding_can_receive_current_lead_correction() -> Non
 def test_inherited_semantic_evidence_cannot_bypass_missing_applicable_review() -> None:
     host, implementation = _current_review_host()
     previously_approved = host.reviews[0]
-    host.base = _unrelated_base(host)
+    # A genuinely divergent current base introduces an identical existing
+    # feature blob. Native combined tree equals the tested head tree, but
+    # previous review applicability must still be determined independently.
+    path = "src/sample.py"
+    host.base = _with_git_file(
+        host, "same_tree_base", "base", path, host.blobs[host.data["material"]["files"][path]]
+    )
+    host.merge_preview = _with_git_snapshot(
+        host,
+        "same_tree_preview",
+        host.data["material"]["files"],
+        (host.base, host.head),
+        "Same-tree native preview",
+    )
+    assert host.data["same_tree_preview"]["tree"] == host.data["material"]["tree"]
     newer = _native_history(host, replace(previously_approved, evidence="Later independent review"))
     host.reviews += (newer,)
     row = host.comments(1)[-1]

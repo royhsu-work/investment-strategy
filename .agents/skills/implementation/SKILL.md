@@ -20,8 +20,12 @@ discriminating inputs before and after against the actual consulted source and r
 do not claim executable RED for a procedure evaluation. Ordinary wording-only edits do not need it.
 
 Use the existing `NativeWorkWriter.materialize_candidate` or `save_candidate` with authorized
-path/blob/current-SHA edits and exact candidate identity; use the test-only save boundary for test
-first. Read back the actual commit, ref and linked PR. Preserve durable partial work without treating
+path/blob/current-SHA edits and exact candidate identity. For materialization explicitly pass
+`operation="feature"` for an ordinary local edit against its feature parent; pass
+`operation="integrate"` for current-base integration correction against the qualified native
+combined tree. A resolution descriptor is required for qualified conflict resolution, not for
+clean integration, and must not accompany a feature edit. Use the test-only save boundary for
+test first. Read back the actual commit, ref and linked PR. Preserve durable partial work without treating
 a save, checkpoint, CI result or checkbox as completion or independent review. Unknown effects
 isolate the affected resource until readback proves actual effect or absence; no replay or write probe.
 
