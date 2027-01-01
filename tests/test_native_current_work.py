@@ -196,10 +196,33 @@ def test_closed_nonformal_research_is_not_formal_dependency_satisfaction() -> No
     repo.facts[3] = replace(repo.facts[3], native_pr=native)
     repo.facts[3] = replace(repo.facts[3], affected_resource_clear=None)
     assert manual_wake("wake", repo).reason == "blocked"
-    repo.facts[3] = replace(repo.facts[3], affected_resource_clear=True)
+    repo.facts[3] = replace(
+        repo.facts[3],
+        affected_resource_clear=True,
+        connector_failure={"operation": "GET", "path": "non-authority metadata"},
+    )
     result = manual_wake("wake", repo)
     assert result.selected is not None and result.selected.issue_number == 8
     assert repo.target_reads == [3, 3, 3]
+    # The exact shared relation caller now distinguishes a failed native
+    # lineage acquisition from an ordinary unmet dependency, without replay.
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorReadUnavailable
+
+    def unavailable(*_args: object) -> DependencyOutcome | None:
+        raise ConnectorReadUnavailable("canonical source", kind="access", attempts=1)
+
+    from unittest.mock import patch
+
+    with patch.object(repo, "dependency_outcome", side_effect=unavailable):
+        failed = manual_wake("wake", repo)
+    assert failed.reason == "blocked" and failed.selected is None
+    assert failed.connector_failure == {
+        "operation": "GET",
+        "path": "canonical source",
+        "kind": "access",
+        "attempts": 1,
+    }
+    assert repo.target_reads == [3, 3, 3, 3]
 
 
 def test_unrelated_eligible_work_survives_affected_unknown_and_cycle() -> None:
@@ -508,3 +531,82 @@ def test_stale_dependency_correction_preserves_first_independent_prerequisite() 
         result = manual_wake("wake", repo)
         assert result.selected is not None
         assert result.selected.issue_number == first
+
+
+def test_actual_wake_retains_only_affected_terminal_diagnostic() -> None:
+    import json
+
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader
+
+    root = f"https://api.github.com/repos/{REPO}"
+    raw = f"https://github.com/{REPO}/blob/{REV}"
+    for mode in ("evidence", "dependency", "alternate"):
+        observations: dict[str, object] = {
+            root: {"full_name": REPO, "default_branch": "main"},
+            root + "/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"sha": REV}},
+            raw + "/agents/AGENTS.md": "Current governance",
+            root + "/issues?state=open&sort=created&direction=asc&per_page=100&page=1": (
+                [issue(1), issue(2)] if mode == "alternate" else [issue(1)]
+            ),
+            root + "/issues/1/comments?per_page=100&page=1": (
+                [blocker(1, 1, "Blocked by: #3")] if mode == "dependency" else []
+            ),
+            root + "/issues/2/comments?per_page=100&page=1": [],
+            raw + "/agents/roles/lead.md": "Exact Lead",
+            raw + "/agents/skills/openspec-explore/SKILL.md": "Exact explore",
+        }
+        failed = root + (
+            "/issues/3" if mode == "dependency" else "/issues/1/comments?per_page=100&page=1"
+        )
+        calls: list[str] = []
+
+        def get(
+            url: str,
+            failed: str = failed,
+            observations: dict[str, object] = observations,
+            calls: list[str] = calls,
+        ) -> Mapping[str, object]:
+            calls.append(url)
+            if url == failed:
+                return {
+                    "isError": True,
+                    "status": 403,
+                    "body": {"message": "Resource not accessible by integration"},
+                    "headers": {"X-GitHub-Request-Id": "fixture:denied"},
+                }
+            value = observations[url]
+            return {
+                "isError": False,
+                "structuredContent": {
+                    "url": url,
+                    "content": value if isinstance(value, str) else json.dumps(value),
+                },
+            }
+
+        reader = ConnectorCurrentReader(
+            REPO,
+            REV,
+            get,
+            lambda row, _: CurrentEvidence(True, f"issue:{row['number']}", None),
+            lambda _: False,
+        )
+        wake = manual_wake("wake", reader)
+        assert calls.count(failed) == 1
+        assert sum("state=open" in url for url in calls) == 1
+        if mode == "alternate":
+            assert wake.selected is not None and wake.selected.issue_number == 2
+            assert wake.connector_failure is None
+        else:
+            assert wake.reason == "blocked" and wake.selected is None
+            assert wake.connector_failure == {
+                "operation": "GET",
+                "path": failed,
+                "kind": "access",
+                "response": {
+                    "status": 403,
+                    "body": {"message": "Resource not accessible by integration"},
+                    "headers": {"X-GitHub-Request-Id": "fixture:denied"},
+                },
+                "attempts": 1,
+                "disposition": "not-retryable",
+            }

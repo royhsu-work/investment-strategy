@@ -1405,3 +1405,37 @@ def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
         observed.append((settled, fulfilled))
     assert not host.calls
     assert observed == [(True, True), (False, False), (False, False)]
+
+    # A genuinely failed exact successor acquisition must reach the existing
+    # qualified dependency caller, rather than being erased as an ordinary None.
+    import pytest
+
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorReadUnavailable
+
+    failed_url = f"https://api.github.com/repos/{REPO}/issues/1"
+    reads: list[str] = []
+
+    def unavailable(url: str) -> Native:
+        reads.append(url)
+        if url == failed_url:
+            return {
+                "isError": True,
+                "status": 403,
+                "headers": {"X-GitHub-Request-Id": "successor:denied"},
+            }
+        return host.get(url)
+
+    current = ConnectorCurrentReader(
+        REPO,
+        host.base,
+        unavailable,
+        host.assess,
+        lambda _: False,
+        review_sources=host.source,
+        dependency_sources=lambda *_: source.body,
+    )
+    with pytest.raises(ConnectorReadUnavailable) as error:
+        current.dependency_outcome(binding, dependent, prerequisite, prior_facts)
+    assert error.value.diagnostic["path"] == failed_url
+    assert reads.count(failed_url) == 1
+    assert not host.calls

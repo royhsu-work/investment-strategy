@@ -1191,7 +1191,12 @@ def test_terminal_read_metadata_parity_and_elapsed_budget() -> None:
         ConnectorReadUnavailable,
     )
 
-    body = {"message": "You have exceeded a secondary rate limit"}
+    body = {
+        "message": (
+            "You have exceeded a secondary rate limit. "
+            "Please wait a few minutes before you try again."
+        )
+    }
     headers = {"Retry-After": "2", "X-GitHub-Request-Id": "request:42"}
     observed: list[Mapping[str, object]] = []
     for throws in (False, True):
@@ -1229,7 +1234,12 @@ def test_terminal_read_metadata_parity_and_elapsed_budget() -> None:
         assert len(calls) == 1 and not waits
     assert observed[0] == observed[1]
     assert observed[0]["attempts"] == 1 and observed[0]["disposition"] == "budget-limit"
-    assert observed[0]["response"] == {"status": 403, "headers": headers, "body": body}
+    assert observed[0]["response"] == {
+        "status": 403,
+        "headers": headers,
+        "body": {"message": "You have exceeded a secondary rate limit"},
+        "body_withheld": True,
+    }
 
 
 def test_malformed_second_page_preserves_exact_failed_acquisition() -> None:

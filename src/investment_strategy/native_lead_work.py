@@ -167,6 +167,7 @@ def qualify_current_native_target(
         observe_native_branch,
         qualified_owner_decision_source,
     )
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorReadUnavailable
 
     try:
         body = row.get("body")
@@ -191,7 +192,7 @@ def qualify_current_native_target(
             if links[0].startswith("#"):
                 if not links[0][1:].isdigit() or facts.source != f"issue:{links[0][1:]}":
                     return replace(facts, repository_source_qualified=False)
-                parent = reader.issue(int(links[0][1:]))
+                parent = reader.read_object(f"/issues/{links[0][1:]}")
                 if (
                     parent is None
                     or parent.get("number") != int(links[0][1:])
@@ -440,6 +441,8 @@ def qualify_current_native_target(
             native_ref_sha=head,
             merged=cast(bool, pr["merged"]),
         )
+    except ConnectorReadUnavailable as exc:
+        return replace(facts, identity_qualified=None, connector_failure=exc.diagnostic)
     except (ValueError, OSError):
         return replace(facts, identity_qualified=None)
 

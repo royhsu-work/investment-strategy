@@ -6,7 +6,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -130,6 +130,7 @@ class CurrentEvidence:
     # Exact refusal already qualified by the trusted host for this current Work.
     # This is diagnostic input, never eligibility or mutation authority.
     candidate_refusal: NativeWriteResult | None = None
+    connector_failure: Native | None = None
 
 
 @dataclass(frozen=True)
@@ -630,8 +631,12 @@ def qualified_dependency_completion(
     row: Native,
     facts: CurrentEvidence,
     number: int,
+    *,
+    preserve_failure: bool = False,
 ) -> bool:
     """Shared affected relation qualification for chooser and immediate writer."""
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorReadUnavailable
+
     try:
         dependent_number = dependent.get("number")
         if (
@@ -678,6 +683,10 @@ def qualified_dependency_completion(
             and outcome.disposition == "fulfilled"
             and bool(outcome.evidence)
         )
+    except ConnectorReadUnavailable:
+        if preserve_failure:
+            raise
+        return False
     except (ValueError, TypeError, KeyError, OSError):
         return False
 
@@ -949,6 +958,11 @@ def _needed_skill(facts: CurrentEvidence) -> tuple[str, str] | None:
 
 
 def choose_current_work(reader: NativeReader) -> WakeResult:
+    from investment_strategy.scheduled_agent_work_mode_wake import (
+        ConnectorCurrentReader,
+        ConnectorReadUnavailable,
+    )
+
     governance = reader.governance()
     if (
         governance.repository != "royhsu-work/investment-strategy"
@@ -982,7 +996,7 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         created_at[number] = datetime.fromisoformat(created.replace("Z", "+00:00"))
     open_facts: dict[int, CurrentEvidence] = {}
     declarations: dict[int, tuple[int | None, ...] | None] = {}
-    closed_targets: dict[int, tuple[Native, CurrentEvidence]] = {}
+    closed_targets: dict[int, tuple[Native | None, CurrentEvidence]] = {}
     declaration_sources: dict[int, Native | None] = {}
     followups: dict[int, tuple[RequiredDefer, ...]] = {}
     retiring: set[int] = set()
@@ -1016,6 +1030,9 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
                 if source is None
                 else parse_dependency_command(cast(str, source["body"]), number)
             )
+        except ConnectorReadUnavailable as exc:
+            open_facts[number] = replace(facts, connector_failure=exc.diagnostic)
+            declarations[number] = None
         except ValueError:
             declarations[number] = None
 
@@ -1044,7 +1061,18 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         if target is not None and target not in indexed
     }
     for number in sorted(targets):
-        target_row = reader.issue(number)
+        try:
+            target_row = (
+                reader.read_object(f"/issues/{number}")
+                if isinstance(reader, ConnectorCurrentReader)
+                else reader.issue(number)
+            )
+        except ConnectorReadUnavailable as exc:
+            closed_targets[number] = (
+                None,
+                CurrentEvidence(None, None, None, connector_failure=exc.diagnostic),
+            )
+            continue
         if target_row is None or not _native_issue_matches(governance, target_row, number):
             continue
         if target_row.get("state") == "open":
@@ -1059,16 +1087,24 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         if number is None or number not in closed_targets:
             return False
         target_row, target_facts = closed_targets[number]
-        return qualified_dependency_completion(
-            reader,
-            governance,
-            indexed[dependent],
-            open_facts[dependent],
-            declaration_sources.get(dependent),
-            target_row,
-            target_facts,
-            number,
-        )
+        failure = target_facts.connector_failure
+        try:
+            fulfilled = target_row is not None and qualified_dependency_completion(
+                reader,
+                governance,
+                indexed[dependent],
+                open_facts[dependent],
+                declaration_sources.get(dependent),
+                target_row,
+                target_facts,
+                number,
+                preserve_failure=True,
+            )
+        except ConnectorReadUnavailable as exc:
+            fulfilled, failure = False, exc.diagnostic
+        if not fulfilled and failure is not None:
+            open_facts[dependent] = replace(open_facts[dependent], connector_failure=failure)
+        return fulfilled
 
     # Reachable still-admitted prerequisites of formal work take precedence
     # over ordinary preactivation work. Traversal is finite even for cycles.
@@ -1193,7 +1229,15 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         candidates.append((priority, created_at[number], number, selected))
     if not candidates:
         if open_facts:
-            return WakeResult(None, "blocked")
+            failure = next(
+                (
+                    facts.connector_failure
+                    for facts in open_facts.values()
+                    if facts.connector_failure is not None
+                ),
+                None,
+            )
+            return WakeResult(None, "blocked", connector_failure=failure)
         return WakeResult(
             None, "idle" if governance.idle_allowed else "no-work", governance.revision
         )

@@ -162,6 +162,12 @@ def safe_failure(response: Native | OSError | ValueError) -> Native:
         "Protected branch restriction",
     ):
         result["body"] = message if body == message else {"message": message}
+    elif isinstance(message, str) and message.casefold().startswith(
+        "you have exceeded a secondary rate limit"
+    ):
+        prefix = "you have exceeded a secondary rate limit"
+        result["body"] = {"message": message[: len(prefix)]}
+        result["body_withheld"] = True
     elif body is not None:
         result["body_withheld"] = True
     return result
@@ -621,8 +627,10 @@ class ConnectorCurrentReader:
                     self, issue, facts, comments, review_sources, gov=gov
                 )
             return facts
-        except ConnectorReadUnavailable:
-            return CurrentEvidence(None, None, None, affected_resource_clear=None)
+        except ConnectorReadUnavailable as exc:
+            return CurrentEvidence(
+                None, None, None, affected_resource_clear=None, connector_failure=exc.diagnostic
+            )
 
     def dependency_outcome(
         self,
@@ -678,7 +686,7 @@ class ConnectorCurrentReader:
                 if item.successor_issue == binding.prerequisite:
                     successor_merge = prior_merge
                 else:
-                    successor = self.issue(item.successor_issue)
+                    successor = self.read_object(f"/issues/{item.successor_issue}")
                     if successor is None or successor.get("state") != "closed":
                         return None
                     successor_facts = self.evidence(successor)
@@ -688,6 +696,10 @@ class ConnectorCurrentReader:
                         )
                         or successor_facts.native_pr is None
                     ):
+                        if successor_facts.connector_failure is not None:
+                            diagnostic = dict(successor_facts.connector_failure)
+                            path = cast(str, diagnostic.pop("path"))
+                            raise ConnectorReadUnavailable(path, **diagnostic)
                         return None
                     successor_merge = successor_facts.native_pr.get("merge_commit_sha")
                 if successor_merge != item.successor_merge:
@@ -704,6 +716,8 @@ class ConnectorCurrentReader:
                 ):
                     return None
             return assessment
+        except ConnectorReadUnavailable:
+            raise
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
