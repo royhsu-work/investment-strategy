@@ -71,20 +71,24 @@ def native_preview_tree(
     return tree
 
 
-def current_integration_tree(
+def current_integration_trees(
     reader: NativeResourceReader,
     pr: Mapping[str, object],
     *,
     base: str,
     head: str,
-) -> str | None:
-    """Exact current clean combined tree; absent/contradictory evidence stays unknown."""
+) -> tuple[str, str] | None:
+    """Exact current head and clean combined trees; unclear evidence stays unknown."""
     if pr.get("mergeable") is not True:
         return None
     try:
         if native_contains(reader, base, head):
-            return current_commit_tree(reader, head)
-        return native_preview_tree(reader, pr, base=base, head=head)
+            head_tree = current_commit_tree(reader, head)
+            return head_tree, head_tree
+        combined = native_preview_tree(reader, pr, base=base, head=head)
+        if combined is None:
+            return None
+        return current_commit_tree(reader, head), combined
     except (ValueError, OSError, KeyError, TypeError):
         return None
 
@@ -184,12 +188,13 @@ def observe_current_merge(
             or observe_native_branch(reader, selected.ref) != selected.head
         ):
             return NativeWriteResult("unknown")
-        combined = current_integration_tree(reader, pr, base=selected.base, head=selected.head)
-        if combined is None:
+        trees = current_integration_trees(reader, pr, base=selected.base, head=selected.head)
+        if trees is None:
             return NativeWriteResult("unknown")
+        head_tree, combined = trees
         # Exact head gates cannot validate a different tree, even if an
         # independent review named that preview. Correct the same Work first.
-        if combined != intended_tree or combined != current_commit_tree(reader, selected.head):
+        if combined != intended_tree or combined != head_tree:
             return NativeWriteResult("held")
         return NativeWriteResult("absent")
     except (ValueError, OSError, KeyError, TypeError):

@@ -471,6 +471,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         assert observation["operation"] == "materialize_candidate"
         assert observation["predicate"] == "file_preimage"
         assert not observation["entered"]
+        assert observation["request"]["operation"] == "feature"
         assert observation["request"]["parent"] == proposal_head
         assert observation["request"]["tree"] == intended
         assert observation["authority_data"]["observed"] == {
@@ -576,6 +577,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
     assert lead_observation["operation"] == "persist_candidate"
     assert lead_observation["predicate"] == "candidate_context"
     assert lead_observation["entered"] is False
+    assert lead_observation["request"]["operation"] == "feature"
     assert lead_observation["request"]["parent"] == initial
     assert lead_observation["request"]["tree"] == proposal_tree
     assert (

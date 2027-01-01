@@ -842,22 +842,17 @@ def current_reviews(
     correction: bool | None = False
     geometry_qualified = historical_base is not None
     if historical_base is None:
-        from investment_strategy.scheduled_agent_merge_acceptance import (
-            current_commit_tree,
-            current_integration_tree,
-        )
+        from investment_strategy.scheduled_agent_merge_acceptance import current_integration_trees
 
         if facts.native_pr is not None and facts.native_pr.get("mergeable") is False:
             correction = True
         else:
-            combined = (
-                current_integration_tree(reader, facts.native_pr, base=base, head=head)
+            trees = (
+                current_integration_trees(reader, facts.native_pr, base=base, head=head)
                 if facts.native_pr is not None
                 else None
             )
-            correction = (
-                combined != current_commit_tree(reader, head) if combined is not None else None
-            )
+            correction = trees[0] != trees[1] if trees is not None else None
             geometry_qualified = correction is False
     return replace(
         facts,

@@ -1389,6 +1389,7 @@ class NativeWorkWriter:
                             "parent": parent,
                             "tree": tree,
                             "files": candidate_file_request(files),
+                            "operation": operation,
                             "message": message,
                             "test_only": test_only,
                         },

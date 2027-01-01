@@ -55,6 +55,7 @@ from tests.test_native_review_current import Host, current_authoring_files
         "correction-clean-red",
         "correction-conflict-pending",
         "correction-preview-unknown",
+        "correction-malformed-head",
         "correction-strict-pending",
     ],
 )
@@ -221,6 +222,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             self.base = base
             self.head = head
             self.after_save = False
+            self.malformed_head = False
             self.merge_sha: str | None = None
             self.archive_ready = False
             self.merge_tree = expected
@@ -381,7 +383,9 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             if path.startswith("/git/commits/"):
                 sha = path.split("/")[-1]
                 return {
-                    "sha": git("rev-parse", sha),
+                    "sha": "0" * 40
+                    if self.malformed_head and sha == head
+                    else git("rev-parse", sha),
                     "tree": {"sha": git("rev-parse", f"{sha}^{{tree}}")},
                     "parents": [{"sha": p} for p in git("show", "-s", "--format=%P", sha).split()],
                     "message": git("show", "-s", "--format=%B", sha),
@@ -584,8 +588,22 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             host.quality = "pending"
         elif mode == "correction-clean-red":
             host.quality = "pytest-failure"
+        if mode == "correction-malformed-head":
+            assert preview is not None and git("rev-parse", f"{preview}^{{tree}}") == integration
+            assert git("rev-parse", f"{head}^{{tree}}") != integration
+            host.malformed_head = True
         correction = manual_wake("manual", reader).selected
-        if mode in ("correction-strict-pending", "correction-preview-unknown"):
+        if mode == "correction-malformed-head":
+            assert (
+                correction
+                and correction.issue_number == 2
+                and correction.skill == "openspec-explore"
+            )
+            facts = reader.evidence(host.rows[0])
+            assert facts.implementation_correction_required is None
+            assert facts.merge_authorized is None
+            assert [op for op, _ in host.calls] == ["add_comment_to_issue"]
+        elif mode in ("correction-strict-pending", "correction-preview-unknown"):
             assert correction is None or correction.issue_number != 1
         else:
             assert correction and correction.issue_number == 1
@@ -750,6 +768,23 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             "feature-local-op-mismatch",
         ):
             assert result.status != "observed"
+            if mode == "feature-local-preimage":
+                other = writer.materialize_candidate(
+                    selected,
+                    parent=head,
+                    tree=stale_tree,
+                    files=(NativeFileEdit(active, "0" * 40, "Corrected proposal\n"),),
+                    message="Discard integration",
+                    operation="integrate",
+                )
+                assert result.status == other.status == "held"
+                assert result.observation and other.observation
+                feature_request = result.observation.request
+                integrated_request = other.observation.request
+                assert feature_request["operation"] == "feature"
+                assert integrated_request == {**feature_request, "operation": "integrate"}
+                assert result.observation.authority_data["preimage_tree"] != integration
+                assert other.observation.authority_data["preimage_tree"] == integration
             assert not host.calls
             assert git("rev-parse", f"refs/heads/{branch}") == competing
             return

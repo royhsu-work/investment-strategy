@@ -695,6 +695,7 @@ class LeadWork:
                             "parent": parent,
                             "tree": tree,
                             "files": candidate_file_request(files),
+                            "operation": operation,
                             "message": message,
                             "title": title,
                             "body": body,
