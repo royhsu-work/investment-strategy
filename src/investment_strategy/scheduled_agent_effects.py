@@ -351,6 +351,9 @@ class NativeWorkWriter:
         # absence; the Connector's create_branch can also update a ref.
         self.ref_update_protected = ref_update_protected
         self.authorize_idle_intake = authorize_idle_intake
+        # This writer belongs to one wake. A qualified idle candidate cannot
+        # grant a second candidate or become a write probe after uncertainty.
+        self._idle_candidate: tuple[str, str, str] | None = None
         # Head precondition on the merge Connector is not base CAS. This
         # capability must be established from actual narrow native protection
         # or the existing qualified Publisher, not the worker's result.
@@ -2166,7 +2169,7 @@ class NativeWorkWriter:
             if "pull_request" not in row
             and isinstance(row.get("body"), str)
             and source_line in cast(str, row["body"]).splitlines()
-            and row.get("title") == title
+            and (row.get("title") == title or row.get("body") == body)
         ]
         if not matches:
             return NativeWriteResult("absent")
@@ -2183,6 +2186,7 @@ class NativeWorkWriter:
             or not _source_qualified(gov, row, facts)
             or facts.repository_source_qualified is not True
             or facts.source != source
+            or row.get("title") != title
             or row.get("body") != body
             or facts.change is not None
         ):
@@ -2414,6 +2418,7 @@ class NativeWorkWriter:
         admission; the writer verifies physical source linkage. No invented
         selection, fixed ingress Issue, or generic worker result is introduced.
         """
+        candidate = (source, title, body)
         line = f"Source: {source}"
         if (
             wake.reason != "idle"
@@ -2424,6 +2429,8 @@ class NativeWorkWriter:
             or body.splitlines().count(line) != 1
             or sum(item.startswith("Source:") for item in body.splitlines()) != 1
             or self.authorize_idle_intake is None
+            or self._idle_candidate is not None
+            and self._idle_candidate != candidate
         ):
             return NativeWriteResult("held")
         try:
@@ -2445,16 +2452,22 @@ class NativeWorkWriter:
                 return before
             if not self.authorize_idle_intake(wake, source, params):
                 return NativeWriteResult("held")
+            already_qualified = self._idle_candidate is not None
+            self._idle_candidate = candidate
             if before.status == "observed":
                 return before
+            if already_qualified:
+                # Absence after a possible non-idempotent POST is not proof it failed.
+                return NativeWriteResult("unknown")
             latest = self._observe_intake(gov.repository, source, line, title, body)
             if latest.status != "absent":
                 return latest
-            return self._write_once(
+            result = self._write_once(
                 "create_issue",
                 params,
                 lambda: self._observe_intake(gov.repository, source, line, title, body),
             )
+            return replace(result, status="unknown") if result.status == "absent" else result
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
 
