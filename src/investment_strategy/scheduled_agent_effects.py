@@ -6,7 +6,6 @@ import base64
 import hashlib
 import re
 from collections.abc import Callable, Mapping
-from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import PurePosixPath
 from typing import Literal, Protocol, cast
@@ -26,8 +25,10 @@ from investment_strategy.native_github_facts import (
 )
 from investment_strategy.scheduled_agent_work_mode_wake import (
     ConnectorReadUnavailable,
+    connector_error_fields,
     connector_failure,
     invocation_reads,
+    safe_failure,
 )
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
@@ -122,6 +123,22 @@ class NativeWriteResult:
     observation: NativeWriteObservation | None = None
     # Verified effects from this call, even when the next effect is held or unknown.
     completed_effects: tuple[dict[str, object], ...] = ()
+    failed_operation: str | None = None
+    readback_failure: Native | None = None
+
+
+def _readback_failure(exc: OSError | ValueError) -> Native:
+    return exc.diagnostic if isinstance(exc, ConnectorReadUnavailable) else safe_failure(exc)
+
+
+def _unknown_readback(result: NativeWriteResult, exc: OSError | ValueError) -> NativeWriteResult:
+    return replace(
+        result,
+        status="unknown",
+        identity=None,
+        response=result.response if result.failed_operation else None,
+        readback_failure=_readback_failure(exc),
+    )
 
 
 def with_completed_effects(
@@ -361,7 +378,7 @@ class NativeWorkWriter:
             return self.reader.governance()
         except ConnectorReadUnavailable:
             # Reader already exhausted its bounded GET policy and preserved
-            # each observed failure. Unknown authority never becomes absence.
+            # the affected terminal failure. Unknown authority never becomes absence.
             return None
 
     def _source(
@@ -592,8 +609,8 @@ class NativeWorkWriter:
                 boundary = before_write()
                 if boundary.status != "absent":
                     return boundary
-        except (OSError, ValueError):
-            return NativeWriteResult("unknown")
+        except (OSError, ValueError) as exc:
+            return NativeWriteResult("unknown", readback_failure=_readback_failure(exc))
         return self._write_once(operation, parameters, observe)
 
     def _write_once(
@@ -602,13 +619,17 @@ class NativeWorkWriter:
         parameters: dict[str, object],
         observe: Callable[[], NativeWriteResult],
     ) -> NativeWriteResult:
-        response = None
-        with suppress(OSError, ValueError):
-            response = self.execute(operation, parameters)
+        kind = None
         try:
-            result = observe()
-            kind = None
-            if response is not None and response.get("isError") is True:
+            response = self.execute(operation, parameters)
+        except (OSError, ValueError) as exc:
+            # The callback has entered; even ValueError is an unknown write
+            # outcome until actual readback. Never retry a write on this signal.
+            kind = connector_failure(exc)[0]
+            response = safe_failure(exc)
+        else:
+            if response.get("isError") is True:
+                response = connector_error_fields(response)
                 diagnostic = response
                 body = response.get("body")
                 if (
@@ -622,6 +643,9 @@ class NativeWorkWriter:
                     # the original response and its request identity unchanged.
                     diagnostic = {**response, "body": {"message": body}}
                 kind = connector_failure(diagnostic)[0]
+                response = safe_failure(response)
+        try:
+            result = observe()
             if (
                 result.status == "absent"
                 and response is not None
@@ -630,7 +654,12 @@ class NativeWorkWriter:
                 # A reported success contradicts an absent postcondition.
                 # Do not replay a potentially delayed or reversed write.
                 result = NativeWriteResult("unknown")
-            result = replace(result, response=response, error_kind=kind)
+            result = replace(
+                result,
+                response=response,
+                error_kind=kind,
+                failed_operation=operation if kind is not None else None,
+            )
             if result.status == "observed" and operation in (
                 "create_branch",
                 "update_ref",
@@ -640,8 +669,14 @@ class NativeWorkWriter:
                     result, ({"operation": operation, "identity": result.identity},)
                 )
             return result
-        except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=response)
+        except (OSError, ValueError) as exc:
+            return NativeWriteResult(
+                "unknown",
+                response=response if kind is not None else None,
+                error_kind=kind,
+                failed_operation=operation if kind is not None else None,
+                readback_failure=_readback_failure(exc),
+            )
 
     def _semantic_comments(
         self,
@@ -1049,9 +1084,9 @@ class NativeWorkWriter:
                 result.identity not in (None, preimage.tree)
                 or self._tree(preimage.tree) != preimage.leaves
             ):
-                return NativeWriteResult("unknown", response=result.response)
-        except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=result.response)
+                return replace(result, status="unknown", identity=None)
+        except (OSError, ValueError) as exc:
+            return _unknown_readback(result, exc)
         completed_effects.append({"operation": "create_tree", "identity": preimage.tree})
         return NativeWriteResult("observed", preimage.tree, result.response)
 
@@ -1194,15 +1229,29 @@ class NativeWorkWriter:
             row, facts = prepared
             if not self.authorize(selected, row, facts, operation, {**params, **intent}):
                 return NativeWriteResult("held")
+        except (OSError, ValueError) as exc:
+            return NativeWriteResult("unknown", readback_failure=_readback_failure(exc))
+        try:
             response = self.execute(operation, params)
-        except (OSError, ValueError):
-            return NativeWriteResult("unknown")
+        except (OSError, ValueError) as exc:
+            return NativeWriteResult(
+                "unknown",
+                response=safe_failure(exc),
+                error_kind=connector_failure(exc)[0],
+                failed_operation=operation,
+            )
         payload = response.get("structuredContent")
         sha = payload.get("sha") if isinstance(payload, Mapping) else None
+        kind = None
+        if response.get("isError") is True:
+            response = connector_error_fields(response)
+            kind = connector_failure(response)[0]
         return NativeWriteResult(
             "observed" if _valid_sha(sha) else "unknown",
             cast(str | None, sha) if _valid_sha(sha) else None,
-            response,
+            safe_failure(response) if kind is not None else response,
+            error_kind=kind,
+            failed_operation=operation if not _valid_sha(sha) else None,
         )
 
     def _ensure_blob(
@@ -1239,9 +1288,9 @@ class NativeWorkWriter:
             return result
         try:
             if result.identity not in (None, sha) or not matches():
-                return NativeWriteResult("unknown", response=result.response)
-        except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=result.response)
+                return replace(result, status="unknown", identity=None)
+        except (OSError, ValueError) as exc:
+            return _unknown_readback(result, exc)
         completed_effects.append({"operation": "create_blob", "identity": sha})
         return NativeWriteResult("observed", sha, result.response)
 
@@ -1316,7 +1365,6 @@ class NativeWorkWriter:
         if branch is None or not message.strip() or not _valid_sha(parent) or not _valid_sha(tree):
             return NativeWriteResult("held")
         repo = selected.repository
-        last_response: Native | None = None
         try:
             gov = self.reader.governance()
             current = self._branch_head(branch)
@@ -1471,7 +1519,6 @@ class NativeWorkWriter:
                     result = self._ensure_blob(
                         selected, sha, content, intent, completed_effects, prepared
                     )
-                    last_response = result.response
                     if result.status != "observed":
                         return result
             tree_entered = False
@@ -1489,12 +1536,14 @@ class NativeWorkWriter:
                     intent,
                     prepared,
                 )
-                last_response = result.response
                 if result.status == "held":
                     return result
                 if result.identity not in (None, tree):
-                    return NativeWriteResult("unknown", response=result.response)
-                observed_tree = self._tree(tree)
+                    return replace(result, status="unknown", identity=None)
+                try:
+                    observed_tree = self._tree(tree)
+                except (OSError, ValueError) as exc:
+                    return _unknown_readback(result, exc)
                 tree_entered = True
             if observed_tree != expected:
                 return NativeWriteResult("unknown")
@@ -1520,18 +1569,20 @@ class NativeWorkWriter:
             if integration_base is not None:
                 params["additional_parent_shas"] = [integration_base]
             result = self._object_write(selected, "create_commit", params, intent, prepared)
-            last_response = result.response
             if result.status != "observed" or not isinstance(result.identity, str):
                 # A lost commit response cannot prove an unattached object SHA.
                 # No mutable ref was advanced. A subsequent fresh invocation
                 # may create an equivalent new object after observing the ref.
                 return result
             commit = result.identity
-            native = self.reader.read_object(f"/git/commits/{commit}")
+            try:
+                native = self.reader.read_object(f"/git/commits/{commit}")
+            except (OSError, ValueError) as exc:
+                return _unknown_readback(result, exc)
             if native.get("message") != message or not self._candidate_revision_matches(
                 native, commit, parent, tree, integration_base
             ):
-                return NativeWriteResult("unknown", response=result.response)
+                return replace(result, status="unknown", identity=None)
             completed_effects.append({"operation": "create_commit", "identity": commit})
             return self._save_candidate_ref(
                 selected,
@@ -1544,8 +1595,8 @@ class NativeWorkWriter:
                 integrated_tree=integrated_tree,
                 integration=integration,
             )
-        except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=last_response)
+        except (OSError, ValueError) as exc:
+            return NativeWriteResult("unknown", readback_failure=_readback_failure(exc))
 
     def save_candidate(
         self,

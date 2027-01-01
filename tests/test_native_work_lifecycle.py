@@ -123,6 +123,8 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             self.ci: dict[str, str] = {}
             self.link_attempts = 0
             self.deny_ref = False
+            self.uncertain_ref = False
+            self.readback_unknown = False
 
         def ref(self) -> str | None:
             try:
@@ -219,6 +221,14 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             return super().read_native(path)
 
         def get(self, url: str) -> Native:
+            if self.readback_unknown and (
+                "/git/ref/heads/agent/candidate" in url or "/branches?" in url
+            ):
+                return {
+                    "isError": True,
+                    "status": 403,
+                    "headers": {"X-GitHub-Request-Id": "ref-readback"},
+                }
             if url.startswith(self.src):
                 self.native_reads.append(url)
                 revision, path = url.removeprefix(self.src).split("/", 1)
@@ -277,6 +287,10 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
             if operation in ("create_branch", "update_ref"):
                 sha = str(args["sha"])
                 before = self.ref()
+                if self.uncertain_ref:
+                    self.calls.append((operation, args))
+                    self.readback_unknown = True
+                    raise TimeoutError
                 if self.deny_ref:
                     self.calls.append((operation, args))
                     return {
@@ -402,6 +416,36 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         )
         assert incomplete.status == "held" and len(host.calls) == writes and host.ref() is None
         refusal_observations.append(("lead", asdict(incomplete)["observation"]))
+
+        # A completed immutable commit remains a fact even if a later ref
+        # execute and its actual readback both fail. Neither failure proves refusal.
+        host.uncertain_ref = True
+        uncertain = LeadWork(writer, bound).persist_candidate(
+            parent=initial,
+            tree=proposal_tree,
+            files=edits,
+            message="Unknown ref reply",
+            title="Observation",
+            body="Refs #1",
+        )
+        host.uncertain_ref = host.readback_unknown = False
+        assert uncertain.status == "unknown" and uncertain.observation is None
+        assert [operation for operation, _ in host.calls[writes:]] == [
+            "create_commit",
+            "create_branch",
+        ]
+        assert uncertain.completed_effects == (
+            {"operation": "create_commit", "identity": host.calls[-1][1]["sha"]},
+        )
+        assert uncertain.failed_operation == "create_branch" and uncertain.error_kind == "transient"
+        assert uncertain.readback_failure is not None
+        assert str(uncertain.readback_failure["path"]).endswith("/branches?per_page=100&page=1")
+        assert uncertain.readback_failure["response"] == {
+            "status": 403,
+            "headers": {"X-GitHub-Request-Id": "ref-readback"},
+        }
+        assert host.ref() is None
+        writes = len(host.calls)
 
         # The exact tree already exists, but the candidate commit is genuinely
         # created by this request. A protected, explicit permission refusal at
