@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,10 @@ def test_readme_is_orientation_and_names_authority_surfaces() -> None:
     ):
         assert required in readme
     assert "role_for(Action)" not in readme
+    # Current repository-relative workflow references are not historical links.
+    workflow_paths = re.findall(r"`(\.github/workflows/[^`\s]+\.yml)`", readme)
+    missing = [path for path in workflow_paths if not (ROOT / path).is_file()]
+    assert not missing, missing
 
 
 def test_shared_governance_keeps_independent_safety_boundaries() -> None:
