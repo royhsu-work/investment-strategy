@@ -1331,6 +1331,83 @@ def test_original_reviewed_settlement_survives_later_owned_requirement_evolution
     # settle the original Work. Current applicability is a different relation.
     assert observed.formal_terminal is True
 
+    # The trusted domain owner has independently assessed the still-required
+    # value observation. Exact historical and current requirement text differ;
+    # binding each source separately must not demand textual equality.
+    from investment_strategy.native_openspec_sections import _canonical_sections
+
+    title = "Current observation"
+    old_sections = _canonical_sections(old.encode())
+    current_sections = _canonical_sections(updated.encode())
+    assert old_sections is not None and current_sections is not None
+    old_digest = sha256(old_sections[1][title.encode()]).hexdigest()
+    current_digest = sha256(current_sections[1][title.encode()]).hexdigest()
+    assert old_digest != current_digest
+
+    failure = ""
+
+    def trusted_source(
+        binding: DependencyBinding,
+        dependent: Native,
+        prerequisite: Native,
+        reader: ConnectorCurrentReader,
+    ) -> str | None:
+        if dependent.get("body") != issue(2)["body"]:
+            return None
+        assessment = DependencyOutcome(
+            binding,
+            "Preserve current value",
+            "fulfilled",
+            (
+                OutcomeEvidence(
+                    canonical,
+                    old_digest,
+                    canonical,
+                    current_digest,
+                    binding.prerequisite,
+                    binding.prerequisite_merge,
+                    title,
+                    title,
+                ),
+            ),
+        )
+        item = assessment.evidence[0]
+        if failure == "incompatible":
+            assessment = replace(assessment, disposition="not-fulfilled")
+        elif failure == "unknown":
+            assessment = replace(assessment, disposition="unknown")
+        elif failure == "original":
+            assessment = replace(assessment, evidence=(replace(item, original_sha256="0" * 64),))
+        elif failure == "current":
+            assessment = replace(assessment, evidence=(replace(item, current_sha256="0" * 64),))
+        elif failure == "binding":
+            assessment = replace(assessment, binding=replace(binding, declaration_id=99))
+        elif failure == "unqualified-successor":
+            assessment = replace(assessment, evidence=(replace(item, successor_issue=2),))
+        return assessment.body
+
+    for failure in (
+        "",
+        "incompatible",
+        "unknown",
+        "original",
+        "current",
+        "binding",
+        "unqualified-successor",
+    ):
+        current = ConnectorCurrentReader(
+            REPO,
+            host.base,
+            host.get,
+            host.assess,
+            lambda _: False,
+            review_sources=host.source,
+            dependency_sources=trusted_source,
+        )
+        next_work = manual_wake("wake", current).selected
+        assert (next_work is not None and next_work.issue_number == 2) is (not failure), failure
+        assert not host.calls
+
 
 def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
     """A reviewed merge alone cannot settle a canceled or unobserved closure."""
@@ -1383,7 +1460,13 @@ def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
         host.outcome_source(replace(binding, prerequisite=1), dependent, successor, reader)
     )
     assert assessment is not None
-    source = replace(assessment, binding=binding)
+    source = replace(
+        assessment,
+        binding=binding,
+        evidence=tuple(
+            replace(item, successor_sha256=item.original_sha256) for item in assessment.evidence
+        ),
+    )
     observed: list[tuple[bool, bool]] = []
     for reason, lifecycle in (
         ("completed", events),
@@ -1408,3 +1491,20 @@ def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
         observed.append((settled, fulfilled))
     assert not host.calls
     assert observed == [(True, True), (False, False), (False, False)]
+    successor["state_reason"] = "completed"
+    host.lifecycle_events = events
+    for invalid in (
+        tuple(replace(item, successor_sha256=None) for item in source.evidence),
+        tuple(replace(item, successor_sha256="0" * 64) for item in source.evidence),
+    ):
+        current = ConnectorCurrentReader(
+            REPO,
+            host.base,
+            host.get,
+            host.assess,
+            lambda _: False,
+            review_sources=host.source,
+            dependency_sources=lambda *_, invalid=invalid: replace(source, evidence=invalid).body,
+        )
+        assert current.dependency_outcome(binding, dependent, prerequisite, prior_facts) is None
+    assert not host.calls

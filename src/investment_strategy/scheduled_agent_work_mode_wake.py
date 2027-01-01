@@ -583,10 +583,20 @@ class ConnectorCurrentReader:
                         binding.prerequisite_merge, item.original_path, item.original_requirement
                     )
                     != item.original_sha256
-                    or digest(item.successor_merge, item.current_path, item.current_requirement)
-                    != item.current_sha256
                     or digest(gov.revision, item.current_path, item.current_requirement)
                     != item.current_sha256
+                ):
+                    return None
+                # The original settlement and present applicability are
+                # distinct observations. A separate successor must retain
+                # its exact delivered anchor, not borrow the current digest.
+                if item.successor_issue == binding.prerequisite:
+                    if item.successor_sha256 is not None:
+                        return None
+                elif (
+                    item.successor_sha256 is None
+                    or digest(item.successor_merge, item.current_path, item.current_requirement)
+                    != item.successor_sha256
                 ):
                     return None
             return assessment
