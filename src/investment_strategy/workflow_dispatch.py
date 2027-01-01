@@ -286,6 +286,11 @@ class NativeReadDiagnostic:
     effect_operation: str | None = None
     transport_failures: tuple[NativeReadAttempt, ...] = ()
     malformed_response: NativeReadAttempt | None = None
+    resolved_by: str | None = None
+
+    @property
+    def unresolved(self) -> bool:
+        return self.outcome != "recovered" and self.resolved_by is None
 
     @property
     def last_evidence(self) -> NativeReadAttempt | None:

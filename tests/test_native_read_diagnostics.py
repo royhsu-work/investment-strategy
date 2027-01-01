@@ -2,8 +2,16 @@
 
 import unittest
 
-from investment_strategy.scheduled_agent_effects import NativeWorkWriter, NativeWriteResult
-from investment_strategy.scheduled_agent_work_mode_wake import run_normal_wake
+from investment_strategy.scheduled_agent_effects import (
+    NativeWorkWriter,
+    NativeWriteResult,
+    observe_native_branch,
+)
+from investment_strategy.scheduled_agent_work_mode_wake import (
+    ConnectorCurrentReader,
+    ConnectorReadUnavailable,
+    run_normal_wake,
+)
 from investment_strategy.workflow_dispatch import Native, WakeResult
 from tests.test_native_review_current import Host
 
@@ -480,6 +488,44 @@ class ReadDiagnostics(unittest.TestCase):
         self.assertEqual(calls, ["add_comment_to_issue"])
         (diagnostic,) = result.read_diagnostics
         self.assertEqual((diagnostic.status, diagnostic.phase), (404, "postcondition"))
+
+    def test_branch_diagnostic_requires_complete_qualified_fallback(self) -> None:
+        host = Host()
+        ref = host.root + "/git/ref/heads/agent/candidate"
+        page = host.root + "/branches?per_page=100&page=1"
+        for complete in (True, False):
+            with self.subTest(complete=complete):
+
+                def get(url: str, complete: bool = complete) -> Native:
+                    if url == ref:
+                        return {"isError": True, "status": 404}
+                    if url == page and complete:
+                        return {
+                            "isError": False,
+                            "structuredContent": {"url": url, "content": "[]"},
+                        }
+                    return {"isError": True, "status": 403}
+
+                reader = ConnectorCurrentReader(
+                    repository=host.root.split("/repos/")[1],
+                    source_revision=host.base,
+                    get=get,
+                    qualify=host.assess,
+                    idle_policy=lambda _: False,
+                )
+                if complete:
+                    self.assertIsNone(observe_native_branch(reader, "agent/candidate"))
+                else:
+                    with self.assertRaises(ConnectorReadUnavailable):
+                        observe_native_branch(reader, "agent/candidate")
+                direct = reader.read_diagnostics[0]
+                self.assertEqual(
+                    (direct.url, direct.status, direct.outcome), (ref, 404, "not-retried")
+                )
+                self.assertEqual(direct.resolved_by, host.root + "/branches?" if complete else None)
+                self.assertEqual(direct.unresolved, not complete)
+                if not complete:
+                    self.assertTrue(reader.read_diagnostics[1].unresolved)
 
     def test_malformed_envelope_and_final_hard_refusal(self) -> None:
         def check_case(response: Native) -> None:

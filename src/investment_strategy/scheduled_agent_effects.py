@@ -231,8 +231,10 @@ class NativeResourceReader(NativeReader, Protocol):
 def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | None:
     # A complete native branch collection is absence proof. An inaccessible
     # individual ref/404 alone is not.
+    ref_path = f"/git/ref/heads/{quote(branch, safe='/')}"
+    start = len(reader.read_diagnostics) if isinstance(reader, ConnectorCurrentReader) else 0
     try:
-        ref = reader.read_object(f"/git/ref/heads/{quote(branch, safe='/')}")
+        ref = reader.read_object(ref_path)
     except (ValueError, OSError):
         ref = None
     if ref is not None:
@@ -245,17 +247,33 @@ def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | No
         ):
             raise ValueError("unqualified exact native ref")
         return cast(str, obj["sha"])
-    rows = reader.read_collection("/branches?", "name")
+    collection_path = "/branches?"
+    end = len(reader.read_diagnostics) if isinstance(reader, ConnectorCurrentReader) else 0
+    rows = reader.read_collection(collection_path, "name")
     matches = [row for row in rows if row.get("name") == branch]
-    if not matches:
-        return None
-    if len(matches) != 1:
-        raise ValueError("ambiguous ref")
-    commit = matches[0].get("commit")
-    value = commit.get("sha") if isinstance(commit, Mapping) else None
-    if not _valid_sha(value):
-        raise ValueError("unknown ref")
-    return cast(str, value)
+    value = None
+    if matches:
+        if len(matches) != 1:
+            raise ValueError("ambiguous ref")
+        commit = matches[0].get("commit")
+        value = commit.get("sha") if isinstance(commit, Mapping) else None
+        if not _valid_sha(value):
+            raise ValueError("unknown ref")
+    # Only this successfully completed qualified fallback resolves the exact
+    # observation. Preserve raw direct failures, including the retry outcome.
+    # Malformed evidence is not equivalent to an unavailable endpoint.
+    if isinstance(reader, ConnectorCurrentReader):
+        for index in range(start, end):
+            diagnostic = reader.read_diagnostics[index]
+            if (
+                diagnostic.url == reader.root + ref_path
+                and diagnostic.unresolved
+                and diagnostic.kind != "invalid-evidence"
+            ):
+                reader.read_diagnostics[index] = replace(
+                    diagnostic, resolved_by=reader.root + collection_path
+                )
+    return cast(str, value) if matches else None
 
 
 def qualified_owner_decision_source(
@@ -607,7 +625,7 @@ class NativeWorkWriter:
                 )
                 if source is None:
                     result = finish(NativeWriteResult("held"))
-                    if any(item.outcome != "recovered" for item in result.read_diagnostics):
+                    if any(item.unresolved for item in result.read_diagnostics):
                         return replace(result, status="unknown")
                     return result
                 governance, row, facts = source
@@ -743,7 +761,7 @@ class NativeWorkWriter:
         if (
             result.status == "absent"
             and result.observation is None
-            and any(item.outcome != "recovered" for item in diagnostics)
+            and any(item.unresolved for item in diagnostics)
         ):
             # Unavailable read evidence cannot establish absence. Preserve
             # independently qualified holds, refusal and observed success.
