@@ -54,7 +54,7 @@ def _github_retry_after(value: str | None, now: float) -> float | None:
     return None
 
 
-def _github_error_message(error: HTTPError) -> str | None:
+def _github_error_message(error: HTTPError, *, preserve_case: bool = False) -> str | None:
     """Recognize an empty or complete bounded body without consuming the original fp."""
     try:
         body = error.fp
@@ -89,7 +89,7 @@ def _github_error_message(error: HTTPError) -> str | None:
     if not isinstance(document, Mapping):
         return None
     message = document.get("message", "")
-    return message.casefold() if isinstance(message, str) else None
+    return (message if preserve_case else message.casefold()) if isinstance(message, str) else None
 
 
 def _github_rate_delay(

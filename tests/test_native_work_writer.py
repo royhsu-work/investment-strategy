@@ -510,7 +510,7 @@ def test_native_read_retries_only_qualified_transient_and_preserves_raw_error() 
     )
     assert reader.read_object("/issues/1") == {"number": 1}
     assert attempt == 2 and waits == [2.0]
-    assert reader.errors[0][1] == raw
+    assert not hasattr(reader, "errors")
 
     denied = {
         "isError": True,
@@ -519,6 +519,8 @@ def test_native_read_retries_only_qualified_transient_and_preserves_raw_error() 
         "body": {"message": "Resource not accessible by integration"},
     }
     attempt = 0
+
+    failures: list[Mapping[str, object]] = []
 
     def deny(url: str) -> Mapping[str, object]:
         nonlocal attempt
@@ -532,10 +534,20 @@ def test_native_read_retries_only_qualified_transient_and_preserves_raw_error() 
         lambda *_: CurrentEvidence(True, "src", None),
         lambda _: False,
         wait=waits.append,
+        report_failure=failures.append,
     )
     assert reader.issue(1) is None
     assert attempt == 1 and waits == [2.0]
-    assert reader.errors[0][1] == denied
+    assert failures == [
+        {
+            "operation": "GET",
+            "path": f"https://api.github.com/repos/{REPO}/issues/1",
+            "kind": "access",
+            "response": {k: v for k, v in denied.items() if k != "isError"},
+            "attempts": 1,
+            "disposition": "not-retryable",
+        }
+    ]
 
 
 def test_executor_test_only_save_requires_exact_protected_nonforce_update() -> None:
@@ -786,6 +798,7 @@ def test_unknown_or_protected_read_does_not_retry_and_transient_reads_are_bounde
             calls.append(url)
             return response
 
+        failures: list[Mapping[str, object]] = []
         reader = ConnectorCurrentReader(
             REPO,
             BASE,
@@ -793,10 +806,11 @@ def test_unknown_or_protected_read_does_not_retry_and_transient_reads_are_bounde
             lambda *_: CurrentEvidence(True, "src", None),
             lambda _: False,
             wait=waits.append,
+            report_failure=failures.append,
         )
         assert reader.issue(1) is None
         assert len(calls) == count and len(waits) == count - 1
-        assert len(reader.errors) == count
+        assert len(failures) == 1 and failures[0]["attempts"] == count
 
 
 def test_candidate_create_or_update_connector_requires_qualified_absent_ref_protection() -> None:
@@ -904,6 +918,7 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
             super().__init__()
             self.fail_mode = ""
             self.waits: list[float] = []
+            self.failures: list[Mapping[str, object]] = []
             self.connector = ConnectorCurrentReader(
                 REPO,
                 BASE,
@@ -911,6 +926,7 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
                 lambda row, _: self.evidence(row),
                 lambda _: True,
                 wait=self.waits.append,
+                report_failure=self.failures.append,
             )
 
         def get(self, url: str) -> Mapping[str, object]:
@@ -956,7 +972,7 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
     observed: list[str | None] = []
     for operation in operations:
         before_writes = len(repo.calls)
-        before_errors = len(repo.connector.errors)
+        before_errors = len(repo.failures)
         before_waits = len(repo.waits)
         repo.fail_mode = "503"
         try:
@@ -966,7 +982,8 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
         else:
             observed.append(result.status if isinstance(result, NativeWriteResult) else None)
         assert len(repo.calls) == before_writes
-        assert repo.connector.errors[before_errors:] == [(root, denied)] * 3
+        assert len(repo.failures[before_errors:]) == 1
+        assert repo.failures[-1]["path"] == root and repo.failures[-1]["attempts"] == 3
         assert repo.waits[before_waits:] == [0.25, 0.5]
         repo.fail_mode = ""
         restored = operation()
@@ -1145,10 +1162,121 @@ def test_dependency_writer_unknown_readback_does_not_replay_observed_effect() ->
     writer = NativeWorkWriter(repo, repo.execute, lambda *_: repo.authorized)
     body = "Blocked by: #2\nBasis: none"
     repo.mode = "lost"
-    assert writer.declare_dependency(chosen, body).status == "unknown"
+    result = writer.declare_dependency(chosen, body)
+    assert result.status == "unknown"
+    assert result.failed_operation == "add_comment_to_issue" and result.error_kind == "unknown"
+    assert result.readback_failure == {"exception_type": "OSError"}
     # No authoritative readback is possible yet; a repeated call cannot
     # manufacture proof of absence or repeat an uncertain effect.
     assert writer.declare_dependency(chosen, body).status == "unknown"
     repo.readback_unknown = False
     assert writer.declare_dependency(chosen, body).status == "observed"
     assert len(repo.comments(1)) == 1
+
+
+def test_terminal_read_metadata_parity_and_elapsed_budget() -> None:
+    import json
+    from email.message import Message
+    from io import BytesIO
+    from unittest.mock import patch
+    from urllib.error import HTTPError
+
+    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader
+
+    body = {"message": "You have exceeded a secondary rate limit"}
+    headers = {"Retry-After": "2", "X-GitHub-Request-Id": "request:42"}
+    observed: list[Mapping[str, object]] = []
+    for throws in (False, True):
+        calls: list[str] = []
+        waits: list[float] = []
+
+        def get(url: str, throws: bool = throws, calls: list[str] = calls) -> Mapping[str, object]:
+            calls.append(url)
+            if throws:
+                native_headers = Message()
+                for name, value in headers.items():
+                    native_headers[name] = value
+                raise HTTPError(
+                    url, 403, "limited", native_headers, BytesIO(json.dumps(body).encode())
+                )
+            return {"isError": True, "status": 403, "body": body, "headers": headers}
+
+        reader = ConnectorCurrentReader(
+            REPO,
+            BASE,
+            get,
+            lambda *_: CurrentEvidence(True, "src", None),
+            lambda _: False,
+            wait=waits.append,
+            report_failure=observed.append,
+        )
+        with patch(
+            "investment_strategy.scheduled_agent_work_mode_wake.time.monotonic",
+            side_effect=[0.0, 179.0],
+        ):
+            assert reader.issue(1) is None
+        assert len(calls) == 1 and not waits
+    assert observed[0] == observed[1]
+    assert observed[0]["attempts"] == 1 and observed[0]["disposition"] == "budget-limit"
+    assert observed[0]["response"] == {"status": 403, "headers": headers, "body": body}
+
+
+def test_malformed_second_page_preserves_exact_failed_acquisition() -> None:
+    import json
+
+    import pytest
+
+    from investment_strategy.scheduled_agent_work_mode_wake import (
+        ConnectorCurrentReader,
+        ConnectorReadUnavailable,
+    )
+
+    calls: list[str] = []
+    failures: list[Mapping[str, object]] = []
+
+    def get(url: str) -> Mapping[str, object]:
+        calls.append(url)
+        rows = [{"id": n} for n in range(1, 101)] if len(calls) == 1 else [{"id": 100}]
+        return {"isError": False, "structuredContent": {"url": url, "content": json.dumps(rows)}}
+
+    reader = ConnectorCurrentReader(
+        REPO,
+        BASE,
+        get,
+        lambda *_: CurrentEvidence(True, "src", None),
+        lambda _: False,
+        report_failure=failures.append,
+    )
+    with pytest.raises(ConnectorReadUnavailable) as error:
+        reader.comments(1)
+    assert calls[-1].endswith("/issues/1/comments?per_page=100&page=2")
+    assert (
+        error.value.diagnostic
+        == failures[0]
+        == {
+            "operation": "GET",
+            "path": calls[-1],
+            "kind": "malformed",
+        }
+    )
+    assert len(calls) == 2
+
+
+def test_timeout_after_actual_effect_reconciles_without_replay() -> None:
+    repo = NativeRepository()
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None
+
+    def execute(operation: str, args: dict[str, object]) -> Mapping[str, object]:
+        repo.execute(operation, args)
+        raise TimeoutError
+
+    writer = NativeWorkWriter(repo, execute, lambda *_: True)
+    result = writer.evidence(selected, "Exact effect despite lost reply")
+    assert result.status == "observed"
+    assert result.failed_operation == "add_comment_to_issue"
+    assert result.error_kind == "transient"
+    assert result.response == {"exception_type": "TimeoutError"}
+    assert result.readback_failure is None
+    assert writer.evidence(selected, "Exact effect despite lost reply").status == "observed"
+    assert len(repo.calls) == 1

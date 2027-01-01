@@ -6,7 +6,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from email.message import Message
 from hashlib import sha256
@@ -16,7 +16,10 @@ from urllib.error import HTTPError
 
 from investment_strategy.native_github_facts import (
     _GITHUB_GET_WAIT_BUDGET,
+    _github_error_message,
+    _github_integer_header,
     _github_rate_delay,
+    _github_retry_after,
 )
 from investment_strategy.native_review_work import CorrectionSource, ReviewSource, current_reviews
 from investment_strategy.workflow_dispatch import (
@@ -54,6 +57,15 @@ def connector_failure(response: Native, attempt: int = 0) -> tuple[str, float | 
     fields = {**response, **nested} if isinstance(nested, Mapping) else response
     status = fields.get("status", fields.get("status_code"))
     if type(status) is not int:
+        if fields.get("exception_type") in (
+            "TimeoutError",
+            "ConnectionError",
+            "ConnectionResetError",
+            "ConnectionAbortedError",
+            "ConnectionRefusedError",
+            "BrokenPipeError",
+        ):
+            return "transient", 0.25 * (2**attempt)
         return "unknown", None
     if status in (500, 502, 503, 504):
         return "transient", 0.25 * (2**attempt)
@@ -67,7 +79,10 @@ def connector_failure(response: Native, attempt: int = 0) -> tuple[str, float | 
                 headers[key] = value
     body = fields.get("body")
     if isinstance(body, Mapping):
-        body = json.dumps(dict(body))
+        try:
+            body = json.dumps(dict(body))
+        except (TypeError, ValueError):
+            return "unknown", None
     if status == 403 and not isinstance(body, str):
         return "unknown", None
     err = HTTPError(
@@ -81,8 +96,85 @@ def connector_failure(response: Native, attempt: int = 0) -> tuple[str, float | 
     return kind, delay
 
 
+def connector_exception(exc: OSError | ValueError) -> Native:
+    """Normalize only actually available transport metadata; host redacts content."""
+    if isinstance(exc, HTTPError):
+        response: dict[str, object] = {"isError": True, "status": exc.code}
+        if exc.headers is not None:
+            response["headers"] = {
+                key: value
+                for key, value in exc.headers.items()
+                if key.lower().startswith("x-ratelimit-")
+                or key.lower() in ("retry-after", "x-github-request-id")
+            }
+        message = _github_error_message(exc, preserve_case=True)
+        if message is not None:
+            response["body"] = {"message": message}
+        return response
+    return {
+        "isError": True,
+        "exception_type": type(exc).__name__,
+    }
+
+
+def safe_failure(response: Native) -> Native:
+    nested = response.get("structuredContent")
+    fields = {**response, **nested} if isinstance(nested, Mapping) else response
+    result: dict[str, object] = {}
+    status = fields.get("status", fields.get("status_code"))
+    if type(status) is int and 100 <= status <= 599:
+        result["status"] = status
+    if isinstance(fields.get("exception_type"), str):
+        result["exception_type"] = fields["exception_type"]
+    headers = fields.get("headers")
+    if isinstance(headers, Mapping):
+        safe: dict[str, str] = {}
+        for key, value in headers.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                continue
+            name = key.lower()
+            if (
+                name == "x-github-request-id"
+                and re.fullmatch(r"[A-Za-z0-9:_-]{1,80}", value)
+                or name == "retry-after"
+                and _github_retry_after(value, time.time()) is not None
+                or name
+                in (
+                    "x-ratelimit-limit",
+                    "x-ratelimit-remaining",
+                    "x-ratelimit-used",
+                    "x-ratelimit-reset",
+                )
+                and _github_integer_header(value) is not None
+            ):
+                safe[key] = value
+        if safe:
+            result["headers"] = safe
+    body = fields.get("body")
+    message = body.get("message") if isinstance(body, Mapping) else body
+    if isinstance(body, str) and len(body) <= 4096 and body.startswith("{"):
+        with suppress(ValueError):
+            decoded = json.loads(body)
+            message = decoded.get("message") if isinstance(decoded, Mapping) else None
+    if isinstance(message, str) and message in (
+        "Resource not accessible by integration",
+        "You have exceeded a secondary rate limit",
+        "temporarily unavailable",
+        "Unavailable",
+        "Protected branch restriction",
+    ):
+        result["body"] = message if body == message else {"message": message}
+    elif body is not None:
+        result["body_withheld"] = True
+    return result
+
+
 class ConnectorReadUnavailable(ValueError):
     """Affected native evidence could not be read; never equivalent to absence."""
+
+    def __init__(self, path: str, **diagnostic: object) -> None:
+        super().__init__(path)
+        self.diagnostic: Native = {"operation": "GET", "path": path, **diagnostic}
 
 
 @contextmanager
@@ -108,8 +200,8 @@ def manual_wake(message: str, reader: NativeReader) -> WakeResult:
                 context = reader.load_skill(result.revision, "lead", "openspec-explore")
                 return replace(result, skill_context=context)
             return result
-        except ConnectorReadUnavailable:
-            return WakeResult(None, "incomplete")
+        except ConnectorReadUnavailable as exc:
+            return WakeResult(None, "incomplete", connector_failure=exc.diagnostic)
 
 
 class ConnectorCurrentReader:
@@ -139,6 +231,7 @@ class ConnectorCurrentReader:
             [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
         ]
         | None = None,
+        report_failure: Callable[[Native], None] | None = None,
     ) -> None:
         if repository != "royhsu-work/investment-strategy":
             raise ValueError("unexpected repository")
@@ -152,7 +245,7 @@ class ConnectorCurrentReader:
         self._review_sources = review_sources
         self._dependency_sources = dependency_sources
         self.root = f"https://api.github.com/repos/{repository}"
-        self.errors: list[tuple[str, Native]] = []
+        self._report_failure = report_failure
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
@@ -269,10 +362,21 @@ class ConnectorCurrentReader:
             self._settled_reviews[key] = result
         return result
 
+    def _unavailable(self, path: str, **diagnostic: object) -> ConnectorReadUnavailable:
+        error = ConnectorReadUnavailable(path, **diagnostic)
+        if self._report_failure is not None:
+            with suppress(Exception):
+                self._report_failure(error.diagnostic)
+        return error
+
     def _text(self, url: str) -> str:
+        start = time.monotonic()
         waited = 0.0
         for attempt in range(3):
-            response = self._get(url)
+            try:
+                response = self._get(url)
+            except OSError as exc:
+                response = connector_exception(exc)
             structured = response.get("structuredContent")
             if (
                 response.get("isError") is False
@@ -282,13 +386,26 @@ class ConnectorCurrentReader:
                 and response.get("truncated") is not True
             ):
                 return content
-            self.errors.append((url, response))
-            _, delay = connector_failure(response, attempt)
-            if attempt >= 2 or delay is None or delay > _GITHUB_GET_WAIT_BUDGET - waited:
-                break
+            kind, delay = connector_failure(response, attempt)
+            remaining = _GITHUB_GET_WAIT_BUDGET - max(waited, time.monotonic() - start)
+            if delay is None or attempt >= 2 or delay > remaining:
+                disposition = (
+                    "not-retryable"
+                    if delay is None
+                    else "attempt-limit"
+                    if attempt >= 2
+                    else "budget-limit"
+                )
+                raise self._unavailable(
+                    url,
+                    kind=kind,
+                    response=safe_failure(response),
+                    attempts=attempt + 1,
+                    disposition=disposition,
+                )
             self._wait(delay)
             waited += delay
-        raise ConnectorReadUnavailable(url)
+        raise AssertionError("unreachable GET retry loop")
 
     def _native(self, path: str) -> object:
         url = self.root + path
@@ -305,7 +422,7 @@ class ConnectorCurrentReader:
         try:
             return json.loads(content, object_pairs_hook=unique)
         except ValueError as exc:
-            raise ConnectorReadUnavailable(url) from exc
+            raise self._unavailable(url, kind="malformed") from exc
 
     def read_object(self, path: str) -> Native:
         """Read exact native domain evidence with the same Connector owner."""
@@ -313,7 +430,7 @@ class ConnectorCurrentReader:
             return self._objects[path]
         value = self._native(path)
         if not isinstance(value, Mapping):
-            raise ConnectorReadUnavailable(path)
+            raise self._unavailable(self.root + path, kind="malformed")
         result = cast(Native, value)
         if self._objects is not None:
             oid = re.fullmatch(r"/git/(?:commits|trees)/([0-9a-f]{40})(?:\?recursive=1)?", path)
@@ -336,12 +453,13 @@ class ConnectorCurrentReader:
         seen: set[int | str] = set()
         page = 1
         while True:
-            value = self._native(f"{path}per_page=100&page={page}")
+            page_path = f"{path}per_page=100&page={page}"
+            value = self._native(page_path)
             if not isinstance(value, list) or len(value) > 100:
-                raise ConnectorReadUnavailable(path)
+                raise self._unavailable(self.root + page_path, kind="malformed")
             for row in value:
                 if not isinstance(row, Mapping):
-                    raise ConnectorReadUnavailable(path)
+                    raise self._unavailable(self.root + page_path, kind="malformed")
                 number = row.get(identity)
                 if identity in ("name", "sha"):
                     if (
@@ -350,9 +468,9 @@ class ConnectorCurrentReader:
                         or number in seen
                         or (identity == "sha" and re.fullmatch(r"[0-9a-f]{40}", number) is None)
                     ):
-                        raise ConnectorReadUnavailable(path)
+                        raise self._unavailable(self.root + page_path, kind="malformed")
                 elif type(number) is not int or number <= 0 or number in seen:
-                    raise ConnectorReadUnavailable(path)
+                    raise self._unavailable(self.root + page_path, kind="malformed")
                 rows.append(cast(Native, row))
                 seen.add(cast(int | str, number))
             if len(value) < 100:
@@ -371,7 +489,7 @@ class ConnectorCurrentReader:
             or not branch
             or branch.startswith("refs/")
         ):
-            raise ConnectorReadUnavailable(self.root)
+            raise self._unavailable(self.root)
         ref = self.read_object(f"/git/ref/heads/{branch}")
         revision = ref.get("object")
         sha = revision.get("sha") if isinstance(revision, Mapping) else None
@@ -380,7 +498,7 @@ class ConnectorCurrentReader:
             or not isinstance(sha, str)
             or re.fullmatch(r"[0-9a-f]{40}", sha) is None
         ):
-            raise ConnectorReadUnavailable(self.root)
+            raise self._unavailable(self.root)
         return branch, sha
 
     def _source(self, revision: str, path: str) -> str:
@@ -402,7 +520,7 @@ class ConnectorCurrentReader:
             or not path
             or any(part in ("", ".", "..") for part in path.split("/"))
         ):
-            raise ConnectorReadUnavailable(path)
+            raise self._unavailable(path)
         return self._source(revision, path)
 
     def governance(self) -> CurrentGovernance:
@@ -440,7 +558,7 @@ class ConnectorCurrentReader:
             facts = qualify_current_native_target(self, issue, facts, gov=gov)
             number = issue.get("number")
             if type(number) is not int:
-                raise ConnectorReadUnavailable("issue identity")
+                raise self._unavailable("issue identity")
             # Actual native observations must qualify the affected target for
             # both selection and later writes. A formerly selected PR can
             # move or become unobservable before a write, even when a trusted
@@ -601,7 +719,7 @@ class ConnectorCurrentReader:
         # this invocation lacks current authority, not a second winner.
         _, current = self._pin()
         if current != revision or revision != self.source_revision:
-            raise ConnectorReadUnavailable(self.root)
+            raise self._unavailable(self.root)
         return (
             self._source(revision, f"agents/roles/{role}.md"),
             self._source(revision, f"agents/skills/{skill}/SKILL.md"),
@@ -631,6 +749,7 @@ def run_normal_wake(
         [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
     ]
     | None = None,
+    report_failure: Callable[[Native], None] | None = None,
 ) -> WakeResult:
     """Common live host entry: one message, one selection, same affected writer.
 
@@ -656,6 +775,7 @@ def run_normal_wake(
         question_applies=question_applies,
         review_sources=review_sources,
         dependency_sources=dependency_sources,
+        report_failure=report_failure,
     )
     wake = manual_wake(message, reader)
     if wake.reason not in ("selected", "idle") or wake.skill_context is None:

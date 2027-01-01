@@ -273,6 +273,7 @@ class WakeResult:
     validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
     review_context: CurrentReviewContext | None = None
     candidate_refusal: NativeWriteResult | None = None
+    connector_failure: Native | None = None
 
 
 def _valid_timestamp(value: str) -> bool:
