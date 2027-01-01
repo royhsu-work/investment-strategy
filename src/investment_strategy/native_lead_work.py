@@ -505,24 +505,27 @@ class LeadWork:
         return self.writer.evidence(self.selected, body)
 
     def close(self, disposition: str) -> NativeWriteResult:
-        from investment_strategy.scheduled_agent_effects import NativeWriteResult
+        def save() -> NativeWriteResult:
+            from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
-        if not self._owns_authoring():
-            return NativeWriteResult("held")
-        if self.selected.change is not None:
-            return self.writer.retire_non_delivery(self.selected, disposition)
-        if not disposition.startswith(("no-go:", "no-change:")):
-            return NativeWriteResult("held")
-        number = self.selected.issue_number
-        row = self.writer.reader.issue(number) if number is not None else None
-        if row is None:
-            return NativeWriteResult("unknown")
-        if row.get("state") == "closed":
+            if not self._owns_authoring():
+                return NativeWriteResult("held")
+            if self.selected.change is not None:
+                return self.writer.retire_non_delivery(self.selected, disposition)
+            if not disposition.startswith(("no-go:", "no-change:")):
+                return NativeWriteResult("held")
+            number = self.selected.issue_number
+            row = self.writer.reader.issue(number) if number is not None else None
+            if row is None:
+                return NativeWriteResult("unknown")
+            if row.get("state") == "closed":
+                return self.writer.close_nonformal(self.selected, disposition)
+            proof = self.writer.evidence(self.selected, disposition)
+            if proof.status != "observed":
+                return proof
             return self.writer.close_nonformal(self.selected, disposition)
-        proof = self.writer.evidence(self.selected, disposition)
-        if proof.status != "observed":
-            return proof
-        return self.writer.close_nonformal(self.selected, disposition)
+
+        return self.writer.scoped_result(save)
 
     def research(self, evidence: str) -> NativeWriteResult:
         """Preserve actual source-backed findings, not a progress marker.
@@ -551,20 +554,25 @@ class LeadWork:
 
     def activate(self, *, before: str, change: str) -> WorkSelection | None:
         """Retain the same selected work and bind only the actual native Change."""
-        import re
+        from investment_strategy.scheduled_agent_work_mode_wake import invocation_diagnostics
 
-        if not self._owns_authoring() or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", change):
-            return None
-        if self.selected.change not in (None, change) or change == "unset":
-            return None
-        if self.selected.change is None:
-            if before.splitlines().count("Change: unset") != 1:
+        with invocation_diagnostics(self.writer.reader, "precondition"):
+            import re
+
+            if not self._owns_authoring() or not re.fullmatch(
+                r"[a-zA-Z0-9][a-zA-Z0-9._-]*", change
+            ):
                 return None
-            after = before.replace("Change: unset", f"Change: {change}", 1)
-            effect = self.writer.update_issue_body(self.selected, before=before, after=after)
-            if effect.status != "observed":
+            if self.selected.change not in (None, change) or change == "unset":
                 return None
-        return self.writer.bind_current_change(self.selected, change)
+            if self.selected.change is None:
+                if before.splitlines().count("Change: unset") != 1:
+                    return None
+                after = before.replace("Change: unset", f"Change: {change}", 1)
+                effect = self.writer.update_issue_body(self.selected, before=before, after=after)
+                if effect.status != "observed":
+                    return None
+            return self.writer.bind_current_change(self.selected, change)
 
     def withdraw_rejected_candidate(self, *, decision_id: int) -> NativeWriteResult:
         """Withdraw only the exact candidate under the existing writer's authority."""
@@ -632,28 +640,32 @@ class LeadWork:
 
     def link_existing_candidate(self, *, title: str, body: str) -> NativeWriteResult:
         """Resume a physically persisted branch whose linked Draft was not observed."""
-        from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
-        if (
-            not self._owns_authoring()
-            or self.selected.skill != "openspec-change"
-            or self.selected.head is None
-            or self.selected.pr_number is not None
-        ):
-            return NativeWriteResult("held")
-        try:
-            complete, _ = self._candidate_context(self.selected.head, ())
-            if not complete:
+        def save() -> NativeWriteResult:
+            from investment_strategy.scheduled_agent_effects import NativeWriteResult
+
+            if (
+                not self._owns_authoring()
+                or self.selected.skill != "openspec-change"
+                or self.selected.head is None
+                or self.selected.pr_number is not None
+            ):
                 return NativeWriteResult("held")
-        except (ValueError, OSError, yaml.YAMLError):
-            return NativeWriteResult("unknown")
-        return self.writer.candidate_pr(
-            self.selected,
-            head=self.selected.head,
-            base=self.selected.base or self.selected.revision,
-            title=title,
-            body=body,
-        )
+            try:
+                complete, _ = self._candidate_context(self.selected.head, ())
+                if not complete:
+                    return NativeWriteResult("held")
+            except (ValueError, OSError, yaml.YAMLError):
+                return NativeWriteResult("unknown")
+            return self.writer.candidate_pr(
+                self.selected,
+                head=self.selected.head,
+                base=self.selected.base or self.selected.revision,
+                title=title,
+                body=body,
+            )
+
+        return self.writer.scoped_result(save)
 
     def persist_candidate(
         self,
@@ -671,56 +683,60 @@ class LeadWork:
         Strict and independent semantic review remain separate actual evidence;
         this method never claims either from a successful candidate write.
         """
-        from investment_strategy.scheduled_agent_effects import (
-            NativeWriteResult,
-            candidate_file_request,
-            candidate_refusal,
-            with_completed_effects,
-        )
 
-        if not self._owns_authoring() or self.selected.skill != "openspec-change":
-            return NativeWriteResult("held")
-        if self.selected.change is None:
-            return NativeWriteResult("held")
-        try:
-            complete, missing_paths = self._candidate_context(parent, files)
-            if not complete:
-                if missing_paths:
-                    return candidate_refusal(
-                        self.selected,
-                        "persist_candidate",
-                        "candidate_context",
-                        {
-                            "parent": parent,
-                            "tree": tree,
-                            "files": candidate_file_request(files),
-                            "message": message,
-                            "title": title,
-                            "body": body,
-                        },
-                        {"observed": {"missing_paths": missing_paths}},
-                    )
+        def save() -> NativeWriteResult:
+            from investment_strategy.scheduled_agent_effects import (
+                NativeWriteResult,
+                candidate_file_request,
+                candidate_refusal,
+                with_completed_effects,
+            )
+
+            if not self._owns_authoring() or self.selected.skill != "openspec-change":
                 return NativeWriteResult("held")
-        except (ValueError, OSError, yaml.YAMLError):
-            return NativeWriteResult("unknown")
-        saved = self.writer.materialize_candidate(
-            self.selected,
-            parent=parent,
-            tree=tree,
-            files=files,
-            message=message,
-            integration=integration,
-        )
-        if saved.status != "observed" or not isinstance(saved.identity, str):
-            return saved
-        if self.selected.pr_number is not None:
-            # The writer verified actual current PR head during the ref write.
-            return saved
-        linked = self.writer.candidate_pr(
-            self.selected,
-            head=saved.identity,
-            base=self.selected.base or self.selected.revision,
-            title=title,
-            body=body,
-        )
-        return with_completed_effects(linked, saved.completed_effects)
+            if self.selected.change is None:
+                return NativeWriteResult("held")
+            try:
+                complete, missing_paths = self._candidate_context(parent, files)
+                if not complete:
+                    if missing_paths:
+                        return candidate_refusal(
+                            self.selected,
+                            "persist_candidate",
+                            "candidate_context",
+                            {
+                                "parent": parent,
+                                "tree": tree,
+                                "files": candidate_file_request(files),
+                                "message": message,
+                                "title": title,
+                                "body": body,
+                            },
+                            {"observed": {"missing_paths": missing_paths}},
+                        )
+                    return NativeWriteResult("held")
+            except (ValueError, OSError, yaml.YAMLError):
+                return NativeWriteResult("unknown")
+            saved = self.writer.materialize_candidate(
+                self.selected,
+                parent=parent,
+                tree=tree,
+                files=files,
+                message=message,
+                integration=integration,
+            )
+            if saved.status != "observed" or not isinstance(saved.identity, str):
+                return saved
+            if self.selected.pr_number is not None:
+                # The writer verified actual current PR head during the ref write.
+                return saved
+            linked = self.writer.candidate_pr(
+                self.selected,
+                head=saved.identity,
+                base=self.selected.base or self.selected.revision,
+                title=title,
+                body=body,
+            )
+            return with_completed_effects(linked, saved.completed_effects)
+
+        return self.writer.scoped_result(save)

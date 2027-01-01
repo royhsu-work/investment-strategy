@@ -16,7 +16,10 @@ from urllib.error import HTTPError
 
 from investment_strategy.native_github_facts import (
     _GITHUB_GET_WAIT_BUDGET,
+    ConnectorObservation,
     _github_rate_delay,
+    connector_attempt,
+    connector_read_target,
 )
 from investment_strategy.native_review_work import CorrectionSource, ReviewSource, current_reviews
 from investment_strategy.workflow_dispatch import (
@@ -67,7 +70,10 @@ def connector_failure(response: Native, attempt: int = 0) -> tuple[str, float | 
                 headers[key] = value
     body = fields.get("body")
     if isinstance(body, Mapping):
-        body = json.dumps(dict(body))
+        try:
+            body = json.dumps(dict(body))
+        except (TypeError, ValueError):
+            return "unknown", None
     if status == 403 and not isinstance(body, str):
         return "unknown", None
     err = HTTPError(
@@ -84,6 +90,22 @@ def connector_failure(response: Native, attempt: int = 0) -> tuple[str, float | 
 class ConnectorReadUnavailable(ValueError):
     """Affected native evidence could not be read; never equivalent to absence."""
 
+    def __init__(self, target: str, diagnostic: ConnectorObservation | None = None) -> None:
+        super().__init__(target)
+        self.diagnostic = diagnostic
+
+
+@contextmanager
+def invocation_diagnostics(
+    reader: NativeReader, phase: str = "selection"
+) -> Iterator[list[ConnectorObservation]]:
+    """Use the actual Reader's invocation-local observation collection."""
+    if isinstance(reader, ConnectorCurrentReader):
+        with reader.diagnostic_scope(phase) as diagnostics:
+            yield diagnostics
+    else:
+        yield []
+
 
 @contextmanager
 def invocation_reads(reader: NativeReader) -> Iterator[None]:
@@ -97,19 +119,29 @@ def invocation_reads(reader: NativeReader) -> Iterator[None]:
 
 def manual_wake(message: str, reader: NativeReader) -> WakeResult:
     """The message triggers work but cannot supply identity or authority."""
-    with invocation_reads(reader):
+    with invocation_diagnostics(reader) as diagnostics, invocation_reads(reader):
         try:
             result = choose_current_work(reader)
             if result.selected is not None:
                 selection = result.selected
                 context = reader.load_skill(selection.revision, selection.role, selection.skill)
-                return replace(result, skill_context=context)
-            if result.reason == "idle" and result.revision is not None:
+                result = replace(result, skill_context=context)
+            elif result.reason == "idle" and result.revision is not None:
                 context = reader.load_skill(result.revision, "lead", "openspec-explore")
-                return replace(result, skill_context=context)
-            return result
-        except ConnectorReadUnavailable:
-            return WakeResult(None, "incomplete")
+                result = replace(result, skill_context=context)
+        except ConnectorReadUnavailable as exc:
+            if exc.diagnostic is None:
+                diagnostics.append(
+                    ConnectorObservation(
+                        "GET",
+                        "unknown",
+                        "incomplete",
+                        "unattributed-source-failure",
+                        phase="selection",
+                    )
+                )
+            result = WakeResult(None, "incomplete")
+        return replace(result, diagnostics=tuple(diagnostics))
 
 
 class ConnectorCurrentReader:
@@ -152,13 +184,64 @@ class ConnectorCurrentReader:
         self._review_sources = review_sources
         self._dependency_sources = dependency_sources
         self.root = f"https://api.github.com/repos/{repository}"
-        self.errors: list[tuple[str, Native]] = []
+        self._diagnostics: list[ConnectorObservation] = []
+        self._diagnostic_active = False
+        self.diagnostic_phase = "read"
+        self._latest: ConnectorObservation | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
         self._settled_archives: (
             set[HistoricalArchiveBinding | OriginalApplicationBinding] | None
         ) = None
+
+    @property
+    def diagnostics(self) -> tuple[ConnectorObservation, ...]:
+        return tuple(self._diagnostics)
+
+    @contextmanager
+    def diagnostic_scope(self, phase: str = "read") -> Iterator[list[ConnectorObservation]]:
+        if self._diagnostic_active:
+            yield self._diagnostics
+            return
+        self._diagnostics = []
+        self._latest = None
+        self._diagnostic_active = True
+        self.diagnostic_phase = phase
+        try:
+            yield self._diagnostics
+        finally:
+            self._diagnostic_active = False
+            self.diagnostic_phase = "read"
+            self._latest = None
+
+    def unavailable(
+        self, target: str, reason: str, *, entered: bool = True
+    ) -> ConnectorReadUnavailable:
+        if not entered and not self._diagnostic_active:
+            self._diagnostics = []
+        if target.startswith("/"):
+            target = self.root + target
+        target = connector_read_target(target)
+        prior = self._latest
+        if entered and prior is not None and prior.target == target:
+            record = replace(prior, outcome="incomplete", reason=reason)
+            if self._diagnostics and self._diagnostics[-1] is prior:
+                self._diagnostics[-1] = record
+            else:
+                self._diagnostics.append(record)
+        else:
+            record = ConnectorObservation(
+                "GET",
+                target,
+                "incomplete",
+                reason,
+                entered=False if not entered else None,
+                phase=self.diagnostic_phase,
+            )
+            self._diagnostics.append(record)
+        self._latest = None
+        return ConnectorReadUnavailable(target, record)
 
     def review_evidence(
         self, issue: Native
@@ -270,9 +353,26 @@ class ConnectorCurrentReader:
         return result
 
     def _text(self, url: str) -> str:
+        if not self._diagnostic_active:
+            self._diagnostics = []
+        self._latest = None
+        target = connector_read_target(url)
         waited = 0.0
+        began = time.monotonic()
+        attempts = []
+        retry = "declined"
+        reason = "transport-unavailable"
         for attempt in range(3):
-            response = self._get(url)
+            try:
+                response = self._get(url)
+            except (OSError, ValueError):
+                attempts.append(connector_attempt(None, "unknown"))
+                reason = "callback-exception"
+                break
+            if not isinstance(response, Mapping):
+                attempts.append(connector_attempt(None, "unknown"))
+                reason = "malformed-envelope"
+                break
             structured = response.get("structuredContent")
             if (
                 response.get("isError") is False
@@ -281,23 +381,71 @@ class ConnectorCurrentReader:
                 and isinstance(content := structured.get("content"), str)
                 and response.get("truncated") is not True
             ):
+                attempts.append(connector_attempt(response, None))
+                record = ConnectorObservation(
+                    "GET",
+                    target,
+                    "complete",
+                    "recovered" if attempt else "complete",
+                    tuple(attempts),
+                    "recovered" if attempt else "not-applicable",
+                    waited,
+                    time.monotonic() - began,
+                    True,
+                    True,
+                    phase=self.diagnostic_phase,
+                )
+                self._latest = record
+                if attempt:
+                    self._diagnostics.append(record)
                 return content
-            self.errors.append((url, response))
-            _, delay = connector_failure(response, attempt)
-            if attempt >= 2 or delay is None or delay > _GITHUB_GET_WAIT_BUDGET - waited:
+            kind, delay = connector_failure(response, attempt)
+            attempts.append(connector_attempt(response, kind))
+            if response.get("isError") is False:
+                reason = (
+                    "response-identity-mismatch"
+                    if isinstance(structured, Mapping) and structured.get("url") != url
+                    else "truncated-response"
+                    if response.get("truncated") is True
+                    else "malformed-envelope"
+                )
+            if attempt >= 2:
+                retry = "attempt-budget-exhausted"
+                break
+            if delay is None:
+                retry = "no-qualified-delay"
+                break
+            if delay > _GITHUB_GET_WAIT_BUDGET - waited:
+                retry = "wait-budget-exhausted"
                 break
             self._wait(delay)
             waited += delay
-        raise ConnectorReadUnavailable(url)
+        record = ConnectorObservation(
+            "GET",
+            target,
+            "incomplete",
+            reason,
+            tuple(attempts),
+            retry,
+            waited,
+            time.monotonic() - began,
+            True,
+            phase=self.diagnostic_phase,
+        )
+        self._diagnostics.append(record)
+        raise ConnectorReadUnavailable(target, record)
 
     def _native(self, path: str) -> object:
         url = self.root + path
         content = self._text(url)
+        duplicate = False
 
         def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            nonlocal duplicate
             result: dict[str, object] = {}
             for name, value in pairs:
                 if name in result:
+                    duplicate = True
                     raise ValueError("duplicate native JSON field")
                 result[name] = value
             return result
@@ -305,15 +453,18 @@ class ConnectorCurrentReader:
         try:
             return json.loads(content, object_pairs_hook=unique)
         except ValueError as exc:
-            raise ConnectorReadUnavailable(url) from exc
+            raise self.unavailable(
+                url, "duplicate-json-field" if duplicate else "malformed-json"
+            ) from exc
 
     def read_object(self, path: str) -> Native:
         """Read exact native domain evidence with the same Connector owner."""
         if self._objects is not None and path in self._objects:
+            self._latest = None
             return self._objects[path]
         value = self._native(path)
         if not isinstance(value, Mapping):
-            raise ConnectorReadUnavailable(path)
+            raise self.unavailable(path, "malformed-object")
         result = cast(Native, value)
         if self._objects is not None:
             oid = re.fullmatch(r"/git/(?:commits|trees)/([0-9a-f]{40})(?:\?recursive=1)?", path)
@@ -336,12 +487,13 @@ class ConnectorCurrentReader:
         seen: set[int | str] = set()
         page = 1
         while True:
-            value = self._native(f"{path}per_page=100&page={page}")
+            page_path = f"{path}per_page=100&page={page}"
+            value = self._native(page_path)
             if not isinstance(value, list) or len(value) > 100:
-                raise ConnectorReadUnavailable(path)
+                raise self.unavailable(page_path, "malformed-page")
             for row in value:
                 if not isinstance(row, Mapping):
-                    raise ConnectorReadUnavailable(path)
+                    raise self.unavailable(page_path, "malformed-page-row")
                 number = row.get(identity)
                 if identity in ("name", "sha"):
                     if (
@@ -350,9 +502,19 @@ class ConnectorCurrentReader:
                         or number in seen
                         or (identity == "sha" and re.fullmatch(r"[0-9a-f]{40}", number) is None)
                     ):
-                        raise ConnectorReadUnavailable(path)
+                        raise self.unavailable(
+                            page_path,
+                            "duplicate-page-identity"
+                            if isinstance(number, (int, str)) and number in seen
+                            else "malformed-page-identity",
+                        )
                 elif type(number) is not int or number <= 0 or number in seen:
-                    raise ConnectorReadUnavailable(path)
+                    raise self.unavailable(
+                        page_path,
+                        "duplicate-page-identity"
+                        if type(number) is int and number in seen
+                        else "malformed-page-identity",
+                    )
                 rows.append(cast(Native, row))
                 seen.add(cast(int | str, number))
             if len(value) < 100:
@@ -360,7 +522,8 @@ class ConnectorCurrentReader:
             page += 1
 
     def read_collection(self, path: str, identity: str) -> tuple[Native, ...]:
-        return self._paged(path, identity)
+        with self.diagnostic_scope():
+            return self._paged(path, identity)
 
     def _pin(self) -> tuple[str, str]:
         repository = self.read_object("")
@@ -371,7 +534,7 @@ class ConnectorCurrentReader:
             or not branch
             or branch.startswith("refs/")
         ):
-            raise ConnectorReadUnavailable(self.root)
+            raise self.unavailable(self.root, "repository-identity-mismatch")
         ref = self.read_object(f"/git/ref/heads/{branch}")
         revision = ref.get("object")
         sha = revision.get("sha") if isinstance(revision, Mapping) else None
@@ -380,12 +543,13 @@ class ConnectorCurrentReader:
             or not isinstance(sha, str)
             or re.fullmatch(r"[0-9a-f]{40}", sha) is None
         ):
-            raise ConnectorReadUnavailable(self.root)
+            raise self.unavailable(f"/git/ref/heads/{branch}", "ref-identity-mismatch")
         return branch, sha
 
     def _source(self, revision: str, path: str) -> str:
         key = (revision, path)
         if self._sources is not None and key in self._sources:
+            self._latest = None
             return self._sources[key]
         value = self._text(f"https://github.com/{self.repository}/blob/{revision}/{path}")
         if self._sources is not None and re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -402,18 +566,19 @@ class ConnectorCurrentReader:
             or not path
             or any(part in ("", ".", "..") for part in path.split("/"))
         ):
-            raise ConnectorReadUnavailable(path)
+            raise self.unavailable("source", "invalid-source-input", entered=False)
         return self._source(revision, path)
 
     def governance(self) -> CurrentGovernance:
-        branch, revision = self._pin()
-        text = self._source(revision, "agents/AGENTS.md")
-        return CurrentGovernance(
-            self.repository, branch, revision, self.source_revision, self._idle_policy(text)
-        )
+        with self.diagnostic_scope():
+            branch, revision = self._pin()
+            text = self._source(revision, "agents/AGENTS.md")
+            return CurrentGovernance(
+                self.repository, branch, revision, self.source_revision, self._idle_policy(text)
+            )
 
     def issues(self) -> tuple[tuple[Native, ...], EnumerationEvidence]:
-        rows = self._paged("/issues?state=open&sort=created&direction=asc&", "number")
+        rows = self.read_collection("/issues?state=open&sort=created&direction=asc&", "number")
         # Native collection page exhaustion supplies completeness; no
         # search-index count or all-state historical inventory is required.
         return rows, EnumerationEvidence(
@@ -427,88 +592,103 @@ class ConnectorCurrentReader:
             return None
 
     def evidence(self, issue: Native) -> CurrentEvidence:
-        try:
-            facts = self._qualify(issue, self)
-            if facts.scope_qualified is not True:
+        with self.diagnostic_scope():
+            try:
+                facts = self._qualify(issue, self)
+                if facts.scope_qualified is not True:
+                    return facts
+                from investment_strategy.native_lead_work import (
+                    current_question,
+                    qualify_current_native_target,
+                )
+
+                gov = self.governance() if facts.change is not None else None
+                facts = qualify_current_native_target(self, issue, facts, gov=gov)
+                number = issue.get("number")
+                if type(number) is not int:
+                    raise self.unavailable("issue", "invalid-issue-identity", entered=False)
+                # Actual native observations must qualify the affected target for
+                # both selection and later writes. A formerly selected PR can
+                # move or become unobservable before a write, even when a trusted
+                # semantic assessment still considers its material scope valid.
+                # Complete native absence is an ordinary unlinked current target;
+                # a coherent current PR/ref is actual progress, not old route
+                # completion. Preserve any independently qualified host hold.
+                comments = None
+                retirement = False
+                if (
+                    gov is not None
+                    and facts.identity_qualified is True
+                    and facts.native_pr is not None
+                    and facts.native_pr.get("state") == "closed"
+                    and facts.merged is False
+                ):
+                    comments = self.comments(number)
+                    retirement = (
+                        retirement_disposition(self.repository, number, facts, comments) is not None
+                    )
+                if facts.identity_qualified is not True or (
+                    gov is not None
+                    and not _target_qualified(gov, number, facts, retirement=retirement)
+                ):
+                    facts = replace(facts, affected_resource_clear=None)
+                if (
+                    facts.human_decision_clear is not True
+                    or facts.affected_resource_clear is not True
+                ):
+                    # Never export unqualified terminal claims. Do not spend
+                    # additional review/gate work on the unsettled target.
+                    return replace(
+                        facts, formal_terminal=None, canonical_complete=None, cleanup_clear=None
+                    )
+                applies = self._question_applies
+                comments = self.comments(number) if comments is None else comments
+                question = current_question(
+                    self,
+                    issue,
+                    repository=self.repository,
+                    applicable=(None if applies is None else lambda raw: applies(issue, raw, self)),
+                    observed_comments=comments,
+                )
+                facts = replace(facts, human_decision_clear=question.clear)
+                if (
+                    question.clear is True
+                    and facts.proposal_complete is True
+                    and facts.identity_qualified is True
+                    and facts.merged is False
+                    and facts.pr_number is not None
+                ):
+                    reviews, corrections = self.review_evidence(issue)
+                    facts = current_reviews(self, number, facts, comments, reviews, corrections)
+                if facts.merged is True and facts.identity_qualified is True:
+                    from investment_strategy.scheduled_agent_archive_freshness import (
+                        qualify_native_completion,
+                    )
+
+                    if gov is None:
+                        return CurrentEvidence(None, None, None)
+
+                    def review_sources() -> tuple[
+                        tuple[ReviewSource, ...], tuple[CorrectionSource, ...]
+                    ]:
+                        return self.review_evidence(issue)
+
+                    facts = qualify_native_completion(
+                        self, issue, facts, comments, review_sources, gov=gov
+                    )
                 return facts
-            from investment_strategy.native_lead_work import (
-                current_question,
-                qualify_current_native_target,
-            )
-
-            gov = self.governance() if facts.change is not None else None
-            facts = qualify_current_native_target(self, issue, facts, gov=gov)
-            number = issue.get("number")
-            if type(number) is not int:
-                raise ConnectorReadUnavailable("issue identity")
-            # Actual native observations must qualify the affected target for
-            # both selection and later writes. A formerly selected PR can
-            # move or become unobservable before a write, even when a trusted
-            # semantic assessment still considers its material scope valid.
-            # Complete native absence is an ordinary unlinked current target;
-            # a coherent current PR/ref is actual progress, not old route
-            # completion. Preserve any independently qualified host hold.
-            comments = None
-            retirement = False
-            if (
-                gov is not None
-                and facts.identity_qualified is True
-                and facts.native_pr is not None
-                and facts.native_pr.get("state") == "closed"
-                and facts.merged is False
-            ):
-                comments = self.comments(number)
-                retirement = (
-                    retirement_disposition(self.repository, number, facts, comments) is not None
-                )
-            if facts.identity_qualified is not True or (
-                gov is not None and not _target_qualified(gov, number, facts, retirement=retirement)
-            ):
-                facts = replace(facts, affected_resource_clear=None)
-            if facts.human_decision_clear is not True or facts.affected_resource_clear is not True:
-                # Never export unqualified terminal claims. Do not spend
-                # additional review/gate work on the unsettled target.
-                return replace(
-                    facts, formal_terminal=None, canonical_complete=None, cleanup_clear=None
-                )
-            applies = self._question_applies
-            comments = self.comments(number) if comments is None else comments
-            question = current_question(
-                self,
-                issue,
-                repository=self.repository,
-                applicable=(None if applies is None else lambda raw: applies(issue, raw, self)),
-                observed_comments=comments,
-            )
-            facts = replace(facts, human_decision_clear=question.clear)
-            if (
-                question.clear is True
-                and facts.proposal_complete is True
-                and facts.identity_qualified is True
-                and facts.merged is False
-                and facts.pr_number is not None
-            ):
-                reviews, corrections = self.review_evidence(issue)
-                facts = current_reviews(self, number, facts, comments, reviews, corrections)
-            if facts.merged is True and facts.identity_qualified is True:
-                from investment_strategy.scheduled_agent_archive_freshness import (
-                    qualify_native_completion,
-                )
-
-                if gov is None:
-                    return CurrentEvidence(None, None, None)
-
-                def review_sources() -> tuple[
-                    tuple[ReviewSource, ...], tuple[CorrectionSource, ...]
-                ]:
-                    return self.review_evidence(issue)
-
-                facts = qualify_native_completion(
-                    self, issue, facts, comments, review_sources, gov=gov
-                )
-            return facts
-        except ConnectorReadUnavailable:
-            return CurrentEvidence(None, None, None, affected_resource_clear=None)
+            except ConnectorReadUnavailable as exc:
+                if exc.diagnostic is None:
+                    self._diagnostics.append(
+                        ConnectorObservation(
+                            "GET",
+                            "unknown",
+                            "incomplete",
+                            "unattributed-source-failure",
+                            phase=self.diagnostic_phase,
+                        )
+                    )
+                return CurrentEvidence(None, None, None, affected_resource_clear=None)
 
     def dependency_outcome(
         self,
@@ -518,94 +698,99 @@ class ConnectorCurrentReader:
         facts: CurrentEvidence,
     ) -> DependencyOutcome | None:
         """Verify exact native source lineage supplied by the existing domain owner."""
-        from investment_strategy.native_openspec_sections import _canonical_sections
+        with self.diagnostic_scope():
+            from investment_strategy.native_openspec_sections import _canonical_sections
 
-        source = self._dependency_sources
-        if source is None:
-            return None
-        assessment = DependencyOutcome.decode(source(binding, dependent, prerequisite, self))
-        if (
-            assessment is None
-            or assessment.binding != binding
-            or not assessment.required_outcome.strip()
-            or not assessment.evidence
-            or assessment.disposition != "fulfilled"
-        ):
-            return None
-        gov = self.governance()
-        if gov.revision != binding.revision or gov.source_revision != binding.revision:
-            return None
-        if facts.native_pr is None:
-            return None
-        prior_merge = facts.native_pr.get("merge_commit_sha")
-        if prior_merge != binding.prerequisite_merge:
-            return None
+            source = self._dependency_sources
+            if source is None:
+                return None
+            assessment = DependencyOutcome.decode(source(binding, dependent, prerequisite, self))
+            if (
+                assessment is None
+                or assessment.binding != binding
+                or not assessment.required_outcome.strip()
+                or not assessment.evidence
+                or assessment.disposition != "fulfilled"
+            ):
+                return None
+            gov = self.governance()
+            if gov.revision != binding.revision or gov.source_revision != binding.revision:
+                return None
+            if facts.native_pr is None:
+                return None
+            prior_merge = facts.native_pr.get("merge_commit_sha")
+            if prior_merge != binding.prerequisite_merge:
+                return None
 
-        def digest(revision: str, path: str, requirement: str | None) -> str:
-            data = self.read_source(revision, path).encode()
-            if requirement is not None:
-                if re.fullmatch(r"openspec/specs/[^/]+/spec\.md", path) is None:
-                    raise ValueError("not a canonical requirement")
-                sections = _canonical_sections(data)
-                if sections is None or requirement.encode() not in sections[1]:
-                    raise ValueError("required canonical source absent")
-                data = sections[1][requirement.encode()]
-            return sha256(data).hexdigest()
+            def digest(revision: str, path: str, requirement: str | None) -> str:
+                data = self.read_source(revision, path).encode()
+                if requirement is not None:
+                    if re.fullmatch(r"openspec/specs/[^/]+/spec\.md", path) is None:
+                        raise ValueError("not a canonical requirement")
+                    sections = _canonical_sections(data)
+                    if sections is None or requirement.encode() not in sections[1]:
+                        raise ValueError("required canonical source absent")
+                    data = sections[1][requirement.encode()]
+                return sha256(data).hexdigest()
 
-        # The typed assessment must identify an approved canonical lineage; an
-        # arbitrary source-file digest alone cannot assert required semantics.
-        if not any(
-            item.original_requirement and item.current_requirement for item in assessment.evidence
-        ):
-            return None
-        try:
-            for item in assessment.evidence:
-                successor_merge: object
-                if item.successor_issue == binding.prerequisite:
-                    successor_merge = prior_merge
-                else:
-                    successor = self.issue(item.successor_issue)
-                    if successor is None or successor.get("state") != "closed":
+            # The typed assessment must identify an approved canonical lineage; an
+            # arbitrary source-file digest alone cannot assert required semantics.
+            if not any(
+                item.original_requirement and item.current_requirement
+                for item in assessment.evidence
+            ):
+                return None
+            try:
+                for item in assessment.evidence:
+                    successor_merge: object
+                    if item.successor_issue == binding.prerequisite:
+                        successor_merge = prior_merge
+                    else:
+                        successor = self.issue(item.successor_issue)
+                        if successor is None or successor.get("state") != "closed":
+                            return None
+                        successor_facts = self.evidence(successor)
+                        if (
+                            not qualified_terminal_delivery(
+                                gov, successor, successor_facts, item.successor_issue
+                            )
+                            or successor_facts.native_pr is None
+                        ):
+                            return None
+                        successor_merge = successor_facts.native_pr.get("merge_commit_sha")
+                    if successor_merge != item.successor_merge:
                         return None
-                    successor_facts = self.evidence(successor)
                     if (
-                        not qualified_terminal_delivery(
-                            gov, successor, successor_facts, item.successor_issue
+                        digest(
+                            binding.prerequisite_merge,
+                            item.original_path,
+                            item.original_requirement,
                         )
-                        or successor_facts.native_pr is None
+                        != item.original_sha256
+                        or digest(item.successor_merge, item.current_path, item.current_requirement)
+                        != item.current_sha256
+                        or digest(gov.revision, item.current_path, item.current_requirement)
+                        != item.current_sha256
                     ):
                         return None
-                    successor_merge = successor_facts.native_pr.get("merge_commit_sha")
-                if successor_merge != item.successor_merge:
-                    return None
-                if (
-                    digest(
-                        binding.prerequisite_merge, item.original_path, item.original_requirement
-                    )
-                    != item.original_sha256
-                    or digest(item.successor_merge, item.current_path, item.current_requirement)
-                    != item.current_sha256
-                    or digest(gov.revision, item.current_path, item.current_requirement)
-                    != item.current_sha256
-                ):
-                    return None
-            return assessment
-        except (OSError, ValueError, TypeError, KeyError):
-            return None
+                return assessment
+            except (OSError, ValueError, TypeError, KeyError):
+                return None
 
     def comments(self, number: int) -> tuple[Native, ...]:
-        return self._paged(f"/issues/{number}/comments?", "id")
+        return self.read_collection(f"/issues/{number}/comments?", "id")
 
     def load_skill(self, revision: str, role: str, skill: str) -> tuple[str, str]:
         # The same original selection is kept; a moved governance pin means
         # this invocation lacks current authority, not a second winner.
-        _, current = self._pin()
-        if current != revision or revision != self.source_revision:
-            raise ConnectorReadUnavailable(self.root)
-        return (
-            self._source(revision, f"agents/roles/{role}.md"),
-            self._source(revision, f"agents/skills/{skill}/SKILL.md"),
-        )
+        with self.diagnostic_scope():
+            branch, current = self._pin()
+            if current != revision or revision != self.source_revision:
+                raise self.unavailable(f"/git/ref/heads/{branch}", "source-changed")
+            return (
+                self._source(revision, f"agents/roles/{role}.md"),
+                self._source(revision, f"agents/skills/{skill}/SKILL.md"),
+            )
 
 
 def run_normal_wake(

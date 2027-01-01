@@ -510,7 +510,13 @@ def test_native_read_retries_only_qualified_transient_and_preserves_raw_error() 
     )
     assert reader.read_object("/issues/1") == {"number": 1}
     assert attempt == 2 and waits == [2.0]
-    assert reader.errors[0][1] == raw
+    assert len(reader.diagnostics) == 1
+    diagnostic = reader.diagnostics[0]
+    assert diagnostic.target.endswith("/issues/1") and diagnostic.retry == "recovered"
+    assert diagnostic.attempts[0].kind == "secondary-limit"
+    assert diagnostic.attempts[0].status == 403
+    assert ("retry-after", "2") in diagnostic.attempts[0].headers
+    assert ("x-github-request-id", "request:42") in diagnostic.attempts[0].headers
 
     denied = {
         "isError": True,
@@ -535,7 +541,10 @@ def test_native_read_retries_only_qualified_transient_and_preserves_raw_error() 
     )
     assert reader.issue(1) is None
     assert attempt == 1 and waits == [2.0]
-    assert reader.errors[0][1] == denied
+    assert len(reader.diagnostics) == 1
+    diagnostic = reader.diagnostics[0]
+    assert diagnostic.kind == "access" and diagnostic.retry == "no-qualified-delay"
+    assert diagnostic.attempts[0].body == "Resource not accessible by integration"
 
 
 def test_executor_test_only_save_requires_exact_protected_nonforce_update() -> None:
@@ -796,7 +805,8 @@ def test_unknown_or_protected_read_does_not_retry_and_transient_reads_are_bounde
         )
         assert reader.issue(1) is None
         assert len(calls) == count and len(waits) == count - 1
-        assert len(reader.errors) == count
+        assert len(reader.diagnostics) == 1
+        assert len(reader.diagnostics[0].attempts) == count
 
 
 def test_candidate_create_or_update_connector_requires_qualified_absent_ref_protection() -> None:
@@ -917,7 +927,7 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
             if self.fail_mode == "503":
                 return denied
             if self.fail_mode == "programming":
-                raise ValueError("programming exception")
+                raise RuntimeError("programming exception")
             if url == root:
                 content = json.dumps({"full_name": REPO, "default_branch": "main"})
             elif url == f"{root}/git/ref/heads/main":
@@ -956,7 +966,6 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
     observed: list[str | None] = []
     for operation in operations:
         before_writes = len(repo.calls)
-        before_errors = len(repo.connector.errors)
         before_waits = len(repo.waits)
         repo.fail_mode = "503"
         try:
@@ -966,7 +975,9 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
         else:
             observed.append(result.status if isinstance(result, NativeWriteResult) else None)
         assert len(repo.calls) == before_writes
-        assert repo.connector.errors[before_errors:] == [(root, denied)] * 3
+        assert len(repo.connector.diagnostics) == 1
+        assert repo.connector.diagnostics[0].target == root
+        assert len(repo.connector.diagnostics[0].attempts) == 3
         assert repo.waits[before_waits:] == [0.25, 0.5]
         repo.fail_mode = ""
         restored = operation()
@@ -974,7 +985,7 @@ def test_public_native_governance_retry_exhaustion_is_affected_unknown_then_reco
             isinstance(restored, NativeWriteResult) and restored.status == "observed"
         ) or isinstance(restored, WorkSelection)
         repo.fail_mode = "programming"
-        with pytest.raises(ValueError, match="programming exception"):
+        with pytest.raises(RuntimeError, match="programming exception"):
             operation()
         repo.fail_mode = ""
     assert observed == ["unknown", "unknown", "unknown", None]
@@ -1152,3 +1163,95 @@ def test_dependency_writer_unknown_readback_does_not_replay_observed_effect() ->
     repo.readback_unknown = False
     assert writer.declare_dependency(chosen, body).status == "observed"
     assert len(repo.comments(1)) == 1
+
+
+def test_native_wake_callback_failure_and_exact_second_page_are_attributed() -> None:
+    import json
+    from dataclasses import asdict
+
+    import pytest
+
+    from investment_strategy.scheduled_agent_work_mode_wake import (
+        ConnectorCurrentReader,
+        ConnectorReadUnavailable,
+        run_normal_wake,
+    )
+    from investment_strategy.workflow_dispatch import WakeResult
+
+    calls: list[str] = []
+    waits: list[float] = []
+
+    def unavailable(url: str) -> Mapping[str, object]:
+        calls.append(url)
+        raise OSError("private callback detail")
+
+    wake = run_normal_wake(
+        "wake",
+        source_revision=BASE,
+        get=unavailable,
+        execute=lambda *_: pytest.fail("incomplete selection cannot execute"),
+        qualify=lambda *_: pytest.fail("incomplete selection cannot qualify"),
+        idle_policy=lambda _: False,
+        authorize=lambda *_: False,
+        perform=lambda *_: pytest.fail("incomplete selection cannot perform"),
+    )
+    assert wake.reason == "incomplete" and len(calls) == 1
+    assert wake == WakeResult(None, "incomplete")
+    (diagnostic,) = wake.diagnostics
+    assert diagnostic.target == calls[0] and diagnostic.phase == "selection"
+    assert diagnostic.reason == "callback-exception" and diagnostic.kind == "unknown"
+    assert len(diagnostic.attempts) == 1 and diagnostic.waited == 0
+    assert "private callback detail" not in repr(asdict(diagnostic))
+
+    calls.clear()
+
+    def pages(url: str) -> Mapping[str, object]:
+        calls.append(url)
+        if url.endswith("page=1"):
+            content = json.dumps([{"id": n} for n in range(1, 101)])
+        else:
+            content = json.dumps([{"id": 100}])
+        return {"isError": False, "structuredContent": {"url": url, "content": content}}
+
+    reader = ConnectorCurrentReader(
+        REPO,
+        BASE,
+        pages,
+        lambda *_: CurrentEvidence(True, "src", None),
+        lambda _: False,
+        wait=waits.append,
+    )
+    with pytest.raises(ConnectorReadUnavailable):
+        reader.read_collection("/issues/1/comments?", "id")
+    (diagnostic,) = reader.diagnostics
+    assert diagnostic.target == calls[1] and calls[1].endswith("page=2")
+    assert diagnostic.reason == "duplicate-page-identity"
+    assert len(diagnostic.attempts) == 1 and not waits
+
+    def denied(url: str) -> Mapping[str, object]:
+        return {
+            "isError": True,
+            "status": 403,
+            "body": {"message": "unrecognized private body"},
+            "headers": {
+                "Authorization": "unexposed",
+                "Retry-After": "16",
+                "X-GitHub-Request-Id": "fixture:403",
+            },
+        }
+
+    reader = ConnectorCurrentReader(
+        REPO,
+        BASE,
+        denied,
+        lambda *_: CurrentEvidence(True, "src", None),
+        lambda _: False,
+        wait=waits.append,
+    )
+    assert reader.issue(1) is None
+    (diagnostic,) = reader.diagnostics
+    (attempt,) = diagnostic.attempts
+    assert attempt.kind == "unknown" and attempt.body_state == "withheld" and attempt.body is None
+    assert ("retry-after", "16") in attempt.headers
+    assert ("x-github-request-id", "fixture:403") in attempt.headers
+    assert "unexposed" not in repr(asdict(diagnostic))

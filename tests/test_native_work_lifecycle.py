@@ -422,9 +422,13 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         ]
         denied_commit = str(host.calls[-1][1]["sha"])
         assert git("rev-parse", f"{denied_commit}^{{tree}}") == proposal_tree
-        assert denied.response is not None
-        assert denied.response["body"] == "Resource not accessible by integration"
-        assert denied.response["headers"] == {"x-github-request-id": "fixture-ref-denial"}
+        assert denied.technical_mutation is not None
+        assert (
+            denied.technical_mutation.attempts[0].body == "Resource not accessible by integration"
+        )
+        assert denied.technical_mutation.attempts[0].headers == (
+            ("x-github-request-id", "fixture-ref-denial"),
+        )
         refusal_observations.append(("primitive", asdict(denied)["observation"]))
 
         saved = LeadWork(writer, bound).persist_candidate(
@@ -438,7 +442,10 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         assert saved.status == "absent" and host.ref() == host.head and not host.linked
         # The existing later lost PR reply is not an independently attributable
         # definitive primitive refusal simply because no linked PR is visible.
-        assert saved.response is not None and saved.response["status"] == 503
+        assert (
+            saved.technical_mutation is not None
+            and saved.technical_mutation.attempts[0].status == 503
+        )
         assert saved.observation is None
 
     wake("openspec-change", author)

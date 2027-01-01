@@ -26,7 +26,11 @@ def test_common_manual_and_schedule_callback_reuses_one_selection_and_exact_writ
         host.mode = "lost"
         first = writer.evidence(wake.selected, "Current source evidence")
         assert first.status == "observed"
-        assert writer.evidence(wake.selected, "Current source evidence").status == "observed"
+        assert first.technical_mutation is not None
+        assert first.technical_mutation.operation == "add_comment_to_issue"
+        recovered = writer.evidence(wake.selected, "Current source evidence")
+        assert recovered.status == "observed" and recovered.technical_mutation is None
+        assert all(item.operation != "add_comment_to_issue" for item in recovered.diagnostics)
 
     run_normal_wake(
         message,
@@ -170,7 +174,14 @@ def test_in_flight_unknown_resource_does_not_replay_or_block_unaffected_manual_w
         assert wake.selected is not None
         assert wake.selected.issue_number is not None
         calls.append(wake.selected.issue_number)
-        assert writer.evidence(wake.selected, "Actual unaffected research").status == "observed"
+        if native_state == "unknown":
+            assert any(
+                item.target.endswith("/git/ref/heads/agent/candidate") and item.phase == "selection"
+                for item in wake.diagnostics
+            )
+        saved = writer.evidence(wake.selected, "Actual unaffected research")
+        assert saved.status == "observed"
+        assert not any(item.phase == "selection" for item in saved.diagnostics)
 
     run_normal_wake(
         "wake",
@@ -414,8 +425,8 @@ def test_interrupted_candidate_refusal_reaches_fresh_owner_and_allows_correction
             )
             assert prior.status != "observed" and host.head == original
             if host.lose_ref_response:
-                assert prior.observation is None and prior.response is not None
-                assert prior.response["status"] == 503
+                assert prior.observation is None and prior.technical_mutation is not None
+                assert prior.technical_mutation.attempts[0].status == 503
                 assert [operation for operation, _ in host.calls[first_writes:]] == ["update_ref"]
             else:
                 assert prior.observation and not prior.observation.entered
@@ -494,6 +505,25 @@ def test_interrupted_candidate_refusal_reaches_fresh_owner_and_allows_correction
             record["observation"] = NativeWriteObservation(**observation)
             record["completed_effects"] = tuple(record["completed_effects"])
             record["evidence_ids"] = tuple(record["evidence_ids"])
+            from investment_strategy.native_github_facts import (
+                ConnectorAttempt,
+                ConnectorObservation,
+            )
+
+            record["diagnostics"] = tuple(
+                ConnectorObservation(
+                    **{
+                        **item,
+                        "attempts": tuple(
+                            ConnectorAttempt(
+                                **{**attempt, "headers": tuple(map(tuple, attempt["headers"]))}
+                            )
+                            for attempt in item["attempts"]
+                        ),
+                    }
+                )
+                for item in record["diagnostics"]
+            )
             recovered = NativeWriteResult(**record)
             return QualifiedCandidateEvidence(**{**vars(facts), "candidate_refusal": recovered})
 

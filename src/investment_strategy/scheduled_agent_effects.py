@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+import time
 from collections.abc import Callable, Mapping
-from contextlib import suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
+from functools import wraps
 from pathlib import PurePosixPath
-from typing import Literal, Protocol, cast
+from typing import Concatenate, Literal, ParamSpec, Protocol, cast
 from urllib.parse import quote
 
 from investment_strategy.native_closing_preflight import (
@@ -19,14 +20,18 @@ from investment_strategy.native_closing_preflight import (
     explicit_merge_presentation,
 )
 from investment_strategy.native_github_facts import (
+    ConnectorObservation,
+    connector_attempt,
     exact_merge_commit_matches,
     github_comment_has_app_provenance,
     github_pr_has_nonclosing_issue_link,
     github_pr_identity_is_coherent,
 )
 from investment_strategy.scheduled_agent_work_mode_wake import (
+    ConnectorCurrentReader,
     ConnectorReadUnavailable,
     connector_failure,
+    invocation_diagnostics,
     invocation_reads,
 )
 from investment_strategy.workflow_dispatch import (
@@ -115,13 +120,36 @@ class NativeWriteObservation:
 class NativeWriteResult:
     status: Literal["observed", "absent", "unknown", "held"]
     identity: str | int | None = None
-    # Raw observable connector response after caller-side credential redaction.
-    response: Mapping[str, object] | None = None
-    error_kind: str | None = None
     evidence_ids: tuple[int, ...] = ()
     observation: NativeWriteObservation | None = None
     # Verified effects from this call, even when the next effect is held or unknown.
     completed_effects: tuple[dict[str, object], ...] = ()
+
+    diagnostics: tuple[ConnectorObservation, ...] = field(default=(), compare=False)
+    current_mutation: int | None = field(default=None, compare=False)
+
+    @property
+    def technical_mutation(self) -> ConnectorObservation | None:
+        return (
+            self.diagnostics[self.current_mutation] if self.current_mutation is not None else None
+        )
+
+
+_P = ParamSpec("_P")
+
+
+def _scoped_write(
+    method: Callable[Concatenate[NativeWorkWriter, _P], NativeWriteResult],
+) -> Callable[Concatenate[NativeWorkWriter, _P], NativeWriteResult]:
+    """Finalize technical observations at each existing public Save boundary."""
+
+    @wraps(method)
+    def invoke(
+        writer: NativeWorkWriter, /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> NativeWriteResult:
+        return writer.scoped_result(lambda: method(writer, *args, **kwargs))
+
+    return invoke
 
 
 def with_completed_effects(
@@ -345,6 +373,7 @@ class NativeWorkWriter:
         merge_protected: Callable[[WorkSelection, str], bool] | None = None,
     ) -> None:
         self.reader = reader
+        self._diagnostics: list[ConnectorObservation] | None = None
         self.execute = execute
         self.authorize = authorize
         # None preimage means qualified create-only behavior / protected
@@ -355,6 +384,60 @@ class NativeWorkWriter:
         # capability must be established from actual narrow native protection
         # or the existing qualified Publisher, not the worker's result.
         self.merge_protected = merge_protected
+
+    def scoped_result(self, save: Callable[[], NativeWriteResult]) -> NativeWriteResult:
+        """Carry one ordered observation collection through existing composed Saves."""
+        if self._diagnostics is not None:
+            return save()
+        with invocation_diagnostics(self.reader, "precondition") as diagnostics:
+            self._diagnostics = diagnostics
+            try:
+                try:
+                    result = save()
+                except ConnectorReadUnavailable as exc:
+                    if exc.diagnostic is None:
+                        diagnostics.append(
+                            ConnectorObservation(
+                                "GET",
+                                "unknown",
+                                "incomplete",
+                                "unattributed-source-failure",
+                            )
+                        )
+                    result = NativeWriteResult("unknown")
+                current = result.technical_mutation
+                if (
+                    current is None
+                    and result.observation is not None
+                    and not result.observation.entered
+                ):
+                    # Existing exact pre-entry refusal; never infer a transport denial.
+                    request = result.observation
+                    current = ConnectorObservation(
+                        request.operation,
+                        self._technical_target(request.request),
+                        "incomplete",
+                        request.predicate,
+                        entered=False,
+                        phase="precondition",
+                    )
+                    diagnostics.append(current)
+                keep = tuple(
+                    item
+                    for item in diagnostics
+                    if item.outcome != "complete" or item.retry == "recovered" or item is current
+                )
+                if current is not None and not any(item is current for item in keep):
+                    keep += (current,)
+                index = next((i for i, item in enumerate(keep) if item is current), None)
+                diagnostics[:] = keep
+                return replace(result, diagnostics=keep, current_mutation=index)
+            finally:
+                self._diagnostics = None
+
+    def _read_phase(self, phase: str) -> None:
+        if isinstance(self.reader, ConnectorCurrentReader):
+            self.reader.diagnostic_phase = phase
 
     def _read_governance(self) -> CurrentGovernance | None:
         try:
@@ -497,6 +580,7 @@ class NativeWorkWriter:
         | None = None,
     ) -> NativeWriteResult:
         """Observe exact effect, then fresh authorize absence, write once, read back."""
+        self._read_phase("precondition")
         try:
             source = self._source(
                 selected,
@@ -505,10 +589,12 @@ class NativeWorkWriter:
                 withdrawal_readback=withdrawal_readback,
             )
             if source is None:
-                return NativeWriteResult("held")
+                return self._not_entered(NativeWriteResult("held"), operation, parameters, selected)
             governance, row, facts = source
             if expected_base is not None and governance.revision != expected_base:
-                return NativeWriteResult("unknown")
+                return self._not_entered(
+                    NativeWriteResult("unknown"), operation, parameters, selected
+                )
             if expected_candidate and (
                 selected.head is None
                 or selected.pr_number is None
@@ -517,7 +603,9 @@ class NativeWorkWriter:
                 or facts.native_ref_sha != facts.head
                 or facts.merged is not False
             ):
-                return NativeWriteResult("unknown")
+                return self._not_entered(
+                    NativeWriteResult("unknown"), operation, parameters, selected
+                )
             if expected_merge_tree is not None:
                 from investment_strategy.scheduled_agent_merge_acceptance import current_commit_tree
 
@@ -537,14 +625,18 @@ class NativeWorkWriter:
                     or facts.reviewed_tree is None
                     and current_commit_tree(self.reader, selected.head) != expected_merge_tree
                 ):
-                    return NativeWriteResult("held")
+                    return self._not_entered(
+                        NativeWriteResult("held"), operation, parameters, selected
+                    )
             before = observe_source(source) if observe_source is not None else observe()
             if facts.change != selected.change and before.status != "observed":
                 # Reentry recognizes only the exact already-persisted activation,
                 # never uses the post-activation source to authorize a new write.
-                return NativeWriteResult("unknown")
+                return self._not_entered(
+                    NativeWriteResult("unknown"), operation, parameters, selected
+                )
             if before.status in ("unknown", "held"):
-                return before
+                return self._not_entered(before, operation, parameters, selected)
             if (
                 withdrawal_readback is not None
                 and (
@@ -556,26 +648,28 @@ class NativeWorkWriter:
             ):
                 # A historical identity permits only actual readback, never
                 # interpreting reopened or uncertain history as missing effect.
-                return NativeWriteResult("unknown")
+                return self._not_entered(
+                    NativeWriteResult("unknown"), operation, parameters, selected
+                )
             data = parameters if authority_data is None else authority_data
             if not self.authorize(selected, row, facts, operation, data):
-                return NativeWriteResult("held")
+                return self._not_entered(NativeWriteResult("held"), operation, parameters, selected)
             if before.status == "observed":
-                return before
+                return self._not_entered(before, operation, parameters, selected)
             if row.get("state") != "open":
-                return NativeWriteResult("held")
+                return self._not_entered(NativeWriteResult("held"), operation, parameters, selected)
             number = selected.issue_number
             if number is None:
-                return NativeWriteResult("held")
+                return self._not_entered(NativeWriteResult("held"), operation, parameters, selected)
             if (
                 not dependency_command or followup_relation
             ) and facts.human_decision_clear is not True:
-                return NativeWriteResult("held")
+                return self._not_entered(NativeWriteResult("held"), operation, parameters, selected)
             # The qualified owner may have used additional current observations;
             # verify the exact affected preimage again, never a different winner.
             latest = observe()
             if latest.status != "absent":
-                return latest
+                return self._not_entered(latest, operation, parameters, selected)
             if not dependency_command or followup_relation:
                 consequential = operation in (
                     "mark_pull_request_ready_for_review",
@@ -583,45 +677,151 @@ class NativeWorkWriter:
                 )
                 comments = self.reader.comments(number) if consequential else None
                 if not self._depends_clear(governance, number, observed_comments=comments):
-                    return NativeWriteResult("held")
+                    return self._not_entered(
+                        NativeWriteResult("held"), operation, parameters, selected
+                    )
                 if consequential and not self._required_followups_complete(
                     governance, number, observed_comments=comments
                 ):
-                    return NativeWriteResult("held")
+                    return self._not_entered(
+                        NativeWriteResult("held"), operation, parameters, selected
+                    )
             if before_write is not None:
                 boundary = before_write()
                 if boundary.status != "absent":
-                    return boundary
+                    return self._not_entered(boundary, operation, parameters, selected)
         except (OSError, ValueError):
-            return NativeWriteResult("unknown")
-        return self._write_once(operation, parameters, observe)
+            return self._not_entered(NativeWriteResult("unknown"), operation, parameters, selected)
+        return self._write_once(operation, parameters, observe, selected=selected)
+
+    @staticmethod
+    def _technical_target(parameters: Native) -> str:
+        # Only exact affected identity; no titles, content, comments or request blobs.
+        keys = (
+            "repository_full_name",
+            "repo_full_name",
+            "pr_number",
+            "issue_number",
+            "pull_number",
+            "branch_name",
+            "ref",
+            "sha",
+            "expected_sha",
+            "expected_head_sha",
+            "head",
+            "base",
+            "parent",
+            "tree",
+            "parent_sha",
+            "tree_sha",
+            "base_tree_sha",
+        )
+        return ";".join(
+            f"{key}={parameters[key]}"
+            for key in keys
+            if isinstance(parameters.get(key), (str, int))
+        )
+
+    def _not_entered(
+        self,
+        result: NativeWriteResult,
+        operation: str,
+        parameters: Native,
+        selected: WorkSelection,
+    ) -> NativeWriteResult:
+        if result.status == "observed":
+            return result
+        record = ConnectorObservation(
+            operation,
+            self._technical_target(parameters) + f";work_issue={selected.issue_number}",
+            "not-entered",
+            f"precondition-{result.status}",
+            entered=False,
+            phase="precondition",
+        )
+        if self._diagnostics is not None:
+            self._diagnostics.append(record)
+        return self._with_mutation(result, record)
+
+    def _execute_once(
+        self,
+        operation: str,
+        parameters: dict[str, object],
+        intent: Native | None = None,
+        selected: WorkSelection | None = None,
+        expected_identity: str | None = None,
+    ) -> tuple[Native | None, ConnectorObservation]:
+        target = [self._technical_target(parameters)]
+        if selected is not None and selected.issue_number is not None:
+            target.append(f"work_issue={selected.issue_number}")
+        if operation == "create_blob" and expected_identity is not None:
+            target.append(f"blob={expected_identity}")
+        if operation == "create_tree" and intent is not None and _valid_sha(intent.get("tree")):
+            target.append(f"tree={intent['tree']}")
+        response = None
+        reason = "missing-response"
+        began = time.monotonic()
+        try:
+            raw = self.execute(operation, parameters)
+            if isinstance(raw, Mapping):
+                response = raw
+            else:
+                reason = "malformed-envelope"
+        except (OSError, ValueError):
+            reason = "callback-exception"
+        kind = None
+        if response is None:
+            kind = "unknown"
+        elif response.get("isError") is True:
+            reason = "connector-error"
+            diagnostic = response
+            body = response.get("body")
+            if (
+                operation in ("create_branch", "update_ref")
+                and isinstance(body, str)
+                and body
+                and not body.lstrip().startswith(("{", "[", '"'))
+            ):
+                diagnostic = {**response, "body": {"message": body}}
+            kind = connector_failure(diagnostic)[0]
+        elif response.get("isError") is False:
+            reason = "response-observed"
+        else:
+            reason = "malformed-envelope"
+            kind = "unknown"
+        record = ConnectorObservation(
+            operation,
+            ";".join(target),
+            "complete" if kind is None else "unknown",
+            reason,
+            (connector_attempt(response, kind),),
+            entered=True,
+            response_present=response is not None,
+            phase="execute",
+            elapsed=time.monotonic() - began,
+        )
+        if self._diagnostics is not None:
+            self._diagnostics.append(record)
+        self._read_phase("postcondition")
+        return response, record
+
+    @staticmethod
+    def _with_mutation(
+        result: NativeWriteResult, record: ConnectorObservation
+    ) -> NativeWriteResult:
+        return replace(result, diagnostics=(record,), current_mutation=0)
 
     def _write_once(
         self,
         operation: str,
         parameters: dict[str, object],
         observe: Callable[[], NativeWriteResult],
+        *,
+        selected: WorkSelection | None = None,
     ) -> NativeWriteResult:
-        response = None
-        with suppress(OSError, ValueError):
-            response = self.execute(operation, parameters)
+        response, record = self._execute_once(operation, parameters, selected=selected)
         try:
             result = observe()
-            kind = None
-            if response is not None and response.get("isError") is True:
-                diagnostic = response
-                body = response.get("body")
-                if (
-                    operation in ("create_branch", "update_ref")
-                    and isinstance(body, str)
-                    and body
-                    and not body.lstrip().startswith(("{", "[", '"'))
-                ):
-                    # The native ref response may expose the diagnostic as
-                    # plain text. Normalize only this classifier input; retain
-                    # the original response and its request identity unchanged.
-                    diagnostic = {**response, "body": {"message": body}}
-                kind = connector_failure(diagnostic)[0]
             if (
                 result.status == "absent"
                 and response is not None
@@ -630,7 +830,7 @@ class NativeWorkWriter:
                 # A reported success contradicts an absent postcondition.
                 # Do not replay a potentially delayed or reversed write.
                 result = NativeWriteResult("unknown")
-            result = replace(result, response=response, error_kind=kind)
+            result = self._with_mutation(result, record)
             if result.status == "observed" and operation in (
                 "create_branch",
                 "update_ref",
@@ -641,7 +841,7 @@ class NativeWorkWriter:
                 )
             return result
         except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=response)
+            return self._with_mutation(NativeWriteResult("unknown"), record)
 
     def _semantic_comments(
         self,
@@ -690,6 +890,7 @@ class NativeWorkWriter:
         # have one logical meaning, with every native observed ID preserved.
         return NativeWriteResult("observed", min(ids), evidence_ids=tuple(sorted(ids)))
 
+    @_scoped_write
     def evidence(
         self, selected: WorkSelection, body: str, *, candidate_bound: bool = False
     ) -> NativeWriteResult:
@@ -1049,11 +1250,11 @@ class NativeWorkWriter:
                 result.identity not in (None, preimage.tree)
                 or self._tree(preimage.tree) != preimage.leaves
             ):
-                return NativeWriteResult("unknown", response=result.response)
+                return replace(result, status="unknown", identity=None)
         except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=result.response)
+            return replace(result, status="unknown", identity=None)
         completed_effects.append({"operation": "create_tree", "identity": preimage.tree})
-        return NativeWriteResult("observed", preimage.tree, result.response)
+        return replace(result, status="observed", identity=preimage.tree)
 
     @staticmethod
     def _integration_authority(integration: NativeIntegration | None) -> Native:
@@ -1188,21 +1389,32 @@ class NativeWorkWriter:
         params: dict[str, object],
         intent: Native,
         prepared: tuple[Native, CurrentEvidence],
+        *,
+        expected_identity: str | None = None,
     ) -> NativeWriteResult:
         """Check the exact prepared payload; immutable construction cannot move a ref."""
         try:
             row, facts = prepared
             if not self.authorize(selected, row, facts, operation, {**params, **intent}):
-                return NativeWriteResult("held")
-            response = self.execute(operation, params)
+                return self._not_entered(NativeWriteResult("held"), operation, params, selected)
+            response, record = self._execute_once(
+                operation, params, intent, selected, expected_identity
+            )
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
-        payload = response.get("structuredContent")
+        payload = response.get("structuredContent") if response is not None else None
         sha = payload.get("sha") if isinstance(payload, Mapping) else None
-        return NativeWriteResult(
-            "observed" if _valid_sha(sha) else "unknown",
-            cast(str | None, sha) if _valid_sha(sha) else None,
-            response,
+        if record.kind is None and not _valid_sha(sha):
+            updated = replace(record, outcome="incomplete", reason="missing-object-identity")
+            if self._diagnostics is not None:
+                self._diagnostics[-1] = updated
+            record = updated
+        return self._with_mutation(
+            NativeWriteResult(
+                "observed" if _valid_sha(sha) else "unknown",
+                cast(str | None, sha) if _valid_sha(sha) else None,
+            ),
+            record,
         )
 
     def _ensure_blob(
@@ -1234,16 +1446,17 @@ class NativeWorkWriter:
             {"repository_full_name": selected.repository, "content": content, "encoding": "utf-8"},
             intent,
             prepared,
+            expected_identity=sha,
         )
         if result.status == "held":
             return result
         try:
             if result.identity not in (None, sha) or not matches():
-                return NativeWriteResult("unknown", response=result.response)
+                return replace(result, status="unknown", identity=None)
         except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=result.response)
+            return replace(result, status="unknown", identity=None)
         completed_effects.append({"operation": "create_blob", "identity": sha})
-        return NativeWriteResult("observed", sha, result.response)
+        return replace(result, status="observed", identity=sha)
 
     def _remaining_candidate(
         self,
@@ -1275,6 +1488,7 @@ class NativeWorkWriter:
             and native_contains(self.reader, selected.head, parent)
         )
 
+    @_scoped_write
     def materialize_candidate(
         self,
         selected: WorkSelection,
@@ -1316,7 +1530,7 @@ class NativeWorkWriter:
         if branch is None or not message.strip() or not _valid_sha(parent) or not _valid_sha(tree):
             return NativeWriteResult("held")
         repo = selected.repository
-        last_response: Native | None = None
+        affected = NativeWriteResult("unknown")
         try:
             gov = self.reader.governance()
             current = self._branch_head(branch)
@@ -1441,6 +1655,7 @@ class NativeWorkWriter:
                     completed_effects,
                     prepared,
                 )
+                affected = ready
                 if ready.status != "observed":
                     return ready
             intent = {
@@ -1471,7 +1686,8 @@ class NativeWorkWriter:
                     result = self._ensure_blob(
                         selected, sha, content, intent, completed_effects, prepared
                     )
-                    last_response = result.response
+                    if result.technical_mutation is not None:
+                        affected = result
                     if result.status != "observed":
                         return result
             tree_entered = False
@@ -1489,15 +1705,15 @@ class NativeWorkWriter:
                     intent,
                     prepared,
                 )
-                last_response = result.response
+                affected = result
                 if result.status == "held":
                     return result
                 if result.identity not in (None, tree):
-                    return NativeWriteResult("unknown", response=result.response)
+                    return replace(result, status="unknown", identity=None)
                 observed_tree = self._tree(tree)
                 tree_entered = True
             if observed_tree != expected:
-                return NativeWriteResult("unknown")
+                return replace(affected, status="unknown", identity=None)
             if tree_entered:
                 completed_effects.append({"operation": "create_tree", "identity": tree})
             if preimage is None:
@@ -1510,7 +1726,7 @@ class NativeWorkWriter:
                         or not isinstance(encoded, str)
                         or base64.b64decode(encoded) != content.encode()
                     ):
-                        return NativeWriteResult("unknown")
+                        return replace(affected, status="unknown", identity=None)
             params: dict[str, object] = {
                 "repository_full_name": repo,
                 "parent_sha": parent,
@@ -1520,7 +1736,7 @@ class NativeWorkWriter:
             if integration_base is not None:
                 params["additional_parent_shas"] = [integration_base]
             result = self._object_write(selected, "create_commit", params, intent, prepared)
-            last_response = result.response
+            affected = result
             if result.status != "observed" or not isinstance(result.identity, str):
                 # A lost commit response cannot prove an unattached object SHA.
                 # No mutable ref was advanced. A subsequent fresh invocation
@@ -1531,7 +1747,7 @@ class NativeWorkWriter:
             if native.get("message") != message or not self._candidate_revision_matches(
                 native, commit, parent, tree, integration_base
             ):
-                return NativeWriteResult("unknown", response=result.response)
+                return replace(result, status="unknown", identity=None)
             completed_effects.append({"operation": "create_commit", "identity": commit})
             return self._save_candidate_ref(
                 selected,
@@ -1545,8 +1761,9 @@ class NativeWorkWriter:
                 integration=integration,
             )
         except (OSError, ValueError):
-            return NativeWriteResult("unknown", response=last_response)
+            return replace(affected, status="unknown", identity=None)
 
+    @_scoped_write
     def save_candidate(
         self,
         selected: WorkSelection,
@@ -1710,7 +1927,11 @@ class NativeWorkWriter:
             },
             expected_base=governance.revision,
         )
-        if result.status == "absent" and result.error_kind in ("access", "policy"):
+        if (
+            result.status == "absent"
+            and result.technical_mutation is not None
+            and result.technical_mutation.kind in ("access", "policy")
+        ):
             # _perform entered the primitive; its observed absence includes
             # the existing exact ref protection and unchanged affected target.
             return candidate_refusal(
@@ -1755,6 +1976,7 @@ class NativeWorkWriter:
             and pr.get("merged") is False
         )
 
+    @_scoped_write
     def candidate_pr(
         self,
         selected: WorkSelection,
@@ -1848,6 +2070,7 @@ class NativeWorkWriter:
             observe_source=observe_source,
         )
 
+    @_scoped_write
     def ready_candidate(
         self, selected: WorkSelection, *, pr_number: int, head: str, base: str
     ) -> NativeWriteResult:
@@ -1880,6 +2103,7 @@ class NativeWorkWriter:
             expected_base=base,
         )
 
+    @_scoped_write
     def update_issue_body(
         self, selected: WorkSelection, *, before: str, after: str
     ) -> NativeWriteResult:
@@ -1960,6 +2184,7 @@ class NativeWorkWriter:
 
         return all(visit(target) for target in sorted(added))
 
+    @_scoped_write
     def declare_dependency(
         self, selected: WorkSelection, body: str, *, external_clearance: str | None = None
     ) -> NativeWriteResult:
@@ -2127,33 +2352,38 @@ class NativeWorkWriter:
         Rebinding reads only the actually persisted immutable Change and
         affected native target. It neither chooses work nor changes Role.
         """
-        number = selected.issue_number
-        if number is None or selected.role != "lead" or selected.change not in (None, change):
-            return None
-        gov = self._read_governance()
-        if gov is None:
-            return None
-        row = self.reader.issue(number)
-        if row is None or not _native_issue_matches(gov, row, number) or row.get("state") != "open":
-            return None
-        facts = self.reader.evidence(row)
-        if (
-            gov.repository != selected.repository
-            or gov.revision != gov.source_revision
-            or not _source_qualified(gov, row, facts)
-            or facts.source != selected.source
-            or facts.change != change
-            or facts.affected_resource_clear is not True
-        ):
-            return None
-        return replace(
-            selected,
-            change=change,
-            pr_number=facts.pr_number,
-            head=facts.head,
-            base=facts.base,
-            ref=facts.ref,
-        )
+        with invocation_diagnostics(self.reader, "precondition"):
+            number = selected.issue_number
+            if number is None or selected.role != "lead" or selected.change not in (None, change):
+                return None
+            gov = self._read_governance()
+            if gov is None:
+                return None
+            row = self.reader.issue(number)
+            if (
+                row is None
+                or not _native_issue_matches(gov, row, number)
+                or row.get("state") != "open"
+            ):
+                return None
+            facts = self.reader.evidence(row)
+            if (
+                gov.repository != selected.repository
+                or gov.revision != gov.source_revision
+                or not _source_qualified(gov, row, facts)
+                or facts.source != selected.source
+                or facts.change != change
+                or facts.affected_resource_clear is not True
+            ):
+                return None
+            return replace(
+                selected,
+                change=change,
+                pr_number=facts.pr_number,
+                head=facts.head,
+                base=facts.base,
+                ref=facts.ref,
+            )
 
     def _observe_intake(
         self, repository: str, source: str, source_line: str, title: str, body: str
@@ -2189,6 +2419,7 @@ class NativeWorkWriter:
             return NativeWriteResult("unknown")
         return NativeWriteResult("observed", actual)
 
+    @_scoped_write
     def create_related_issue(
         self,
         selected: WorkSelection,
@@ -2228,6 +2459,7 @@ class NativeWorkWriter:
                 None,
             )
 
+        affected: ConnectorObservation | None = None
         try:
             decision = source_decision()
             if parse_issue_change(body) is not None or decision is None:
@@ -2323,6 +2555,7 @@ class NativeWorkWriter:
                 )
             if found.status != "observed":
                 return found
+            affected = found.technical_mutation
             if captured is None:
                 return NativeWriteResult("unknown")
             gov, rows, actual = captured
@@ -2373,6 +2606,8 @@ class NativeWorkWriter:
                         )
                         if result.status != "observed":
                             return result
+                        if result.technical_mutation is not None:
+                            affected = result.technical_mutation
             for dependent in decision.dependents:
                 current = declared_blockers(
                     selected.repository, dependent, self.reader.comments(dependent)
@@ -2389,6 +2624,8 @@ class NativeWorkWriter:
                 result = add_edge(relation)
                 if result.status != "observed":
                     return result
+                if result.technical_mutation is not None:
+                    affected = result.technical_mutation
             # Reconstruct effective suffix from current evidence, rather than
             # relying on any earlier physical receipt.
             gov, rows = population()
@@ -2400,11 +2637,17 @@ class NativeWorkWriter:
             if actual.status != "observed" or missing_followup_edges(
                 decision, actual, rows, declarations
             ):
-                return NativeWriteResult("unknown")
-            return replace(found, identity=actual.matches[0] if len(actual.matches) == 1 else None)
+                result = NativeWriteResult("unknown")
+            else:
+                result = replace(
+                    found, identity=actual.matches[0] if len(actual.matches) == 1 else None
+                )
+            return self._with_mutation(result, affected) if affected is not None else result
         except (ValueError, OSError, KeyError):
-            return NativeWriteResult("unknown")
+            result = NativeWriteResult("unknown")
+            return self._with_mutation(result, affected) if affected is not None else result
 
+    @_scoped_write
     def create_idle_intake(
         self, wake: WakeResult, *, source: str, title: str, body: str
     ) -> NativeWriteResult:
@@ -2458,6 +2701,7 @@ class NativeWorkWriter:
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
 
+    @_scoped_write
     def withdraw_rejected_candidate(
         self, selected: WorkSelection, *, decision_id: int, disposition: str | None = None
     ) -> NativeWriteResult:
@@ -2548,11 +2792,14 @@ class NativeWorkWriter:
             withdrawal_readback=RejectedCandidate(pr_number, cast(str, head), branch, decision_id),
         )
         if result.status == "absent" and (
-            result.response is None or result.error_kind in ("transient", "unknown")
+            result.technical_mutation is None
+            or result.technical_mutation.response_present is not True
+            or result.technical_mutation.kind in ("transient", "unknown")
         ):
             return replace(result, status="unknown")
         return result
 
+    @_scoped_write
     def update_candidate_pr(
         self,
         selected: WorkSelection,
@@ -2614,6 +2861,7 @@ class NativeWorkWriter:
             expected_base=base,
         )
 
+    @_scoped_write
     def merge_candidate(self, selected: WorkSelection, *, intended_tree: str) -> NativeWriteResult:
         """Exact native merge, using the same writer and readback boundary."""
         with invocation_reads(self.reader):
@@ -2742,6 +2990,7 @@ class NativeWorkWriter:
                 return False
         return True
 
+    @_scoped_write
     def close_formal(self, selected: WorkSelection) -> NativeWriteResult:
         """Only actual canonical completion and qualified cleanup allow closure."""
         with invocation_reads(self.reader):
@@ -2785,6 +3034,7 @@ class NativeWorkWriter:
                 observe_source=from_source,
             )
 
+    @_scoped_write
     def retire_non_delivery(self, selected: WorkSelection, disposition: str) -> NativeWriteResult:
         """Complete a qualified Lead non-delivery decision, never formal settlement.
 
@@ -2962,6 +3212,7 @@ class NativeWorkWriter:
             except (OSError, ValueError):
                 return NativeWriteResult("unknown")
 
+    @_scoped_write
     def close_nonformal(self, selected: WorkSelection, disposition: str) -> NativeWriteResult:
         number = selected.issue_number
         if (

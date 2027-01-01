@@ -21,6 +21,140 @@ _GITHUB_GET_WAIT_BUDGET = 180.0
 _GITHUB_ERROR_PREVIEW_BYTES = 4096
 
 
+@dataclass(frozen=True)
+class ConnectorAttempt:
+    """One host Connector invocation; upstream HTTP attempt count is unknown."""
+
+    kind: str | None
+    status: int | None = None
+    headers: tuple[tuple[str, str], ...] = ()
+    body: str | None = None
+    body_state: str = "unknown"
+    response_present: bool = False
+    headers_truncated: bool = False
+
+
+@dataclass(frozen=True)
+class ConnectorObservation:
+    """Invocation-local technical facts; not authority or proof of an effect."""
+
+    operation: str
+    target: str
+    outcome: str
+    reason: str
+    attempts: tuple[ConnectorAttempt, ...] = ()
+    retry: str = "not-applicable"
+    waited: float = 0.0
+    elapsed: float | None = None
+    entered: bool | None = None
+    response_present: bool | None = None
+    phase: str = "read"
+
+    @property
+    def kind(self) -> str | None:
+        return self.attempts[-1].kind if self.attempts else None
+
+
+def connector_read_target(url: str) -> str:
+    """Keep exact known native query identities, never arbitrary query fields."""
+    path, separator, query = url.partition("?")
+    if len(path) > 2048 or any(ord(char) < 32 for char in path):
+        return "[target-withheld]"
+    allowed = {
+        "page",
+        "per_page",
+        "recursive",
+        "state",
+        "sort",
+        "direction",
+        "head",
+        "base",
+        "head_sha",
+        "branch",
+        "ref",
+        "event",
+        "status",
+    }
+    fields = [item for item in query.split("&") if item]
+    safe = [
+        item
+        for item in fields
+        if item.partition("=")[0] in allowed
+        and len(item) <= 512
+        and all(ord(char) >= 32 for char in item)
+    ]
+    if safe != fields:
+        safe.append("[query-withheld]")
+    return path + (separator + "&".join(safe) if separator else "")
+
+
+def connector_attempt(response: Mapping[str, object] | None, kind: str | None) -> ConnectorAttempt:
+    """Retain only validated metadata and exact known-safe diagnostic messages."""
+    if response is None:
+        return ConnectorAttempt(kind)
+    nested = response.get("structuredContent")
+    fields = {**response, **nested} if isinstance(nested, Mapping) else response
+    status = fields.get("status", fields.get("status_code"))
+    raw = fields.get("headers")
+    headers: list[tuple[str, str]] = []
+    headers_truncated = False
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                continue
+            name = key.lower()
+            if name == "x-github-request-id":
+                valid = re.fullmatch(r"[A-Za-z0-9:_-]{1,80}", value) is not None
+            elif name in (
+                "x-ratelimit-limit",
+                "x-ratelimit-remaining",
+                "x-ratelimit-used",
+                "x-ratelimit-reset",
+            ):
+                valid = _github_integer_header(value) is not None
+            elif name == "retry-after":
+                valid = _github_retry_after(value, time.time()) is not None
+            else:
+                valid = False
+            if valid:
+                if len(headers) < 16:
+                    headers.append((name, value))
+                else:
+                    headers_truncated = True
+    body_available = fields.get("body") is not None
+    body = fields.get("body")
+    if isinstance(body, Mapping):
+        body = body.get("message")
+    elif isinstance(body, str) and len(body) <= _GITHUB_ERROR_PREVIEW_BYTES:
+        try:
+            decoded = json.loads(body)
+        except ValueError:
+            pass
+        else:
+            body = decoded.get("message") if isinstance(decoded, Mapping) else None
+    # No general redaction surface is established: only these fixed strings
+    # (not arbitrary message prefixes or bodies) are known safe.
+    safe = (
+        "Resource not accessible by integration",
+        "You have exceeded a secondary rate limit",
+        "temporarily unavailable",
+        "Unavailable",
+    )
+    return ConnectorAttempt(
+        kind,
+        status if type(status) is int and 100 <= status <= 599 else None,
+        tuple(headers),
+        body if isinstance(body, str) and body in safe else None,
+        "available"
+        if isinstance(body, str) and body in safe
+        else "withheld"
+        if body_available
+        else "unknown",
+        True,
+        headers_truncated,
+    )
+
+
 def _github_error_header(error: HTTPError, key: str) -> str | None:
     headers = error.headers
     if isinstance(headers, Message):

@@ -379,59 +379,70 @@ def persist_correction(
     author_source: str | None = None,
 ) -> NativeWriteResult:
     """Publish author counterevidence for fresh review, never independent acceptance."""
-    from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
-    if (
-        (selected.role, selected.skill)
-        not in (("executor", "implementation"), ("lead", "openspec-change"))
-        or (selected.issue_number, selected.pr_number, selected.change, selected.head)
-        != (evidence.issue, evidence.pr_number, evidence.change, evidence.revision)
-        or not _nonempty(author_source)
-        or author_source != evidence.author_source
-        or not evidence.valid()
-        or (selected.role == "executor" and evidence.phase != "implementation")
-    ):
-        return NativeWriteResult("held")
-    # Use the same independently qualified review-source callback as the reader;
-    # a syntactically valid reference alone confers no authority.
-    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader
+    def save() -> NativeWriteResult:
+        from investment_strategy.scheduled_agent_effects import NativeWriteResult
 
-    reader = writer.reader
-    if not isinstance(reader, ConnectorCurrentReader):
-        return NativeWriteResult("held")
-    row = reader.issue(evidence.issue)
-    if row is None:
-        return NativeWriteResult("held")
-    reviews, _ = reader.review_evidence(row)
-    matches = [report for report in reviews if report.comment_id == evidence.finding_comment_id]
-    if len(matches) != 1:
-        return NativeWriteResult("held")
-    report = matches[0]
-    if (
-        not report.valid()
-        or not evidence.refers_to(report)
-        or _native_bound(
-            reader, reader.comments(evidence.issue), evidence.issue, report.comment_id, report.body
-        )
-        is None
-        or (
-            selected.role == "lead"
-            and report.phase == "implementation"
-            and not set(evidence.finding_keys) <= report.material_keys
-        )
-        or (selected.role == "executor" and bool(set(evidence.finding_keys) & report.material_keys))
-    ):
-        return NativeWriteResult("held")
-    if report.base != selected.base:
-        if report.phase != "semantic" or selected.base is None:
+        if (
+            (selected.role, selected.skill)
+            not in (("executor", "implementation"), ("lead", "openspec-change"))
+            or (selected.issue_number, selected.pr_number, selected.change, selected.head)
+            != (evidence.issue, evidence.pr_number, evidence.change, evidence.revision)
+            or not _nonempty(author_source)
+            or author_source != evidence.author_source
+            or not evidence.valid()
+            or (selected.role == "executor" and evidence.phase != "implementation")
+        ):
             return NativeWriteResult("held")
-        try:
-            equivalent = _same_meaning(reader, report.base, selected.base, report.change)
-        except ValueError:
+        # Use the same independently qualified review-source callback as the reader;
+        # a syntactically valid reference alone confers no authority.
+        from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader
+
+        reader = writer.reader
+        if not isinstance(reader, ConnectorCurrentReader):
             return NativeWriteResult("held")
-        if not equivalent:
+        row = reader.issue(evidence.issue)
+        if row is None:
             return NativeWriteResult("held")
-    return writer.evidence(selected, evidence.body, candidate_bound=True)
+        reviews, _ = reader.review_evidence(row)
+        matches = [report for report in reviews if report.comment_id == evidence.finding_comment_id]
+        if len(matches) != 1:
+            return NativeWriteResult("held")
+        report = matches[0]
+        if (
+            not report.valid()
+            or not evidence.refers_to(report)
+            or _native_bound(
+                reader,
+                reader.comments(evidence.issue),
+                evidence.issue,
+                report.comment_id,
+                report.body,
+            )
+            is None
+            or (
+                selected.role == "lead"
+                and report.phase == "implementation"
+                and not set(evidence.finding_keys) <= report.material_keys
+            )
+            or (
+                selected.role == "executor"
+                and bool(set(evidence.finding_keys) & report.material_keys)
+            )
+        ):
+            return NativeWriteResult("held")
+        if report.base != selected.base:
+            if report.phase != "semantic" or selected.base is None:
+                return NativeWriteResult("held")
+            try:
+                equivalent = _same_meaning(reader, report.base, selected.base, report.change)
+            except ValueError:
+                return NativeWriteResult("held")
+            if not equivalent:
+                return NativeWriteResult("held")
+        return writer.evidence(selected, evidence.body, candidate_bound=True)
+
+    return writer.scoped_result(save)
 
 
 def _files(
@@ -440,21 +451,19 @@ def _files(
     *,
     known_tree: tuple[str, dict[str, str]] | None = None,
 ) -> dict[str, str]:
-    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorReadUnavailable
-
     commit = reader.read_object(f"/git/commits/{revision}")
     tree = commit.get("tree")
     if commit.get("sha") != revision or not isinstance(tree, Mapping):
-        raise ConnectorReadUnavailable("unknown commit")
+        raise reader.unavailable(f"/git/commits/{revision}", "commit-identity-mismatch")
     oid = tree.get("sha")
     if not isinstance(oid, str) or re.fullmatch(r"[0-9a-f]{40}", oid) is None:
-        raise ConnectorReadUnavailable("unknown tree")
+        raise reader.unavailable(f"/git/commits/{revision}", "missing-tree-identity")
     if known_tree is not None and oid == known_tree[0]:
         return known_tree[1]
     raw = reader.read_object(f"/git/trees/{oid}?recursive=1")
     files = archive_tree_blobs(raw)
     if raw.get("sha") != oid or files is None:
-        raise ConnectorReadUnavailable("incomplete tree")
+        raise reader.unavailable(f"/git/trees/{oid}?recursive=1", "incomplete-tree")
     return files
 
 

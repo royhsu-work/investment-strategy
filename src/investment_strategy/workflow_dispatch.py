@@ -6,13 +6,14 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from hashlib import sha256
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from investment_strategy.native_github_facts import (
+    ConnectorObservation,
     github_comment_has_app_provenance,
     github_pr_identity_is_coherent,
 )
@@ -273,6 +274,7 @@ class WakeResult:
     validation_diagnostics: tuple[NativeValidationDiagnostic | NativeQualityAttempt, ...] = ()
     review_context: CurrentReviewContext | None = None
     candidate_refusal: NativeWriteResult | None = None
+    diagnostics: tuple[ConnectorObservation, ...] = field(default=(), compare=False)
 
 
 def _valid_timestamp(value: str) -> bool:

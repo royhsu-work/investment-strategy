@@ -40,6 +40,8 @@ from tests.test_native_review_current import Host
         "lead-dirty-resolution",
         "lead-dirty-tree-missing",
         "lead-dirty-tree-missing-ref-denied",
+        "lead-dirty-tree-missing-lost-blob",
+        "lead-dirty-tree-missing-lost-blob-ref-unknown",
         "save-dirty-tree-missing-ref-denied",
         "lead-current-raw-base",
         "reject-diverged-one-parent",
@@ -52,6 +54,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     dirty = "-dirty" in mode
     missing = "-tree-missing" in mode
     denied = mode.endswith("-ref-denied")
+    lost_blob = "-lost-blob" in mode
+    ref_unknown = mode.endswith("-ref-unknown")
     raw_base_current = mode in ("lead-current-raw-base", "reject-diverged-one-parent")
     executable = shutil.which("git")
     assert executable
@@ -208,6 +212,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             self.base = base
             self.head = head
             self.after_save = False
+            self.ref_entered = False
             self.merge_sha: str | None = None
             self.archive_ready = False
             self.merge_tree = expected
@@ -279,6 +284,12 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             )
 
         def get(self, url: str) -> Native:
+            if (
+                ref_unknown
+                and self.ref_entered
+                and ("/git/ref/heads/" + branch in url or "/branches?" in url)
+            ):
+                return {"isError": True, "status": 403}
             if url.startswith(self.src):
                 revision, path = url.removeprefix(self.src).split("/", 1)
                 if (
@@ -434,6 +445,13 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 assert new_blobs[oid] == content
                 self.visible_blobs.add(oid)
                 self.calls.append((operation, args))
+                if lost_blob:
+                    return {
+                        "isError": True,
+                        "status": 503,
+                        "body": "Unavailable",
+                        "headers": {"X-GitHub-Request-Id": "fixture-lost-blob"},
+                    }
                 return {"isError": False, "structuredContent": {"sha": oid}}
             if operation == "create_tree":
                 assert missing and not self.integration_visible
@@ -483,8 +501,11 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             git("merge-base", "--is-ancestor", str(args["expected_sha"]), target)
             git("update-ref", f"refs/heads/{branch}", target, str(args["expected_sha"]))
             self.calls.append((operation, args))
+            self.ref_entered = True
             if self.after_save:
                 self.head = target
+            if lost_blob:
+                return {"isError": False}
             return {"isError": True}  # lost reply: actual native ref decides the outcome
 
     host = IntegrationHost()
@@ -554,12 +575,47 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         saved = writer.save_candidate(
             selected, parent=head, tree=expected, commit=commit, integration=resolution
         )
+    if lost_blob:
+        blob_records = [item for item in saved.diagnostics if item.operation == "create_blob"]
+        assert len(blob_records) == 1
+        blob = blob_records[0]
+        assert blob.kind == "transient" and blob.attempts[0].status == 503
+        assert "blob=" + next(iter(new_blobs)) in blob.target
+        assert ("x-github-request-id", "fixture-lost-blob") in blob.attempts[0].headers
+        current = saved.technical_mutation
+        assert current is not None and current.operation == "update_ref" and current.kind is None
+        prior_reads = [
+            item
+            for item in saved.diagnostics
+            if item.operation == "GET" and "/git/blobs/" + next(iter(new_blobs)) in item.target
+        ]
+        assert prior_reads and saved.diagnostics.index(prior_reads[0]) < saved.diagnostics.index(
+            blob
+        )
+        assert saved.diagnostics.index(blob) < saved.diagnostics.index(current)
+        assert [op for op, _ in host.calls] == [
+            "create_blob",
+            "create_tree",
+            "create_commit",
+            "update_ref",
+        ]
+        assert any(effect["operation"] == "create_blob" for effect in saved.completed_effects)
+        if ref_unknown:
+            assert saved.status == "unknown"
+            assert any(
+                item.operation == "GET"
+                and item.phase == "postcondition"
+                and "/branches?" in item.target
+                for item in saved.diagnostics
+            )
+            assert git("rev-parse", f"refs/heads/{branch}") != head
+            return
     if denied:
         assert saved.status == "absent"
-        assert saved.response is not None
-        assert saved.response["headers"] == {
-            "x-github-request-id": "fixture-integration-ref-denial"
-        }
+        assert saved.technical_mutation is not None
+        assert saved.technical_mutation.attempts[0].headers == (
+            ("x-github-request-id", "fixture-integration-ref-denial"),
+        )
         assert git("rev-parse", f"refs/heads/{branch}") == head
         assert git("rev-parse", "refs/heads/main") == base
         assert host.integration_visible
@@ -598,12 +654,12 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         else ["update_ref"]
     )
     count = len(host.calls)
-    assert (
-        writer.save_candidate(
-            selected, parent=head, tree=expected, commit=commit, integration=resolution
-        ).status
-        == "observed"
+    reused = writer.save_candidate(
+        selected, parent=head, tree=expected, commit=commit, integration=resolution
     )
+    assert reused.status == "observed"
+    if lost_blob:
+        assert all(item.operation != "create_blob" for item in reused.diagnostics)
     assert len(host.calls) == count
     if not dirty or missing:
         return
