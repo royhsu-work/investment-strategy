@@ -4,7 +4,7 @@
 
 ## What Changes
 
-- Complete a currently authorized responsibility while its remaining obligations are lawful and actionable; a progress report or partial result is not completion. Observe necessary same-owned asynchronous resources within actual bounded opportunity, finish currently actionable success/failure handling and verify exact delivery.
+- Complete a currently authorized responsibility while its remaining obligations are lawful and actionable; a progress report or partial result is not completion. Discover applicable exact validation not yet observable and observe necessary same-owned asynchronous resources within actual bounded opportunity, finish currently actionable success/failure handling and verify exact delivery.
 - Preserve legitimate interruption, cross-owner waits, changed authority or target, and unavailable/unknown outcomes. Later current observations resume missing obligations, never replay completed or ambiguous effects.
 - Apply the same outcome to separately authorized repository tasks (for example an independent review whose authorized delivery has not been observed), without manufacturing selection, formal authority or allowed writes.
 - Keep one normal responsibility per fresh wake and independent assessment separate. Verify actual agent decisions and observable delivery, not merely text or CI success.

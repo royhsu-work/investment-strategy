@@ -4,7 +4,7 @@
 
 A selected normal responsibility, or a separately authorized repository task, SHALL complete its own remaining applicable obligations and verify its actual attributable delivery while current scope, authority, target applicability and lawful execution opportunity permit. Intermediate content, a successful tool operation, a progress report or local analysis MUST NOT by itself establish completion. This requirement grants no authority to select another normal responsibility, perform another owner's independent judgment, or write to a target outside current authorization.
 
-Where an exact external resource is necessary to complete that same responsibility, and useful bounded observation remains lawful and available, the responsibility SHALL continue bounded observation or perform other immediately actionable obligations of that responsibility. Neither a pending observation nor an arbitrary observation count alone establishes that further lawful opportunity is unavailable. On terminal observation, the responsibility SHALL consume the qualified outcome and complete any remaining currently actionable verification, correction or disposition within its own authority. It SHALL NOT turn an independent review, a Human decision, or another responsibility's prerequisite into permission to act on its behalf.
+Where an exact external resource is necessary to complete that same responsibility, including applicable trusted validation expected for the exact candidate but not yet observable as a run, and useful bounded observation remains lawful and available, the responsibility SHALL continue bounded observation or perform other immediately actionable obligations of that responsibility. Neither a first absent or pending observation nor an arbitrary observation count alone establishes that further lawful opportunity is unavailable. Where the exact required validation is not yet associated with an observable resource, use existing bounded resource discovery for the candidate and trusted definition; do not fabricate a run identity, guess the outcome or trigger redundant work as a probe. On terminal observation, the responsibility SHALL consume the qualified outcome and complete any remaining currently actionable verification, correction or disposition within its own authority. It SHALL NOT turn an independent review, a Human decision, or another responsibility's prerequisite into permission to act on its behalf.
 
 If a genuine authority, source, safety, external wait or execution-context limit prevents further lawful progress, the responsibility SHALL preserve verifiable applicable completed effects and the unresolved obligation using existing evidence paths when possible. Unobservable forced interruption need not fabricate evidence. Later lawful execution SHALL re-observe the exact affected resource, reconstruct missing obligations and obey existing native-effect recovery rules; known completed or uncertain effects MUST NOT be replayed. No mandatory polling service, fixed observation count, durable waiting state, or new completion record is required. Normal selection remains once per fresh wake.
 
@@ -15,6 +15,15 @@ If a genuine authority, source, safety, external wait or execution-context limit
 - WHEN it becomes terminal during that opportunity
 - THEN the responsibility consumes its exact qualified outcome and completes its remaining applicable same-owned obligations
 - AND a progress report or the first pending observation alone is not completion.
+
+#### Scenario: Applicable exact validation is not initially observable
+
+- GIVEN a saved exact candidate requires validation by a qualified trusted definition and no matching run is observable on the first resource discovery
+- AND useful bounded lawful opportunity remains
+- WHEN later existing resource discovery identifies its exact matching run
+- THEN the responsibility consumes the qualified outcome or continues bounded observation of that resource
+- AND it neither treats the first absence as failure or completion nor fabricates identity, submits a duplicate run, or treats unknown discovery as proven absence
+- AND a genuine limit or positively demonstrated missing or failed applicable validation is accurately dispositioned through existing owners, not invented as a pending run.
 
 #### Scenario: An actual validation failure remains actionable
 
@@ -42,7 +51,7 @@ If a genuine authority, source, safety, external wait or execution-context limit
 - GIVEN an independently assigned repository review task explicitly includes authorized exact native review delivery
 - AND the independent analysis is complete but exact attributable native review delivery has not been observed
 - WHEN current scope, target and safe authority still allow delivery or readback
-- THEN the task completes its authorized delivery and verifies the exact result before claiming completion
+- THEN the task completes its authorized delivery and verifies the actual review ID, body, state, commit identity and current native target before claiming completion
 - AND read-only review assignments do not confer write authority, native attribution does not imply formal approval, and uncertain effects or changed heads are reconciled or held under existing rules.
 
 #### Scenario: One current responsibility is complete
