@@ -996,3 +996,175 @@ class ReadDiagnostics(unittest.TestCase):
         self.assertEqual(result.selected.issue_number, 2)
         self.assertFalse(result.read_diagnostics)
         self.assertFalse(any("invalid" in url for url in host.native_reads))
+
+    def test_save_refusal_uses_qualified_alternative_observation(self) -> None:
+        import json
+        from dataclasses import replace
+
+        from investment_strategy.native_review_work import ReviewSource, persist_review
+        from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
+
+        def check_case(case: str) -> None:
+            with self.subTest(case=case):
+                host = Host()
+                ref_url = host.root + "/git/ref/heads/agent/candidate"
+                page_url = host.root + "/branches?per_page=100&page=1"
+                denied: Native = {
+                    "isError": True,
+                    "status": 403,
+                    "body": {"message": "Resource not accessible by integration"},
+                    "headers": {"X-GitHub-Request-Id": "fixture-denial"},
+                }
+                entered: list[str] = []
+                authorizations: list[str] = []
+                post_reads: list[str] = []
+
+                def get(url: str) -> Native:
+                    if entered and url == ref_url:
+                        post_reads.append(url)
+                        if case == "missing":
+                            return {"isError": True, "status": 404}
+                        if case == "transient":
+                            return {"isError": True, "status": 503}
+                        if case == "wrong-domain":
+                            value = {
+                                "ref": "refs/heads/other",
+                                "object": {"sha": host.head, "type": "commit"},
+                            }
+                            content = json.dumps(value)
+                        else:
+                            content = "{"
+                        return {
+                            "isError": False,
+                            "structuredContent": {
+                                "url": url + "-other" if case == "wrong-envelope" else url,
+                                "content": content,
+                            },
+                        }
+                    if entered and url == page_url:
+                        post_reads.append(url)
+                        if case == "incomplete":
+                            return {"isError": True, "status": 403}
+                        return {
+                            "isError": False,
+                            "structuredContent": {
+                                "url": url,
+                                "content": json.dumps(
+                                    [
+                                        {
+                                            "name": "agent/candidate",
+                                            "commit": {
+                                                "sha": "invalid"
+                                                if case == "invalid-target"
+                                                else host.head
+                                            },
+                                        }
+                                    ]
+                                ),
+                            },
+                        }
+                    return host.get(url)
+
+                def execute(operation: str, args: dict[str, object]) -> Native:
+                    if operation == "update_ref":
+                        entered.append(operation)
+                        self.assertEqual(args["expected_sha"], host.head)
+                        self.assertFalse(args["force"])
+                        return denied
+                    return host.execute(operation, args)
+
+                def authorize(
+                    _selected: object, _row: object, _facts: object, operation: str, _args: object
+                ) -> bool:
+                    if operation == "update_ref":
+                        authorizations.append(operation)
+                    return host.authorized
+
+                reader = ConnectorCurrentReader(
+                    repository=host.root.split("/repos/")[1],
+                    source_revision=host.base,
+                    get=get,
+                    qualify=host.assess,
+                    idle_policy=lambda _: False,
+                    review_sources=host.source,
+                )
+                writer = NativeWorkWriter(
+                    reader,
+                    execute,
+                    authorize,
+                    ref_update_protected=lambda *args: args[2] == host.head,
+                )
+                selected = manual_wake("manual", reader).selected
+                assert selected and selected.skill == "openspec-review"
+                prior = host.head
+                report = ReviewSource(
+                    0,
+                    "Independent review of approved scope.",
+                    "author",
+                    "reviewer",
+                    1,
+                    503,
+                    "candidate",
+                    host.base,
+                    prior,
+                    "semantic",
+                    "PASS",
+                )
+                posted = persist_review(
+                    writer,
+                    selected,
+                    report,
+                    author_source="author",
+                    reviewer_source="reviewer",
+                )
+                assert posted.status == "observed" and isinstance(posted.identity, int)
+                host.reviews = (replace(report, comment_id=posted.identity),)
+                implementation = manual_wake("manual", reader).selected
+                assert implementation and implementation.skill == "implementation"
+                result = writer.save_candidate(
+                    implementation,
+                    parent=prior,
+                    tree=host.data["checked"]["tree"],
+                    commit=host.data["checked"]["sha"],
+                )
+                self.assertEqual(entered, ["update_ref"])
+                self.assertEqual(authorizations, entered)
+                self.assertEqual(host.head, prior)
+                self.assertEqual((result.error_kind, result.response), ("access", denied))
+                if case in ("wrong-domain", "incomplete", "invalid-target"):
+                    self.assertEqual(result.status, "unknown")
+                    self.assertIsNone(result.observation)
+                    if case == "wrong-domain":
+                        self.assertEqual(post_reads, [ref_url])
+                    else:
+                        self.assertTrue(result.read_diagnostics[0].unresolved)
+                else:
+                    self.assertEqual(result.status, "absent")
+                    assert result.observation is not None
+                    self.assertTrue(result.observation.entered)
+                    self.assertEqual(result.observation.predicate, "explicit_negative_response")
+                    self.assertEqual(result.observation.authority_data["observed_ref"], prior)
+                    (diagnostic,) = result.read_diagnostics
+                    self.assertEqual(diagnostic.resolved_by, host.root + "/branches?")
+                    self.assertFalse(diagnostic.unresolved)
+                    if case == "transient":
+                        self.assertEqual(
+                            (diagnostic.attempts, diagnostic.outcome), (3, "exhausted")
+                        )
+                        self.assertEqual(post_reads, [ref_url] * 3 + [page_url])
+                    else:
+                        self.assertEqual(post_reads, [ref_url, page_url])
+                    if case in ("malformed-json", "wrong-envelope"):
+                        self.assertEqual(diagnostic.kind, "invalid-evidence")
+                        self.assertIsNotNone(diagnostic.malformed_response)
+
+        for case in (
+            "missing",
+            "transient",
+            "malformed-json",
+            "wrong-envelope",
+            "wrong-domain",
+            "incomplete",
+            "invalid-target",
+        ):
+            check_case(case)

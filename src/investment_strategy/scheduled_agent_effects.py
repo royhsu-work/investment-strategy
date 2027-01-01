@@ -261,15 +261,13 @@ def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | No
             raise ValueError("unknown ref")
     # Only this successfully completed qualified fallback resolves the exact
     # observation. Preserve raw direct failures, including the retry outcome.
-    # Malformed evidence is not equivalent to an unavailable endpoint.
+    # The unusable acquisition (including a malformed response) is not a
+    # contradictory domain fact. A returned wrong-domain ref raises above;
+    # it cannot reach this independently qualified alternative.
     if isinstance(reader, ConnectorCurrentReader):
         for index in range(start, end):
             diagnostic = reader.read_diagnostics[index]
-            if (
-                diagnostic.url == reader.root + ref_path
-                and diagnostic.unresolved
-                and diagnostic.kind != "invalid-evidence"
-            ):
+            if diagnostic.url == reader.root + ref_path and diagnostic.unresolved:
                 reader.read_diagnostics[index] = replace(
                     diagnostic, resolved_by=reader.root + collection_path
                 )
