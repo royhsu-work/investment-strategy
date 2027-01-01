@@ -1544,3 +1544,85 @@ def test_nested_write_error_does_not_override_actual_observed_effect() -> None:
         writer.evidence(selected, "Exact observed effect despite failed reply").status == "observed"
     )
     assert len(repo.calls) == 1
+
+
+def test_transient_read_retry_after_floor_and_budget() -> None:
+    from email.message import Message
+    from email.utils import formatdate
+    from io import BytesIO
+    from unittest.mock import patch
+    from urllib.error import HTTPError
+
+    import pytest
+
+    from investment_strategy.scheduled_agent_work_mode_wake import (
+        ConnectorCurrentReader,
+        ConnectorReadUnavailable,
+    )
+
+    now = 1_800_000_000.0
+    cases: tuple[tuple[int, dict[str, str], float | None, str | None], ...] = (
+        (503, {"Retry-After": "120"}, 120.0, None),
+        (500, {"retry-after": "2"}, 2.0, None),
+        (502, {"Retry-After": "181"}, None, "budget-limit"),
+        (504, {}, 0.25, None),
+        (503, {"Retry-After": "not a delay"}, None, "not-retryable"),
+        (503, {"Retry-After": "120", "retry-after": "1"}, None, "not-retryable"),
+        (503, {"Retry-After": formatdate(now + 42, usegmt=True)}, 42.0, None),
+        (503, {"Retry-After": "0"}, 0.25, None),
+    )
+    for status, headers, delay, disposition in cases:
+        for throws in (False, True):
+            calls: list[str] = []
+            waits: list[float] = []
+
+            def get(
+                url: str,
+                calls: list[str] = calls,
+                throws: bool = throws,
+                status: int = status,
+                headers: dict[str, str] = headers,
+            ) -> Mapping[str, object]:
+                calls.append(url)
+                if len(calls) == 1:
+                    if throws:
+                        native_headers = Message()
+                        for name, value in headers.items():
+                            native_headers[name] = value
+                        raise HTTPError(url, status, "Unavailable", native_headers, BytesIO())
+                    return {
+                        "isError": True,
+                        "structuredContent": {
+                            "error_code": "SERVICE_UNAVAILABLE",
+                            "error_data": {
+                                "status": str(status),
+                                "headers": headers,
+                                "message": "Unavailable",
+                            },
+                        },
+                    }
+                return {
+                    "isError": False,
+                    "structuredContent": {"url": url, "content": '{"number":1}'},
+                }
+
+            reader = ConnectorCurrentReader(
+                REPO,
+                BASE,
+                get,
+                lambda *_: CurrentEvidence(True, "src", None),
+                lambda _: False,
+                wait=waits.append,
+            )
+            with patch("investment_strategy.native_github_facts.time.time", return_value=now):
+                if disposition is None:
+                    assert reader.read_object("/issues/1") == {"number": 1}
+                    assert len(calls) == 2
+                    assert waits == [delay], (status, headers, throws)
+                else:
+                    with pytest.raises(ConnectorReadUnavailable) as error:
+                        reader.read_object("/issues/1")
+                    assert len(calls) == 1 and not waits
+                    assert error.value.diagnostic["kind"] == "transient"
+                    assert error.value.diagnostic["disposition"] == disposition
+                    assert error.value.diagnostic["attempts"] == 1
