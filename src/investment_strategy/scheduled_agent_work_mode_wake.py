@@ -17,6 +17,7 @@ from urllib.error import HTTPError
 
 from investment_strategy.native_github_facts import (
     _GITHUB_GET_WAIT_BUDGET,
+    _github_error_header,
     _github_error_message,
     _github_integer_header,
     _github_rate_delay,
@@ -119,35 +120,40 @@ def connector_failure(
     status = _reported_status(status)
     if status is None:
         return "unknown", None
-    if status in (500, 502, 503, 504):
-        return "transient", 0.25 * (2**attempt)
-    if status not in (403, 429):
+    transient = status in (500, 502, 503, 504)
+    if not transient and status not in (403, 429):
         return ("access" if status == 401 else "unknown"), None
     if isinstance(response, HTTPError):
-        kind, delay, _, _ = _github_rate_delay(response, attempt)
-        return kind, delay
-    # Only returned Connector envelopes require adaptation to the existing parser.
-    headers = Message()
-    raw_headers = fields.get("headers")
-    if isinstance(raw_headers, Mapping):
-        for key, value in raw_headers.items():
-            if isinstance(key, str):
-                headers[key] = value if isinstance(value, str) else ""
-    body = fields.get("body")
-    if isinstance(body, Mapping):
-        try:
-            body = json.dumps(dict(body))
-        except (TypeError, ValueError):
+        err = response
+    else:
+        # Only returned Connector envelopes require adaptation to the existing parser.
+        headers = Message()
+        raw_headers = fields.get("headers")
+        if isinstance(raw_headers, Mapping):
+            for key, value in raw_headers.items():
+                if isinstance(key, str):
+                    headers[key] = value if isinstance(value, str) else ""
+        body = fields.get("body") if not transient else None
+        if isinstance(body, Mapping):
+            try:
+                body = json.dumps(dict(body))
+            except (TypeError, ValueError):
+                return "unknown", None
+        if status == 403 and not isinstance(body, str):
             return "unknown", None
-    if status == 403 and not isinstance(body, str):
-        return "unknown", None
-    err = HTTPError(
-        "",
-        status,
-        "",
-        headers,
-        BytesIO((body or "").encode()) if isinstance(body, str) else BytesIO(),
-    )
+        err = HTTPError(
+            "",
+            status,
+            "",
+            headers,
+            BytesIO((body or "").encode()) if isinstance(body, str) else BytesIO(),
+        )
+    if transient:
+        retry_value = _github_error_header(err, "Retry-After")
+        retry = _github_retry_after(retry_value, time.time())
+        if retry_value is not None and retry is None:
+            return "transient", None
+        return "transient", max(0.25 * (2**attempt), retry or 0.0)
     kind, delay, _, _ = _github_rate_delay(err, attempt)
     return kind, delay
 
