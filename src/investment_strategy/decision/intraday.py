@@ -74,8 +74,7 @@ def parse_snapshot(
         return None
     # The public overlay serializes prices as floats; reject unusable optional prices.
     if any(
-        not price.is_finite() or not 0 < float(price) < float("inf")
-        for price in (open_, latest)
+        not price.is_finite() or not 0 < float(price) < float("inf") for price in (open_, latest)
     ):
         return None
     return IntradaySnapshot(session, open_, latest, snapshot_at)
