@@ -70,7 +70,13 @@ def parse_snapshot(
         )
     except (KeyError, ValueError, TypeError, InvalidOperation):
         return None
-    if session != expected_session or open_ <= 0 or latest <= 0 or snapshot_at.tzinfo is None:
+    if session != expected_session or snapshot_at.tzinfo is None:
+        return None
+    # The public overlay serializes prices as floats; reject unusable optional prices.
+    if any(
+        not price.is_finite() or not 0 < float(price) < float("inf")
+        for price in (open_, latest)
+    ):
         return None
     return IntradaySnapshot(session, open_, latest, snapshot_at)
 
