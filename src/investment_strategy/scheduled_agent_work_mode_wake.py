@@ -48,6 +48,53 @@ if TYPE_CHECKING:
     from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 
 
+def _reported_status(value: object) -> int | None:
+    if type(value) is int and 100 <= value <= 599:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value):
+        return int(value)
+    return None
+
+
+def connector_error_fields(response: Native) -> Native:
+    """Normalize an actual failed native envelope once; no status inferred from error_code."""
+    nested = response.get("structuredContent")
+    sources = [response]
+    if isinstance(nested, Mapping):
+        sources.append(nested)
+    data = nested.get("error_data") if isinstance(nested, Mapping) else None
+    fields = {key: value for source in sources for key, value in source.items()}
+    if isinstance(data, Mapping):
+        sources.append(data)
+        if "message" in data:
+            observed_body = {
+                key: data[key] for key in ("message", "documentation_url") if key in data
+            }
+            prior_body = fields.get("body")
+            fields["body"] = observed_body
+            if prior_body is not None and prior_body != observed_body:
+                fields["status"] = None
+                return fields
+        if "headers" in data:
+            fields["headers"] = data["headers"]
+    statuses = [
+        source[key] for source in sources for key in ("status", "status_code") if key in source
+    ]
+    headers = [source["headers"] for source in sources if "headers" in source]
+    # Conflicting advertised constraints cannot authorize earlier retries.
+    if statuses:
+        first = _reported_status(statuses[0])
+        fields["status"] = (
+            statuses[-1]
+            if first is not None and all(_reported_status(value) == first for value in statuses)
+            else None
+        )
+    if headers and any(value != headers[0] for value in headers):
+        fields["status"] = None
+        fields.pop("headers", None)
+    return fields
+
+
 def connector_failure(
     response: Native | OSError | ValueError, attempt: int = 0
 ) -> tuple[str, float | None]:
@@ -67,10 +114,10 @@ def connector_failure(
             else ("unknown", None)
         )
     else:
-        nested = response.get("structuredContent")
-        fields = {**response, **nested} if isinstance(nested, Mapping) else response
+        fields = response
         status = fields.get("status", fields.get("status_code"))
-    if type(status) is not int:
+    status = _reported_status(status)
+    if status is None:
         return "unknown", None
     if status in (500, 502, 503, 504):
         return "transient", 0.25 * (2**attempt)
@@ -115,14 +162,28 @@ def safe_failure(response: Native | OSError | ValueError) -> Native:
     elif isinstance(response, (OSError, ValueError)):
         return {"exception_type": type(response).__name__}
     else:
-        nested = response.get("structuredContent")
-        fields = {**response, **nested} if isinstance(nested, Mapping) else response
-        status = fields.get("status", fields.get("status_code"))
-        headers = fields.get("headers")
-        body = fields.get("body")
+        status = response.get("status", response.get("status_code"))
+        headers = response.get("headers")
+        body = response.get("body")
     result: dict[str, object] = {}
-    if type(status) is int and 100 <= status <= 599:
+    if _reported_status(status) is not None:
         result["status"] = status
+    if isinstance(response, Mapping):
+        code = response.get("error_code")
+        if isinstance(code, str) and code in (
+            "NOT_FOUND",
+            "FORBIDDEN",
+            "UNAUTHORIZED",
+            "BAD_REQUEST",
+            "CONFLICT",
+            "UNPROCESSABLE_ENTITY",
+            "RATE_LIMITED",
+            "TOO_MANY_REQUESTS",
+            "INTERNAL_SERVER_ERROR",
+            "SERVICE_UNAVAILABLE",
+            "UNKNOWN",
+        ):
+            result["error_code"] = code
     if isinstance(headers, (Mapping, Message)):
         safe: dict[str, str] = {}
         counts = Counter(k.lower() for k in headers if isinstance(k, str))
@@ -160,6 +221,10 @@ def safe_failure(response: Native | OSError | ValueError) -> Native:
         "temporarily unavailable",
         "Unavailable",
         "Protected branch restriction",
+        "Not Found",
+        "Forbidden",
+        "Bad credentials",
+        "Too Many Requests",
     ):
         result["body"] = message if body == message else {"message": message}
     elif isinstance(message, str) and message.casefold().startswith(
@@ -170,6 +235,20 @@ def safe_failure(response: Native | OSError | ValueError) -> Native:
         result["body_withheld"] = True
     elif body is not None:
         result["body_withheld"] = True
+    if isinstance(body, Mapping):
+        documentation = body.get("documentation_url")
+        if (
+            isinstance(documentation, str)
+            and re.fullmatch(
+                r"https://docs\.github\.com/rest/[a-z0-9/-]+(?:#[a-z0-9-]+)?", documentation
+            )
+            and len(documentation) <= 256
+        ):
+            projected = result.get("body")
+            result["body"] = {
+                **(projected if isinstance(projected, Mapping) else {}),
+                "documentation_url": documentation,
+            }
     return result
 
 
@@ -383,7 +462,7 @@ class ConnectorCurrentReader:
                     and response.get("truncated") is not True
                 ):
                     return content
-                failure = response
+                failure = connector_error_fields(response)
             kind, delay = connector_failure(failure, attempt)
             remaining = _GITHUB_GET_WAIT_BUDGET - max(waited, time.monotonic() - start)
             if delay is None or attempt >= 2 or delay >= remaining:
@@ -627,10 +706,8 @@ class ConnectorCurrentReader:
                     self, issue, facts, comments, review_sources, gov=gov
                 )
             return facts
-        except ConnectorReadUnavailable as exc:
-            return CurrentEvidence(
-                None, None, None, affected_resource_clear=None, connector_failure=exc.diagnostic
-            )
+        except ConnectorReadUnavailable:
+            return CurrentEvidence(None, None, None, affected_resource_clear=None)
 
     def dependency_outcome(
         self,
@@ -686,7 +763,7 @@ class ConnectorCurrentReader:
                 if item.successor_issue == binding.prerequisite:
                     successor_merge = prior_merge
                 else:
-                    successor = self.read_object(f"/issues/{item.successor_issue}")
+                    successor = self.issue(item.successor_issue)
                     if successor is None or successor.get("state") != "closed":
                         return None
                     successor_facts = self.evidence(successor)
@@ -696,10 +773,6 @@ class ConnectorCurrentReader:
                         )
                         or successor_facts.native_pr is None
                     ):
-                        if successor_facts.connector_failure is not None:
-                            diagnostic = dict(successor_facts.connector_failure)
-                            path = cast(str, diagnostic.pop("path"))
-                            raise ConnectorReadUnavailable(path, **diagnostic)
                         return None
                     successor_merge = successor_facts.native_pr.get("merge_commit_sha")
                 if successor_merge != item.successor_merge:
@@ -716,8 +789,6 @@ class ConnectorCurrentReader:
                 ):
                     return None
             return assessment
-        except ConnectorReadUnavailable:
-            raise
         except (OSError, ValueError, TypeError, KeyError):
             return None
 

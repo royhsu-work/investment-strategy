@@ -1191,12 +1191,7 @@ def test_terminal_read_metadata_parity_and_elapsed_budget() -> None:
         ConnectorReadUnavailable,
     )
 
-    body = {
-        "message": (
-            "You have exceeded a secondary rate limit. "
-            "Please wait a few minutes before you try again."
-        )
-    }
+    body = {"message": "You have exceeded a secondary rate limit"}
     headers = {"Retry-After": "2", "X-GitHub-Request-Id": "request:42"}
     observed: list[Mapping[str, object]] = []
     for throws in (False, True):
@@ -1234,12 +1229,7 @@ def test_terminal_read_metadata_parity_and_elapsed_budget() -> None:
         assert len(calls) == 1 and not waits
     assert observed[0] == observed[1]
     assert observed[0]["attempts"] == 1 and observed[0]["disposition"] == "budget-limit"
-    assert observed[0]["response"] == {
-        "status": 403,
-        "headers": headers,
-        "body": {"message": "You have exceeded a secondary rate limit"},
-        "body_withheld": True,
-    }
+    assert observed[0]["response"] == {"status": 403, "headers": headers, "body": body}
 
 
 def test_malformed_second_page_preserves_exact_failed_acquisition() -> None:
@@ -1409,3 +1399,148 @@ def test_ref_404_and_complete_branch_list_is_ordinary_qualified_absence() -> Non
         f"{reader.root}/branches?per_page=100&page=1",
     ]
     assert not hasattr(reader, "errors") and not hasattr(reader, "_report_failure")
+
+
+def test_native_structured_error_envelope_retains_observed_metadata() -> None:
+    import pytest
+
+    from investment_strategy.scheduled_agent_work_mode_wake import (
+        ConnectorCurrentReader,
+        ConnectorReadUnavailable,
+    )
+
+    # Exact observed native Connector error envelope fields; no additional
+    # live fetch is needed. The string status is Connector-reported, not
+    # inferred from NOT_FOUND or from the documentation URL.
+    raw = {
+        "isError": True,
+        "structuredContent": {
+            "error_code": "NOT_FOUND",
+            "error_data": {
+                "message": "Not Found",
+                "documentation_url": (
+                    "https://docs.github.com/rest/repos/contents#get-repository-content"
+                ),
+                "status": "404",
+            },
+        },
+    }
+    calls: list[str] = []
+
+    def get(url: str) -> Mapping[str, object]:
+        calls.append(url)
+        return raw
+
+    reader = ConnectorCurrentReader(
+        REPO, BASE, get, lambda *_: CurrentEvidence(True, "src", None), lambda _: False
+    )
+    with pytest.raises(ConnectorReadUnavailable) as error:
+        reader.read_object("/contents/.agents/skills")
+    assert error.value.diagnostic == {
+        "operation": "GET",
+        "path": reader.root + "/contents/.agents/skills",
+        "kind": "unknown",
+        "response": {
+            "status": "404",
+            "error_code": "NOT_FOUND",
+            "body": {
+                "message": "Not Found",
+                "documentation_url": (
+                    "https://docs.github.com/rest/repos/contents#get-repository-content"
+                ),
+            },
+        },
+        "attempts": 1,
+        "disposition": "not-retryable",
+    }
+    assert calls == [reader.root + "/contents/.agents/skills"]
+
+
+def test_nested_rate_envelope_preserves_retry_and_ambiguity() -> None:
+    import pytest
+
+    from investment_strategy.scheduled_agent_work_mode_wake import (
+        ConnectorCurrentReader,
+        ConnectorReadUnavailable,
+    )
+
+    for ambiguous in (False, True):
+        calls: list[str] = []
+        waits: list[float] = []
+        headers = {"Retry-After": "2"}
+        if ambiguous:
+            headers["retry-after"] = "1"
+
+        def get(
+            url: str, calls: list[str] = calls, headers: dict[str, str] = headers
+        ) -> Mapping[str, object]:
+            calls.append(url)
+            if len(calls) == 1:
+                return {
+                    "isError": True,
+                    "structuredContent": {
+                        "error_code": "RATE_LIMITED",
+                        "error_data": {
+                            "status": "403",
+                            "headers": headers,
+                            "message": (
+                                "You have exceeded a secondary rate limit. Untrusted suffix."
+                            ),
+                            "unrelated_private_data": "do not retain",
+                        },
+                    },
+                }
+            return {"isError": False, "structuredContent": {"url": url, "content": '{"number":1}'}}
+
+        reader = ConnectorCurrentReader(
+            REPO,
+            BASE,
+            get,
+            lambda *_: CurrentEvidence(True, "src", None),
+            lambda _: False,
+            wait=waits.append,
+        )
+        if ambiguous:
+            with pytest.raises(ConnectorReadUnavailable) as error:
+                reader.read_object("/issues/1")
+            assert len(calls) == 1 and not waits
+            assert error.value.diagnostic["kind"] == "secondary-limit"
+            assert error.value.diagnostic["response"] == {
+                "status": "403",
+                "error_code": "RATE_LIMITED",
+                "body": {"message": "You have exceeded a secondary rate limit"},
+                "body_withheld": True,
+            }
+        else:
+            assert reader.read_object("/issues/1") == {"number": 1}
+            assert len(calls) == 2 and waits == [2.0]
+
+
+def test_nested_write_error_does_not_override_actual_observed_effect() -> None:
+    repo = NativeRepository()
+    selected = manual_wake("wake", repo).selected
+    assert selected is not None
+
+    def execute(operation: str, args: dict[str, object]) -> Mapping[str, object]:
+        repo.execute(operation, args)
+        return {
+            "isError": True,
+            "structuredContent": {
+                "error_code": "NOT_FOUND",
+                "error_data": {"status": "404", "message": "Not Found"},
+            },
+        }
+
+    writer = NativeWorkWriter(repo, execute, lambda *_: True)
+    result = writer.evidence(selected, "Exact observed effect despite failed reply")
+    assert result.status == "observed"
+    assert result.failed_operation == "add_comment_to_issue"
+    assert result.response == {
+        "status": "404",
+        "error_code": "NOT_FOUND",
+        "body": {"message": "Not Found"},
+    }
+    assert (
+        writer.evidence(selected, "Exact observed effect despite failed reply").status == "observed"
+    )
+    assert len(repo.calls) == 1

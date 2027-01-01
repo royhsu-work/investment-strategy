@@ -25,6 +25,7 @@ from investment_strategy.native_github_facts import (
 )
 from investment_strategy.scheduled_agent_work_mode_wake import (
     ConnectorReadUnavailable,
+    connector_error_fields,
     connector_failure,
     invocation_reads,
     safe_failure,
@@ -628,6 +629,7 @@ class NativeWorkWriter:
             response = safe_failure(exc)
         else:
             if response.get("isError") is True:
+                response = connector_error_fields(response)
                 diagnostic = response
                 body = response.get("body")
                 if (
@@ -1240,7 +1242,10 @@ class NativeWorkWriter:
             )
         payload = response.get("structuredContent")
         sha = payload.get("sha") if isinstance(payload, Mapping) else None
-        kind = connector_failure(response)[0] if response.get("isError") is True else None
+        kind = None
+        if response.get("isError") is True:
+            response = connector_error_fields(response)
+            kind = connector_failure(response)[0]
         return NativeWriteResult(
             "observed" if _valid_sha(sha) else "unknown",
             cast(str | None, sha) if _valid_sha(sha) else None,
