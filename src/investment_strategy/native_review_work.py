@@ -839,19 +839,29 @@ def current_reviews(
         return facts
     quality = quality_attempt.gate_verdict if quality_attempt is not None else None
     passed = prior is not None and prior[2].verdict == "PASS"
-    conflict = facts.native_pr is not None and facts.native_pr.get("mergeable") is False
+    correction: bool | None = False
+    geometry_qualified = historical_base is not None
+    if historical_base is None:
+        from investment_strategy.scheduled_agent_merge_acceptance import current_integration_trees
+
+        if facts.native_pr is not None and facts.native_pr.get("mergeable") is False:
+            correction = True
+        else:
+            trees = (
+                current_integration_trees(reader, facts.native_pr, base=base, head=head)
+                if facts.native_pr is not None
+                else None
+            )
+            correction = trees[0] != trees[1] if trees is not None else None
+            geometry_qualified = correction is False
     return replace(
         facts,
         exact_checks_pass=quality,
         verification_pending=quality is None,
         independent_review_pass=passed,
         reviewed_tree=prior[2].integration_tree if passed and prior is not None else None,
-        implementation_correction_required=conflict,
-        merge_authorized=(
-            facts.merge_authorized
-            if facts.native_pr is not None and facts.native_pr.get("mergeable") is True
-            else None
-        ),
+        implementation_correction_required=correction,
+        merge_authorized=facts.merge_authorized if geometry_qualified else None,
     )
 
 

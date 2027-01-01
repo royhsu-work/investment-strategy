@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import quote
 
 import yaml
@@ -572,11 +572,12 @@ class LeadWork:
 
     def _candidate_context(
         self, parent: str, files: tuple[NativeFileEdit, ...]
-    ) -> tuple[bool, tuple[str, ...]]:
+    ) -> tuple[bool, bool, tuple[str, ...]]:
+        """Return qualified context, complete-set readiness and absent artifacts."""
         reader = self.writer.reader
         source = getattr(reader, "read_source", None)
         if not callable(source) or self.selected.change is None:
-            return False, ()
+            return False, False, ()
         gov = reader.governance()
         current_authoring_config(source, gov.revision)
         commit = reader.read_object(f"/git/commits/{parent}")
@@ -586,7 +587,7 @@ class LeadWork:
             or not isinstance(tree, Mapping)
             or not isinstance(tree.get("sha"), str)
         ):
-            return False, ()
+            return False, False, ()
         known_paths = self.writer._tree(cast(str, tree["sha"]))
         prefix = f"openspec/changes/{self.selected.change}/"
         edits = {item.path: item.content for item in files}
@@ -595,7 +596,13 @@ class LeadWork:
             for path in known_paths
             if path.startswith(prefix) and path not in edits
         }
-        paths.update({path: value for path, value in edits.items() if value is not None})
+        paths.update(
+            {
+                path: value
+                for path, value in edits.items()
+                if path.startswith(prefix) and value is not None
+            }
+        )
         if not paths and not edits:
             from investment_strategy.scheduled_agent_archive_freshness import _archive_snapshot
 
@@ -610,14 +617,12 @@ class LeadWork:
                     )
                     for relative in contents
                 }
-        if not complete_change_paths(paths, self.selected.change):
-            return False, _missing_required_change_paths(paths, self.selected.change)
         # Read canonical input for every affected existing capability from
         # the actual current default tree. New ones have no canonical baseline.
         base_commit = reader.read_object(f"/git/commits/{gov.revision}")
         base_tree = base_commit.get("tree")
         if not isinstance(base_tree, Mapping) or not isinstance(base_tree.get("sha"), str):
-            return False, ()
+            return False, False, ()
         base_paths = (
             known_paths
             if gov.revision == parent
@@ -628,7 +633,11 @@ class LeadWork:
                 canonical = "openspec/" + path.removeprefix(prefix)
                 if canonical in base_paths:
                     source(gov.revision, canonical)
-        return True, ()
+        return (
+            bool(paths),
+            complete_change_paths(paths, self.selected.change),
+            _missing_required_change_paths(paths, self.selected.change),
+        )
 
     def link_existing_candidate(self, *, title: str, body: str) -> NativeWriteResult:
         """Resume a physically persisted branch whose linked Draft was not observed."""
@@ -642,8 +651,8 @@ class LeadWork:
         ):
             return NativeWriteResult("held")
         try:
-            complete, _ = self._candidate_context(self.selected.head, ())
-            if not complete:
+            qualified, complete, _ = self._candidate_context(self.selected.head, ())
+            if not qualified or not complete:
                 return NativeWriteResult("held")
         except (ValueError, OSError, yaml.YAMLError):
             return NativeWriteResult("unknown")
@@ -664,15 +673,17 @@ class LeadWork:
         message: str,
         title: str,
         body: str,
+        operation: Literal["feature", "integrate"],
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
-        """Persist authored exact artifact bytes and native linked Draft.
+        """Persist authored exact artifact bytes; link Draft only when complete.
 
         Strict and independent semantic review remain separate actual evidence;
         this method never claims either from a successful candidate write.
         """
         from investment_strategy.scheduled_agent_effects import (
             NativeWriteResult,
+            _candidate_branch,
             candidate_file_request,
             candidate_refusal,
             with_completed_effects,
@@ -683,8 +694,8 @@ class LeadWork:
         if self.selected.change is None:
             return NativeWriteResult("held")
         try:
-            complete, missing_paths = self._candidate_context(parent, files)
-            if not complete:
+            qualified, complete, missing_paths = self._candidate_context(parent, files)
+            if not qualified:
                 if missing_paths:
                     return candidate_refusal(
                         self.selected,
@@ -694,6 +705,7 @@ class LeadWork:
                             "parent": parent,
                             "tree": tree,
                             "files": candidate_file_request(files),
+                            "operation": operation,
                             "message": message,
                             "title": title,
                             "body": body,
@@ -709,12 +721,25 @@ class LeadWork:
             tree=tree,
             files=files,
             message=message,
+            operation=operation,
             integration=integration,
         )
         if saved.status != "observed" or not isinstance(saved.identity, str):
             return saved
-        if self.selected.pr_number is not None:
-            # The writer verified actual current PR head during the ref write.
+        # Keep the same selected responsibility, but advance its native
+        # preimage only to the exact observed affected target. A competitor
+        # arriving between save and bind cannot become continuation authority.
+        rebound = self.writer.bind_current_change(self.selected, self.selected.change)
+        if (
+            rebound is None
+            or rebound.head != saved.identity
+            or rebound.pr_number != self.selected.pr_number
+            or rebound.ref != _candidate_branch(self.selected)
+            or rebound.base is None
+        ):
+            return with_completed_effects(NativeWriteResult("unknown"), saved.completed_effects)
+        self.selected = rebound
+        if not complete or self.selected.pr_number is not None:
             return saved
         linked = self.writer.candidate_pr(
             self.selected,

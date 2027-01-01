@@ -42,17 +42,32 @@ from tests.test_native_review_current import Host, current_authoring_files
         "lead-dirty-tree-missing-ref-denied",
         "save-dirty-tree-missing-ref-denied",
         "lead-current-raw-base",
-        "reject-diverged-one-parent",
+        "feature-local-save",
+        "feature-local-materialize",
+        "feature-local-stale-selection",
+        "feature-local-lead-stale-selection",
+        "feature-local-ref-race",
+        "feature-local-denied",
+        "feature-local-preimage",
+        "feature-local-base-advance",
+        "feature-local-op-mismatch",
+        "correction-clean-green",
+        "correction-clean-pending",
+        "correction-clean-red",
+        "correction-conflict-pending",
+        "correction-preview-unknown",
+        "correction-malformed-head",
+        "correction-strict-pending",
     ],
 )
 def test_current_linked_archive_integrates_actual_default_without_force(
     tmp_path: Path, mode: str
 ) -> None:
     materialize = not mode.startswith("save")
-    dirty = "-dirty" in mode
+    dirty = "-dirty" in mode or mode == "correction-conflict-pending"
     missing = "-tree-missing" in mode
     denied = mode.endswith("-ref-denied")
-    raw_base_current = mode in ("lead-current-raw-base", "reject-diverged-one-parent")
+    raw_base_current = mode == "lead-current-raw-base" or mode.startswith("feature-local")
     executable = shutil.which("git")
     assert executable
     env = dict(
@@ -167,8 +182,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         result = {}
         for line in git("ls-tree", "-r", revision).splitlines():
             entry, name = line.split("\t")
-            mode, kind, blob = entry.split()
-            result[name] = (kind, mode, blob)
+            file_mode, kind, blob = entry.split()
+            result[name] = (kind, file_mode, blob)
         return result
 
     new_blobs: dict[str, str] = {}
@@ -208,6 +223,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             self.base = base
             self.head = head
             self.after_save = False
+            self.malformed_head = False
             self.merge_sha: str | None = None
             self.archive_ready = False
             self.merge_tree = expected
@@ -336,8 +352,14 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                     "sha": base if raw_base_current else initial,
                     "repo": {"full_name": REPO},
                 }
-                data["mergeable"] = self.after_save or not dirty
-                data["merge_commit_sha"] = self.merge_sha or preview
+                data["mergeable"] = (
+                    not dirty
+                    if mode == "correction-conflict-pending"
+                    else self.after_save or not dirty
+                )
+                data["merge_commit_sha"] = (
+                    None if mode == "correction-preview-unknown" else self.merge_sha or preview
+                )
                 data["commits"] = len(
                     git("rev-list", "--reverse", f"{base}..{self.head}").splitlines()
                 )
@@ -362,7 +384,9 @@ def test_current_linked_archive_integrates_actual_default_without_force(
             if path.startswith("/git/commits/"):
                 sha = path.split("/")[-1]
                 return {
-                    "sha": git("rev-parse", sha),
+                    "sha": "0" * 40
+                    if self.malformed_head and sha == head
+                    else git("rev-parse", sha),
                     "tree": {"sha": git("rev-parse", f"{sha}^{{tree}}")},
                     "parents": [{"sha": p} for p in git("show", "-s", "--format=%P", sha).split()],
                     "message": git("show", "-s", "--format=%B", sha),
@@ -374,8 +398,8 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 rows = []
                 for line in git("ls-tree", "-r", sha).splitlines():
                     entry, name = line.split("\t")
-                    mode, kind, blob = entry.split()
-                    rows.append({"mode": mode, "type": kind, "sha": blob, "path": name})
+                    file_mode, kind, blob = entry.split()
+                    rows.append({"mode": file_mode, "type": kind, "sha": blob, "path": name})
                 return {"sha": sha, "truncated": False, "tree": rows}
             if path.startswith("/compare/"):
                 left, right = path.removeprefix("/compare/").split("...")
@@ -461,11 +485,33 @@ def test_current_linked_archive_integrates_actual_default_without_force(
                 self.calls.append((operation, args))
                 return {"isError": False, "structuredContent": {"sha": oid}}
             if operation == "create_commit":
-                assert args["parent_sha"] == head and args["additional_parent_shas"] == [base]
-                assert args["tree_sha"] == expected
-                candidate = git(
-                    "commit-tree", expected, "-p", head, "-p", base, "-m", str(args["message"])
-                )
+                assert args["parent_sha"] == head
+                if mode.startswith("correction-"):
+                    assert args["additional_parent_shas"] == [base]
+                    assert args["tree_sha"] == integration
+                    candidate = git(
+                        "commit-tree",
+                        integration,
+                        "-p",
+                        head,
+                        "-p",
+                        base,
+                        "-m",
+                        str(args["message"]),
+                    )
+                    self.calls.append((operation, args))
+                    return {"isError": False, "structuredContent": {"sha": candidate}}
+                if mode.startswith("feature-local"):
+                    assert "additional_parent_shas" not in args
+                    candidate = git(
+                        "commit-tree", str(args["tree_sha"]), "-p", head, "-m", str(args["message"])
+                    )
+                else:
+                    assert args["additional_parent_shas"] == [base]
+                    assert args["tree_sha"] == expected
+                    candidate = git(
+                        "commit-tree", expected, "-p", head, "-p", base, "-m", str(args["message"])
+                    )
                 self.calls.append((operation, args))
                 return {"isError": False, "structuredContent": {"sha": candidate}}
             assert operation == "update_ref"
@@ -501,7 +547,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
     assert selected.revision == base
 
     def authorize(*args: object) -> bool:
-        if not dirty:
+        if not dirty or (mode.startswith("correction-") and args[-2] == "add_comment_to_issue"):
             return True
         data = args[-1]
         assert isinstance(data, dict)
@@ -514,16 +560,274 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         )
 
     writer = NativeWorkWriter(reader, host.execute, authorize, ref_update_protected=lambda *_: True)
-    if mode == "reject-diverged-one-parent":
-        # The raw PR points at current main, but actual Git history has
-        # diverged. A one-parent author-only delta still omits deployed work.
+    if mode.startswith("correction-"):
+        host.after_save = True
+        host.archive_ready = True
+        review = manual_wake("manual", reader).selected
+        assert review and review.skill == "openspec-review"
+        report = ReviewSource(
+            0,
+            "Applicable feature semantic review",
+            "lead-source",
+            "review-source",
+            1,
+            503,
+            "candidate",
+            base,
+            head,
+            "semantic",
+            "PASS",
+        )
+        result = persist_review(
+            writer, review, report, author_source="lead-source", reviewer_source="review-source"
+        )
+        assert result.status == "observed" and isinstance(result.identity, int)
+        host.reviews = (replace(report, comment_id=result.identity),)
+        if mode == "correction-strict-pending":
+            host.strict = "pending"
+        if mode.endswith("pending") and mode != "correction-strict-pending":
+            host.quality = "pending"
+        elif mode == "correction-clean-red":
+            host.quality = "pytest-failure"
+        if mode == "correction-malformed-head":
+            assert preview is not None and git("rev-parse", f"{preview}^{{tree}}") == integration
+            assert git("rev-parse", f"{head}^{{tree}}") != integration
+            host.malformed_head = True
+        correction = manual_wake("manual", reader).selected
+        if mode == "correction-malformed-head":
+            assert (
+                correction
+                and correction.issue_number == 2
+                and correction.skill == "openspec-explore"
+            )
+            facts = reader.evidence(host.rows[0])
+            assert facts.implementation_correction_required is None
+            assert facts.merge_authorized is None
+            assert [op for op, _ in host.calls] == ["add_comment_to_issue"]
+        elif mode in ("correction-strict-pending", "correction-preview-unknown"):
+            assert correction is None or correction.issue_number != 1
+        else:
+            assert correction and correction.issue_number == 1
+            assert correction.skill == "implementation"
+            # The old head may have a green Quality run, but the actual clean
+            # combined tree is distinct; direct stale merge cannot publish it.
+            assert (
+                writer.merge_candidate(
+                    replace(correction, skill="merge-pr"), intended_tree=integration
+                ).status
+                != "observed"
+            )
+            # Actual same-Work correction: no fictitious extra CI path, no
+            # content edits required for a clean native combined tree.
+            saved = writer.materialize_candidate(
+                correction,
+                parent=head,
+                tree=integration,
+                files=(),
+                message="Exact integration correction",
+                operation="integrate",
+                integration=resolution,
+            )
+            assert saved.status == "observed" and isinstance(saved.identity, str)
+            integrated_head = saved.identity
+            assert git("rev-list", "--parents", "-n", "1", integrated_head) == (
+                f"{integrated_head} {head} {base}"
+            )
+            assert git("rev-parse", f"{integrated_head}^{{tree}}") == integration
+            assert git("rev-parse", "refs/heads/main") == base
+            assert git("show", f"{integrated_head}:{canonical}") == integrated_content
+            before = len(host.calls)
+            assert (
+                writer.save_candidate(
+                    correction,
+                    parent=head,
+                    tree=integration,
+                    commit=integrated_head,
+                    integration=resolution,
+                ).status
+                == "observed"
+            )
+            assert len(host.calls) == before
+            host.merge_tree = integration
+            if dirty:
+                # Existing independent conflict-resolution and replay boundary
+                # are already proved here; actual subsequent PR preview must
+                # observe clean geometry at the new integrated head.
+                return
+            # New I is a separate exact check target. No inherited feature green.
+            host.quality = "pending"
+            next_work = manual_wake("manual", reader).selected
+            if next_work and next_work.issue_number == 1 and next_work.skill == "openspec-review":
+                current = replace(report, revision=integrated_head)
+                result = persist_review(
+                    writer,
+                    next_work,
+                    current,
+                    author_source="lead-source",
+                    reviewer_source="review-source",
+                )
+                assert result.status == "observed" and isinstance(result.identity, int)
+                host.reviews += (replace(current, comment_id=result.identity),)
+            next_work = manual_wake("manual", reader).selected
+            assert next_work is None or next_work.issue_number != 1
+            host.quality = "pytest-failure"
+            next_work = manual_wake("manual", reader).selected
+            assert next_work and next_work.issue_number == 1 and next_work.skill == "implementation"
+            host.quality = "pass"
+            next_work = manual_wake("manual", reader).selected
+            assert (
+                next_work
+                and next_work.issue_number == 1
+                and next_work.skill == "implementation-review"
+            )
+            implementation = replace(
+                report,
+                revision=integrated_head,
+                phase="implementation",
+                reviewer_source="independent-implementation-review",
+                integration_tree=integration,
+            )
+            result = persist_review(
+                writer,
+                next_work,
+                implementation,
+                author_source="lead-source",
+                reviewer_source="independent-implementation-review",
+            )
+            assert result.status == "observed" and isinstance(result.identity, int)
+            host.reviews += (replace(implementation, comment_id=result.identity),)
+            merge = manual_wake("manual", reader).selected
+            assert merge and merge.skill == "merge-pr"
+            consumer = NativeWorkWriter(
+                reader, host.execute, lambda *_: True, merge_protected=lambda *_: True
+            )
+            result = consumer.merge_candidate(merge, intended_tree=integration)
+            assert result.status == "observed"
+            assert git("rev-parse", "refs/heads/main^{tree}") == integration
+            assert consumer.merge_candidate(merge, intended_tree=integration).status == "observed"
+            assert [op for op, _ in host.calls].count("merge_pull_request") == 1
+        return
+
+    if mode.startswith("feature-local"):
+        # Local authoring preserves the feature preimage and leaves main alone.
         assert git("merge-base", head, base) == initial
         stale_tree = tree({**head_files, active: "Corrected proposal\n"})
         stale_commit = git("commit-tree", stale_tree, "-p", head, "-m", "Discard integration")
-        result = writer.save_candidate(selected, parent=head, tree=stale_tree, commit=stale_commit)
-        assert result.status != "observed"
-        assert not host.calls
-        assert git("rev-parse", f"refs/heads/{branch}") == head
+        if mode == "feature-local-stale-selection":
+            selected = replace(selected, revision=initial, base=initial)
+        if mode == "feature-local-lead-stale-selection":
+            # Real prior public selection, then current governance advances.
+            host.base = initial
+            git("update-ref", "refs/heads/main", initial, base)
+            prior_selection = manual_wake("manual", host.reader()).selected
+            assert (
+                prior_selection
+                and prior_selection.revision == initial
+                and prior_selection.head == head
+            )
+            host.base = base
+            git("update-ref", "refs/heads/main", base, initial)
+            selected = prior_selection
+        if mode == "feature-local-ref-race":
+            competing = git("commit-tree", stale_tree, "-p", head, "-m", "Competing edit")
+            git("update-ref", f"refs/heads/{branch}", competing)
+        else:
+            competing = head
+        if mode == "feature-local-denied":
+            writer = NativeWorkWriter(
+                reader, host.execute, lambda *_: False, ref_update_protected=lambda *_: True
+            )
+        if mode == "feature-local-base-advance":
+            advanced = git("commit-tree", tree(base_files), "-p", base, "-m", "New governance")
+
+            def advance(*args: object) -> bool:
+                host.base = advanced
+                git("update-ref", "refs/heads/main", advanced)
+                return True
+
+            writer = NativeWorkWriter(
+                reader, host.execute, advance, ref_update_protected=lambda *_: True
+            )
+        if mode == "feature-local-lead-stale-selection":
+            lead = LeadWork(writer, selected)
+            result = lead.persist_candidate(
+                operation="feature",
+                parent=head,
+                tree=stale_tree,
+                files=(NativeFileEdit(active, None, "Corrected proposal\n"),),
+                message="Discard integration",
+                title="Same Change",
+                body="Refs #1",
+            )
+            assert result.status == "observed"
+            assert isinstance(result.identity, str)
+            stale_commit = result.identity
+            assert lead.selected == replace(selected, head=stale_commit, base=base)
+        elif mode in (
+            "feature-local-materialize",
+            "feature-local-preimage",
+            "feature-local-op-mismatch",
+        ):
+            result = writer.materialize_candidate(
+                selected,
+                parent=head,
+                tree=stale_tree,
+                files=(
+                    NativeFileEdit(
+                        active,
+                        "0" * 40 if mode == "feature-local-preimage" else None,
+                        "Corrected proposal\n",
+                    ),
+                ),
+                message="Discard integration",
+                operation="integrate" if mode == "feature-local-op-mismatch" else "feature",
+            )
+            if mode == "feature-local-materialize" and result.status == "observed":
+                assert isinstance(result.identity, str)
+                stale_commit = result.identity
+        else:
+            result = writer.save_candidate(
+                selected, parent=head, tree=stale_tree, commit=stale_commit
+            )
+        if mode in (
+            "feature-local-ref-race",
+            "feature-local-denied",
+            "feature-local-preimage",
+            "feature-local-base-advance",
+            "feature-local-op-mismatch",
+        ):
+            assert result.status != "observed"
+            if mode == "feature-local-preimage":
+                other = writer.materialize_candidate(
+                    selected,
+                    parent=head,
+                    tree=stale_tree,
+                    files=(NativeFileEdit(active, "0" * 40, "Corrected proposal\n"),),
+                    message="Discard integration",
+                    operation="integrate",
+                )
+                assert result.status == other.status == "held"
+                assert result.observation and other.observation
+                feature_request = result.observation.request
+                integrated_request = other.observation.request
+                assert feature_request["operation"] == "feature"
+                assert integrated_request == {**feature_request, "operation": "integrate"}
+                assert result.observation.authority_data["preimage_tree"] != integration
+                assert other.observation.authority_data["preimage_tree"] == integration
+            assert not host.calls
+            assert git("rev-parse", f"refs/heads/{branch}") == competing
+            return
+        assert result.status == "observed"
+        assert git("rev-parse", f"refs/heads/{branch}") == stale_commit
+        assert git("rev-parse", "refs/heads/main") == base
+        assert git("rev-list", "--parents", "-n", "1", stale_commit) == f"{stale_commit} {head}"
+        assert git("show", f"{stale_commit}:{canonical}") == git("show", f"{head}:{canonical}")
+        assert git("show", f"{stale_commit}:{active}") == "Corrected proposal"
+        assert [op for op, _ in host.calls] == (
+            ["create_commit", "update_ref"]
+            if mode in ("feature-local-materialize", "feature-local-lead-stale-selection")
+            else ["update_ref"]
+        )
         return
     assert (
         writer.save_candidate(
@@ -542,6 +846,7 @@ def test_current_linked_archive_integrates_actual_default_without_force(
         )
         lead = LeadWork(writer, selected)
         saved = lead.persist_candidate(
+            operation="integrate",
             parent=head,
             tree=expected,
             files=edits,

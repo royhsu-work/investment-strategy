@@ -323,7 +323,12 @@ def materialize(interrupt: str | None = None, n: int = 2) -> tuple[MaterialDeliv
         ref_update_protected=lambda _, _branch, before: before is None,
     )
     result = writer.materialize_candidate(
-        selected, parent=host.base, tree=host.material_tree, files=files, message="Follow-up"
+        selected,
+        operation="feature",
+        parent=host.base,
+        tree=host.material_tree,
+        files=files,
+        message="Follow-up",
     )
     return host, result.status
 
@@ -498,6 +503,7 @@ def test_interrupted_checkpoint_converges_from_fresh_native_observations() -> No
             assert selected.head is None
             saved = writer.materialize_candidate(
                 selected,
+                operation="feature",
                 parent=host.base,
                 tree=host.material_tree,
                 files=expected_files,

@@ -213,6 +213,7 @@ def test_withdrawn_work_creates_fresh_material_and_recovers_partial_and_lost_pr(
         host.branch = wake.selected.ref
         results.append(
             LeadWork(writer, wake.selected).persist_candidate(
+                operation="feature",
                 parent=host.base,
                 tree=host.new_tree,
                 files=tuple(
@@ -411,6 +412,7 @@ def test_partial_replacement_reconciles_ordinary_main_advance_without_force(
         host.branch = wake.selected.ref
         results.append(
             LeadWork(writer, wake.selected).persist_candidate(
+                operation="feature",
                 parent=host.base,
                 tree=host.new_tree,
                 files=tuple(
@@ -432,6 +434,7 @@ def test_partial_replacement_reconciles_ordinary_main_advance_without_force(
         assert wake.selected.ref == host.branch and wake.selected.head == partial["sha"]
         results.append(
             LeadWork(writer, wake.selected).persist_candidate(
+                operation="integrate",
                 parent=partial["sha"],
                 tree=resolved["tree"],
                 files=(),
