@@ -21,4 +21,5 @@ For bounded research, every material fact affecting scope, constraints, feasibil
 - WHEN the responsible procedure investigates one bounded project hotspot
 - THEN it distinguishes source-backed material maintenance friction or applicable canonical/project commitment from preference, unsupported conjecture, or existing equivalent work
 - AND presents at most one concrete evidence-grounded bounded candidate, a limited advisory, or no candidate; existing intake authority alone determines admission
-- AND no redesign or material reserved commitment is inferred from discovery, and no additional procedure is applied to every ordinary work item.
+- AND no redesign or material reserved commitment is inferred from discovery, and no additional procedure is applied to every ordinary work item
+- AND a known historic discovery remains a known case rather than independent held-out evidence or current admission authority; current material claims are independently source-grounded.
