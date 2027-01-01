@@ -50,7 +50,7 @@ def parse_backtest_request(payload: Mapping[str, object]) -> BacktestRequest:
     raw_parameter_set = payload.get("parameter_set")
 
     if mode is AssignmentMode.ACTIVE:
-        if raw_strategy is not None or raw_parameter_set is not None:
+        if "strategy" in payload or "parameter_set" in payload:
             raise RequestRejected("ACTIVE mode forbids strategy and parameter_set")
         return BacktestRequest(symbol.strip(), mode, start_date, end_date)
 

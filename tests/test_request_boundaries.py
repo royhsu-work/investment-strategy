@@ -68,6 +68,28 @@ def test_backtest_explicit_shape() -> None:
         },
         {
             "symbol": "00733",
+            "mode": "ACTIVE",
+            "strategy": None,
+            "start_date": "2026-01-01",
+            "end_date": "2026-01-31",
+        },
+        {
+            "symbol": "00733",
+            "mode": "ACTIVE",
+            "parameter_set": None,
+            "start_date": "2026-01-01",
+            "end_date": "2026-01-31",
+        },
+        {
+            "symbol": "00733",
+            "mode": "ACTIVE",
+            "strategy": None,
+            "parameter_set": None,
+            "start_date": "2026-01-01",
+            "end_date": "2026-01-31",
+        },
+        {
+            "symbol": "00733",
             "mode": "EXPLICIT",
             "start_date": "2026-01-01",
             "end_date": "2026-01-31",
@@ -89,7 +111,7 @@ def test_backtest_explicit_shape() -> None:
     ],
 )
 def test_invalid_backtest_union_is_rejected_before_application(
-    payload: dict[str, str],
+    payload: dict[str, str | None],
 ) -> None:
     with pytest.raises(RequestRejected):
         parse_backtest_request(payload)
