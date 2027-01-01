@@ -25,7 +25,6 @@ from investment_strategy.native_github_facts import (
 )
 from investment_strategy.scheduled_agent_work_mode_wake import (
     ConnectorReadUnavailable,
-    connector_exception,
     connector_failure,
     invocation_reads,
     safe_failure,
@@ -128,11 +127,7 @@ class NativeWriteResult:
 
 
 def _readback_failure(exc: OSError | ValueError) -> Native:
-    return (
-        exc.diagnostic
-        if isinstance(exc, ConnectorReadUnavailable)
-        else safe_failure(connector_exception(exc))
-    )
+    return exc.diagnostic if isinstance(exc, ConnectorReadUnavailable) else safe_failure(exc)
 
 
 def _unknown_readback(result: NativeWriteResult, exc: OSError | ValueError) -> NativeWriteResult:
@@ -623,27 +618,30 @@ class NativeWorkWriter:
         parameters: dict[str, object],
         observe: Callable[[], NativeWriteResult],
     ) -> NativeWriteResult:
+        kind = None
         try:
             response = self.execute(operation, parameters)
         except (OSError, ValueError) as exc:
-            response = connector_exception(exc)
-        kind = None
-        if response is not None and response.get("isError") is True:
-            diagnostic = response
-            body = response.get("body")
-            if (
-                operation in ("create_branch", "update_ref")
-                and isinstance(body, str)
-                and body
-                and not body.lstrip().startswith(("{", "[", '"'))
-            ):
-                # The native ref response may expose the diagnostic as
-                # plain text. Normalize only this classifier input; retain
-                # the original response and its request identity unchanged.
-                diagnostic = {**response, "body": {"message": body}}
-            kind = connector_failure(diagnostic)[0]
-        if kind is not None:
-            response = safe_failure(response)
+            # The callback has entered; even ValueError is an unknown write
+            # outcome until actual readback. Never retry a write on this signal.
+            kind = connector_failure(exc)[0]
+            response = safe_failure(exc)
+        else:
+            if response.get("isError") is True:
+                diagnostic = response
+                body = response.get("body")
+                if (
+                    operation in ("create_branch", "update_ref")
+                    and isinstance(body, str)
+                    and body
+                    and not body.lstrip().startswith(("{", "[", '"'))
+                ):
+                    # The native ref response may expose the diagnostic as
+                    # plain text. Normalize only this classifier input; retain
+                    # the original response and its request identity unchanged.
+                    diagnostic = {**response, "body": {"message": body}}
+                kind = connector_failure(diagnostic)[0]
+                response = safe_failure(response)
         try:
             result = observe()
             if (
@@ -1234,11 +1232,10 @@ class NativeWorkWriter:
         try:
             response = self.execute(operation, params)
         except (OSError, ValueError) as exc:
-            response = connector_exception(exc)
             return NativeWriteResult(
                 "unknown",
-                response=safe_failure(response),
-                error_kind=connector_failure(response)[0],
+                response=safe_failure(exc),
+                error_kind=connector_failure(exc)[0],
                 failed_operation=operation,
             )
         payload = response.get("structuredContent")
