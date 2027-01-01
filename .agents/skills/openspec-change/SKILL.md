@@ -45,7 +45,8 @@ description: Author or materially correct complete OpenSpec meaning on the same 
    current material artifacts and phase validation. Strict is mechanical, not independent
    semantic review. A material correction needs fresh independent assessment of the revised
    complete meaning; the author cannot approve their own work or fabricate a native review.
-   Leave any pending actual CI or review as observed; later wake reconstructs current need.
+   Follow the shared AGENTS.md responsibility-completion boundary for required exact Strict and
+   its discovery; leave independent review to its actual owner.
 
 When materially modifying Skills, load skill-creator/SKILL.md and its repository-governance
 reference and record affected responsibilities and replacements. Compose openspec-delivery/SKILL.md
