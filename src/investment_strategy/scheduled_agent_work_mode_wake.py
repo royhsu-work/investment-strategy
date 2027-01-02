@@ -155,7 +155,6 @@ class ConnectorCurrentReader:
         self.root = f"https://api.github.com/repos/{repository}"
         self.errors: list[tuple[str, Native]] = []
         self.gate_proofs: ExactGateProofs | None = None
-        self._same_meanings: set[tuple[str, str, str]] | None = None
         # A single current Issue qualification owns its raw comment input.
         # It cannot outlive that call or supply the post-authority observation.
         self._current_comments: tuple[int, tuple[Native, ...] | None] | None = None
@@ -179,25 +178,11 @@ class ConnectorCurrentReader:
             return
         self._objects, self._sources = {}, {}
         self.gate_proofs = ExactGateProofs()
-        self._same_meanings = set()
         try:
             yield
         finally:
             self._objects = self._sources = None
             self.gate_proofs = None
-            self._same_meanings = None
-
-    def same_meaning(self, old: str, new: str, change: str) -> bool:
-        """Reuse exact positive material proof, not a mutable review carrier."""
-        from investment_strategy.native_review_work import _same_meaning
-
-        key = (old, new, change)
-        if self._same_meanings is not None and key in self._same_meanings:
-            return True
-        valid = _same_meaning(self, old, new, change)
-        if valid and self._same_meanings is not None:
-            self._same_meanings.add(key)
-        return valid
 
     @contextmanager
     def immutable_reads(self) -> Iterator[None]:

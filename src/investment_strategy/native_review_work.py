@@ -426,7 +426,7 @@ def persist_correction(
         if report.phase != "semantic" or selected.base is None:
             return NativeWriteResult("held")
         try:
-            equivalent = reader.same_meaning(report.base, selected.base, report.change)
+            equivalent = _same_meaning(reader, report.base, selected.base, report.change)
         except ValueError:
             return NativeWriteResult("held")
         if not equivalent:
@@ -570,7 +570,7 @@ def current_reviews(
             return True
         pair = (old, new)
         if pair not in meanings:
-            meanings[pair] = reader.same_meaning(old, new, change)
+            meanings[pair] = _same_meaning(reader, old, new, change)
         return meanings[pair]
 
     def carrier(record: ReviewSource) -> tuple[Native, str] | None:
