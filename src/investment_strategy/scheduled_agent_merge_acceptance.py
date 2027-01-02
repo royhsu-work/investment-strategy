@@ -14,7 +14,12 @@ from investment_strategy.scheduled_agent_effects import (
     NativeWriteResult,
     observe_native_branch,
 )
-from investment_strategy.workflow_dispatch import WorkSelection
+from investment_strategy.workflow_dispatch import (
+    CurrentEvidence,
+    CurrentGovernance,
+    Native,
+    WorkSelection,
+)
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -97,15 +102,25 @@ def observed_merged_commit(
 
 
 def observe_current_merge(
-    reader: NativeResourceReader, selected: WorkSelection, intended_tree: str
+    reader: NativeResourceReader,
+    selected: WorkSelection,
+    intended_tree: str,
+    *,
+    source: tuple[CurrentGovernance, Native, CurrentEvidence] | None = None,
 ) -> NativeWriteResult:
     """Classify the actual affected native merge; never mutate or select."""
     if selected.head is None or selected.base is None or selected.issue_number is None:
         return NativeWriteResult("held")
     try:
-        gov = reader.governance()
-        live = gov.revision  # governance() already freshly pins the native default ref
-        pr = reader.read_object(f"/pulls/{selected.pr_number}")
+        gov = reader.governance() if source is None else source[0]
+        live = gov.revision
+        pr = (
+            reader.read_object(f"/pulls/{selected.pr_number}")
+            if source is None
+            else source[2].native_pr
+        )
+        if pr is None:
+            return NativeWriteResult("unknown")
         if (
             gov.repository != selected.repository
             or not isinstance(live, str)
@@ -142,7 +157,12 @@ def observe_current_merge(
             or not _valid_sha(actual_base.get("sha"))
             or live != selected.base
             or selected.ref is None
-            or observe_native_branch(reader, selected.ref) != selected.head
+            or (
+                observe_native_branch(reader, selected.ref)
+                if source is None
+                else source[2].native_ref_sha
+            )
+            != selected.head
         ):
             return NativeWriteResult("unknown")
         if native_contains(reader, selected.base, selected.head):

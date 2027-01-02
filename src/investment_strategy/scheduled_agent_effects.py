@@ -343,7 +343,7 @@ class EffectAuthorizationContext:
     evidence: CurrentEvidence
     operation: str
     payload: Native
-    evidence_scope: Literal["review-record", "full"]
+    evidence_scope: Literal["review-record", "candidate-content", "full"]
 
 
 @dataclass(frozen=True)
@@ -362,9 +362,16 @@ class EffectAuthorizer:
         selected: WorkSelection,
         operation: str,
         data: Native,
-    ) -> Literal["review-record", "full"]:
+    ) -> Literal["review-record", "candidate-content", "full"]:
         from investment_strategy.native_review_work import decode_review
 
+        if (
+            selected.role == "executor"
+            and selected.skill == "implementation"
+            and operation
+            in ("create_blob", "create_tree", "create_commit", "create_branch", "update_ref")
+        ):
+            return "candidate-content"
         if operation != "add_comment_to_issue" or selected.role != "reviewer":
             return "full"
         phase = {"openspec-review": "semantic", "implementation-review": "implementation"}
@@ -462,23 +469,42 @@ class NativeWorkWriter:
         activation_after: str | None = None,
         withdrawal_readback: RejectedCandidate | None = None,
         live_review: bool = True,
+        candidate_content: bool = False,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
-        governance = self.reader.governance()
         number = selected.issue_number
-        if (
-            number is None
-            or governance.repository != selected.repository
-            or governance.revision != governance.source_revision
-        ):
+        if number is None:
             return None
-        row = self.reader.issue(number)
+        if isinstance(self.authorize, EffectAuthorizer) and isinstance(
+            self.reader, ConnectorCurrentReader
+        ):
+            current = self.reader.effect_source(
+                number, live_review=live_review, candidate_content=candidate_content
+            )
+            if current is None:
+                return None
+            governance, row, facts = current
+        else:
+            governance = self.reader.governance()
+            if (
+                governance.repository != selected.repository
+                or governance.revision != governance.source_revision
+            ):
+                return None
+            row = self.reader.issue(number)
+            if (
+                row is None
+                or not _native_issue_matches(governance, row, number)
+                or row.get("state") not in (("open", "closed") if allow_closed else ("open",))
+            ):
+                return None
+            facts = self.reader.evidence(row, governance=governance, live_review=live_review)
         if (
-            row is None
+            governance.repository != selected.repository
+            or governance.revision != governance.source_revision
             or not _native_issue_matches(governance, row, number)
             or row.get("state") not in (("open", "closed") if allow_closed else ("open",))
         ):
             return None
-        facts = self.reader.evidence(row, governance=governance, live_review=live_review)
         historical = False
         if withdrawal_readback is not None:
             prior = facts.rejected_candidate
@@ -589,19 +615,29 @@ class NativeWorkWriter:
         ]
         | None = None,
         observe_comments: Callable[[tuple[Native, ...]], NativeWriteResult] | None = None,
+        prepared_source: tuple[CurrentGovernance, Native, CurrentEvidence] | None = None,
     ) -> NativeWriteResult:
         """Observe exact effect, then fresh authorize absence, write once, read back."""
         try:
-            source = self._source(
-                selected,
-                allow_closed=allow_closed,
-                activation_after=activation_after,
-                withdrawal_readback=withdrawal_readback,
-                live_review=not (
-                    isinstance(self.authorize, EffectAuthorizer)
-                    and expected_candidate
-                    and self.authorize.scope(selected, operation, parameters) == "review-record"
-                ),
+            source = (
+                prepared_source
+                if prepared_source is not None
+                else self._source(
+                    selected,
+                    allow_closed=allow_closed,
+                    activation_after=activation_after,
+                    withdrawal_readback=withdrawal_readback,
+                    live_review=not (
+                        isinstance(self.authorize, EffectAuthorizer)
+                        and expected_candidate
+                        and self.authorize.scope(selected, operation, parameters) == "review-record"
+                    ),
+                    candidate_content=(
+                        isinstance(self.authorize, EffectAuthorizer)
+                        and self.authorize.scope(selected, operation, parameters)
+                        == "candidate-content"
+                    ),
+                )
             )
             if source is None:
                 return NativeWriteResult("held")
@@ -637,6 +673,18 @@ class NativeWorkWriter:
                     and current_commit_tree(self.reader, selected.head) != expected_merge_tree
                 ):
                     return NativeWriteResult("held")
+            if (
+                isinstance(self.authorize, EffectAuthorizer)
+                and self.authorize.scope(selected, operation, parameters) == "candidate-content"
+                and facts.merged is False
+                and facts.proposal_complete is True
+                and (
+                    facts.semantic_review_pass is not True
+                    or facts.verification_pending is not False
+                    or facts.material_revision_required is not False
+                )
+            ):
+                return NativeWriteResult("held")
             initial_comments = facts.observed_comments
             if observe_comments is not None and initial_comments is not None:
                 before = observe_comments(initial_comments)
@@ -734,8 +782,38 @@ class NativeWorkWriter:
                 return before
             if row.get("state") != "open":
                 return NativeWriteResult("held")
-            if isinstance(self.authorize, EffectAuthorizer):
-                current_row = self.reader.issue(number)
+            post_source = None
+            typed = isinstance(self.authorize, EffectAuthorizer)
+            candidate_content = (
+                typed and EffectAuthorizer.scope(selected, operation, data) == "candidate-content"
+            )
+            if typed and (consequential or candidate_content):
+                post_source = self._source(selected, candidate_content=candidate_content)
+                if post_source is None or post_source[0] != governance:
+                    return NativeWriteResult("held")
+                current = post_source[2]
+                # A new/current gate disposition or independent assessment
+                # cannot silently become the evidence authorized previously.
+                if any(
+                    getattr(current, field) != getattr(facts, field)
+                    for field in (
+                        "semantic_review_pass",
+                        "independent_review_pass",
+                        "exact_checks_pass",
+                        "reviewed_tree",
+                        "merge_authorized",
+                        "verification_pending",
+                        "material_revision_required",
+                        "implementation_correction_required",
+                        "validation_diagnostics",
+                        "review_context",
+                    )
+                ):
+                    return NativeWriteResult("held")
+            if typed:
+                current_row = (
+                    post_source[1] if post_source is not None else self.reader.issue(number)
+                )
                 if current_row is None or any(
                     current_row.get(key) != row.get(key)
                     for key in (
@@ -758,7 +836,11 @@ class NativeWorkWriter:
             latest = (
                 observe_comments(comments)
                 if comments is not None and observe_comments is not None
-                else observe()
+                else (
+                    observe_source(post_source)
+                    if post_source is not None and observe_source is not None
+                    else observe()
+                )
             )
             if latest.status != "absent":
                 return latest
@@ -994,8 +1076,7 @@ class NativeWorkWriter:
             or not _valid_sha(parent_tree.get("sha"))
         ):
             raise ValueError("candidate parent/tree mismatch")
-        gov = self.reader.governance()
-        base = gov.revision
+        base = selected.revision
         needs_integration = self._candidate_needs_integration(parent, base, previous)
         after = self._tree(tree)
         if self._candidate_revision_matches(revision, commit, parent, tree):
@@ -1011,6 +1092,9 @@ class NativeWorkWriter:
             or not self._candidate_revision_matches(revision, commit, parent, tree, base)
         ):
             raise ValueError("unqualified candidate integration")
+        gov = self.reader.governance()
+        if gov.revision != base:
+            raise ValueError("current integration base moved")
         integrated = self._native_integration_tree(selected, parent, base, gov, integration)
         deployed = self._tree(self._commit_tree(base))
         changes = self._integrated_scope(selected, integrated.leaves, after, deployed, test_only)
@@ -1383,10 +1467,25 @@ class NativeWorkWriter:
         integration_base: str | None,
     ) -> tuple[Native, CurrentEvidence] | None:
         """Qualify the finite validated candidate preparation, not publication."""
-        source = self._source(selected)
+        candidate_content = (
+            isinstance(self.authorize, EffectAuthorizer)
+            and self.authorize.scope(selected, "create_tree", {}) == "candidate-content"
+        )
+        source = self._source(selected, candidate_content=candidate_content)
         if source is None or selected.issue_number is None:
             return None
         gov, row, facts = source
+        if (
+            candidate_content
+            and facts.merged is False
+            and facts.proposal_complete is True
+            and (
+                facts.semantic_review_pass is not True
+                or facts.verification_pending is not False
+                or facts.material_revision_required is not False
+            )
+        ):
+            return None
         if (
             gov.revision != expected_base
             or facts.human_decision_clear is not True
@@ -1862,9 +1961,34 @@ class NativeWorkWriter:
         if branch is None:
             return NativeWriteResult("held")
         try:
-            governance = self.reader.governance()
-            existing = self._branch_head(branch)
+            prepared = (
+                self._source(
+                    selected,
+                    candidate_content=(
+                        isinstance(self.authorize, EffectAuthorizer)
+                        and self.authorize.scope(selected, "update_ref", {}) == "candidate-content"
+                    ),
+                )
+                if isinstance(self.reader, ConnectorCurrentReader)
+                else None
+            )
+            if prepared is None:
+                governance = self.reader.governance()
+                existing = self._branch_head(branch)
+            else:
+                governance, _, facts = prepared
+                existing = facts.native_ref_sha
             remaining = self._remaining_candidate(selected, parent, existing, governance)
+            # A settlement-domain qualification may itself invoke Host
+            # callbacks. In that unusual recovery case reobserve before
+            # entering _perform, rather than lend earlier observations.
+            can_share = prepared is not None and not (
+                (selected.role, selected.skill) == ("executor", "implementation")
+                and selected.pr_number is not None
+                and selected.head is not None
+                and parent == governance.revision
+                and existing in (None, selected.head)
+            )
             if integration_base is not None and integration_base != governance.revision:
                 return NativeWriteResult("unknown")
             if not remaining and (
@@ -1879,12 +2003,13 @@ class NativeWorkWriter:
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
 
-        def observe() -> NativeWriteResult:
-            current = self._branch_head(branch)
-            if selected.pr_number is not None and not remaining:
-                pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
-                if (
-                    pr.get("number") != selected.pr_number
+        def classify(current: str | None, pr: Native | None) -> NativeWriteResult:
+            if (
+                selected.pr_number is not None
+                and not remaining
+                and (
+                    pr is None
+                    or pr.get("number") != selected.pr_number
                     or current is None
                     or not self._candidate_pr_target(
                         selected,
@@ -1893,8 +2018,9 @@ class NativeWorkWriter:
                         governance.revision,
                         governance,
                     )
-                ):
-                    return NativeWriteResult("unknown")
+                )
+            ):
+                return NativeWriteResult("unknown")
             if current == commit:
                 return NativeWriteResult("observed", commit)
             if current == existing:
@@ -1904,6 +2030,15 @@ class NativeWorkWriter:
                     return NativeWriteResult("held")
                 return NativeWriteResult("absent")
             return NativeWriteResult("unknown")
+
+        def observe() -> NativeWriteResult:
+            current = self._branch_head(branch)
+            pr = (
+                self.reader.read_object(f"/pulls/{selected.pr_number}")
+                if selected.pr_number is not None and not remaining
+                else None
+            )
+            return classify(current, pr)
 
         params: dict[str, object] = {
             "repository_full_name": selected.repository,
@@ -1929,6 +2064,10 @@ class NativeWorkWriter:
                 **self._integration_authority(integration),
             },
             expected_base=governance.revision,
+            prepared_source=prepared if can_share else None,
+            observe_source=(lambda source: classify(source[2].native_ref_sha, source[2].native_pr))
+            if can_share
+            else None,
         )
         if result.status == "absent" and result.error_kind in ("access", "policy"):
             # _perform entered the primitive; its observed absence includes
@@ -1993,9 +2132,19 @@ class NativeWorkWriter:
             or not _valid_sha(base)
         ):
             return NativeWriteResult("held")
-        governance = self._read_governance()
-        if governance is None:
-            return NativeWriteResult("unknown")
+        prepared = None
+        if isinstance(self.reader, ConnectorCurrentReader):
+            try:
+                prepared = self._source(selected)
+            except (OSError, ValueError):
+                return NativeWriteResult("unknown")
+            if prepared is None:
+                return NativeWriteResult("held")
+            governance = prepared[0]
+        else:
+            governance = self._read_governance()
+            if governance is None:
+                return NativeWriteResult("unknown")
         if governance.revision != base:
             return NativeWriteResult("held")
 
@@ -2042,7 +2191,25 @@ class NativeWorkWriter:
 
                 if not native_contains(self.reader, base, head):
                     return NativeWriteResult("held")
-            return observe()
+            facts = source[2]
+            if not isinstance(self.reader, ConnectorCurrentReader):
+                return observe()
+            if facts.native_ref_sha != head:
+                return NativeWriteResult("unknown")
+            pr = facts.native_pr
+            if pr is None or pr.get("state") == "closed" and pr.get("merged") is True:
+                return NativeWriteResult("absent")
+            number = pr.get("number")
+            if (
+                type(number) is not int
+                or number <= 0
+                or not self._candidate_pr_target(selected, pr, head, base, governance)
+                or pr.get("title") != title
+                or pr.get("body") != body
+                or selected.pr_number not in (None, number)
+            ):
+                return NativeWriteResult("unknown")
+            return NativeWriteResult("observed", number)
 
         return self._perform(
             selected,
@@ -2066,6 +2233,7 @@ class NativeWorkWriter:
             },
             expected_base=base,
             observe_source=observe_source,
+            prepared_source=prepared,
         )
 
     def ready_candidate(
@@ -2075,21 +2243,36 @@ class NativeWorkWriter:
         if branch is None or selected.pr_number not in (None, pr_number):
             return NativeWriteResult("held")
 
-        governance = self._read_governance()
-        if governance is None:
-            return NativeWriteResult("unknown")
+        prepared = None
+        if isinstance(self.reader, ConnectorCurrentReader):
+            try:
+                prepared = self._source(selected)
+            except (OSError, ValueError):
+                return NativeWriteResult("unknown")
+            if prepared is None:
+                return NativeWriteResult("held")
+            governance = prepared[0]
+        else:
+            governance = self._read_governance()
+            if governance is None:
+                return NativeWriteResult("unknown")
 
-        def observe() -> NativeWriteResult:
-            pr = self.reader.read_object(f"/pulls/{pr_number}")
+        def classify(pr: Native | None, observed: str | None) -> NativeWriteResult:
             if (
-                pr.get("number") != pr_number
-                or self._branch_head(branch) != head
+                pr is None
+                or pr.get("number") != pr_number
+                or observed != head
                 or not self._candidate_pr_target(selected, pr, head, base, governance)
             ):
                 return NativeWriteResult("unknown")
             if pr.get("draft") is False:
                 return NativeWriteResult("observed", pr_number)
             return NativeWriteResult("absent" if pr.get("draft") is True else "unknown")
+
+        def observe() -> NativeWriteResult:
+            return classify(
+                self.reader.read_object(f"/pulls/{pr_number}"), self._branch_head(branch)
+            )
 
         return self._perform(
             selected,
@@ -2098,6 +2281,10 @@ class NativeWorkWriter:
             observe,
             authority_data={"pr_number": pr_number, "head": head, "base": base},
             expected_base=base,
+            prepared_source=prepared,
+            observe_source=(lambda source: classify(source[2].native_pr, source[2].native_ref_sha))
+            if isinstance(self.reader, ConnectorCurrentReader)
+            else None,
         )
 
     def update_issue_body(
@@ -2115,9 +2302,7 @@ class NativeWorkWriter:
         if selected.change is not None and change != selected.change:
             return NativeWriteResult("held")
 
-        def observe() -> NativeWriteResult:
-            gov = self.reader.governance()
-            row = self.reader.issue(number)
+        def classify(gov: CurrentGovernance, row: Native | None) -> NativeWriteResult:
             if (
                 row is None
                 or not _native_issue_matches(gov, row, number)
@@ -2128,6 +2313,9 @@ class NativeWorkWriter:
             if actual == after:
                 return NativeWriteResult("observed", number)
             return NativeWriteResult("absent" if actual == before else "unknown")
+
+        def observe() -> NativeWriteResult:
+            return classify(self.reader.governance(), self.reader.issue(number))
 
         params = {
             "repository_full_name": selected.repository,
@@ -2141,6 +2329,7 @@ class NativeWorkWriter:
             observe,
             authority_data={**params, "expected_body": before},
             activation_after=after if selected.change is None and change is not None else None,
+            observe_source=lambda source: classify(source[0], source[1]),
         )
 
     def _dependency_targets_valid(
@@ -2864,9 +3053,16 @@ class NativeWorkWriter:
             try:
                 # Once the exact merge already exists, the old selection and its
                 # base cannot authorize a new write. Read only the actual effect.
-                initial = observe()
-                if initial.status != "absent":
-                    return initial
+                if isinstance(self.reader, ConnectorCurrentReader):
+                    initial_pr = self.reader.read_object(f"/pulls/{number}")
+                    if initial_pr.get("merged") is True:
+                        return observe()
+                    if initial_pr.get("merged") is not False:
+                        return NativeWriteResult("unknown")
+                else:
+                    initial = observe()
+                    if initial.status != "absent":
+                        return initial
                 if self.merge_protected is None:
                     return NativeWriteResult("held")
 
@@ -2929,6 +3125,16 @@ class NativeWorkWriter:
                     expected_merge_tree=intended_tree,
                     before_write=protected_prewrite,
                     authority_data={**params, "base": base, "tree": intended_tree},
+                    observe_source=(
+                        lambda source: observe_current_merge(
+                            self.reader,
+                            selected,
+                            intended_tree,
+                            source=source,
+                        )
+                    )
+                    if isinstance(self.reader, ConnectorCurrentReader)
+                    else None,
                 )
             except (ValueError, OSError, KeyError, TypeError):
                 return NativeWriteResult("unknown")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -9,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from email.message import Message
-from hashlib import sha256
+from hashlib import sha1, sha256
 from io import BytesIO
 from typing import TYPE_CHECKING, cast
 from urllib.error import HTTPError
@@ -126,6 +127,8 @@ class ExactHostSources:
     repository: str
     sources: dict[tuple[str, str], str] = field(default_factory=dict)
     gate_proofs: ExactGateProofs = field(default_factory=ExactGateProofs)
+    tree_paths: dict[str, dict[str, str]] = field(default_factory=dict)
+    blobs: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -137,6 +140,15 @@ class CurrentGateInputs:
     attempted: bool = False
     rows: tuple[Native, ...] | None = None
     selected: dict[tuple[int, int], Native] = field(default_factory=dict)
+
+
+@dataclass
+class EffectCurrentInputs:
+    """One affected source acquisition before any effect authority callback."""
+
+    number: int
+    governance: CurrentGovernance | None = None
+    refs: dict[str, str] | None = None
 
 
 class ConnectorCurrentReader:
@@ -189,6 +201,7 @@ class ConnectorCurrentReader:
         # It cannot outlive that call or supply the post-authority observation.
         self._current_comments: tuple[int, tuple[Native, ...] | None] | None = None
         self._current_gate_inputs: CurrentGateInputs | None = None
+        self._effect_current: EffectCurrentInputs | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
@@ -336,6 +349,7 @@ class ConnectorCurrentReader:
                 and structured.get("url") == url
                 and isinstance(content := structured.get("content"), str)
                 and response.get("truncated") is not True
+                and structured.get("truncated") is not True
             ):
                 return content
             self.errors.append((url, response))
@@ -400,7 +414,7 @@ class ConnectorCurrentReader:
                 count, items = value.get("total_count"), value.get("workflow_runs")
                 if (
                     type(count) is not int
-                    or not 0 <= count <= 1000
+                    or not 0 <= count < 1000
                     or expected is not None
                     and count != expected
                     or not isinstance(items, list)
@@ -486,6 +500,11 @@ class ConnectorCurrentReader:
 
     def read_object(self, path: str) -> Native:
         """Read exact native domain evidence with the same Connector owner."""
+        metadata = re.fullmatch(
+            r"/contents/(\.github/workflows/quality.yml)\?ref=([0-9a-f]{40})", path
+        )
+        if metadata and (oid := self._tree_source(metadata[2], metadata[1])) is not None:
+            return {"path": metadata[1], "type": "file", "sha": oid}
         projected = self._gate_project(path)
         if projected is not None:
             return projected
@@ -546,6 +565,9 @@ class ConnectorCurrentReader:
         """Qualified exact presence or absence from a complete native prefix inventory."""
         if self._exact_host_sources is None:
             return False, None
+        current = self._effect_current
+        if current is not None and current.refs is not None:
+            return True, current.refs.get("refs/heads/" + branch)
         try:
             prefix = "refs/heads/" + branch
             value = self._native("/git/matching-refs/heads/" + quote(branch, safe="/"))
@@ -574,7 +596,7 @@ class ConnectorCurrentReader:
         except (ConnectorReadUnavailable, ValueError, OSError):
             return False, None
 
-    def _pin(self) -> tuple[str, str]:
+    def _pin(self, *, both_refs: bool = False) -> tuple[str, str]:
         repository = self.read_object("")
         branch = repository.get("default_branch")
         if (
@@ -584,6 +606,33 @@ class ConnectorCurrentReader:
             or branch.startswith("refs/")
         ):
             raise ConnectorReadUnavailable(self.root)
+        current = self._effect_current
+        if both_refs and current is not None:
+            try:
+                value = self._native("/git/matching-refs/heads/")
+                refs: dict[str, str] = {}
+                if not isinstance(value, list):
+                    raise ConnectorReadUnavailable(self.root)
+                for row in value:
+                    if not isinstance(row, Mapping):
+                        raise ConnectorReadUnavailable(self.root)
+                    name, obj = row.get("ref"), row.get("object")
+                    if (
+                        not isinstance(name, str)
+                        or not name.startswith("refs/heads/")
+                        or name in refs
+                        or not isinstance(obj, Mapping)
+                        or obj.get("type") != "commit"
+                        or not isinstance(sha := obj.get("sha"), str)
+                        or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+                    ):
+                        raise ConnectorReadUnavailable(self.root)
+                    refs[name] = sha
+                if f"refs/heads/{branch}" in refs:
+                    current.refs = refs
+                    return branch, refs[f"refs/heads/{branch}"]
+            except (ConnectorReadUnavailable, ValueError, OSError):
+                pass
         ref = self.read_object(f"/git/ref/heads/{branch}")
         revision = ref.get("object")
         sha = revision.get("sha") if isinstance(revision, Mapping) else None
@@ -595,11 +644,129 @@ class ConnectorCurrentReader:
             raise ConnectorReadUnavailable(self.root)
         return branch, sha
 
+    @staticmethod
+    def _git_oid(kind: str, value: bytes) -> str:
+        # Git native object identity (not password hashing or signature).
+        return sha1(f"{kind} {len(value)}\0".encode() + value, usedforsecurity=False).hexdigest()
+
+    def _tree_source(self, revision: str, path: str) -> str | None:
+        session = self._exact_host_sources
+        if session is None or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            return None
+        if revision not in session.tree_paths:
+            try:
+                commit = self.read_object("/git/commits/" + revision)
+                actual = commit.get("tree")
+                if (
+                    commit.get("sha") != revision
+                    or not isinstance(actual, Mapping)
+                    or not isinstance(tree := actual.get("sha"), str)
+                    or re.fullmatch(r"[0-9a-f]{40}", tree) is None
+                ):
+                    return None
+                response = self.read_object("/git/trees/" + tree + "?recursive=1")
+                rows = response.get("tree")
+                if (
+                    response.get("sha") != tree
+                    or response.get("truncated") is not False
+                    or not isinstance(rows, list)
+                ):
+                    return None
+                entries: dict[str, tuple[str, str, str]] = {}
+                groups: dict[str, list[tuple[str, str, str]]] = {"": []}
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        return None
+                    name, mode, kind, oid = (row.get(k) for k in ("path", "mode", "type", "sha"))
+                    if (
+                        not isinstance(name, str)
+                        or any(part in ("", ".", "..") for part in name.split("/"))
+                        or name in entries
+                        or not isinstance(mode, str)
+                        or not isinstance(kind, str)
+                        or not isinstance(oid, str)
+                        or re.fullmatch(r"[0-9a-f]{40}", oid) is None
+                        or (mode, kind)
+                        not in (
+                            ("040000", "tree"),
+                            ("100644", "blob"),
+                            ("100755", "blob"),
+                            ("120000", "blob"),
+                            ("160000", "commit"),
+                        )
+                    ):
+                        return None
+                    entries[name] = (mode, kind, oid)
+                    parent, _, basename = name.rpartition("/")
+                    groups.setdefault(parent, []).append((basename, mode, oid))
+                    if kind == "tree":
+                        groups.setdefault(name, [])
+                for parent, children in groups.items():
+                    expected = tree if not parent else entries.get(parent, ("", "", ""))[2]
+                    if parent and entries.get(parent, ("", "", ""))[1] != "tree":
+                        return None
+                    content = b"".join(
+                        f"{mode.lstrip('0')} {name}\0".encode() + bytes.fromhex(oid)
+                        for name, mode, oid in sorted(
+                            children,
+                            key=lambda item: (
+                                item[0] + ("/" if item[1] == "040000" else "")
+                            ).encode(),
+                        )
+                    )
+                    if self._git_oid("tree", content) != expected:
+                        return None
+                session.tree_paths[revision] = {
+                    name: oid
+                    for name, (mode, kind, oid) in entries.items()
+                    if kind == "blob" and mode in ("100644", "100755")
+                }
+            except (ValueError, OSError, TypeError):
+                return None
+        return session.tree_paths[revision].get(path)
+
+    def _blob_source(self, oid: str) -> str:
+        session = self._exact_host_sources
+        if session is None:
+            raise ConnectorReadUnavailable(oid)
+        if oid not in session.blobs:
+            raw = self.read_object("/git/blobs/" + oid)
+            content = raw.get("content")
+            if (
+                raw.get("sha") != oid
+                or raw.get("encoding") != "base64"
+                or not isinstance(content, str)
+            ):
+                raise ConnectorReadUnavailable(oid)
+            try:
+                value = base64.b64decode("".join(content.split()), validate=True)
+                if self._git_oid("blob", value) != oid:
+                    raise ConnectorReadUnavailable(oid)
+                session.blobs[oid] = value.decode()
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ConnectorReadUnavailable(oid) from exc
+        return session.blobs[oid]
+
     def _source(self, revision: str, path: str) -> str:
         key = (revision, path)
         if self._sources is not None and key in self._sources:
             return self._sources[key]
-        value = self._text(f"https://github.com/{self.repository}/blob/{revision}/{path}")
+        # Governance and Skill discovery retain their existing native exact
+        # source transport; material/Git producer paths share verified content.
+        oid = (
+            self._tree_source(revision, path)
+            if path.startswith((".github/", "openspec/", "src/"))
+            else None
+        )
+        if oid is not None:
+            try:
+                value = self._blob_source(oid)
+            except ConnectorReadUnavailable:
+                value = self._text(f"https://github.com/{self.repository}/blob/{revision}/{path}")
+                if self._git_oid("blob", value.encode()) != oid:
+                    raise ConnectorReadUnavailable(path) from None
+        else:
+            value = self._text(f"https://github.com/{self.repository}/blob/{revision}/{path}")
         if self._sources is not None and re.fullmatch(r"[0-9a-f]{40}", revision):
             self._sources[key] = value
         return value
@@ -638,12 +805,53 @@ class ConnectorCurrentReader:
         except ConnectorReadUnavailable:
             return None
 
+    def effect_source(
+        self,
+        number: int,
+        *,
+        live_review: bool,
+        candidate_content: bool = False,
+    ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
+        """Acquire the affected Issue and joined default/candidate preimage once.
+
+        Host semantic qualification runs before the native ref inventory; no
+        inventory survives this call, the subsequent authorizer, or any write.
+        """
+        if self._exact_host_sources is None:
+            gov = self.governance()
+            row = self.issue(number)
+            return (
+                (gov, row, self.evidence(row, governance=gov, live_review=live_review))
+                if row is not None
+                else None
+            )
+        previous = self._effect_current
+        current = EffectCurrentInputs(number)
+        self._effect_current = current
+        try:
+            row = self.issue(number)
+            if row is None:
+                return None
+            facts = self.evidence(
+                row,
+                live_review=live_review,
+                candidate_content=candidate_content,
+                effect_inputs=current,
+            )
+            if current.governance is None:
+                return None
+            return current.governance, row, facts
+        finally:
+            self._effect_current = previous
+
     def evidence(
         self,
         issue: Native,
         *,
         governance: CurrentGovernance | None = None,
         live_review: bool = True,
+        candidate_content: bool = False,
+        effect_inputs: EffectCurrentInputs | None = None,
     ) -> CurrentEvidence:
         number = issue.get("number")
         if type(number) is not int or number <= 0:
@@ -662,8 +870,21 @@ class ConnectorCurrentReader:
                 qualify_current_native_target,
             )
 
-            gov = (governance or self.governance()) if facts.change is not None else None
+            current = effect_inputs
+            if current is not None and current.number == number and current.governance is None:
+                branch, revision = self._pin(both_refs=facts.change is not None)
+                text = self._source(revision, "AGENTS.md")
+                current.governance = CurrentGovernance(
+                    self.repository, branch, revision, self.source_revision, self._idle_policy(text)
+                )
+                gov = current.governance
+            else:
+                gov = (governance or self.governance()) if facts.change is not None else None
             facts = qualify_current_native_target(self, issue, facts, gov=gov)
+            # Later review/authority work may call other Host callbacks; the
+            # joined inventory belongs only to native target qualification.
+            if current is not None and current.number == number:
+                current.refs = None
             # Actual native observations must qualify the affected target for
             # both selection and later writes. A formerly selected PR can
             # move or become unobservable before a write, even when a trusted
@@ -718,7 +939,15 @@ class ConnectorCurrentReader:
                 if live_review:
                     reviews, corrections = self.review_evidence(issue)
                     with self.current_gate_inputs(facts.head, facts.ref):
-                        facts = current_reviews(self, number, facts, comments, reviews, corrections)
+                        facts = current_reviews(
+                            self,
+                            number,
+                            facts,
+                            comments,
+                            reviews,
+                            corrections,
+                            candidate_content=candidate_content,
+                        )
                 else:
                     # Primitive source authorization does not qualify unrelated
                     # live review or CI. Unknown is not a previously selected PASS.

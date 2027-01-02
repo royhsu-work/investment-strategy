@@ -577,8 +577,8 @@ class LeadWork:
         source = getattr(reader, "read_source", None)
         if not callable(source) or self.selected.change is None:
             return False, ()
-        gov = reader.governance()
-        current_authoring_config(source, gov.revision)
+        revision = self.selected.revision
+        current_authoring_config(source, revision)
         commit = reader.read_object(f"/git/commits/{parent}")
         tree = commit.get("tree")
         if (
@@ -614,20 +614,18 @@ class LeadWork:
             return False, _missing_required_change_paths(paths, self.selected.change)
         # Read canonical input for every affected existing capability from
         # the actual current default tree. New ones have no canonical baseline.
-        base_commit = reader.read_object(f"/git/commits/{gov.revision}")
+        base_commit = reader.read_object(f"/git/commits/{revision}")
         base_tree = base_commit.get("tree")
         if not isinstance(base_tree, Mapping) or not isinstance(base_tree.get("sha"), str):
             return False, ()
         base_paths = (
-            known_paths
-            if gov.revision == parent
-            else self.writer._tree(cast(str, base_tree["sha"]))
+            known_paths if revision == parent else self.writer._tree(cast(str, base_tree["sha"]))
         )
         for path in paths:
             if path.startswith(prefix + "specs/"):
                 canonical = "openspec/" + path.removeprefix(prefix)
                 if canonical in base_paths:
-                    source(gov.revision, canonical)
+                    source(revision, canonical)
         return True, ()
 
     def link_existing_candidate(self, *, title: str, body: str) -> NativeWriteResult:

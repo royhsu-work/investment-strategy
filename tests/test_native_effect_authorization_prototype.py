@@ -27,7 +27,13 @@ def test_typed_review_authority_does_not_consume_unrelated_gate_or_bypass_human(
         outcomes: list[str] = []
         contexts: list[EffectAuthorizationContext] = []
 
-        def authorize(context: EffectAuthorizationContext) -> bool:
+        def authorize(
+            context: EffectAuthorizationContext,
+            *,
+            host: Host = host,
+            changed: str = changed,
+            contexts: list[EffectAuthorizationContext] = contexts,
+        ) -> bool:
             contexts.append(context)
             assert context.evidence_scope == "review-record"
             assert context.evidence.exact_checks_pass is None
@@ -43,7 +49,9 @@ def test_typed_review_authority_does_not_consume_unrelated_gate_or_bypass_human(
                 host.rows[0]["body"] = "Change: another"
             return True
 
-        def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        def perform(
+            wake: WakeResult, writer: NativeWorkWriter, *, outcomes: list[str] = outcomes
+        ) -> None:
             selection = wake.selected
             assert selection and selection.head and selection.base and selection.pr_number
             report = ReviewSource(
@@ -182,3 +190,90 @@ def test_matching_ref_filters_prefix_only_and_falls_back_on_incomplete() -> None
             host.head if mode == "incomplete" else None
         )
         assert any("/git/ref/heads/" in url for url in host.native_reads) == (mode == "incomplete")
+
+
+def test_typed_ready_cannot_apply_after_gate_changes_during_authority() -> None:
+    from tests.test_native_review_current import _current_review_host
+
+    for change in (False, True):
+        host, _ = _current_review_host()
+        host.calls.clear()
+        host.draft = True
+        results: list[str] = []
+
+        def authorize(
+            context: EffectAuthorizationContext, *, host: Host = host, change: bool = change
+        ) -> bool:
+            assert context.evidence_scope == "full"
+            assert context.evidence.semantic_review_pass is True
+            assert context.evidence.independent_review_pass is True
+            assert context.evidence.exact_checks_pass is True
+            if change:
+                host.quality = "pending"
+            return True
+
+        def perform(
+            wake: WakeResult,
+            writer: NativeWorkWriter,
+            *,
+            host: Host = host,
+            results: list[str] = results,
+        ) -> None:
+            assert wake.selected is not None
+            results.append(
+                writer.ready_candidate(
+                    wake.selected,
+                    pr_number=503,
+                    head=host.head,
+                    base=host.base,
+                ).status
+            )
+
+        run_normal_wake(
+            "wake",
+            source_revision=host.base,
+            get=host.get,
+            execute=host.execute,
+            qualify=host.assess,
+            idle_policy=lambda _: False,
+            authorize=EffectAuthorizer(authorize),
+            perform=perform,
+            review_sources=host.source,
+            exact_host_sources=_session(host),
+        )
+        assert results == (["held"] if change else ["observed"])
+        assert len(host.calls) == (0 if change else 1)
+
+
+def test_typed_merge_cannot_apply_after_gate_changes_during_protection() -> None:
+    from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
+    from tests.test_native_delivery_current import RealGitDelivery, review_current
+
+    host = RealGitDelivery()
+    original_reader = host.reader()
+    review_current(host, NativeWorkWriter(original_reader, host.execute, lambda *_: True))
+    host.calls.clear()
+    reader = ConnectorCurrentReader(
+        "royhsu-work/investment-strategy",
+        host.base,
+        host.get,
+        host.assess,
+        lambda _: False,
+        review_sources=host.source,
+        exact_host_sources=_session(host),
+    )
+    selected = manual_wake("wake", reader).selected
+    assert selected is not None and selected.skill == "merge-pr"
+
+    def protect(*_: object) -> bool:
+        host.quality = "pending"
+        return True
+
+    writer = NativeWorkWriter(
+        reader,
+        host.execute,
+        EffectAuthorizer(lambda _: True),
+        merge_protected=protect,
+    )
+    result = writer.merge_candidate(selected, intended_tree=host.data["head"]["tree"])
+    assert result.status == "held" and not host.calls
