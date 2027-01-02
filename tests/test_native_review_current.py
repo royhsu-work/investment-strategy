@@ -1228,3 +1228,12 @@ def test_native_gate_input_equality_uses_one_current_exact_git_geometry() -> Non
         assert quality and quality.gate_verdict is True
     assert not [url for url in host.native_reads if "/blob/" in url and "/.github/" in url]
     assert sum("/git/trees/" in url for url in host.native_reads) <= 2
+
+
+def test_current_review_consumes_one_complete_current_run_inventory_without_detail_rebuild() -> None:
+    host = Host()
+    chosen = manual_wake("wake", host.reader()).selected
+    assert chosen and chosen.skill == "openspec-review"
+    assert sum("/actions/runs?" in url for url in host.native_reads) == 1
+    assert not [url for url in host.native_reads if "/actions/workflows/" in url]
+    assert not [url for url in host.native_reads if url.endswith("/attempts/1")]

@@ -24,6 +24,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     NativeValidationDiagnostic,
     _task_marker_update_is_checkbox_only,
     current_native_strict_attempt,
+    gate_input_blobs,
     historical_job_precedes,
     read_native_quality_attempt,
 )
@@ -894,9 +895,10 @@ def current_quality_attempt(
     path = ".github/workflows/quality.yml"
     try:
         if historical is None:
-            trusted = reader.read_source(base, path)
-            if reader.read_source(head, path) != trusted:
+            trusted = gate_input_blobs(reader, base, (path,))
+            if trusted is None or gate_input_blobs(reader, head, (path,)) != trusted:
                 return None
+            workflow_blob = trusted[0]
             inventory = reader.read_object(
                 "/actions/workflows/quality.yml/runs?"
                 + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
@@ -909,7 +911,10 @@ def current_quality_attempt(
             original, _ = historical
             if not original.valid_for(head):
                 return None
-            trusted = reader.read_source(original.definition_revision, path)
+            trusted = gate_input_blobs(reader, original.definition_revision, (path,))
+            if trusted is None:
+                return None
+            workflow_blob = trusted[0]
             run_id, run_attempt, event = original.run_id, original.run_attempt, original.event
         timing: list[NativeQualityJobTiming] = []
         result = read_native_quality_attempt(
@@ -917,7 +922,7 @@ def current_quality_attempt(
             "",
             revision=head,
             branch=branch,
-            workflow_blob=_source_blob(trusted),
+            workflow_blob=workflow_blob,
             run_id=run_id,
             run_attempt=run_attempt,
             event=event,

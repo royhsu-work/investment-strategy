@@ -373,8 +373,9 @@ class NativeWorkWriter:
         activation_after: str | None = None,
         withdrawal_readback: RejectedCandidate | None = None,
         live_review: bool = True,
+        governance: CurrentGovernance | None = None,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
-        governance = self.reader.governance()
+        governance = governance or self.reader.governance()
         number = selected.issue_number
         if (
             number is None
@@ -1932,9 +1933,12 @@ class NativeWorkWriter:
             or not _valid_sha(base)
         ):
             return NativeWriteResult("held")
+        governance = self._read_governance()
+        if governance is None:
+            return NativeWriteResult("unknown")
         try:
-            source = self._source(selected)
-        except ConnectorReadUnavailable:
+            source = self._source(selected, governance=governance)
+        except (ValueError, OSError):
             return NativeWriteResult("unknown")
         if source is None:
             return NativeWriteResult("unknown")
@@ -2033,9 +2037,12 @@ class NativeWorkWriter:
         if branch is None or selected.pr_number not in (None, pr_number):
             return NativeWriteResult("held")
 
+        governance = self._read_governance()
+        if governance is None:
+            return NativeWriteResult("unknown")
         try:
-            source = self._source(selected)
-        except ConnectorReadUnavailable:
+            source = self._source(selected, governance=governance)
+        except (ValueError, OSError):
             return NativeWriteResult("unknown")
         if source is None:
             return NativeWriteResult("unknown")

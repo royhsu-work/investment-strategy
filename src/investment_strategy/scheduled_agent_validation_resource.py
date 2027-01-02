@@ -744,6 +744,33 @@ STRICT_GATE_INPUTS = (
 )
 
 
+def gate_input_blobs(
+    reader: CurrentStrictReader, revision: str, paths: tuple[str, ...]
+) -> tuple[str, ...] | None:
+    """Exact regular-file Git identities; existing native object owner, no new cache."""
+    commit = reader.read_object(f"/git/commits/{revision}")
+    tree = _as_mapping(commit.get("tree"))
+    oid = tree.get("sha") if tree else None
+    if commit.get("sha") != revision or not _valid_sha(oid):
+        return None
+    raw = reader.read_object(f"/git/trees/{oid}?recursive=1")
+    rows = raw.get("tree")
+    if raw.get("sha") != oid or raw.get("truncated") is not False or not isinstance(rows, list):
+        return None
+    observed: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        path = row.get("path")
+        if path not in paths:
+            continue
+        sha = row.get("sha")
+        if path in observed or row.get("type") != "blob" or row.get("mode") not in ("100644", "100755") or not _valid_sha(sha):
+            return None
+        observed[cast(str, path)] = cast(str, sha)
+    return tuple(observed[path] for path in paths) if set(observed) == set(paths) else None
+
+
 @dataclass(frozen=True)
 class NativeValidationDiagnostic:
     """One source-qualified executed validation failure, scoped to its revision."""
@@ -820,11 +847,10 @@ def current_native_strict_attempt(
         conclusion = detail.get("conclusion")
         if conclusion not in ("success", "failure"):
             return None
-        if historical is None and any(
-            reader.read_source(base, source) != reader.read_source(head, source)
-            for source in STRICT_GATE_INPUTS
-        ):
-            return None
+        if historical is None:
+            trusted = gate_input_blobs(reader, base, STRICT_GATE_INPUTS)
+            if trusted is None or gate_input_blobs(reader, head, STRICT_GATE_INPUTS) != trusted:
+                return None
         inventory = reader.read_object(
             f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"
         )
