@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -557,15 +558,74 @@ class NativeWorkWriter:
                 # A historical identity permits only actual readback, never
                 # interpreting reopened or uncertain history as missing effect.
                 return NativeWriteResult("unknown")
+            number = selected.issue_number
+            if number is None:
+                return NativeWriteResult("held")
+            consequential = operation in (
+                "mark_pull_request_ready_for_review",
+                "merge_pull_request",
+            )
+            publication_boundary = expected_base is not None or (
+                operation == "update_issue" and parameters.get("state") == "closed"
+            )
+
+            def possible_human_input(comments: tuple[Native, ...]) -> tuple[tuple[int, str], ...]:
+                # Compare relevant raw identity, even if history is ambiguous.
+                # The host, not this mechanical check, dispositions its meaning.
+                def fields(row: Native, names: tuple[str, ...]) -> dict[str, object]:
+                    return {name: row[name] for name in names if name in row}
+
+                observed = []
+                for comment in comments:
+                    app = comment.get("performed_via_github_app")
+                    if (
+                        isinstance(app, Mapping)
+                        and isinstance(app.get("slug"), str)
+                        and app["slug"]
+                    ):
+                        continue
+                    # Preserve missing fields distinctly from explicit nulls,
+                    # including malformed identity representations.
+                    relevant = fields(
+                        comment,
+                        (
+                            "id",
+                            "issue_url",
+                            "body",
+                            "created_at",
+                            "updated_at",
+                            "author_association",
+                            "user",
+                            "performed_via_github_app",
+                        ),
+                    )
+                    user = relevant.get("user")
+                    if isinstance(user, Mapping):
+                        relevant["user"] = fields(user, ("login",))
+                    if isinstance(app, Mapping):
+                        app_identity = fields(app, ("slug", "id", "owner"))
+                        owner = app_identity.get("owner")
+                        if isinstance(owner, Mapping):
+                            app_identity["owner"] = fields(owner, ("login",))
+                        relevant["performed_via_github_app"] = app_identity
+                    # Native enumeration validates unique IDs. Snapshot only
+                    # these related fields, not mutable transport metadata.
+                    observed.append(
+                        (cast(int, comment["id"]), json.dumps(relevant, sort_keys=True))
+                    )
+                return tuple(sorted(observed))
+
+            human_before = (
+                possible_human_input(self.reader.comments(number))
+                if publication_boundary and before.status == "absent"
+                else None
+            )
             data = parameters if authority_data is None else authority_data
             if not self.authorize(selected, row, facts, operation, data):
                 return NativeWriteResult("held")
             if before.status == "observed":
                 return before
             if row.get("state") != "open":
-                return NativeWriteResult("held")
-            number = selected.issue_number
-            if number is None:
                 return NativeWriteResult("held")
             if (
                 not dependency_command or followup_relation
@@ -577,11 +637,15 @@ class NativeWorkWriter:
             if latest.status != "absent":
                 return latest
             if not dependency_command or followup_relation:
-                consequential = operation in (
-                    "mark_pull_request_ready_for_review",
-                    "merge_pull_request",
+                comments = (
+                    self.reader.comments(number)
+                    if consequential or human_before is not None
+                    else None
                 )
-                comments = self.reader.comments(number) if consequential else None
+                if human_before is not None and (
+                    comments is None or possible_human_input(comments) != human_before
+                ):
+                    return NativeWriteResult("held")
                 if not self._depends_clear(governance, number, observed_comments=comments):
                     return NativeWriteResult("held")
                 if consequential and not self._required_followups_complete(
@@ -592,6 +656,8 @@ class NativeWorkWriter:
                 boundary = before_write()
                 if boundary.status != "absent":
                     return boundary
+            if expected_base is not None and self.reader.governance() != governance:
+                return NativeWriteResult("unknown")
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
         return self._write_once(operation, parameters, observe)

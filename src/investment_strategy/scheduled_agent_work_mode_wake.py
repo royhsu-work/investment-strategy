@@ -166,17 +166,30 @@ class ConnectorCurrentReader:
         return self._review_sources(issue, self) if self._review_sources else ((), ())
 
     @contextmanager
-    def immutable_reads(self) -> Iterator[None]:
+    def exact_reads(self) -> Iterator[None]:
+        """Keep exact Git objects and source bytes only for the outer wake."""
         if self._objects is not None:
             yield
             return
-        self._objects, self._sources, self._settled_reviews = {}, {}, {}
-        self._settled_archives = set()
+        self._objects, self._sources = {}, {}
         try:
             yield
         finally:
-            self._objects = self._sources = self._settled_reviews = None
-            self._settled_archives = None
+            self._objects = self._sources = None
+
+    @contextmanager
+    def immutable_reads(self) -> Iterator[None]:
+        # Historical semantic settlement keeps its existing operation lifetime.
+        # Only exact Git facts may span selection and the subsequent effect.
+        with self.exact_reads():
+            if self._settled_reviews is not None:
+                yield
+                return
+            self._settled_reviews, self._settled_archives = {}, set()
+            try:
+                yield
+            finally:
+                self._settled_reviews = self._settled_archives = None
 
     def historical_archive(self, binding: HistoricalArchiveBinding) -> bool | None:
         """Consume positively qualified immutable archive proof in this operation."""
@@ -657,41 +670,42 @@ def run_normal_wake(
         review_sources=review_sources,
         dependency_sources=dependency_sources,
     )
-    wake = manual_wake(message, reader)
-    if wake.reason not in ("selected", "idle") or wake.skill_context is None:
+    with reader.exact_reads():
+        wake = manual_wake(message, reader)
+        if wake.reason not in ("selected", "idle") or wake.skill_context is None:
+            return wake
+
+        def selected_authority(
+            selected: WorkSelection, row: Native, facts: CurrentEvidence, op: str, data: Native
+        ) -> bool:
+            original = wake.selected
+            return (
+                original is not None
+                and selected.repository == original.repository
+                and selected.revision == original.revision
+                and selected.issue_number == original.issue_number
+                and selected.source == original.source
+                and selected.role == original.role
+                and selected.skill == original.skill
+                and (original.change is None or selected.change == original.change)
+                and authorize(selected, row, facts, op, data)
+            )
+
+        def idle_authority(current: WakeResult, source: str, data: Native) -> bool:
+            return (
+                wake.reason == "idle"
+                and current == wake
+                and authorize_idle_intake is not None
+                and authorize_idle_intake(current, source, data)
+            )
+
+        writer = NativeWorkWriter(
+            reader,
+            execute,
+            selected_authority,
+            ref_update_protected,
+            idle_authority,
+            merge_protected,
+        )
+        perform(wake, writer)
         return wake
-
-    def selected_authority(
-        selected: WorkSelection, row: Native, facts: CurrentEvidence, op: str, data: Native
-    ) -> bool:
-        original = wake.selected
-        return (
-            original is not None
-            and selected.repository == original.repository
-            and selected.revision == original.revision
-            and selected.issue_number == original.issue_number
-            and selected.source == original.source
-            and selected.role == original.role
-            and selected.skill == original.skill
-            and (original.change is None or selected.change == original.change)
-            and authorize(selected, row, facts, op, data)
-        )
-
-    def idle_authority(current: WakeResult, source: str, data: Native) -> bool:
-        return (
-            wake.reason == "idle"
-            and current == wake
-            and authorize_idle_intake is not None
-            and authorize_idle_intake(current, source, data)
-        )
-
-    writer = NativeWorkWriter(
-        reader,
-        execute,
-        selected_authority,
-        ref_update_protected,
-        idle_authority,
-        merge_protected,
-    )
-    perform(wake, writer)
-    return wake
