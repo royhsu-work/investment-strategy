@@ -755,6 +755,7 @@ def current_reviews(
         head=head,
         branch=branch,
         historical=(original[0].strict, original[1]) if original is not None else None,
+        proofs=reader.gate_proofs,
     )
 
     strict = False if isinstance(strict_attempt, NativeValidationDiagnostic) else strict_attempt
@@ -923,6 +924,7 @@ def current_quality_attempt(
             read=lambda _repo, _token, path: reader.read_object("/" + path),
             log_read=lambda _repo, _token, job: reader.read_text(f"/actions/jobs/{job}/logs"),
             observe_terminal_job=timing.append if historical is not None else None,
+            proofs=reader.gate_proofs,
         )
         if historical is not None and (
             result.job_id != historical[0].job_id

@@ -372,6 +372,7 @@ class NativeWorkWriter:
         allow_closed: bool = False,
         activation_after: str | None = None,
         withdrawal_readback: RejectedCandidate | None = None,
+        live_review: bool = True,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
         governance = self.reader.governance()
         number = selected.issue_number
@@ -388,7 +389,7 @@ class NativeWorkWriter:
             or row.get("state") not in (("open", "closed") if allow_closed else ("open",))
         ):
             return None
-        facts = self.reader.evidence(row)
+        facts = self.reader.evidence(row, governance=governance, live_review=live_review)
         historical = False
         if withdrawal_readback is not None:
             prior = facts.rejected_candidate
@@ -457,7 +458,9 @@ class NativeWorkWriter:
             dependent = self.reader.issue(number)
             if dependent is None:
                 return False
-            dependent_facts = self.reader.evidence(dependent)
+            dependent_facts = self.reader.evidence(
+                dependent, governance=governance, live_review=False
+            )
         else:
             # Reuse only the affected source observed for this qualification,
             # not the selection or an earlier consequential effect's facts.
@@ -468,7 +471,7 @@ class NativeWorkWriter:
             row = self.reader.issue(target)
             if row is None or row.get("state") != "closed":
                 return False
-            facts = self.reader.evidence(row)
+            facts = self.reader.evidence(row, governance=governance)
             if not qualified_dependency_completion(
                 self.reader, governance, dependent, dependent_facts, declaration, row, facts, target
             ):
@@ -496,6 +499,7 @@ class NativeWorkWriter:
             [tuple[CurrentGovernance, Native, CurrentEvidence]], NativeWriteResult
         ]
         | None = None,
+        observe_comments: Callable[[tuple[Native, ...]], NativeWriteResult] | None = None,
     ) -> NativeWriteResult:
         """Observe exact effect, then fresh authorize absence, write once, read back."""
         try:
@@ -539,7 +543,11 @@ class NativeWorkWriter:
                     and current_commit_tree(self.reader, selected.head) != expected_merge_tree
                 ):
                     return NativeWriteResult("held")
-            before = observe_source(source) if observe_source is not None else observe()
+            initial_comments = facts.observed_comments
+            if observe_comments is not None and initial_comments is not None:
+                before = observe_comments(initial_comments)
+            else:
+                before = observe_source(source) if observe_source is not None else observe()
             if facts.change != selected.change and before.status != "observed":
                 # Reentry recognizes only the exact already-persisted activation,
                 # never uses the post-activation source to authorize a new write.
@@ -616,7 +624,11 @@ class NativeWorkWriter:
                 return tuple(sorted(observed))
 
             human_before = (
-                possible_human_input(self.reader.comments(number))
+                possible_human_input(
+                    initial_comments
+                    if initial_comments is not None
+                    else self.reader.comments(number)
+                )
                 if publication_boundary and before.status == "absent"
                 else None
             )
@@ -633,15 +645,36 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
             # The qualified owner may have used additional current observations;
             # verify the exact affected preimage again, never a different winner.
-            latest = observe()
+            comments = self.reader.comments(number) if observe_comments is not None else None
+            latest = (
+                observe_comments(comments)
+                if comments is not None and observe_comments is not None
+                else observe()
+            )
             if latest.status != "absent":
                 return latest
-            if not dependency_command or followup_relation:
-                comments = (
-                    self.reader.comments(number)
-                    if consequential or human_before is not None
-                    else None
+            if (
+                expected_candidate
+                and operation != "merge_pull_request"
+                and (
+                    selected.pr_number is None
+                    or selected.head is None
+                    or selected.base is None
+                    or selected.ref is None
+                    or self._branch_head(selected.ref) != selected.head
+                    or not self._candidate_pr_target(
+                        selected,
+                        self.reader.read_object(f"/pulls/{selected.pr_number}"),
+                        selected.head,
+                        selected.base,
+                        governance,
+                    )
                 )
+            ):
+                return NativeWriteResult("unknown")
+            if not dependency_command or followup_relation:
+                if comments is None and (consequential or human_before is not None):
+                    comments = self.reader.comments(number)
                 if human_before is not None and (
                     comments is None or possible_human_input(comments) != human_before
                 ):
@@ -770,6 +803,9 @@ class NativeWorkWriter:
             lambda: self._semantic_comments(selected, body),
             expected_base=selected.base if candidate_bound else None,
             expected_candidate=candidate_bound,
+            observe_comments=lambda comments: self._semantic_comments(
+                selected, body, observed_comments=comments
+            ),
         )
 
     def _branch_head(self, branch: str) -> str | None:
@@ -1242,7 +1278,12 @@ class NativeWorkWriter:
             gov.revision != expected_base
             or facts.human_decision_clear is not True
             or (integration_base is not None and facts.head != selected.head)
-            or not self._depends_clear(gov, selected.issue_number, dependent_source=(row, facts))
+            or not self._depends_clear(
+                gov,
+                selected.issue_number,
+                dependent_source=(row, facts),
+                observed_comments=facts.observed_comments,
+            )
         ):
             return None
         return row, facts
@@ -1329,7 +1370,7 @@ class NativeWorkWriter:
             or current not in (None, selected.head)
         ):
             return False
-        source = self._source(selected)
+        source = self._source(selected, live_review=False)
         if source is None:
             return False
         facts = source[2]
@@ -2202,7 +2243,7 @@ class NativeWorkWriter:
         row = self.reader.issue(number)
         if row is None or not _native_issue_matches(gov, row, number) or row.get("state") != "open":
             return None
-        facts = self.reader.evidence(row)
+        facts = self.reader.evidence(row, governance=gov, live_review=False)
         if (
             gov.repository != selected.repository
             or gov.revision != gov.source_revision
@@ -2241,7 +2282,7 @@ class NativeWorkWriter:
         row = matches[0]
         actual = row.get("number")
         gov = self.reader.governance()
-        facts = self.reader.evidence(row)
+        facts = self.reader.evidence(row, governance=gov, live_review=False)
         if (
             gov.repository != repository
             or type(actual) is not int

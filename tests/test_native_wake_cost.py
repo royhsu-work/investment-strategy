@@ -6,7 +6,7 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
     manual_wake,
     run_normal_wake,
 )
-from investment_strategy.workflow_dispatch import Native, WakeResult
+from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WakeResult, WorkSelection
 from tests.test_native_current_work import blocker
 from tests.test_native_delivery_current import RealGitDelivery
 from tests.test_native_review_current import Host
@@ -131,7 +131,7 @@ def test_existing_writer_fault_boundary_returns_unknown_without_writes() -> None
         assert selected
         repo.branch = HEAD
 
-        def failure(*args: object, error: type[Exception] = error) -> None:
+        def failure(*args: object, error: type[Exception] = error, **kwargs: object) -> None:
             raise error("Temporary or malformed evidence")
 
         repo.evidence = failure  # type: ignore[method-assign, assignment]
@@ -343,3 +343,270 @@ def test_review_boundary_leaves_stable_ambiguous_history_to_semantic_authority()
         if (result.status, len(host.calls), called) != (expected, expected_writes, [True]):
             failures.append((ambiguity, authorized, result.status, len(host.calls), called))
     assert not failures, failures
+
+
+def test_selector_reuses_current_comments_and_pinned_governance() -> None:
+    host = Host()
+    result = manual_wake("wake", host.reader())
+    assert result.selected and result.selected.skill == "openspec-review"
+    assert host.native_reads.count(host.root + "/issues/1/comments?per_page=100&page=1") == 1
+    assert host.native_reads.count(host.root + "/issues/2/comments?per_page=100&page=1") == 1
+    # Initial pin and final skill pin remain independent.
+    assert host.native_reads.count(host.root + "/git/ref/heads/main") == 2
+
+
+def test_writer_consumes_current_comments_without_reconstructing_gate_log() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+
+    host = Host()
+    report = ReviewSource(
+        0,
+        "Reviewed current proposal",
+        "author",
+        "reviewer",
+        1,
+        503,
+        "candidate",
+        host.base,
+        host.head,
+        "semantic",
+        "PASS",
+    )
+    strict_log = host.root + "/actions/jobs/91/logs"
+    strict_run = host.root + "/actions/runs/90/attempts/1"
+    outcomes: list[str] = []
+
+    def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected
+        outcomes.append(
+            persist_review(
+                writer, wake.selected, report, author_source="author", reviewer_source="reviewer"
+            ).status
+        )
+
+    run_normal_wake(
+        "wake",
+        source_revision=host.base,
+        get=host.get,
+        execute=host.execute,
+        qualify=host.assess,
+        idle_policy=lambda _: False,
+        authorize=lambda *_: True,
+        perform=perform,
+        review_sources=host.source,
+    )
+    assert outcomes == ["observed"] and len(host.calls) == 1
+    assert host.native_reads.count(strict_log) == 1
+    # The applicable run is freshly observed; prior log is not routing authority.
+    assert host.native_reads.count(strict_run) >= 2
+
+
+def test_host_and_reader_consume_one_current_comment_observation() -> None:
+    host = Host()
+
+    def qualify(row: Native, reader: ConnectorCurrentReader) -> CurrentEvidence:
+        number = row["number"]
+        assert isinstance(number, int)
+        reader.comments(number)
+        return host.assess(row, reader)
+
+    reader = ConnectorCurrentReader(
+        "royhsu-work/investment-strategy",
+        host.base,
+        host.get,
+        qualify,
+        lambda _: False,
+        review_sources=host.source,
+    )
+    assert manual_wake("wake", reader).selected
+    path = host.root + "/issues/1/comments?per_page=100&page=1"
+    assert host.native_reads.count(path) == 1
+    # This is a later, independent observation, not the qualification snapshot.
+    host.declarations[1] = (blocker(1, 8, "Blocked by: #2"),)
+    assert reader.comments(1) == host.declarations[1]
+    assert host.native_reads.count(path) == 2
+
+
+def test_review_does_not_publish_after_exact_candidate_moves_during_authority() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+
+    host = Host()
+    report = ReviewSource(
+        0,
+        "Exact independent review",
+        "author",
+        "reviewer",
+        1,
+        503,
+        "candidate",
+        host.base,
+        host.head,
+        "semantic",
+        "PASS",
+    )
+
+    def authorize(*_args: object) -> bool:
+        host.head = host.data["fixed"]["sha"]
+        return True
+
+    outcomes: list[str] = []
+
+    def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected
+        outcomes.append(
+            persist_review(
+                writer, wake.selected, report, author_source="author", reviewer_source="reviewer"
+            ).status
+        )
+
+    run_normal_wake(
+        "wake",
+        source_revision=host.base,
+        get=host.get,
+        execute=host.execute,
+        qualify=host.assess,
+        idle_policy=lambda _: False,
+        authorize=authorize,
+        perform=perform,
+        review_sources=host.source,
+    )
+    assert outcomes and outcomes[0] in ("held", "unknown") and not host.calls
+
+
+def test_exact_gate_proof_does_not_skip_new_attempt_or_job_identity() -> None:
+    from investment_strategy.native_review_work import current_quality_attempt
+    from investment_strategy.scheduled_agent_validation_resource import (
+        current_native_strict_attempt,
+    )
+
+    class Rerun(Host):
+        rerun = False
+
+        def read_native(self, path: str) -> object:
+            if self.rerun and path in ("/actions/jobs/191/logs", "/actions/jobs/201/logs"):
+                return "unqualified new attempt"
+            actual = super().read_native(path.replace("/attempts/2", "/attempts/1"))
+            if self.rerun and isinstance(actual, dict):
+                if path.startswith("/actions/workflows/"):
+                    actual["workflow_runs"][0]["run_attempt"] = 2
+                if "/attempts/2" in path:
+                    if "/jobs" in path:
+                        actual["jobs"][0]["run_attempt"] = 2
+                        actual["jobs"][0]["id"] += 100
+                    else:
+                        actual["run_attempt"] = 2
+            return actual
+
+    host = Rerun()
+    reader = host.reader()
+    strict_log = host.root + "/actions/jobs/91/logs"
+    quality_log = host.root + "/actions/jobs/101/logs"
+    with reader.exact_reads():
+        for _ in range(2):
+            quality = current_quality_attempt(
+                reader, base=host.base, head=host.head, branch="agent/candidate"
+            )
+            assert quality is not None and quality.gate_verdict is True
+            strict = current_native_strict_attempt(
+                reader,
+                repository=reader.repository,
+                base=host.base,
+                head=host.head,
+                branch="agent/candidate",
+                proofs=reader.gate_proofs,
+            )
+            assert strict is True
+        assert host.native_reads.count(strict_log) == host.native_reads.count(quality_log) == 1
+        host.rerun = True
+        quality = current_quality_attempt(
+            reader, base=host.base, head=host.head, branch="agent/candidate"
+        )
+        assert quality is not None and quality.gate_verdict is None
+        strict = current_native_strict_attempt(
+            reader,
+            repository=reader.repository,
+            base=host.base,
+            head=host.head,
+            branch="agent/candidate",
+            proofs=reader.gate_proofs,
+        )
+        assert strict is None
+        assert host.native_reads.count(host.root + "/actions/jobs/191/logs") == 1
+        assert host.native_reads.count(host.root + "/actions/jobs/201/logs") == 1
+
+
+def test_ready_authorizer_retains_complete_review_and_fresh_gate_projection() -> None:
+    from tests.test_native_review_current import _current_review_host
+
+    for changed in ("unchanged", "pending-attempt", "review-removed"):
+        host, _ = _current_review_host()
+        host.calls.clear()  # Native fixture setup, not this request.
+        host.draft = True
+        observed: list[CurrentEvidence] = []
+        outcomes: list[str] = []
+
+        def authorize(
+            selected: WorkSelection,
+            row: Native,
+            facts: CurrentEvidence,
+            operation: str,
+            data: Native,
+            *,
+            host: Host = host,
+            observed: list[CurrentEvidence] = observed,
+        ) -> bool:
+            assert selected.skill == "implementation" and row["number"] == 1
+            assert operation == "mark_pull_request_ready_for_review"
+            assert data["head"] == host.head
+            observed.append(facts)
+            return (
+                facts.semantic_review_pass is True
+                and facts.independent_review_pass is True
+                and facts.exact_checks_pass is True
+            )
+
+        def perform(
+            wake: WakeResult,
+            writer: NativeWorkWriter,
+            *,
+            changed: str = changed,
+            host: Host = host,
+            outcomes: list[str] = outcomes,
+        ) -> None:
+            assert wake.selected and wake.selected.skill == "implementation"
+            if changed == "pending-attempt":
+                host.quality = "pending"
+            elif changed == "review-removed":
+                removed = host.reviews[-1].comment_id
+                host.declarations[1] = tuple(
+                    comment for comment in host.comments(1) if comment["id"] != removed
+                )
+            outcomes.append(
+                writer.ready_candidate(
+                    wake.selected, pr_number=503, head=host.head, base=host.base
+                ).status
+            )
+
+        run_normal_wake(
+            "wake",
+            source_revision=host.base,
+            get=host.get,
+            execute=host.execute,
+            qualify=host.assess,
+            idle_policy=lambda _: False,
+            authorize=authorize,
+            perform=perform,
+            review_sources=host.source,
+        )
+        assert len(observed) == len(outcomes) == 1
+        facts = observed[0]
+        assert facts.semantic_review_pass is True and facts.review_context is not None
+        if changed == "unchanged":
+            assert facts.independent_review_pass is True and facts.exact_checks_pass is True
+            assert outcomes == ["observed"] and len(host.calls) == 1
+        elif changed == "pending-attempt":
+            assert facts.exact_checks_pass is None and facts.verification_pending is True
+            assert outcomes == ["held"] and not host.calls
+        else:
+            assert facts.independent_review_pass is False
+            assert outcomes == ["held"] and not host.calls
