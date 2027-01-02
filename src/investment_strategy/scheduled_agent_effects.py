@@ -681,6 +681,32 @@ class NativeWorkWriter:
             # The qualified owner may have used additional current observations;
             # verify the exact affected preimage again, never a different winner.
             comments = self.reader.comments(number) if observe_comments is not None else None
+            if (
+                consequential
+                and isinstance(self.reader, ConnectorCurrentReader)
+                and facts.semantic_review_pass is True
+                and facts.independent_review_pass is True
+                and facts.exact_checks_pass is True
+            ):
+                # A previously established complete review/gate prerequisite
+                # must remain applicable through the opaque authorizer. Reuse
+                # exact positive mechanical proof; re-observe only the review
+                # carriers/current attempt/job and the affected raw input,
+                # not full source/host semantic qualification.
+                from investment_strategy.native_review_work import current_reviews
+
+                reviews, corrections = self.reader.review_evidence(row)
+                comments = self.reader.comments(number)
+                refreshed = current_reviews(
+                    self.reader, number, facts, comments, reviews, corrections
+                )
+                if (
+                    refreshed.semantic_review_pass is not True
+                    or refreshed.independent_review_pass is not True
+                    or refreshed.exact_checks_pass is not True
+                    or refreshed.reviewed_tree != facts.reviewed_tree
+                ):
+                    return NativeWriteResult("held")
             latest = (
                 observe_comments(comments)
                 if comments is not None and observe_comments is not None

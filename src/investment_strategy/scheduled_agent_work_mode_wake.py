@@ -102,11 +102,11 @@ class ExactNativeEvidence:
     """
 
     repository: str
-    commits: dict[str, str] = field(default_factory=dict)
-    trees: dict[str, str] = field(default_factory=dict)
-    bindings: dict[str, dict[str, str]] = field(default_factory=dict)
-    blobs: dict[str, str] = field(default_factory=dict)
-    gates: ExactGateProofs = field(default_factory=ExactGateProofs)
+    commits: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    trees: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    bindings: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
+    blobs: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    gates: ExactGateProofs = field(default_factory=ExactGateProofs, init=False, repr=False)
 
 
 @dataclass
@@ -117,11 +117,13 @@ class _CurrentNativeInputs:
     objects: dict[str, Native] = field(default_factory=dict)
     collections: dict[tuple[str, str], tuple[Native, ...]] = field(default_factory=dict)
     matching_refs: dict[str, str] | None = None
+    matching_refs_checked: bool = False
 
     def clear(self) -> None:
         self.objects.clear()
         self.collections.clear()
         self.matching_refs = None
+        self.matching_refs_checked = False
 
 
 def invalidate_current(reader: NativeReader) -> None:
@@ -557,7 +559,7 @@ class ConnectorCurrentReader:
         except ConnectorReadUnavailable:
             if self.errors and self.errors[-1][0] == self.root + path:
                 kind, _ = connector_failure(self.errors[-1][1])
-                if kind == "access":
+                if kind in ("access", "policy"):
                     raise
             return None
         # Bound the unpaginated native response; oversize/malformed data is
@@ -586,7 +588,8 @@ class ConnectorCurrentReader:
         """One affected exact ref from the same current native input scope."""
         current = self._current
         if current is not None and current.combine_refs:
-            if current.matching_refs is None:
+            if not current.matching_refs_checked:
+                current.matching_refs_checked = True
                 current.matching_refs = self._matching_heads("heads/")
             if current.matching_refs is not None:
                 return True, current.matching_refs.get(f"refs/heads/{branch}")
