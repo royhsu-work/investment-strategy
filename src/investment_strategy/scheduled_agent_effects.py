@@ -589,7 +589,31 @@ class NativeWorkWriter:
                     "mark_pull_request_ready_for_review",
                     "merge_pull_request",
                 )
-                comments = self.reader.comments(number) if consequential else None
+                comments = self.reader.comments(number)
+                if source.comments is not None:
+                    # A new, edited, or no-longer-observable possible direct
+                    # Human input requires a new current semantic disposition.
+                    # No other owner's new comment becomes Human authority.
+                    def human_input(values: tuple[Native, ...]) -> tuple[tuple[object, ...], ...]:
+                        return tuple(
+                            tuple(
+                                row.get(key)
+                                for key in (
+                                    "id",
+                                    "body",
+                                    "created_at",
+                                    "updated_at",
+                                    "user",
+                                    "author_association",
+                                    "performed_via_github_app",
+                                )
+                            )
+                            for row in values
+                            if row.get("performed_via_github_app") is None
+                        )
+
+                    if human_input(source.comments) != human_input(comments):
+                        return NativeWriteResult("held")
                 if not self._depends_clear(governance, number, observed_comments=comments):
                     return NativeWriteResult("held")
                 if consequential and not self._required_followups_complete(
