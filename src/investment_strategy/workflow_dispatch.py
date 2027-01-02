@@ -990,7 +990,8 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         created_at[number] = datetime.fromisoformat(created.replace("Z", "+00:00"))
     open_facts: dict[int, CurrentEvidence] = {}
     declarations: dict[int, tuple[int | None, ...] | None] = {}
-    closed_targets: dict[int, tuple[Native, CurrentEvidence]] = {}
+    closed_targets: dict[int, Native] = {}
+    closed_facts: dict[int, CurrentEvidence] = {}
     declaration_sources: dict[int, Native | None] = {}
     followups: dict[int, tuple[RequiredDefer, ...]] = {}
     retiring: set[int] = set()
@@ -1067,13 +1068,15 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             return WakeResult(None, "incomplete")
         if target_row.get("state") != "closed":
             continue
-        facts = reader.evidence(target_row)
-        closed_targets[number] = (target_row, facts)
+        closed_targets[number] = target_row
 
     def satisfied(dependent: int, number: int | None) -> bool:
         if number is None or number not in closed_targets:
             return False
-        target_row, target_facts = closed_targets[number]
+        target_row = closed_targets[number]
+        if number not in closed_facts:
+            closed_facts[number] = reader.observe_work(target_row, governance).facts
+        target_facts = closed_facts[number]
         return qualified_dependency_completion(
             reader,
             governance,
