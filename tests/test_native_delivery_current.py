@@ -1408,3 +1408,22 @@ def test_reviewed_successor_requires_actual_completed_native_closure() -> None:
         observed.append((settled, fulfilled))
     assert not host.calls
     assert observed == [(True, True), (False, False), (False, False)]
+
+
+def test_merge_protection_mutates_current_quality_and_must_not_merge() -> None:
+    host = RealGitDelivery()
+    reader = host.reader()
+    review_current(host, NativeWorkWriter(reader, host.execute, lambda *_: True))
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.skill == "merge-pr"
+    before = len(host.calls)
+
+    def protection(*_: object) -> bool:
+        host.quality = "pending"
+        return True
+
+    result = NativeWorkWriter(
+        reader, host.execute, lambda *_: True, merge_protected=protection
+    ).merge_candidate(selected, intended_tree=host.data["head"]["tree"])
+    assert result.status in ("held", "unknown")
+    assert len(host.calls) == before and not host.merged
