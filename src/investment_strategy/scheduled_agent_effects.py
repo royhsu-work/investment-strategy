@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -12,7 +13,6 @@ from pathlib import PurePosixPath
 from typing import Literal, Protocol, cast
 from urllib.parse import quote
 
-from investment_strategy.human_authority import DecisionComment, decision_comment_from_raw
 from investment_strategy.native_closing_preflight import (
     MergePresentationInput,
     MergeStrategy,
@@ -569,30 +569,51 @@ class NativeWorkWriter:
                 operation == "update_issue" and parameters.get("state") == "closed"
             )
 
-            def possible_human_input(
-                comments: tuple[Native, ...],
-            ) -> tuple[tuple[DecisionComment, object, object], ...]:
-                # Bind the existing semantic identity and raw source association,
-                # not reactions/profile/transport metadata. This is not authority.
+            def possible_human_input(comments: tuple[Native, ...]) -> tuple[tuple[int, str], ...]:
+                # Compare relevant raw identity, even if history is ambiguous.
+                # The host, not this mechanical check, dispositions its meaning.
+                def fields(row: Native, names: tuple[str, ...]) -> tuple[object, ...]:
+                    return tuple((name in row, row.get(name)) for name in names)
+
+                def identity(row: Native, name: str, names: tuple[str, ...]) -> tuple[object, ...]:
+                    raw = row.get(name)
+                    return (
+                        name in row,
+                        isinstance(raw, Mapping),
+                        fields(raw, names) if isinstance(raw, Mapping) else raw,
+                    )
+
                 observed = []
                 for comment in comments:
                     app = comment.get("performed_via_github_app")
-                    if app is not None:
-                        if not (
-                            isinstance(app, Mapping)
-                            and isinstance(app.get("slug"), str)
-                            and app["slug"]
-                        ):
-                            raise ValueError("unavailable comment app provenance")
+                    if (
+                        isinstance(app, Mapping)
+                        and isinstance(app.get("slug"), str)
+                        and app["slug"]
+                    ):
                         continue
-                    observed.append(
-                        (
-                            decision_comment_from_raw(comment),
-                            comment.get("issue_url"),
-                            comment.get("author_association"),
-                        )
+                    # Native comment enumeration already validates unique IDs.
+                    # Serialize only this projection, not mutable transport metadata.
+                    relevant = (
+                        fields(
+                            comment,
+                            (
+                                "id",
+                                "issue_url",
+                                "body",
+                                "created_at",
+                                "updated_at",
+                                "author_association",
+                            ),
+                        ),
+                        identity(comment, "user", ("login",)),
+                        identity(comment, "performed_via_github_app", ("slug", "id")),
+                        identity(app, "owner", ("login",)) if isinstance(app, Mapping) else None,
                     )
-                return tuple(sorted(observed, key=lambda item: item[0].id))
+                    observed.append(
+                        (cast(int, comment["id"]), json.dumps(relevant, sort_keys=True))
+                    )
+                return tuple(sorted(observed))
 
             human_before = (
                 possible_human_input(self.reader.comments(number))

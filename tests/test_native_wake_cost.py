@@ -244,25 +244,34 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
             assert result.status in ("held", "unknown"), (change, result)
             assert not host.calls, change
 
- 
+
 
 def test_review_boundary_leaves_stable_ambiguous_history_to_semantic_authority() -> None:
+    from datetime import datetime
+
+    from investment_strategy.human_authority import (
+        decision_comment_from_raw,
+        evaluate_human_input_freshness,
+    )
     from investment_strategy.native_review_work import ReviewSource, persist_review
 
     failures = []
+    relied_at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     for ambiguity, authorized in (
         ("null_user", True),
         ("missing_login", True),
         ("empty_app_slug", True),
         ("missing_app", True),
         ("missing_app", False),
+        ("null_user", False),
     ):
         host = RealGitDelivery()
         reader = host.reader()
         old = dict(blocker(1, 601, "Historical input predating the relied-upon evidence."))
+        timestamp = "2025-12-01T00:00:00Z" if authorized else "2026-01-02T00:00:00Z"
         old.update(
-            created_at="2025-12-01T00:00:00Z",
-            updated_at="2025-12-01T00:00:00Z",
+            created_at=timestamp,
+            updated_at=timestamp,
             performed_via_github_app=None,
         )
         if ambiguity == "null_user":
@@ -282,9 +291,22 @@ def test_review_boundary_leaves_stable_ambiguous_history_to_semantic_authority()
         def authorize(*args: object) -> bool:
             # This host explicitly observes/dispositions the exact old input.
             # An unresolved source has no authority solely from being stable.
-            assert reader.comments(1) == (old,)
+            current = reader.comments(1)
+            assert current == (old,)
             called.append(True)
-            return authorized
+            relevant = tuple(
+                raw
+                for raw in current
+                if datetime.fromisoformat(str(raw["created_at"]).replace("Z", "+00:00"))
+                > relied_at
+            )
+            try:
+                qualified = tuple(decision_comment_from_raw(raw) for raw in relevant)
+            except ValueError:
+                return False
+            return evaluate_human_input_freshness(
+                comments=qualified, relied_upon_at=relied_at, dispositions=()
+            ).clear
 
         report = ReviewSource(
             0,
