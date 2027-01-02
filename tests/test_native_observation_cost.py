@@ -41,3 +41,46 @@ def test_candidate_creation_does_not_cross_a_default_move_during_authorization()
     result = writer.candidate_pr(selected, head=HEAD, base=BASE, title="New", body="Refs #1")
     assert result.status in ("unknown", "held")
     assert repo.pr is None and not repo.calls
+
+
+def test_new_direct_human_input_during_review_authorization_holds_effect() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+    from investment_strategy.scheduled_agent_effects import NativeWorkWriter
+    from tests.test_native_current_work import blocker
+
+    host = RealGitDelivery()
+    reader = host.reader()
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.skill == "openspec-review"
+    assert selected.head and selected.base and selected.pr_number
+
+    def authorize(*args: object) -> bool:
+        human = dict(
+            blocker(1, 601, "Please reconsider the approved scope before persisting PASS.")
+        )
+        human["performed_via_github_app"] = None
+        host.declarations[1] = (*host.comments(1), human)
+        return True
+
+    review = ReviewSource(
+        0,
+        "Reviewed current proposal",
+        "author",
+        "reviewer",
+        1,
+        selected.pr_number,
+        "candidate",
+        selected.base,
+        selected.head,
+        "semantic",
+        "PASS",
+    )
+    result = persist_review(
+        NativeWorkWriter(reader, host.execute, authorize),
+        selected,
+        review,
+        author_source="author",
+        reviewer_source="reviewer",
+    )
+    assert result.status in ("unknown", "held")
+    assert not host.calls
