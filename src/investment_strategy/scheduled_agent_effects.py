@@ -219,9 +219,15 @@ class _IntegrationPreimage:
     pending_edits: tuple[NativeTreeEdit, ...] = ()
 
 
+class MergeInputs(Protocol):
+    def finish(self) -> bool: ...
+    def matches(self) -> bool | None: ...
+
+
 class NativeResourceReader(NativeReader, Protocol):
     def read_object(self, path: str) -> Native: ...
     def read_collection(self, path: str, identity: str) -> tuple[Native, ...]: ...
+    def begin_merge_inputs(self) -> MergeInputs: ...
 
 
 def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | None:
@@ -502,7 +508,10 @@ class NativeWorkWriter:
         observe_comments: Callable[[tuple[Native, ...]], NativeWriteResult] | None = None,
     ) -> NativeWriteResult:
         """Observe exact effect, then fresh authorize absence, write once, read back."""
+        publication: MergeInputs | None = None
         try:
+            if expected_merge_tree is not None:
+                publication = self.reader.begin_merge_inputs()
             source = self._source(
                 selected,
                 allow_closed=allow_closed,
@@ -510,6 +519,11 @@ class NativeWorkWriter:
                 withdrawal_readback=withdrawal_readback,
             )
             if source is None:
+                if publication is not None:
+                    publication.finish()
+                    actual = observe()
+                    if actual.status == "observed":
+                        return actual
                 return NativeWriteResult("held")
             governance, row, facts = source
             if expected_base is not None and governance.revision != expected_base:
@@ -633,6 +647,43 @@ class NativeWorkWriter:
                 else None
             )
             data = parameters if authority_data is None else authority_data
+            if publication is not None:
+                if before.status == "observed":
+                    return before
+                if row.get("state") != "open" or facts.human_decision_clear is not True:
+                    return NativeWriteResult("held")
+                # Protection was established before this source acquisition.
+                # Complete all semantic dependency/follow-up inputs and the
+                # existing closing presentation before the sole Host grant.
+                merge_comments = (
+                    initial_comments
+                    if initial_comments is not None
+                    else self.reader.comments(number)
+                )
+                if not self._depends_clear(
+                    governance,
+                    number,
+                    dependent_source=(row, facts),
+                    observed_comments=merge_comments,
+                ) or not self._required_followups_complete(
+                    governance, number, observed_comments=merge_comments
+                ):
+                    return NativeWriteResult("held")
+                if before_write is None:
+                    return NativeWriteResult("held")
+                boundary = before_write()
+                if boundary.status != "absent":
+                    return boundary
+                if not publication.finish():
+                    return NativeWriteResult("held")
+                if not self.authorize(selected, row, facts, operation, data):
+                    return NativeWriteResult("held")
+                # Native-only fresh observation follows the last opaque owner
+                # callback. Never use an old observation as current authority.
+                unchanged = publication.matches()
+                if unchanged is not True:
+                    return NativeWriteResult("held" if unchanged is False else "unknown")
+                return self._write_once(operation, parameters, observe)
             if not self.authorize(selected, row, facts, operation, data):
                 return NativeWriteResult("held")
             if before.status == "observed":
@@ -693,6 +744,9 @@ class NativeWorkWriter:
                 return NativeWriteResult("unknown")
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
+        finally:
+            if publication is not None:
+                publication.finish()
         return self._write_once(operation, parameters, observe)
 
     def _write_once(
@@ -2754,7 +2808,9 @@ class NativeWorkWriter:
                 initial = observe()
                 if initial.status != "absent":
                     return initial
-                if self.merge_protected is None:
+                if self.merge_protected is None or not self.merge_protected(
+                    selected, intended_tree
+                ):
                     return NativeWriteResult("held")
 
                 def protected_prewrite() -> NativeWriteResult:
@@ -2791,10 +2847,6 @@ class NativeWorkWriter:
                             commit_message=message,
                         )
                     ).allowed:
-                        return NativeWriteResult("held")
-                    if self.merge_protected is None or not self.merge_protected(
-                        selected, intended_tree
-                    ):
                         return NativeWriteResult("held")
                     return NativeWriteResult("absent")
 

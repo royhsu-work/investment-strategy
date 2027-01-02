@@ -113,6 +113,58 @@ def manual_wake(message: str, reader: NativeReader) -> WakeResult:
             return WakeResult(None, "incomplete")
 
 
+class MergeNativeInputs:
+    """Ephemeral native preconditions for one already-protected publication.
+
+    This never supplies a cached observation or semantic authority. The opaque
+    Host sees the complete existing qualified facts and grants once; the
+    native inputs actually used by that qualification must then be observed
+    unchanged without executing another opaque semantic/protection owner.
+    """
+
+    def __init__(self, reader: ConnectorCurrentReader) -> None:
+        self._reader = reader
+        self._values: dict[tuple[str, str], str] = {}
+        self._stable = True
+        self._sealed = False
+
+    def record(self, kind: str, path: str, value: object) -> None:
+        # Existing verified exact Git objects/source identities stay within
+        # their original invocation lifetime, never become mutable evidence.
+        if re.fullmatch(
+            r"/git/(?:commits|trees|blobs)/[0-9a-f]{40}(?:\?recursive=1)?"
+            r"|/compare/[0-9a-f]{40}\.\.[0-9a-f]{40}"
+            r"|/contents/[^?]+\?ref=[0-9a-f]{40}",
+            path,
+        ):
+            return
+        key = (kind, path)
+        encoded = json.dumps(value, sort_keys=True, ensure_ascii=False)
+        prior = self._values.setdefault(key, encoded)
+        if prior != encoded:
+            self._stable = False
+
+    def finish(self) -> bool:
+        if self._reader._merge_inputs is self:
+            self._reader._merge_inputs = None
+        self._sealed = True
+        return self._stable
+
+    def matches(self) -> bool | None:
+        if not self._sealed or not self._stable:
+            return False
+        try:
+            for (kind, path), expected in self._values.items():
+                current = (
+                    self._reader._native(path) if kind == "json" else self._reader.read_text(path)
+                )
+                if json.dumps(current, sort_keys=True, ensure_ascii=False) != expected:
+                    return False
+            return True
+        except (ConnectorReadUnavailable, ValueError, OSError):
+            return None
+
+
 class ConnectorCurrentReader:
     """Acquire raw native facts, with the host's existing GitHub fetch callable.
 
@@ -158,12 +210,20 @@ class ConnectorCurrentReader:
         # A single current Issue qualification owns its raw comment input.
         # It cannot outlive that call or supply the post-authority observation.
         self._current_comments: tuple[int, tuple[Native, ...] | None] | None = None
+        self._merge_inputs: MergeNativeInputs | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
         self._settled_archives: (
             set[HistoricalArchiveBinding | OriginalApplicationBinding] | None
         ) = None
+
+    def begin_merge_inputs(self) -> MergeNativeInputs:
+        if self._merge_inputs is not None:
+            raise ConnectorReadUnavailable("overlapping merge input acquisition")
+        inputs = MergeNativeInputs(self)
+        self._merge_inputs = inputs
+        return inputs
 
     def review_evidence(
         self, issue: Native
@@ -323,9 +383,12 @@ class ConnectorCurrentReader:
             return result
 
         try:
-            return json.loads(content, object_pairs_hook=unique)
+            value = json.loads(content, object_pairs_hook=unique)
         except ValueError as exc:
             raise ConnectorReadUnavailable(url) from exc
+        if self._merge_inputs is not None:
+            self._merge_inputs.record("json", path, value)
+        return value
 
     def read_object(self, path: str) -> Native:
         """Read exact native domain evidence with the same Connector owner."""
@@ -413,7 +476,10 @@ class ConnectorCurrentReader:
         return value
 
     def read_text(self, path: str) -> str:
-        return self._text(self.root + path)
+        value = self._text(self.root + path)
+        if self._merge_inputs is not None:
+            self._merge_inputs.record("text", path, value)
+        return value
 
     def read_source(self, revision: str, path: str) -> str:
         """Exact native source bytes for applicable canonical/config/artifact context."""
