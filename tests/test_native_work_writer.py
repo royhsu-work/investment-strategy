@@ -248,14 +248,14 @@ def test_candidate_native_ref_pr_ready_readback_equivalent_reuse() -> None:
         ).status
         == "observed"
     )
-    assert repo.governance_reads - reads == 1  # one fresh affected source
+    assert repo.governance_reads - reads == 2  # source and final prewrite pin
     assert (
         writer.candidate_pr(
             selected, head=HEAD, base=BASE, title="Candidate", body="Refs #1"
         ).status
         == "observed"
     )
-    assert repo.governance_reads - reads == 2  # one fresh source for each call
+    assert repo.governance_reads - reads == 3  # observed reentry needs only source
     reads = repo.governance_reads
     assert writer.ready_candidate(selected, pr_number=7, head=HEAD, base=BASE).status == "observed"
     assert writer.ready_candidate(selected, pr_number=7, head=HEAD, base=BASE).status == "observed"

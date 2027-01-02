@@ -600,6 +600,20 @@ class NativeWorkWriter:
                 boundary = before_write()
                 if boundary.status != "absent":
                     return boundary
+            # Unlike merge/closure geometry observations, the ref/PR and
+            # candidate-bound evidence observers do not pin default at the
+            # final boundary. The host may have taken time to authorize.
+            if expected_base is not None and operation in (
+                "create_branch",
+                "update_ref",
+                "create_pull_request",
+                "update_pull_request",
+                "mark_pull_request_ready_for_review",
+                "add_comment_to_issue",
+            ):
+                latest_governance = self.reader.governance()
+                if latest_governance != governance or latest_governance.revision != expected_base:
+                    return NativeWriteResult("unknown")
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
         return self._write_once(operation, parameters, observe)
