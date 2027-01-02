@@ -6,8 +6,8 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
     run_normal_wake,
 )
 from investment_strategy.workflow_dispatch import WakeResult
-from tests.test_native_review_current import Host
 from tests.test_native_current_work import blocker
+from tests.test_native_review_current import Host
 
 
 def test_public_wake_reuses_exact_source_and_object_but_not_mutable_facts() -> None:
