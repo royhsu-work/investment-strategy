@@ -150,6 +150,10 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
         ("reordered", True),
         ("body", False),
         ("actor", False),
+        ("actor_null", False),
+        ("actor_missing_login", False),
+        ("deleted", False),
+        ("duplicate", False),
         ("timestamp", False),
         ("association", False),
         ("issue", False),
@@ -190,6 +194,10 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
                 changed["body"] = "Materially changed Human input."
             elif change == "actor":
                 changed["user"] = {"login": "different-user"}
+            elif change == "actor_null":
+                changed["user"] = None
+            elif change == "actor_missing_login":
+                changed["user"] = {}
             elif change == "timestamp":
                 changed["updated_at"] = "2026-01-03T00:00:00Z"
             elif change == "association":
@@ -205,6 +213,10 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
             updated: tuple[Native, ...] = (changed, second)
             if change == "reordered":
                 updated = (second, changed)
+            elif change == "deleted":
+                updated = (second,)
+            elif change == "duplicate":
+                updated = (changed, changed, second)
             elif change == "new_possible_direct":
                 third = dict(blocker(1, 603, "New input of uncertain direct provenance."))
                 third.pop("performed_via_github_app")
@@ -238,3 +250,76 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
         else:
             assert result.status in ("held", "unknown"), (change, result)
             assert not host.calls, change
+
+
+def test_review_boundary_leaves_stable_ambiguous_history_to_semantic_authority() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+
+    failures = []
+    for ambiguity, authorized in (
+        ("null_user", True),
+        ("missing_login", True),
+        ("empty_app_slug", True),
+        ("missing_app", True),
+        ("missing_app", False),
+    ):
+        host = RealGitDelivery()
+        reader = host.reader()
+        old = dict(blocker(1, 601, "Historical input predating the relied-upon evidence."))
+        old.update(
+            created_at="2025-12-01T00:00:00Z",
+            updated_at="2025-12-01T00:00:00Z",
+            performed_via_github_app=None,
+        )
+        if ambiguity == "null_user":
+            old["user"] = None
+        elif ambiguity == "missing_login":
+            old["user"] = {}
+        elif ambiguity == "empty_app_slug":
+            old["performed_via_github_app"] = {"slug": "", "id": 99}
+        else:
+            old.pop("performed_via_github_app")
+        host.declarations[1] = (old,)
+        selected = manual_wake("wake", reader).selected
+        assert selected and selected.skill == "openspec-review"
+        assert selected.base and selected.head and selected.pr_number
+        called: list[bool] = []
+
+        def authorize(
+            *args: object,
+            reader: ConnectorCurrentReader = reader,
+            old: Native = old,
+            called: list[bool] = called,
+            authorized: bool = authorized,
+        ) -> bool:
+            # This host explicitly observes/dispositions the exact old input.
+            # An unresolved source has no authority solely from being stable.
+            assert reader.comments(1) == (old,)
+            called.append(True)
+            return authorized
+
+        report = ReviewSource(
+            0,
+            "Independent current assessment of post-2025 evidence",
+            "author",
+            "reviewer",
+            1,
+            selected.pr_number,
+            "candidate",
+            selected.base,
+            selected.head,
+            "semantic",
+            "PASS",
+        )
+        result = persist_review(
+            NativeWorkWriter(reader, host.execute, authorize),
+            selected,
+            report,
+            author_source="author",
+            reviewer_source="reviewer",
+        )
+        expected = "observed" if authorized else "held"
+        expected_writes = 1 if authorized else 0
+        if (result.status, len(host.calls), called) != (expected, expected_writes, [True]):
+            failures.append((ambiguity, authorized, result.status, len(host.calls), called))
+    assert not failures, failures
