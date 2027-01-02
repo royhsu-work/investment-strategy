@@ -155,6 +155,10 @@ class ConnectorCurrentReader:
         self.root = f"https://api.github.com/repos/{repository}"
         self.errors: list[tuple[str, Native]] = []
         self.gate_proofs: ExactGateProofs | None = None
+        self._same_meanings: set[tuple[str, str, str]] | None = None
+        # A single current Issue qualification owns its raw comment input.
+        # It cannot outlive that call or supply the post-authority observation.
+        self._current_comments: tuple[int, tuple[Native, ...] | None] | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
@@ -175,11 +179,25 @@ class ConnectorCurrentReader:
             return
         self._objects, self._sources = {}, {}
         self.gate_proofs = ExactGateProofs()
+        self._same_meanings = set()
         try:
             yield
         finally:
             self._objects = self._sources = None
             self.gate_proofs = None
+            self._same_meanings = None
+
+    def same_meaning(self, old: str, new: str, change: str) -> bool:
+        """Reuse exact positive material proof, not a mutable review carrier."""
+        from investment_strategy.native_review_work import _same_meaning
+
+        key = (old, new, change)
+        if self._same_meanings is not None and key in self._same_meanings:
+            return True
+        valid = _same_meaning(self, old, new, change)
+        if valid and self._same_meanings is not None:
+            self._same_meanings.add(key)
+        return valid
 
     @contextmanager
     def immutable_reads(self) -> Iterator[None]:
@@ -450,8 +468,15 @@ class ConnectorCurrentReader:
         governance: CurrentGovernance | None = None,
         live_review: bool = True,
     ) -> CurrentEvidence:
+        number = issue.get("number")
+        if type(number) is not int or number <= 0:
+            return CurrentEvidence(None, None, None, affected_resource_clear=None)
+        previous_comments = self._current_comments
+        self._current_comments = (number, None)
         try:
-            # Only the native reader may supply a current native observation.
+            # The host and native question/declaration consumers share the
+            # exact current input acquired by this qualification, never the
+            # snapshot from a prior decision boundary.
             facts = replace(self._qualify(issue, self), observed_comments=None)
             if facts.scope_qualified is not True:
                 return facts
@@ -462,9 +487,6 @@ class ConnectorCurrentReader:
 
             gov = (governance or self.governance()) if facts.change is not None else None
             facts = qualify_current_native_target(self, issue, facts, gov=gov)
-            number = issue.get("number")
-            if type(number) is not int:
-                raise ConnectorReadUnavailable("issue identity")
             # Actual native observations must qualify the affected target for
             # both selection and later writes. A formerly selected PR can
             # move or become unobservable before a write, even when a trusted
@@ -553,6 +575,8 @@ class ConnectorCurrentReader:
             return facts
         except ConnectorReadUnavailable:
             return CurrentEvidence(None, None, None, affected_resource_clear=None)
+        finally:
+            self._current_comments = previous_comments
 
     def dependency_outcome(
         self,
@@ -638,7 +662,13 @@ class ConnectorCurrentReader:
             return None
 
     def comments(self, number: int) -> tuple[Native, ...]:
-        return self._paged(f"/issues/{number}/comments?", "id")
+        current = self._current_comments
+        if current is not None and current[0] == number and current[1] is not None:
+            return current[1]
+        observed = self._paged(f"/issues/{number}/comments?", "id")
+        if current is not None and current[0] == number:
+            self._current_comments = (number, observed)
+        return observed
 
     def load_skill(self, revision: str, role: str, skill: str) -> tuple[str, str]:
         # The same original selection is kept; a moved governance pin means

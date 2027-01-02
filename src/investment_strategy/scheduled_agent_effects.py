@@ -372,7 +372,7 @@ class NativeWorkWriter:
         allow_closed: bool = False,
         activation_after: str | None = None,
         withdrawal_readback: RejectedCandidate | None = None,
-        live_review: bool = False,
+        live_review: bool = True,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
         governance = self.reader.governance()
         number = selected.issue_number
@@ -508,12 +508,6 @@ class NativeWorkWriter:
                 allow_closed=allow_closed,
                 activation_after=activation_after,
                 withdrawal_readback=withdrawal_readback,
-                live_review=expected_candidate
-                or operation
-                in (
-                    "mark_pull_request_ready_for_review",
-                    "merge_pull_request",
-                ),
             )
             if source is None:
                 return NativeWriteResult("held")
@@ -659,6 +653,25 @@ class NativeWorkWriter:
             )
             if latest.status != "absent":
                 return latest
+            if (
+                expected_candidate
+                and operation != "merge_pull_request"
+                and (
+                    selected.pr_number is None
+                    or selected.head is None
+                    or selected.base is None
+                    or selected.ref is None
+                    or self._branch_head(selected.ref) != selected.head
+                    or not self._candidate_pr_target(
+                        selected,
+                        self.reader.read_object(f"/pulls/{selected.pr_number}"),
+                        selected.head,
+                        selected.base,
+                        governance,
+                    )
+                )
+            ):
+                return NativeWriteResult("unknown")
             if not dependency_command or followup_relation:
                 if comments is None and (consequential or human_before is not None):
                     comments = self.reader.comments(number)
@@ -1357,7 +1370,7 @@ class NativeWorkWriter:
             or current not in (None, selected.head)
         ):
             return False
-        source = self._source(selected)
+        source = self._source(selected, live_review=False)
         if source is None:
             return False
         facts = source[2]

@@ -6,7 +6,7 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
     manual_wake,
     run_normal_wake,
 )
-from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WakeResult
+from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WakeResult, WorkSelection
 from tests.test_native_current_work import blocker
 from tests.test_native_delivery_current import RealGitDelivery
 from tests.test_native_review_current import Host
@@ -490,7 +490,7 @@ def test_exact_gate_proof_does_not_skip_new_attempt_or_job_identity() -> None:
                 if path.startswith("/actions/workflows/"):
                     actual["workflow_runs"][0]["run_attempt"] = 2
                 if "/attempts/2" in path:
-                    if "jobs?" in path:
+                    if "/jobs" in path:
                         actual["jobs"][0]["run_attempt"] = 2
                         actual["jobs"][0]["id"] += 100
                     else:
@@ -533,3 +533,80 @@ def test_exact_gate_proof_does_not_skip_new_attempt_or_job_identity() -> None:
         assert strict is None
         assert host.native_reads.count(host.root + "/actions/jobs/191/logs") == 1
         assert host.native_reads.count(host.root + "/actions/jobs/201/logs") == 1
+
+
+def test_ready_authorizer_retains_complete_review_and_fresh_gate_projection() -> None:
+    from tests.test_native_review_current import _current_review_host
+
+    for changed in ("unchanged", "pending-attempt", "review-removed"):
+        host, _ = _current_review_host()
+        host.calls.clear()  # Native fixture setup, not this request.
+        host.draft = True
+        observed: list[CurrentEvidence] = []
+        outcomes: list[str] = []
+
+        def authorize(
+            selected: WorkSelection,
+            row: Native,
+            facts: CurrentEvidence,
+            operation: str,
+            data: Native,
+            *,
+            host: Host = host,
+            observed: list[CurrentEvidence] = observed,
+        ) -> bool:
+            assert selected.skill == "implementation" and row["number"] == 1
+            assert operation == "mark_pull_request_ready_for_review"
+            assert data["head"] == host.head
+            observed.append(facts)
+            return (
+                facts.semantic_review_pass is True
+                and facts.independent_review_pass is True
+                and facts.exact_checks_pass is True
+            )
+
+        def perform(
+            wake: WakeResult,
+            writer: NativeWorkWriter,
+            *,
+            changed: str = changed,
+            host: Host = host,
+            outcomes: list[str] = outcomes,
+        ) -> None:
+            assert wake.selected and wake.selected.skill == "implementation"
+            if changed == "pending-attempt":
+                host.quality = "pending"
+            elif changed == "review-removed":
+                removed = host.reviews[-1].comment_id
+                host.declarations[1] = tuple(
+                    comment for comment in host.comments(1) if comment["id"] != removed
+                )
+            outcomes.append(
+                writer.ready_candidate(
+                    wake.selected, pr_number=503, head=host.head, base=host.base
+                ).status
+            )
+
+        run_normal_wake(
+            "wake",
+            source_revision=host.base,
+            get=host.get,
+            execute=host.execute,
+            qualify=host.assess,
+            idle_policy=lambda _: False,
+            authorize=authorize,
+            perform=perform,
+            review_sources=host.source,
+        )
+        assert len(observed) == len(outcomes) == 1
+        facts = observed[0]
+        assert facts.semantic_review_pass is True and facts.review_context is not None
+        if changed == "unchanged":
+            assert facts.independent_review_pass is True and facts.exact_checks_pass is True
+            assert outcomes == ["observed"] and len(host.calls) == 1
+        elif changed == "pending-attempt":
+            assert facts.exact_checks_pass is None and facts.verification_pending is True
+            assert outcomes == ["held"] and not host.calls
+        else:
+            assert facts.independent_review_pass is False
+            assert outcomes == ["held"] and not host.calls
