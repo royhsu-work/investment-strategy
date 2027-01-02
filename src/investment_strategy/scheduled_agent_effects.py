@@ -782,20 +782,12 @@ class NativeWorkWriter:
                 return before
             if row.get("state") != "open":
                 return NativeWriteResult("held")
-            post_source = None
-            typed = isinstance(self.authorize, EffectAuthorizer)
-            candidate_content = (
-                typed and EffectAuthorizer.scope(selected, operation, data) == "candidate-content"
-            )
-            if typed and (consequential or candidate_content):
-                post_source = self._source(selected, candidate_content=candidate_content)
-                if post_source is None or post_source[0] != governance:
-                    return NativeWriteResult("held")
-                current = post_source[2]
-                # A new/current gate disposition or independent assessment
-                # cannot silently become the evidence authorized previously.
-                if any(
-                    getattr(current, field) != getattr(facts, field)
+
+            def same_authorized_gate(current: CurrentEvidence) -> bool:
+                # A fresh gate association or owner disposition is not an
+                # authorization grant for a different evidence projection.
+                return current.human_decision_clear is True and all(
+                    getattr(current, field) == getattr(facts, field)
                     for field in (
                         "semantic_review_pass",
                         "independent_review_pass",
@@ -808,7 +800,18 @@ class NativeWorkWriter:
                         "validation_diagnostics",
                         "review_context",
                     )
-                ):
+                )
+
+            post_source = None
+            typed = isinstance(self.authorize, EffectAuthorizer)
+            candidate_content = (
+                typed and EffectAuthorizer.scope(selected, operation, data) == "candidate-content"
+            )
+            if typed and (consequential or candidate_content):
+                post_source = self._source(selected, candidate_content=candidate_content)
+                if post_source is None or post_source[0] != governance:
+                    return NativeWriteResult("held")
+                if not same_authorized_gate(post_source[2]):
                     return NativeWriteResult("held")
             if typed:
                 current_row = (
@@ -882,6 +885,38 @@ class NativeWorkWriter:
                 boundary = before_write()
                 if boundary.status != "absent":
                     return boundary
+                if typed and consequential:
+                    # Protection is an external authority callback, not a
+                    # guarantee that CI, review or Human authority stayed
+                    # unchanged while it ran. Reuse positive exact proof only
+                    # after freshly requalifying applicability.
+                    final_source = self._source(selected)
+                    if (
+                        final_source is None
+                        or final_source[0] != governance
+                        or not same_authorized_gate(final_source[2])
+                        or final_source[1].get("state") != "open"
+                        or final_source[1].get("body") != row.get("body")
+                    ):
+                        return NativeWriteResult("held")
+                    final_comments = final_source[2].observed_comments
+                    if (
+                        final_comments is None
+                        or human_before is not None
+                        and possible_human_input(final_comments) != human_before
+                        or not self._depends_clear(
+                            governance, number, observed_comments=final_comments
+                        )
+                        or not self._required_followups_complete(
+                            governance, number, observed_comments=final_comments
+                        )
+                    ):
+                        return NativeWriteResult("held")
+                    final = (
+                        observe_source(final_source) if observe_source is not None else observe()
+                    )
+                    if final.status != "absent":
+                        return final
             if (expected_base is not None or isinstance(self.authorize, EffectAuthorizer)) and (
                 self.reader.governance() != governance
             ):
