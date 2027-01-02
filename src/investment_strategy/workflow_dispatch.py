@@ -1168,15 +1168,26 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
                             and decision.reference in cast(str, row["body"]).splitlines()
                         )
 
-    candidates: list[tuple[int, datetime, int, WorkSelection]] = []
-    for number, facts in open_facts.items():
+    # All admission, competition, declarations, target-state contradictions
+    # and follow-up obligations have been observed before ranking. An
+    # outcome for a less-preferred Work cannot alter the first eligible
+    # selection. Qualify its dependent-specific outcome only if needed.
+    ordered = sorted(
+        open_facts,
+        key=lambda number: (
+            0 if open_facts[number].change is not None else 1 if number in prerequisite_ids else 2,
+            created_at[number],
+            number,
+        ),
+    )
+    for number in ordered:
+        facts = open_facts[number]
         dependencies = declarations.get(number)
         if (
             dependencies is None
             or number in held_followups
             or number in blocked_sources
             and number not in pending_followups
-            or not all(satisfied(number, target) for target in dependencies)
             or facts.human_decision_clear is not True
             or facts.affected_resource_clear is not True
             or facts.source is None
@@ -1188,7 +1199,7 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             if number in pending_followups or number in retiring
             else _needed_skill(facts)
         )
-        if needed is None:
+        if needed is None or not all(satisfied(number, target) for target in dependencies):
             continue
         role, skill = needed
         selected = WorkSelection(
@@ -1204,19 +1215,13 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             facts.base,
             facts.ref,
         )
-        priority = 0 if facts.change is not None else 1 if number in prerequisite_ids else 2
-        candidates.append((priority, created_at[number], number, selected))
-    if not candidates:
-        if open_facts:
-            return WakeResult(None, "blocked")
         return WakeResult(
-            None, "idle" if governance.idle_allowed else "no-work", governance.revision
+            selected,
+            "selected",
+            validation_diagnostics=facts.validation_diagnostics,
+            review_context=facts.review_context,
+            candidate_refusal=facts.candidate_refusal,
         )
-    _, _, number, selected = min(candidates, key=lambda candidate: candidate[:3])
-    return WakeResult(
-        selected,
-        "selected",
-        validation_diagnostics=open_facts[number].validation_diagnostics,
-        review_context=open_facts[number].review_context,
-        candidate_refusal=open_facts[number].candidate_refusal,
-    )
+    if open_facts:
+        return WakeResult(None, "blocked")
+    return WakeResult(None, "idle" if governance.idle_allowed else "no-work", governance.revision)
