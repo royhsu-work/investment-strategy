@@ -390,13 +390,12 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         bound = lead.activate(before=str(host.rows[0]["body"]), change="candidate")
         assert bound
         edits = tuple(NativeFileEdit(p, None, c) for p, c in proposal.items())
-        missing_path = "openspec/changes/candidate/proposal.md"
         writes = len(host.calls)
         incomplete = LeadWork(writer, bound).persist_candidate(
             parent=initial,
             tree=proposal_tree,
-            files=tuple(edit for edit in edits if edit.path != missing_path),
-            message="Incomplete proposal",
+            files=(),
+            message="No authoring content",
             title="Observation",
             body="Refs #1",
         )
