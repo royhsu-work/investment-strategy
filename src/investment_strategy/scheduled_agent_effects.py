@@ -1918,21 +1918,35 @@ class NativeWorkWriter:
         if branch is None or selected.pr_number not in (None, pr_number):
             return NativeWriteResult("held")
 
-        governance = self._read_governance()
-        if governance is None:
+        try:
+            source = self._source(selected)
+        except ConnectorReadUnavailable:
             return NativeWriteResult("unknown")
+        if source is None:
+            return NativeWriteResult("held")
+        governance = source.governance
 
-        def observe() -> NativeWriteResult:
-            pr = self.reader.read_object(f"/pulls/{pr_number}")
+        def from_pr(pr: Native, ref_sha: str | None) -> NativeWriteResult:
             if (
                 pr.get("number") != pr_number
-                or self._branch_head(branch) != head
+                or ref_sha != head
                 or not self._candidate_pr_target(selected, pr, head, base, governance)
             ):
                 return NativeWriteResult("unknown")
             if pr.get("draft") is False:
                 return NativeWriteResult("observed", pr_number)
             return NativeWriteResult("absent" if pr.get("draft") is True else "unknown")
+
+        def observe() -> NativeWriteResult:
+            return from_pr(
+                self.reader.read_object(f"/pulls/{pr_number}"), self._branch_head(branch)
+            )
+
+        def observe_source(current: _AffectedObservation) -> NativeWriteResult:
+            facts = current.facts
+            if facts.native_pr is None:
+                return observe()
+            return from_pr(facts.native_pr, facts.native_ref_sha)
 
         return self._perform(
             selected,
@@ -1941,6 +1955,8 @@ class NativeWorkWriter:
             observe,
             authority_data={"pr_number": pr_number, "head": head, "base": base},
             expected_base=base,
+            observed_source=source,
+            observe_source=observe_source,
         )
 
     def update_issue_body(
@@ -2646,15 +2662,18 @@ class NativeWorkWriter:
         ):
             return NativeWriteResult("held")
 
-        governance = self._read_governance()
-        if governance is None:
+        try:
+            source = self._source(selected)
+        except ConnectorReadUnavailable:
             return NativeWriteResult("unknown")
+        if source is None:
+            return NativeWriteResult("held")
+        governance = source.governance
 
-        def observe() -> NativeWriteResult:
-            pr = self.reader.read_object(f"/pulls/{pr_number}")
+        def from_pr(pr: Native, ref_sha: str | None) -> NativeWriteResult:
             if (
                 pr.get("number") != pr_number
-                or self._branch_head(branch) != head
+                or ref_sha != head
                 or not self._candidate_pr_target(selected, pr, head, base, governance)
             ):
                 return NativeWriteResult("unknown")
@@ -2664,6 +2683,17 @@ class NativeWorkWriter:
             return NativeWriteResult(
                 "absent" if actual == (before_title, before_body) else "unknown"
             )
+
+        def observe() -> NativeWriteResult:
+            return from_pr(
+                self.reader.read_object(f"/pulls/{pr_number}"), self._branch_head(branch)
+            )
+
+        def observe_source(current: _AffectedObservation) -> NativeWriteResult:
+            facts = current.facts
+            if facts.native_pr is None:
+                return observe()
+            return from_pr(facts.native_pr, facts.native_ref_sha)
 
         params = {
             "repository_full_name": selected.repository,
@@ -2684,6 +2714,8 @@ class NativeWorkWriter:
                 "expected_body": before_body,
             },
             expected_base=base,
+            observed_source=source,
+            observe_source=observe_source,
         )
 
     def merge_candidate(self, selected: WorkSelection, *, intended_tree: str) -> NativeWriteResult:
