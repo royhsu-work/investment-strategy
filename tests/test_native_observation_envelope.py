@@ -113,3 +113,40 @@ def test_equal_exact_native_blob_is_one_source_acquisition_not_path_cache() -> N
         right = reader.read_source(host.head, path)
         assert left == right
         assert sum(url.endswith("/" + path) for url in host.native_reads) == 1
+
+
+def test_ready_rechecks_gate_when_opaque_authorizer_changes_current_attempt() -> None:
+    host, _ = _current_review_host()
+    host.draft = True
+    host.calls.clear()
+    outcomes: list[str] = []
+
+    def authorize(
+        selected: WorkSelection, row: Native, facts: CurrentEvidence, operation: str, data: Native
+    ) -> bool:
+        assert selected.skill == "implementation" and row["number"] == 1
+        assert operation == "mark_pull_request_ready_for_review" and facts.exact_checks_pass is True
+        # The previous complete PASS is not current after this opaque callback.
+        host.quality = "pending"
+        return True
+
+    def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected
+        outcomes.append(
+            writer.ready_candidate(
+                wake.selected, pr_number=503, head=host.head, base=host.base
+            ).status
+        )
+
+    run_normal_wake(
+        "wake",
+        source_revision=host.base,
+        get=host.get,
+        execute=host.execute,
+        qualify=host.assess,
+        idle_policy=lambda _: False,
+        authorize=authorize,
+        perform=perform,
+        review_sources=host.source,
+    )
+    assert outcomes == ["held"] and not host.calls
