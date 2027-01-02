@@ -602,7 +602,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase(
     assert bound and bound.issue_number == 1 and bound.change == "candidate"
     lead = LeadWork(writer, bound)
 
-    def persist_stage(index: int, lead: LeadWork) -> None:
+    def persist_stage(index: int, lead: LeadWork, *, expected_pinned_reads: int) -> None:
         before, target = revisions[index : index + 2]
         files = tuple(NativeFileEdit(p, None, c) for p, c in groups[index].items())
         if partial and index == 1:
@@ -628,10 +628,11 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase(
             title="Candidate",
             body="Refs #1",
         )
-        # All mutable boundary checks remain independent; only exact pinned
-        # source is reusable within this single public save/link operation.
+        # A direct public save owns its exact read scope; a save reached from
+        # the already-pinned outer wake reuses that exact source observation.
+        # All mutable boundary checks remain independent.
         save_reads = native_reads[reads_before_save:]
-        assert sum(url.endswith("/AGENTS.md") for url in save_reads) == 1
+        assert sum(url.endswith("/AGENTS.md") for url in save_reads) == expected_pinned_reads
         assert host.branch == target["sha"]
         if index < len(groups) - 1:
             assert result.status == "observed" and result.identity == target["sha"]
@@ -639,7 +640,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase(
         else:
             assert result.status == "absent" and host.pr is None
 
-    persist_stage(0, lead)
+    persist_stage(0, lead, expected_pinned_reads=1)
     if partial:
         performed = 0
 
@@ -649,9 +650,9 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase(
             resumed = wake.selected
             assert resumed and resumed.head == revisions[1]["sha"] and resumed.issue_number == 1
             current_lead = LeadWork(current_writer, resumed)
-            persist_stage(1, current_lead)
+            persist_stage(1, current_lead, expected_pinned_reads=0)
             # No second chooser, no new writer, no new selected responsibility.
-            persist_stage(2, current_lead)
+            persist_stage(2, current_lead, expected_pinned_reads=0)
 
         reads_before = len(native_reads)
         run_normal_wake(
@@ -668,7 +669,9 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase(
             perform=continue_authoring,
         )
         assert performed == 1
-        assert sum("/issues?state=open" in url for url in native_reads[reads_before:]) == 1
+        wake_reads = native_reads[reads_before:]
+        assert sum(url.endswith("/AGENTS.md") for url in wake_reads) == 1
+        assert sum("/issues?state=open" in url for url in wake_reads) == 1
     resumed = manual_wake("manual", reader).selected
     assert resumed and resumed.issue_number == 1 and resumed.head == head_sha
     assert (
