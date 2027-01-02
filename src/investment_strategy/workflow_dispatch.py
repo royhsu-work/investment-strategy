@@ -997,8 +997,8 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
     for number, row in indexed.items():
         if row.get("state") != "open":
             continue
-        observation = reader.observe_work(row, governance)
-        facts = observation.facts
+        work_observation = reader.observe_work(row, governance)
+        facts = work_observation.facts
         if facts.scope_qualified is False:
             continue
         open_facts[number] = facts
@@ -1006,7 +1006,9 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             continue
         try:
             comments = (
-                reader.comments(number) if observation.comments is None else observation.comments
+                reader.comments(number)
+                if work_observation.comments is None
+                else work_observation.comments
             )
             if (
                 facts.change is not None
