@@ -3,10 +3,12 @@
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 from investment_strategy.scheduled_agent_work_mode_wake import (
     ConnectorCurrentReader,
+    manual_wake,
     run_normal_wake,
 )
 from investment_strategy.workflow_dispatch import WakeResult
 from tests.test_native_current_work import blocker
+from tests.test_native_delivery_current import RealGitDelivery
 from tests.test_native_review_current import Host
 
 
@@ -53,3 +55,87 @@ def test_public_wake_reuses_exact_source_and_object_but_not_mutable_facts() -> N
     assert [host.native_reads.count(url) for url in (source_url, object_url)] == [
         count + 1 for count in counts
     ]
+
+
+def test_candidate_creation_does_not_cross_a_default_move_during_authorization() -> None:
+    from dataclasses import replace
+
+    from investment_strategy.scheduled_agent_effects import NativeWorkWriter
+    from tests.test_native_work_writer import BASE, HEAD, CandidateRepository
+
+    repo = CandidateRepository()
+    selected = manual_wake("wake", repo).selected
+    assert selected
+    repo.branch = HEAD
+
+    def authorize(*args: object) -> bool:
+        repo.gov = replace(repo.gov, revision="f" * 40)
+        return True
+
+    writer = NativeWorkWriter(repo, repo.execute, authorize)
+    result = writer.candidate_pr(selected, head=HEAD, base=BASE, title="New", body="Refs #1")
+    assert result.status in ("unknown", "held")
+    assert repo.pr is None and not repo.calls
+
+
+def test_new_direct_human_input_during_review_authorization_holds_effect() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+    from investment_strategy.scheduled_agent_effects import NativeWorkWriter
+    from tests.test_native_current_work import blocker
+
+    host = RealGitDelivery()
+    reader = host.reader()
+    selected = manual_wake("wake", reader).selected
+    assert selected and selected.skill == "openspec-review"
+    assert selected.head and selected.base and selected.pr_number
+
+    def authorize(*args: object) -> bool:
+        human = dict(
+            blocker(1, 601, "Please reconsider the approved scope before persisting PASS.")
+        )
+        human["performed_via_github_app"] = None
+        host.declarations[1] = (*host.comments(1), human)
+        return True
+
+    review = ReviewSource(
+        0,
+        "Reviewed current proposal",
+        "author",
+        "reviewer",
+        1,
+        selected.pr_number,
+        "candidate",
+        selected.base,
+        selected.head,
+        "semantic",
+        "PASS",
+    )
+    result = persist_review(
+        NativeWorkWriter(reader, host.execute, authorize),
+        selected,
+        review,
+        author_source="author",
+        reviewer_source="reviewer",
+    )
+    assert result.status in ("unknown", "held")
+    assert not host.calls
+
+
+def test_existing_writer_fault_boundary_returns_unknown_without_writes() -> None:
+    from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
+    from tests.test_native_work_writer import BASE, HEAD, CandidateRepository
+
+    for error in (OSError, ValueError):
+        repo = CandidateRepository()
+        selected = manual_wake("wake", repo).selected
+        assert selected
+        repo.branch = HEAD
+
+        def failure(*args: object, error: type[Exception] = error) -> None:
+            raise error("Temporary or malformed evidence")
+
+        repo.evidence = failure  # type: ignore[method-assign, assignment]
+        result = NativeWorkWriter(repo, repo.execute, lambda *_: True).candidate_pr(
+            selected, head=HEAD, base=BASE, title="New", body="Refs #1"
+        )
+        assert result.status == "unknown" and not repo.calls
