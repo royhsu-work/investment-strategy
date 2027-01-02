@@ -343,3 +343,59 @@ def test_review_boundary_leaves_stable_ambiguous_history_to_semantic_authority()
         if (result.status, len(host.calls), called) != (expected, expected_writes, [True]):
             failures.append((ambiguity, authorized, result.status, len(host.calls), called))
     assert not failures, failures
+
+
+def test_selector_reuses_current_comments_and_pinned_governance() -> None:
+    host = Host()
+    result = manual_wake("wake", host.reader())
+    assert result.selected and result.selected.skill == "openspec-review"
+    assert host.native_reads.count(host.root + "/issues/1/comments?per_page=100&page=1") == 1
+    assert host.native_reads.count(host.root + "/issues/2/comments?per_page=100&page=1") == 1
+    # Initial pin and final skill pin remain independent.
+    assert host.native_reads.count(host.root + "/git/ref/heads/main") == 2
+
+
+def test_writer_consumes_current_comments_without_reconstructing_gate_log() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+
+    host = Host()
+    report = ReviewSource(
+        0,
+        "Reviewed current proposal",
+        "author",
+        "reviewer",
+        1,
+        503,
+        "candidate",
+        host.base,
+        host.head,
+        "semantic",
+        "PASS",
+    )
+    strict_log = host.root + "/actions/jobs/91/logs"
+    strict_run = host.root + "/actions/runs/90/attempts/1"
+    outcomes = []
+
+    def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected
+        outcomes.append(
+            persist_review(
+                writer, wake.selected, report, author_source="author", reviewer_source="reviewer"
+            ).status
+        )
+
+    run_normal_wake(
+        "wake",
+        source_revision=host.base,
+        get=host.get,
+        execute=host.execute,
+        qualify=host.assess,
+        idle_policy=lambda _: False,
+        authorize=lambda *_: True,
+        perform=perform,
+        review_sources=host.source,
+    )
+    assert outcomes == ["observed"] and len(host.calls) == 1
+    assert host.native_reads.count(strict_log) == 1
+    # The applicable run is freshly observed; prior log is not routing authority.
+    assert host.native_reads.count(strict_run) >= 2
