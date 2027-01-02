@@ -75,3 +75,41 @@ def test_held_current_attempt_cannot_inherit_prior_valid_inventory() -> None:
     assert outcomes == ["held"] and not host.calls
     assert len(observations) == 1 and observations[0].verification_pending is True
     assert sum("/actions/runs?" in url for url in host.native_reads) >= 2
+
+
+def test_selected_work_does_not_invoke_unrelated_idle_policy() -> None:
+    host, _ = _current_review_host()
+    called: list[str] = []
+
+    def idle(source: str) -> bool:
+        called.append(source)
+        return False
+
+    run_normal_wake(
+        "wake",
+        source_revision=host.base,
+        get=host.get,
+        execute=host.execute,
+        qualify=host.assess,
+        idle_policy=idle,
+        authorize=lambda *_: True,
+        perform=lambda _wake, _writer: None,
+        review_sources=host.source,
+    )
+    assert not called
+
+
+def test_equal_exact_native_blob_is_one_source_acquisition_not_path_cache() -> None:
+    host, _ = _current_review_host()
+    reader = host.reader()
+    path = ".github/workflows/quality.yml"
+    with reader.exact_reads():
+        for revision in (host.base, host.head):
+            commit = reader.read_object(f"/git/commits/{revision}")
+            tree = commit["tree"]
+            assert isinstance(tree, dict)
+            reader.read_object(f"/git/trees/{tree['sha']}?recursive=1")
+        left = reader.read_source(host.base, path)
+        right = reader.read_source(host.head, path)
+        assert left == right
+        assert sum(url.endswith("/" + path) for url in host.native_reads) == 1
