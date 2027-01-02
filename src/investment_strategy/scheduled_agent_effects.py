@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 from typing import Literal, Protocol, cast
 from urllib.parse import quote
 
+from investment_strategy.human_authority import DecisionComment, decision_comment_from_raw
 from investment_strategy.native_closing_preflight import (
     MergePresentationInput,
     MergeStrategy,
@@ -568,14 +569,30 @@ class NativeWorkWriter:
                 operation == "update_issue" and parameters.get("state") == "closed"
             )
 
-            def possible_human_input(comments: tuple[Native, ...]) -> tuple[Native, ...]:
-                # Raw direct or unavailable app provenance is not authority.
-                # A changed input during the host decision needs fresh disposition.
-                return tuple(
-                    comment
-                    for comment in comments
-                    if comment.get("performed_via_github_app") is None
-                )
+            def possible_human_input(
+                comments: tuple[Native, ...],
+            ) -> tuple[tuple[DecisionComment, object, object], ...]:
+                # Bind the existing semantic identity and raw source association,
+                # not reactions/profile/transport metadata. This is not authority.
+                observed = []
+                for comment in comments:
+                    app = comment.get("performed_via_github_app")
+                    if app is not None:
+                        if not (
+                            isinstance(app, Mapping)
+                            and isinstance(app.get("slug"), str)
+                            and app["slug"]
+                        ):
+                            raise ValueError("unavailable comment app provenance")
+                        continue
+                    observed.append(
+                        (
+                            decision_comment_from_raw(comment),
+                            comment.get("issue_url"),
+                            comment.get("author_association"),
+                        )
+                    )
+                return tuple(sorted(observed, key=lambda item: item[0].id))
 
             human_before = (
                 possible_human_input(self.reader.comments(number))

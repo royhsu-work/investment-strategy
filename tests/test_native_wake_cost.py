@@ -149,6 +149,8 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
         ("profile", True),
         ("reordered", True),
         ("body", False),
+        ("actor", False),
+        ("timestamp", False),
         ("association", False),
         ("issue", False),
         ("missing_provenance", False),
@@ -186,6 +188,10 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
                 changed["user"] = {"login": "royhsu-work", "avatar_url": "new"}
             elif change == "body":
                 changed["body"] = "Materially changed Human input."
+            elif change == "actor":
+                changed["user"] = {"login": "different-user"}
+            elif change == "timestamp":
+                changed["updated_at"] = "2026-01-03T00:00:00Z"
             elif change == "association":
                 changed["author_association"] = "MEMBER"
             elif change == "issue":
