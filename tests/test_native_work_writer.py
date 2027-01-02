@@ -150,6 +150,41 @@ class CandidateRepository(NativeRepository):
         self.governance_reads += 1
         return super().governance()
 
+    def evidence(
+        self,
+        issue: Mapping[str, object],
+        *,
+        governance: CurrentGovernance | None = None,
+        live_review: bool = True,
+    ) -> CurrentEvidence:
+        facts = super().evidence(issue, governance=governance, live_review=live_review)
+        if issue["number"] != 1 or facts.change != "candidate":
+            return facts
+        # This service double represents the qualified native-reader seam.
+        # Return the actual current target, not the stale pre-write fixture.
+        if self.pr is not None:
+            if type(self.pr["merged"]) is not bool:
+                return replace(facts, affected_resource_clear=None)
+            return replace(
+                facts,
+                pr_number=7,
+                native_pr=dict(self.pr),
+                head=self.branch,
+                base=(governance or self.gov).revision,
+                ref="agent/candidate",
+                native_ref_sha=self.branch,
+                merged=self.pr["merged"],
+            )
+        return replace(
+            facts,
+            native_pr=None,
+            pr_number=None,
+            head=self.branch,
+            base=(governance or self.gov).revision if self.branch else None,
+            ref="agent/candidate" if self.branch else None,
+            native_ref_sha=self.branch,
+        )
+
     def read_object(self, path: str) -> Mapping[str, object]:
         if path == f"/git/commits/{HEAD}":
             return {"sha": HEAD, "tree": {"sha": TREE}, "parents": [{"sha": self.head_parent}]}
@@ -248,18 +283,18 @@ def test_candidate_native_ref_pr_ready_readback_equivalent_reuse() -> None:
         ).status
         == "observed"
     )
-    assert repo.governance_reads - reads == 3  # outer pin + fresh source + prewrite pin
+    assert repo.governance_reads - reads == 2  # one fresh source + prewrite pin
     assert (
         writer.candidate_pr(
             selected, head=HEAD, base=BASE, title="Candidate", body="Refs #1"
         ).status
         == "observed"
     )
-    assert repo.governance_reads - reads == 5  # no additional prewrite pin for readback
+    assert repo.governance_reads - reads == 3  # readback acquires its own single source
     reads = repo.governance_reads
     assert writer.ready_candidate(selected, pr_number=7, head=HEAD, base=BASE).status == "observed"
     assert writer.ready_candidate(selected, pr_number=7, head=HEAD, base=BASE).status == "observed"
-    assert repo.governance_reads - reads == 5  # no additional prewrite pin for readback
+    assert repo.governance_reads - reads == 3  # readback acquires its own single source
     assert repo.pr is not None
     repo.pr["merged"] = None  # unavailable authoritative detail cannot authorize or duplicate
     assert (
