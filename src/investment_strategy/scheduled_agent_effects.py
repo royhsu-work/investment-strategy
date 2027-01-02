@@ -26,6 +26,7 @@ from investment_strategy.native_github_facts import (
     github_pr_identity_is_coherent,
 )
 from investment_strategy.scheduled_agent_work_mode_wake import (
+    ConnectorCurrentReader,
     ConnectorReadUnavailable,
     connector_failure,
     invocation_reads,
@@ -225,8 +226,14 @@ class NativeResourceReader(NativeReader, Protocol):
 
 
 def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | None:
-    # A complete native branch collection is absence proof. An inaccessible
-    # individual ref/404 alone is not.
+    # A complete native matching-ref collection establishes exact absence,
+    # even where prefix lookalikes exist. Incomplete/unsupported inventory
+    # falls back to the existing fail-closed observation path.
+    if isinstance(reader, ConnectorCurrentReader):
+        complete, head = reader.matching_branch(branch)
+        if complete:
+            return head
+    # An inaccessible individual ref/404 alone is not.
     try:
         ref = reader.read_object(f"/git/ref/heads/{quote(branch, safe='/')}")
     except (ValueError, OSError):
@@ -325,6 +332,88 @@ def observe_candidate_withdrawal(
     ):
         return NativeWriteResult("absent")
     return NativeWriteResult("unknown")
+
+
+@dataclass(frozen=True)
+class EffectAuthorizationContext:
+    """Finite selected-source authorization request; never a durable grant."""
+
+    selection: WorkSelection
+    issue: Native
+    evidence: CurrentEvidence
+    operation: str
+    payload: Native
+    evidence_scope: Literal["review-record", "full"]
+
+
+@dataclass(frozen=True)
+class EffectAuthorizer:
+    """Explicit Host migration: a factual review record is not gate approval.
+
+    Other effects retain their original complete current evidence until their
+    authority contract can be qualified independently. Passing an ordinary
+    callback retains the complete v1 contract.
+    """
+
+    decide: Callable[[EffectAuthorizationContext], bool]
+
+    @staticmethod
+    def scope(
+        selected: WorkSelection,
+        operation: str,
+        data: Native,
+    ) -> Literal["review-record", "full"]:
+        from investment_strategy.native_review_work import decode_review
+
+        if operation != "add_comment_to_issue" or selected.role != "reviewer":
+            return "full"
+        phase = {"openspec-review": "semantic", "implementation-review": "implementation"}
+        if selected.skill not in phase or not isinstance(body := data.get("comment"), str):
+            return "full"
+        try:
+            raw = json.loads(body)
+            if not isinstance(raw, Mapping):
+                return "full"
+            authors = raw.get("author_source"), raw.get("reviewer_source")
+            if not all(isinstance(item, str) and item for item in authors):
+                return "full"
+            report = decode_review(
+                body,
+                comment_id=1,
+                author_source=cast(str, authors[0]),
+                reviewer_source=cast(str, authors[1]),
+            )
+            if (
+                report is not None
+                and report.typed
+                and report.phase == phase[selected.skill]
+                and (report.issue, report.pr_number, report.change, report.base, report.revision)
+                == (
+                    selected.issue_number,
+                    selected.pr_number,
+                    selected.change,
+                    selected.base,
+                    selected.head,
+                )
+            ):
+                return "review-record"
+        except (ValueError, TypeError):
+            pass
+        return "full"
+
+    def __call__(
+        self,
+        selected: WorkSelection,
+        row: Native,
+        facts: CurrentEvidence,
+        operation: str,
+        data: Native,
+    ) -> bool:
+        return self.decide(
+            EffectAuthorizationContext(
+                selected, row, facts, operation, data, self.scope(selected, operation, data)
+            )
+        )
 
 
 class NativeWorkWriter:
@@ -508,6 +597,11 @@ class NativeWorkWriter:
                 allow_closed=allow_closed,
                 activation_after=activation_after,
                 withdrawal_readback=withdrawal_readback,
+                live_review=not (
+                    isinstance(self.authorize, EffectAuthorizer)
+                    and expected_candidate
+                    and self.authorize.scope(selected, operation, parameters) == "review-record"
+                ),
             )
             if source is None:
                 return NativeWriteResult("held")
@@ -629,7 +723,8 @@ class NativeWorkWriter:
                     if initial_comments is not None
                     else self.reader.comments(number)
                 )
-                if publication_boundary and before.status == "absent"
+                if (publication_boundary or isinstance(self.authorize, EffectAuthorizer))
+                and before.status == "absent"
                 else None
             )
             data = parameters if authority_data is None else authority_data
@@ -639,6 +734,20 @@ class NativeWorkWriter:
                 return before
             if row.get("state") != "open":
                 return NativeWriteResult("held")
+            if isinstance(self.authorize, EffectAuthorizer):
+                current_row = self.reader.issue(number)
+                if current_row is None or any(
+                    current_row.get(key) != row.get(key)
+                    for key in (
+                        "number",
+                        "url",
+                        "body",
+                        "state",
+                        "user",
+                        "performed_via_github_app",
+                    )
+                ):
+                    return NativeWriteResult("held")
             if (
                 not dependency_command or followup_relation
             ) and facts.human_decision_clear is not True:
@@ -672,14 +781,16 @@ class NativeWorkWriter:
                 )
             ):
                 return NativeWriteResult("unknown")
-            if not dependency_command or followup_relation:
+            if not dependency_command or followup_relation or human_before is not None:
                 if comments is None and (consequential or human_before is not None):
                     comments = self.reader.comments(number)
                 if human_before is not None and (
                     comments is None or possible_human_input(comments) != human_before
                 ):
                     return NativeWriteResult("held")
-                if not self._depends_clear(governance, number, observed_comments=comments):
+                if (not dependency_command or followup_relation) and not self._depends_clear(
+                    governance, number, observed_comments=comments
+                ):
                     return NativeWriteResult("held")
                 if consequential and not self._required_followups_complete(
                     governance, number, observed_comments=comments
@@ -689,7 +800,9 @@ class NativeWorkWriter:
                 boundary = before_write()
                 if boundary.status != "absent":
                     return boundary
-            if expected_base is not None and self.reader.governance() != governance:
+            if (expected_base is not None or isinstance(self.authorize, EffectAuthorizer)) and (
+                self.reader.governance() != governance
+            ):
                 return NativeWriteResult("unknown")
         except (OSError, ValueError):
             return NativeWriteResult("unknown")

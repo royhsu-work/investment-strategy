@@ -7,12 +7,13 @@ import re
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from email.message import Message
 from hashlib import sha256
 from io import BytesIO
 from typing import TYPE_CHECKING, cast
 from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
 
 from investment_strategy.native_github_facts import (
     _GITHUB_GET_WAIT_BUDGET,
@@ -113,6 +114,31 @@ def manual_wake(message: str, reader: NativeReader) -> WakeResult:
             return WakeResult(None, "incomplete")
 
 
+@dataclass
+class ExactHostSources:
+    """Host-session content-addressed evidence, never current effect existence.
+
+    No mutable branch, Issue, PR or run identity belongs here. The Host may
+    discard this data at any time; a cold reader recovers from the Connector.
+    The existing trusted Host controls the session and its repository scope.
+    """
+
+    repository: str
+    sources: dict[tuple[str, str], str] = field(default_factory=dict)
+    gate_proofs: ExactGateProofs = field(default_factory=ExactGateProofs)
+
+
+@dataclass
+class CurrentGateInputs:
+    """One fresh, complete native run enumeration for one review decision."""
+
+    head: str
+    branch: str
+    attempted: bool = False
+    rows: tuple[Native, ...] | None = None
+    selected: dict[tuple[int, int], Native] = field(default_factory=dict)
+
+
 class ConnectorCurrentReader:
     """Acquire raw native facts, with the host's existing GitHub fetch callable.
 
@@ -140,9 +166,13 @@ class ConnectorCurrentReader:
             [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
         ]
         | None = None,
+        exact_host_sources: ExactHostSources | None = None,
     ) -> None:
         if repository != "royhsu-work/investment-strategy":
             raise ValueError("unexpected repository")
+        if exact_host_sources is not None and exact_host_sources.repository != repository:
+            raise ValueError("host exact sources belong to a different repository")
+        self._exact_host_sources = exact_host_sources
         self.repository = repository
         self.source_revision = source_revision
         self._get = get
@@ -158,6 +188,7 @@ class ConnectorCurrentReader:
         # A single current Issue qualification owns its raw comment input.
         # It cannot outlive that call or supply the post-authority observation.
         self._current_comments: tuple[int, tuple[Native, ...] | None] | None = None
+        self._current_gate_inputs: CurrentGateInputs | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
@@ -176,8 +207,12 @@ class ConnectorCurrentReader:
         if self._objects is not None:
             yield
             return
-        self._objects, self._sources = {}, {}
-        self.gate_proofs = ExactGateProofs()
+        # Content and positive proof may be reused by an explicitly retained
+        # trusted Host. Native effect existence stays invocation-local.
+        session = self._exact_host_sources
+        self._objects = {}
+        self._sources = session.sources if session is not None else {}
+        self.gate_proofs = session.gate_proofs if session is not None else ExactGateProofs()
         try:
             yield
         finally:
@@ -269,16 +304,17 @@ class ConnectorCurrentReader:
         cacheable = not any(report.pr_review is not None for report in reviews)
         if cacheable and self._settled_reviews is not None and key in self._settled_reviews:
             return self._settled_reviews[key]
-        result = current_reviews(
-            self,
-            number,
-            facts,
-            comments,
-            reviews,
-            corrections,
-            historical_base=historical_base,
-            historical_merge_tree=historical_merge_tree,
-        )
+        with self.current_gate_inputs(facts.head, facts.ref):
+            result = current_reviews(
+                self,
+                number,
+                facts,
+                comments,
+                reviews,
+                corrections,
+                historical_base=historical_base,
+                historical_merge_tree=historical_merge_tree,
+            )
         if (
             cacheable
             and self._settled_reviews is not None
@@ -327,8 +363,132 @@ class ConnectorCurrentReader:
         except ValueError as exc:
             raise ConnectorReadUnavailable(url) from exc
 
+    @contextmanager
+    def current_gate_inputs(self, head: str | None, branch: str | None) -> Iterator[None]:
+        previous = self._current_gate_inputs
+        # The explicit Host migration enables the native inventory producer.
+        # Old hosts retain their exact existing native read contract.
+        self._current_gate_inputs = (
+            CurrentGateInputs(head, branch)
+            if self._exact_host_sources is not None and head and branch
+            else None
+        )
+        try:
+            yield
+        finally:
+            self._current_gate_inputs = previous
+
+    def _complete_gate_runs(self, inputs: CurrentGateInputs) -> tuple[Native, ...] | None:
+        rows: list[Native] = []
+        seen: set[int] = set()
+        expected: int | None = None
+        try:
+            for page in range(1, 11):
+                value = self._native(
+                    "/actions/runs?"
+                    + urlencode(
+                        {
+                            "head_sha": inputs.head,
+                            "branch": inputs.branch,
+                            "per_page": 100,
+                            "page": page,
+                        }
+                    )
+                )
+                if not isinstance(value, Mapping):
+                    return None
+                count, items = value.get("total_count"), value.get("workflow_runs")
+                if (
+                    type(count) is not int
+                    or not 0 <= count <= 1000
+                    or expected is not None
+                    and count != expected
+                    or not isinstance(items, list)
+                    or len(items) > 100
+                ):
+                    return None
+                expected = count
+                for row in items:
+                    if not isinstance(row, Mapping):
+                        return None
+                    identity = row.get("id")
+                    if (
+                        type(identity) is not int
+                        or identity <= 0
+                        or identity in seen
+                        or row.get("head_sha") != inputs.head
+                        or row.get("head_branch") != inputs.branch
+                        or not isinstance(row.get("path"), str)
+                    ):
+                        return None
+                    seen.add(identity)
+                    rows.append(cast(Native, row))
+                if len(rows) == expected:
+                    return tuple(rows)
+                if len(rows) > expected or len(items) != 100:
+                    return None
+        except (ConnectorReadUnavailable, ValueError, OSError):
+            pass
+        return None
+
+    def _gate_project(self, path: str) -> Native | None:
+        inputs = self._current_gate_inputs
+        if inputs is None:
+            return None
+        match = re.fullmatch(
+            r"/actions/workflows/(quality.yml|openspec-validate.yml)/runs\?(.*)", path
+        )
+        if match:
+            expected_query = urlencode(
+                {
+                    "head_sha": inputs.head,
+                    "branch": inputs.branch,
+                    "per_page": 100,
+                    "page": 1,
+                }
+            )
+            if match[2] != expected_query:
+                return None
+            if not inputs.attempted:
+                inputs.attempted = True
+                inputs.rows = self._complete_gate_runs(inputs)
+            if inputs.rows is None:
+                return None
+            workflow = ".github/workflows/" + match[1]
+            # Path suffixes are not silently normalized. An unclear
+            # association uses the existing exact workflow-specific read.
+            if any(cast(str, row["path"]).startswith(workflow + "@") for row in inputs.rows):
+                return None
+            rows = [row for row in inputs.rows if row.get("path") == workflow]
+            from investment_strategy.native_github_facts import github_current_workflow_run
+
+            response: Native = {"total_count": len(rows), "workflow_runs": rows}
+            selected = github_current_workflow_run(response, head=inputs.head, branch=inputs.branch)
+            if selected is not None:
+                identity = selected[:2]
+                chosen = next(row for row in rows if row["id"] == identity[0])
+                if all(
+                    field in chosen
+                    for field in (
+                        "status",
+                        "conclusion",
+                        "repository",
+                        "head_repository",
+                        "path",
+                    )
+                ):
+                    inputs.selected[identity] = chosen
+            return response
+        attempt = re.fullmatch(r"/actions/runs/(\d+)/attempts/(\d+)", path)
+        if attempt:
+            return inputs.selected.get((int(attempt[1]), int(attempt[2])))
+        return None
+
     def read_object(self, path: str) -> Native:
         """Read exact native domain evidence with the same Connector owner."""
+        projected = self._gate_project(path)
+        if projected is not None:
+            return projected
         if self._objects is not None and path in self._objects:
             return self._objects[path]
         value = self._native(path)
@@ -381,6 +541,38 @@ class ConnectorCurrentReader:
 
     def read_collection(self, path: str, identity: str) -> tuple[Native, ...]:
         return self._paged(path, identity)
+
+    def matching_branch(self, branch: str) -> tuple[bool, str | None]:
+        """Qualified exact presence or absence from a complete native prefix inventory."""
+        if self._exact_host_sources is None:
+            return False, None
+        try:
+            prefix = "refs/heads/" + branch
+            value = self._native("/git/matching-refs/heads/" + quote(branch, safe="/"))
+            if not isinstance(value, list):
+                return False, None
+            seen: set[str] = set()
+            exact: str | None = None
+            for row in value:
+                if not isinstance(row, Mapping):
+                    return False, None
+                name, obj = row.get("ref"), row.get("object")
+                if (
+                    not isinstance(name, str)
+                    or not name.startswith(prefix)
+                    or name in seen
+                    or not isinstance(obj, Mapping)
+                    or obj.get("type") != "commit"
+                    or not isinstance(sha := obj.get("sha"), str)
+                    or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+                ):
+                    return False, None
+                seen.add(name)
+                if name == prefix:
+                    exact = sha
+            return True, exact
+        except (ConnectorReadUnavailable, ValueError, OSError):
+            return False, None
 
     def _pin(self) -> tuple[str, str]:
         repository = self.read_object("")
@@ -525,7 +717,8 @@ class ConnectorCurrentReader:
             ):
                 if live_review:
                     reviews, corrections = self.review_evidence(issue)
-                    facts = current_reviews(self, number, facts, comments, reviews, corrections)
+                    with self.current_gate_inputs(facts.head, facts.ref):
+                        facts = current_reviews(self, number, facts, comments, reviews, corrections)
                 else:
                     # Primitive source authorization does not qualify unrelated
                     # live review or CI. Unknown is not a previously selected PASS.
@@ -690,6 +883,7 @@ def run_normal_wake(
         [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
     ]
     | None = None,
+    exact_host_sources: ExactHostSources | None = None,
 ) -> WakeResult:
     """Common live host entry: one message, one selection, same affected writer.
 
@@ -704,7 +898,7 @@ def run_normal_wake(
     effect or an unverified comment. The selected callback receives that result
     unchanged; fresh writer authority still applies to any correction.
     """
-    from investment_strategy.scheduled_agent_effects import NativeWorkWriter
+    from investment_strategy.scheduled_agent_effects import EffectAuthorizer, NativeWorkWriter
 
     reader = ConnectorCurrentReader(
         "royhsu-work/investment-strategy",
@@ -715,6 +909,7 @@ def run_normal_wake(
         question_applies=question_applies,
         review_sources=review_sources,
         dependency_sources=dependency_sources,
+        exact_host_sources=exact_host_sources,
     )
     with reader.exact_reads():
         wake = manual_wake(message, reader)
@@ -745,10 +940,23 @@ def run_normal_wake(
                 and authorize_idle_intake(current, source, data)
             )
 
+        scoped_authority = (
+            EffectAuthorizer(
+                lambda context: selected_authority(
+                    context.selection,
+                    context.issue,
+                    context.evidence,
+                    context.operation,
+                    context.payload,
+                )
+            )
+            if isinstance(authorize, EffectAuthorizer)
+            else selected_authority
+        )
         writer = NativeWorkWriter(
             reader,
             execute,
-            selected_authority,
+            scoped_authority,
             ref_update_protected,
             idle_authority,
             merge_protected,
