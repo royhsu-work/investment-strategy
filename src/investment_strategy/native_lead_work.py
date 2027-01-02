@@ -688,64 +688,69 @@ class LeadWork:
             candidate_refusal,
             with_completed_effects,
         )
+        from investment_strategy.scheduled_agent_work_mode_wake import invocation_reads
 
-        if not self._owns_authoring() or self.selected.skill != "openspec-change":
-            return NativeWriteResult("held")
-        if self.selected.change is None:
-            return NativeWriteResult("held")
-        try:
-            qualified, complete, missing_paths = self._candidate_context(parent, files)
-            if not qualified:
-                if missing_paths:
-                    return candidate_refusal(
-                        self.selected,
-                        "persist_candidate",
-                        "candidate_context",
-                        {
-                            "parent": parent,
-                            "tree": tree,
-                            "files": candidate_file_request(files),
-                            "operation": operation,
-                            "message": message,
-                            "title": title,
-                            "body": body,
-                        },
-                        {"observed": {"missing_paths": missing_paths}},
-                    )
+        # One public authoring operation can reuse exact immutable inputs
+        # across context, materialization, rebind and Draft linking. Mutable
+        # authority and affected-target observations remain fresh.
+        with invocation_reads(self.writer.reader):
+            if not self._owns_authoring() or self.selected.skill != "openspec-change":
                 return NativeWriteResult("held")
-        except (ValueError, OSError, yaml.YAMLError):
-            return NativeWriteResult("unknown")
-        saved = self.writer.materialize_candidate(
-            self.selected,
-            parent=parent,
-            tree=tree,
-            files=files,
-            message=message,
-            operation=operation,
-            integration=integration,
-        )
-        if saved.status != "observed" or not isinstance(saved.identity, str):
-            return saved
-        # Keep the same selected responsibility, but advance its native
-        # preimage only to the exact observed affected target. A competitor
-        # arriving between save and bind cannot become continuation authority.
-        rebound = self.writer.bind_current_change(self.selected, self.selected.change)
-        if (
-            rebound is None
-            or rebound.head != saved.identity
-            or rebound.pr_number != self.selected.pr_number
-            or rebound.ref != _candidate_branch(self.selected)
-            or rebound.base is None
-        ):
-            return with_completed_effects(NativeWriteResult("unknown"), saved.completed_effects)
-        self.selected = rebound
-        if not complete or self.selected.pr_number is not None:
-            return saved
-        linked = self.writer.candidate_pr(
-            self.selected,
-            head=saved.identity,
-            base=self.selected.base or self.selected.revision,
-            title=title,
-            body=body,
-        )
-        return with_completed_effects(linked, saved.completed_effects)
+            if self.selected.change is None:
+                return NativeWriteResult("held")
+            try:
+                qualified, complete, missing_paths = self._candidate_context(parent, files)
+                if not qualified:
+                    if missing_paths:
+                        return candidate_refusal(
+                            self.selected,
+                            "persist_candidate",
+                            "candidate_context",
+                            {
+                                "parent": parent,
+                                "tree": tree,
+                                "files": candidate_file_request(files),
+                                "operation": operation,
+                                "message": message,
+                                "title": title,
+                                "body": body,
+                            },
+                            {"observed": {"missing_paths": missing_paths}},
+                        )
+                    return NativeWriteResult("held")
+            except (ValueError, OSError, yaml.YAMLError):
+                return NativeWriteResult("unknown")
+            saved = self.writer.materialize_candidate(
+                self.selected,
+                parent=parent,
+                tree=tree,
+                files=files,
+                message=message,
+                operation=operation,
+                integration=integration,
+            )
+            if saved.status != "observed" or not isinstance(saved.identity, str):
+                return saved
+            # Keep the same selected responsibility, but advance its native
+            # preimage only to the exact observed affected target. A competitor
+            # arriving between save and bind cannot become continuation authority.
+            rebound = self.writer.bind_current_change(self.selected, self.selected.change)
+            if (
+                rebound is None
+                or rebound.head != saved.identity
+                or rebound.pr_number != self.selected.pr_number
+                or rebound.ref != _candidate_branch(self.selected)
+                or rebound.base is None
+            ):
+                return with_completed_effects(NativeWriteResult("unknown"), saved.completed_effects)
+            self.selected = rebound
+            if not complete or self.selected.pr_number is not None:
+                return saved
+            linked = self.writer.candidate_pr(
+                self.selected,
+                head=saved.identity,
+                base=self.selected.base or self.selected.revision,
+                title=title,
+                body=body,
+            )
+            return with_completed_effects(linked, saved.completed_effects)
