@@ -96,11 +96,13 @@ def invocation_reads(reader: NativeReader) -> Iterator[None]:
         yield
 
 
-def manual_wake(message: str, reader: NativeReader) -> WakeResult:
+def manual_wake(
+    message: str, reader: NativeReader, *, experimental_bound: WorkSelection | None = None
+) -> WakeResult:
     """The message triggers work but cannot supply identity or authority."""
     with invocation_reads(reader):
         try:
-            result = choose_current_work(reader)
+            result = choose_current_work(reader, experimental_bound=experimental_bound)
             if result.selected is not None:
                 selection = result.selected
                 context = reader.load_skill(selection.revision, selection.role, selection.skill)
@@ -690,6 +692,8 @@ def run_normal_wake(
         [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
     ]
     | None = None,
+    experimental_bound: WorkSelection | None = None,
+    experimental_reader: ConnectorCurrentReader | None = None,
 ) -> WakeResult:
     """Common live host entry: one message, one selection, same affected writer.
 
@@ -706,7 +710,7 @@ def run_normal_wake(
     """
     from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 
-    reader = ConnectorCurrentReader(
+    reader = experimental_reader or ConnectorCurrentReader(
         "royhsu-work/investment-strategy",
         source_revision,
         get,
@@ -716,8 +720,22 @@ def run_normal_wake(
         review_sources=review_sources,
         dependency_sources=dependency_sources,
     )
+    if experimental_reader is not None:
+        # Existing exact-read owner stays within the controlled lifetime.
+        # Never carry semantic role authority or a frozen governance pin.
+        # A genuinely different host input requires a fresh reader instead.
+        if (
+            reader._get != get
+            or reader._qualify != qualify
+            or reader._review_sources != review_sources
+            or reader._dependency_sources != dependency_sources
+            or reader._question_applies != question_applies
+        ):
+            raise ValueError("experimental exact lifetime requires same trusted input owner")
+        reader.source_revision = source_revision
+        reader._idle_policy = idle_policy
     with reader.exact_reads():
-        wake = manual_wake(message, reader)
+        wake = manual_wake(message, reader, experimental_bound=experimental_bound)
         if wake.reason not in ("selected", "idle") or wake.skill_context is None:
             return wake
 

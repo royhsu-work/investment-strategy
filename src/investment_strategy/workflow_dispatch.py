@@ -957,7 +957,11 @@ def _needed_skill(facts: CurrentEvidence) -> tuple[str, str] | None:
     return None
 
 
-def choose_current_work(reader: NativeReader) -> WakeResult:
+def choose_current_work(
+    reader: NativeReader, *, experimental_bound: WorkSelection | None = None
+) -> WakeResult:
+    # Counterfactual only. A bound continuation is deliberately not a complete
+    # global enumeration or a fresh global winner. Do not deploy this branch.
     governance = reader.governance()
     if (
         governance.repository != "royhsu-work/investment-strategy"
@@ -966,9 +970,25 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         or governance.revision != governance.source_revision
     ):
         return WakeResult(None, "incomplete")
-    rows, enumeration = reader.issues()
-    if not enumeration.complete or enumeration.observed_count != len(rows):
-        return WakeResult(None, "incomplete")
+    if experimental_bound is None:
+        rows, enumeration = reader.issues()
+        if not enumeration.complete or enumeration.observed_count != len(rows):
+            return WakeResult(None, "incomplete")
+    else:
+        if (
+            experimental_bound.repository != governance.repository
+            or experimental_bound.issue_number is None
+            or experimental_bound.source is None
+        ):
+            return WakeResult(None, "incomplete")
+        bound_row = reader.issue(experimental_bound.issue_number)
+        if bound_row is None or not _native_issue_matches(
+            governance, bound_row, experimental_bound.issue_number
+        ):
+            return WakeResult(None, "incomplete")
+        if bound_row.get("state") != "open":
+            return WakeResult(None, "blocked")
+        rows = (bound_row,)
     indexed: dict[int, Native] = {}
     created_at: dict[int, datetime] = {}
     for row in rows:
@@ -1004,6 +1024,20 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         open_facts[number] = facts
         if not _source_qualified(governance, row, facts):
             continue
+        if experimental_bound is not None and (
+            facts.source,
+            facts.change,
+            facts.pr_number,
+            facts.head,
+            facts.ref,
+        ) != (
+            experimental_bound.source,
+            experimental_bound.change,
+            experimental_bound.pr_number,
+            experimental_bound.head,
+            experimental_bound.ref,
+        ):
+            return WakeResult(None, "blocked")
         try:
             comments = facts.observed_comments
             if comments is None:
@@ -1020,6 +1054,10 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             source = _dependency_declaration(governance.repository, number, comments)
             decisions = required_defers(governance.repository, number, comments)
             if decisions:
+                # The existing relationship graph needs actual global population.
+                # This experiment cannot infer that completeness from one Work.
+                if experimental_bound is not None:
+                    return WakeResult(None, "blocked")
                 followups[number] = decisions
             declaration_sources[number] = source
             declarations[number] = (
@@ -1059,7 +1097,10 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         if target_row is None or not _native_issue_matches(governance, target_row, number):
             continue
         if target_row.get("state") == "open":
-            # Contradictory open enumeration cannot establish a winner.
+            # For a scoped read this is a known unresolved prerequisite, not
+            # a contradiction of global enumeration (which was never made).
+            if experimental_bound is not None:
+                continue
             return WakeResult(None, "incomplete")
         if target_row.get("state") != "closed":
             continue
@@ -1220,6 +1261,6 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             review_context=facts.review_context,
             candidate_refusal=facts.candidate_refusal,
         )
-    if open_facts:
+    if open_facts or experimental_bound is not None:
         return WakeResult(None, "blocked")
     return WakeResult(None, "idle" if governance.idle_allowed else "no-work", governance.revision)
