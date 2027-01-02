@@ -139,3 +139,81 @@ def test_existing_writer_fault_boundary_returns_unknown_without_writes() -> None
             selected, head=HEAD, base=BASE, title="New", body="Refs #1"
         )
         assert result.status == "unknown" and not repo.calls
+
+
+def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+
+    for change, allowed in (
+        ("reaction", True),
+        ("profile", True),
+        ("reordered", True),
+        ("body", False),
+        ("association", False),
+        ("issue", False),
+        ("missing_provenance", False),
+        ("malformed_provenance", False),
+        ("app_provenance", False),
+        ("new_possible_direct", False),
+    ):
+        host = RealGitDelivery()
+        reader = host.reader()
+        human = dict(blocker(1, 601, "Already dispositioned relevant Human input."))
+        human.update(performed_via_github_app=None, reactions={"total_count": 0})
+        second = dict(blocker(1, 602, "Already dispositioned earlier input."))
+        second["performed_via_github_app"] = None
+        host.declarations[1] = (human, second)
+        selected = manual_wake("wake", reader).selected
+        assert selected and selected.skill == "openspec-review"
+        assert selected.base and selected.head and selected.pr_number
+
+        def authorize(*args: object) -> bool:
+            # The trusted host has observed and dispositioned the original
+            # exact input. Simulate changes after that current decision.
+            current = reader.comments(1)
+            assert current == (human, second)
+            changed = dict(human)
+            if change == "reaction":
+                changed["reactions"] = {"total_count": 1}
+            elif change == "profile":
+                changed["user"] = {"login": "royhsu-work", "avatar_url": "new"}
+            elif change == "body":
+                changed["body"] = "Materially changed Human input."
+            elif change == "association":
+                changed["author_association"] = "MEMBER"
+            elif change == "issue":
+                changed["issue_url"] = host.root + "/issues/2"
+            elif change == "missing_provenance":
+                changed.pop("performed_via_github_app")
+            elif change == "malformed_provenance":
+                changed["performed_via_github_app"] = {}
+            elif change == "app_provenance":
+                changed["performed_via_github_app"] = {"slug": "chatgpt-codex-connector"}
+            updated = (changed, second)
+            if change == "reordered":
+                updated = (second, changed)
+            elif change == "new_possible_direct":
+                third = dict(blocker(1, 603, "New input of uncertain direct provenance."))
+                third.pop("performed_via_github_app")
+                updated = (*updated, third)
+            host.declarations[1] = updated
+            return True
+
+        report = ReviewSource(
+            0, "Independent scope assessment", "author", "reviewer",
+            1, selected.pr_number, "candidate", selected.base, selected.head,
+            "semantic", "PASS",
+        )
+        result = persist_review(
+            NativeWorkWriter(reader, host.execute, authorize),
+            selected,
+            report,
+            author_source="author",
+            reviewer_source="reviewer",
+        )
+        if allowed:
+            assert result.status == "observed", (change, result)
+            assert [op for op, _ in host.calls] == ["add_comment_to_issue"]
+        else:
+            assert result.status in ("held", "unknown"), (change, result)
+            assert not host.calls, change
