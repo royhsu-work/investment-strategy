@@ -6,7 +6,7 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
     manual_wake,
     run_normal_wake,
 )
-from investment_strategy.workflow_dispatch import Native, WakeResult
+from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WakeResult
 from tests.test_native_current_work import blocker
 from tests.test_native_delivery_current import RealGitDelivery
 from tests.test_native_review_current import Host
@@ -399,3 +399,137 @@ def test_writer_consumes_current_comments_without_reconstructing_gate_log() -> N
     assert host.native_reads.count(strict_log) == 1
     # The applicable run is freshly observed; prior log is not routing authority.
     assert host.native_reads.count(strict_run) >= 2
+
+
+def test_host_and_reader_consume_one_current_comment_observation() -> None:
+    host = Host()
+
+    def qualify(row: Native, reader: ConnectorCurrentReader) -> CurrentEvidence:
+        number = row["number"]
+        assert isinstance(number, int)
+        reader.comments(number)
+        return host.assess(row, reader)
+
+    reader = ConnectorCurrentReader(
+        "royhsu-work/investment-strategy",
+        host.base,
+        host.get,
+        qualify,
+        lambda _: False,
+        review_sources=host.source,
+    )
+    assert manual_wake("wake", reader).selected
+    path = host.root + "/issues/1/comments?per_page=100&page=1"
+    assert host.native_reads.count(path) == 1
+    # This is a later, independent observation, not the qualification snapshot.
+    host.declarations[1] = (blocker(1, 8, "Blocked by: #2"),)
+    assert reader.comments(1) == host.declarations[1]
+    assert host.native_reads.count(path) == 2
+
+
+def test_review_does_not_publish_after_exact_candidate_moves_during_authority() -> None:
+    from investment_strategy.native_review_work import ReviewSource, persist_review
+
+    host = Host()
+    report = ReviewSource(
+        0,
+        "Exact independent review",
+        "author",
+        "reviewer",
+        1,
+        503,
+        "candidate",
+        host.base,
+        host.head,
+        "semantic",
+        "PASS",
+    )
+
+    def authorize(*_args: object) -> bool:
+        host.head = host.data["fixed"]["sha"]
+        return True
+
+    outcomes: list[str] = []
+
+    def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
+        assert wake.selected
+        outcomes.append(
+            persist_review(
+                writer, wake.selected, report, author_source="author", reviewer_source="reviewer"
+            ).status
+        )
+
+    run_normal_wake(
+        "wake",
+        source_revision=host.base,
+        get=host.get,
+        execute=host.execute,
+        qualify=host.assess,
+        idle_policy=lambda _: False,
+        authorize=authorize,
+        perform=perform,
+        review_sources=host.source,
+    )
+    assert outcomes and outcomes[0] in ("held", "unknown") and not host.calls
+
+
+def test_exact_gate_proof_does_not_skip_new_attempt_or_job_identity() -> None:
+    from investment_strategy.native_review_work import current_quality_attempt
+    from investment_strategy.scheduled_agent_validation_resource import (
+        current_native_strict_attempt,
+    )
+
+    class Rerun(Host):
+        rerun = False
+
+        def read_native(self, path: str) -> object:
+            if self.rerun and path in ("/actions/jobs/191/logs", "/actions/jobs/201/logs"):
+                return "unqualified new attempt"
+            actual = super().read_native(path.replace("/attempts/2", "/attempts/1"))
+            if self.rerun and isinstance(actual, dict):
+                if path.startswith("/actions/workflows/"):
+                    actual["workflow_runs"][0]["run_attempt"] = 2
+                if "/attempts/2" in path:
+                    if "jobs?" in path:
+                        actual["jobs"][0]["run_attempt"] = 2
+                        actual["jobs"][0]["id"] += 100
+                    else:
+                        actual["run_attempt"] = 2
+            return actual
+
+    host = Rerun()
+    reader = host.reader()
+    strict_log = host.root + "/actions/jobs/91/logs"
+    quality_log = host.root + "/actions/jobs/101/logs"
+    with reader.exact_reads():
+        for _ in range(2):
+            quality = current_quality_attempt(
+                reader, base=host.base, head=host.head, branch="agent/candidate"
+            )
+            assert quality is not None and quality.gate_verdict is True
+            strict = current_native_strict_attempt(
+                reader,
+                repository=reader.repository,
+                base=host.base,
+                head=host.head,
+                branch="agent/candidate",
+                proofs=reader.gate_proofs,
+            )
+            assert strict is True
+        assert host.native_reads.count(strict_log) == host.native_reads.count(quality_log) == 1
+        host.rerun = True
+        quality = current_quality_attempt(
+            reader, base=host.base, head=host.head, branch="agent/candidate"
+        )
+        assert quality is not None and quality.gate_verdict is None
+        strict = current_native_strict_attempt(
+            reader,
+            repository=reader.repository,
+            base=host.base,
+            head=host.head,
+            branch="agent/candidate",
+            proofs=reader.gate_proofs,
+        )
+        assert strict is None
+        assert host.native_reads.count(host.root + "/actions/jobs/191/logs") == 1
+        assert host.native_reads.count(host.root + "/actions/jobs/201/logs") == 1
