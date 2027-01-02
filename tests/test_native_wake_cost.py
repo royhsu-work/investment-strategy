@@ -6,10 +6,10 @@ from investment_strategy.scheduled_agent_work_mode_wake import (
     manual_wake,
     run_normal_wake,
 )
-from investment_strategy.workflow_dispatch import WakeResult
-from tests.test_native_review_current import Host
-from tests.test_native_delivery_current import RealGitDelivery
+from investment_strategy.workflow_dispatch import Native, WakeResult
 from tests.test_native_current_work import blocker
+from tests.test_native_delivery_current import RealGitDelivery
+from tests.test_native_review_current import Host
 
 
 def test_public_wake_reuses_exact_source_and_object_but_not_mutable_facts() -> None:
@@ -149,6 +149,8 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
         ("profile", True),
         ("reordered", True),
         ("body", False),
+        ("actor", False),
+        ("timestamp", False),
         ("association", False),
         ("issue", False),
         ("missing_provenance", False),
@@ -179,6 +181,10 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
                 changed["user"] = {"login": "royhsu-work", "avatar_url": "new"}
             elif change == "body":
                 changed["body"] = "Materially changed Human input."
+            elif change == "actor":
+                changed["user"] = {"login": "different-user"}
+            elif change == "timestamp":
+                changed["updated_at"] = "2026-01-03T00:00:00Z"
             elif change == "association":
                 changed["author_association"] = "MEMBER"
             elif change == "issue":
@@ -189,7 +195,7 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
                 changed["performed_via_github_app"] = {}
             elif change == "app_provenance":
                 changed["performed_via_github_app"] = {"slug": "chatgpt-codex-connector"}
-            updated = (changed, second)
+            updated: tuple[Native, ...] = (changed, second)
             if change == "reordered":
                 updated = (second, changed)
             elif change == "new_possible_direct":
@@ -200,9 +206,17 @@ def test_review_boundary_ignores_transport_changes_but_not_input_identity() -> N
             return True
 
         report = ReviewSource(
-            0, "Independent scope assessment", "author", "reviewer",
-            1, selected.pr_number, "candidate", selected.base, selected.head,
-            "semantic", "PASS",
+            0,
+            "Independent scope assessment",
+            "author",
+            "reviewer",
+            1,
+            selected.pr_number,
+            "candidate",
+            selected.base,
+            selected.head,
+            "semantic",
+            "PASS",
         )
         result = persist_review(
             NativeWorkWriter(reader, host.execute, authorize),
