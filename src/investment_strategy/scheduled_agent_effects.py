@@ -525,6 +525,7 @@ class NativeWorkWriter:
                 or facts.merged is not False
             ):
                 return NativeWriteResult("unknown")
+            comments: tuple[Native, ...] | None
             if expected_merge_tree is not None:
                 from investment_strategy.scheduled_agent_merge_acceptance import current_commit_tree
 
@@ -1809,8 +1810,10 @@ class NativeWorkWriter:
             return NativeWriteResult("unknown")
 
         def observe_target(current: str | None, pr: Native | None) -> NativeWriteResult:
-            if selected.pr_number is not None and not remaining:
-                if (
+            if (
+                selected.pr_number is not None
+                and not remaining
+                and (
                     pr is None
                     or pr.get("number") != selected.pr_number
                     or current is None
@@ -1821,8 +1824,9 @@ class NativeWorkWriter:
                         governance.revision,
                         governance,
                     )
-                ):
-                    return NativeWriteResult("unknown")
+                )
+            ):
+                return NativeWriteResult("unknown")
             if current == commit:
                 return NativeWriteResult("observed", commit)
             if current == existing:

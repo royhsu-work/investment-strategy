@@ -9,11 +9,9 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from hashlib import sha1, sha256
 from typing import TYPE_CHECKING, Literal, cast
-from urllib.parse import urlencode
 
 from investment_strategy.native_github_facts import (
     github_comment_has_app_provenance,
-    github_current_workflow_run,
 )
 from investment_strategy.scheduled_agent_archive_freshness import archive_tree_blobs
 from investment_strategy.scheduled_agent_validation_resource import (
@@ -23,6 +21,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     NativeQualityJobTiming,
     NativeValidationDiagnostic,
     _task_marker_update_is_checkbox_only,
+    current_gate_runs,
     current_native_strict_attempt,
     gate_input_blobs,
     historical_job_precedes,
@@ -749,6 +748,12 @@ def current_reviews(
         ):
             return replace(facts, independent_review_pass=False, exact_checks_pass=None)
         original = approval, prior[0]
+    current_runs = None
+    if original is None:
+        try:
+            current_runs = current_gate_runs(reader, head=head, branch=branch) or {}
+        except (ValueError, OSError):
+            current_runs = {}
     strict_attempt = current_native_strict_attempt(
         reader,
         repository=reader.repository,
@@ -757,6 +762,7 @@ def current_reviews(
         branch=branch,
         historical=(original[0].strict, original[1]) if original is not None else None,
         proofs=reader.gate_proofs,
+        current_runs=current_runs,
     )
 
     strict = False if isinstance(strict_attempt, NativeValidationDiagnostic) else strict_attempt
@@ -817,6 +823,7 @@ def current_reviews(
         head=head,
         branch=branch,
         historical=(original[0].quality, original[1]) if original is not None else None,
+        current_runs=current_runs,
     )
     if quality_attempt is not None:
         facts = replace(facts, validation_diagnostics=(quality_attempt,))
@@ -890,6 +897,7 @@ def current_quality_attempt(
     head: str,
     branch: str,
     historical: tuple[HistoricalGateAttempt, str] | None = None,
+    current_runs: Mapping[str, Mapping[str, object]] | None = None,
 ) -> NativeQualityAttempt | None:
     """Use the mature native attempt owner, preserving source-bound evidence for TDD."""
     path = ".github/workflows/quality.yml"
@@ -899,15 +907,27 @@ def current_quality_attempt(
             if trusted is None or gate_input_blobs(reader, head, (path,)) != trusted:
                 return None
             workflow_blob = trusted[0]
-            inventory = reader.read_object(
-                "/actions/workflows/quality.yml/runs?"
-                + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
+            runs = (
+                current_runs
+                if current_runs is not None
+                else current_gate_runs(reader, head=head, branch=branch)
             )
-            run = github_current_workflow_run(inventory, head=head, branch=branch)
-            if run is None:
+            current = runs.get(path) if runs is not None else None
+            if current is None:
                 return None
-            run_id, run_attempt, event = run
+            run_id, run_attempt, event = (
+                current.get("id"),
+                current.get("run_attempt"),
+                current.get("event"),
+            )
+            if (
+                type(run_id) is not int
+                or type(run_attempt) is not int
+                or not isinstance(event, str)
+            ):
+                return None
         else:
+            current = None
             original, _ = historical
             if not original.valid_for(head):
                 return None
@@ -930,6 +950,7 @@ def current_quality_attempt(
             log_read=lambda _repo, _token, job: reader.read_text(f"/actions/jobs/{job}/logs"),
             observe_terminal_job=timing.append if historical is not None else None,
             proofs=reader.gate_proofs,
+            current_run=current,
         )
         if historical is not None and (
             result.job_id != historical[0].job_id

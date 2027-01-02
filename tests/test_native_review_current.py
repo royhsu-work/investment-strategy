@@ -266,6 +266,21 @@ class Host(NativeRepository):
                     value = self.blobs[
                         next(x["files"][path] for x in self.data.values() if x["sha"] == revision)
                     ]
+            elif url.startswith(self.root + "/actions/runs?"):
+                rows = []
+                total = 0
+                query = url.split("?", 1)[1]
+                for name in ("openspec-validate", "quality"):
+                    inventory = self.read_native(f"/actions/workflows/{name}.yml/runs?{query}")
+                    assert isinstance(inventory, dict)
+                    total += inventory["total_count"]
+                    for run in inventory["workflow_runs"]:
+                        detail = self.read_native(
+                            f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+                        )
+                        assert isinstance(detail, dict)
+                        rows.append({**detail, **run})
+                value = {"total_count": total, "workflow_runs": rows}
             else:
                 value = self.read_native(url.removeprefix(self.root))
             return {
@@ -1223,14 +1238,23 @@ def test_native_gate_input_equality_uses_one_current_exact_git_geometry() -> Non
     host = Host()
     reader = host.reader()
     with reader.exact_reads():
-        assert current_native_strict(reader, repository=REPO, base=host.base, head=host.head, branch="agent/candidate") is True
-        quality = current_quality_attempt(reader, base=host.base, head=host.head, branch="agent/candidate")
+        assert (
+            current_native_strict(
+                reader, repository=REPO, base=host.base, head=host.head, branch="agent/candidate"
+            )
+            is True
+        )
+        quality = current_quality_attempt(
+            reader, base=host.base, head=host.head, branch="agent/candidate"
+        )
         assert quality and quality.gate_verdict is True
     assert not [url for url in host.native_reads if "/blob/" in url and "/.github/" in url]
     assert sum("/git/trees/" in url for url in host.native_reads) <= 2
 
 
-def test_current_review_consumes_one_complete_current_run_inventory_without_detail_rebuild() -> None:
+def test_current_review_consumes_one_complete_current_run_inventory_without_detail_rebuild() -> (
+    None
+):
     host = Host()
     chosen = manual_wake("wake", host.reader()).selected
     assert chosen and chosen.skill == "openspec-review"

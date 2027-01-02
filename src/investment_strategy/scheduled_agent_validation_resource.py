@@ -326,6 +326,7 @@ def read_native_quality_attempt(
     log_read: Callable[[str, str, int], str],
     observe_terminal_job: Callable[[NativeQualityJobTiming], None] | None = None,
     proofs: ExactGateProofs | None = None,
+    current_run: Mapping[str, object] | None = None,
 ) -> NativeQualityAttempt:
     """Read an exact ordinary attempt without conflating no verdict and missing evidence.
 
@@ -350,7 +351,13 @@ def read_native_quality_attempt(
         return unknown
     workflow_path = ".github/workflows/quality.yml"
     try:
-        run = _as_mapping(read(repository, token, f"actions/runs/{run_id}/attempts/{run_attempt}"))
+        run = (
+            current_run
+            if current_run is not None
+            else _as_mapping(
+                read(repository, token, f"actions/runs/{run_id}/attempts/{run_attempt}")
+            )
+        )
         if run is None:
             return unknown
         run_repo = _as_mapping(run.get("repository"))
@@ -744,6 +751,70 @@ STRICT_GATE_INPUTS = (
 )
 
 
+def current_gate_runs(
+    reader: CurrentStrictReader, *, head: str, branch: str
+) -> dict[str, Mapping[str, object]] | None:
+    """One complete current native run inventory; exact attempt rows are its proof."""
+    rows: list[object] = []
+    page = 1
+    count = None
+    while True:
+        response = reader.read_object(
+            "/actions/runs?"
+            + urlencode(
+                {
+                    "head_sha": head,
+                    "branch": branch,
+                    "per_page": 100,
+                    "page": page,
+                }
+            )
+        )
+        total, batch = response.get("total_count"), response.get("workflow_runs")
+        if (
+            type(total) is not int
+            or total < 0
+            or not isinstance(batch, list)
+            or len(batch) > 100
+            or (count is not None and count != total)
+        ):
+            return None
+        count = total
+        rows.extend(batch)
+        if len(rows) == count:
+            break
+        if len(rows) > count or len(batch) < 100:
+            return None
+        page += 1
+    seen: set[int] = set()
+    grouped: dict[str, list[Mapping[str, object]]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        identity, path = row.get("id"), row.get("path")
+        if (
+            type(identity) is not int
+            or identity <= 0
+            or identity in seen
+            or not isinstance(path, str)
+            or row.get("head_sha") != head
+            or row.get("head_branch") != branch
+        ):
+            return None
+        seen.add(identity)
+        if path in (STRICT_GATE_INPUTS[0], ".github/workflows/quality.yml"):
+            grouped.setdefault(path, []).append(row)
+    result: dict[str, Mapping[str, object]] = {}
+    for path, group in grouped.items():
+        selected = github_current_workflow_run(
+            {"total_count": len(group), "workflow_runs": group}, head=head, branch=branch
+        )
+        if selected is None:
+            continue
+        result[path] = next(row for row in group if row["id"] == selected[0])
+    return result
+
+
 def gate_input_blobs(
     reader: CurrentStrictReader, revision: str, paths: tuple[str, ...]
 ) -> tuple[str, ...] | None:
@@ -765,7 +836,12 @@ def gate_input_blobs(
         if path not in paths:
             continue
         sha = row.get("sha")
-        if path in observed or row.get("type") != "blob" or row.get("mode") not in ("100644", "100755") or not _valid_sha(sha):
+        if (
+            path in observed
+            or row.get("type") != "blob"
+            or row.get("mode") not in ("100644", "100755")
+            or not _valid_sha(sha)
+        ):
             return None
         observed[cast(str, path)] = cast(str, sha)
     return tuple(observed[path] for path in paths) if set(observed) == set(paths) else None
@@ -809,25 +885,33 @@ def current_native_strict_attempt(
     branch: str,
     historical: tuple[HistoricalGateAttempt, str] | None = None,
     proofs: ExactGateProofs | None = None,
+    current_runs: Mapping[str, Mapping[str, object]] | None = None,
 ) -> Literal[True] | NativeValidationDiagnostic | None:
     """Read the exact native Strict attempt, current or independently approved historical."""
     path = ".github/workflows/openspec-validate.yml"
     try:
         if historical is None:
-            rows = reader.read_object(
-                "/actions/workflows/openspec-validate.yml/runs?"
-                + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
+            runs = (
+                current_runs
+                if current_runs is not None
+                else current_gate_runs(reader, head=head, branch=branch)
             )
-            run = github_current_workflow_run(rows, head=head, branch=branch)
-            if run is None:
+            detail = runs.get(path) if runs is not None else None
+            if detail is None:
                 return None
-            run_id, attempt, event = run
+            run_id, attempt, event = (
+                detail.get("id"),
+                detail.get("run_attempt"),
+                detail.get("event"),
+            )
         else:
             original, _ = historical
             if not original.valid_for(head):
                 return None
             run_id, attempt, event = original.run_id, original.run_attempt, original.event
-        detail = reader.read_object(f"/actions/runs/{run_id}/attempts/{attempt}")
+            detail = reader.read_object(f"/actions/runs/{run_id}/attempts/{attempt}")
+        if type(run_id) is not int or type(attempt) is not int or not isinstance(event, str):
+            return None
         if (
             detail.get("id") != run_id
             or detail.get("run_attempt") != attempt

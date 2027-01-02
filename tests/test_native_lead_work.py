@@ -312,18 +312,10 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
                     "ref": "refs/heads/agent/candidate",
                     "object": {"type": "commit", "sha": self.branch},
                 }
-            if path.startswith("/actions/workflows/openspec-validate.yml/runs?"):
+            if path.startswith("/actions/runs?"):
                 return {
                     "total_count": 1,
-                    "workflow_runs": [
-                        {
-                            "id": 90,
-                            "run_attempt": 1,
-                            "event": "pull_request",
-                            "head_sha": head_sha,
-                            "head_branch": "agent/candidate",
-                        }
-                    ],
+                    "workflow_runs": [self.read_object("/actions/runs/90/attempts/1")],
                 }
             if path == "/actions/runs/90/attempts/1":
                 return {
