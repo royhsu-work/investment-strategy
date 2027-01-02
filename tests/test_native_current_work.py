@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import Literal
 
 from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
 from investment_strategy.workflow_dispatch import (
@@ -68,7 +69,7 @@ class Repository:
         issue: Mapping[str, object],
         *,
         governance: CurrentGovernance | None = None,
-        live_review: bool = True,
+        review_purpose: Literal["current", "identity", "checkpoint"] = "current",
     ) -> CurrentEvidence:
         number = issue["number"]
         assert isinstance(number, int)

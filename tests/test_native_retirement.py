@@ -1,6 +1,7 @@
 """Formal non-delivery retirement at the actual Lead and native-writer boundary."""
 
 from dataclasses import replace
+from typing import Literal
 
 import pytest
 
@@ -59,9 +60,9 @@ class RetirementRepository(NativeRepository):
         row: Native,
         *,
         governance: CurrentGovernance | None = None,
-        live_review: bool = True,
+        review_purpose: Literal["current", "identity", "checkpoint"] = "current",
     ) -> CurrentEvidence:
-        facts = super().evidence(row, governance=governance, live_review=live_review)
+        facts = super().evidence(row, governance=governance, review_purpose=review_purpose)
         if row["number"] != 1 or self.pr is None:
             return facts
         if self.unavailable:

@@ -11,7 +11,7 @@ from dataclasses import replace
 from email.message import Message
 from hashlib import sha256
 from io import BytesIO
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.error import HTTPError
 
 from investment_strategy.native_github_facts import (
@@ -451,7 +451,7 @@ class ConnectorCurrentReader:
         issue: Native,
         *,
         governance: CurrentGovernance | None = None,
-        live_review: bool = True,
+        review_purpose: Literal["current", "identity", "checkpoint"] = "current",
     ) -> CurrentEvidence:
         number = issue.get("number")
         if type(number) is not int or number <= 0:
@@ -523,9 +523,17 @@ class ConnectorCurrentReader:
                 and facts.merged is False
                 and facts.pr_number is not None
             ):
-                if live_review:
+                if review_purpose != "identity":
                     reviews, corrections = self.review_evidence(issue)
-                    facts = current_reviews(self, number, facts, comments, reviews, corrections)
+                    facts = current_reviews(
+                        self,
+                        number,
+                        facts,
+                        comments,
+                        reviews,
+                        corrections,
+                        checkpoint=review_purpose == "checkpoint",
+                    )
                 else:
                     # Primitive source authorization does not qualify unrelated
                     # live review or CI. Unknown is not a previously selected PASS.

@@ -372,7 +372,7 @@ class NativeWorkWriter:
         allow_closed: bool = False,
         activation_after: str | None = None,
         withdrawal_readback: RejectedCandidate | None = None,
-        live_review: bool = True,
+        review_purpose: Literal["current", "identity", "checkpoint"] = "current",
         governance: CurrentGovernance | None = None,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
         governance = governance or self.reader.governance()
@@ -390,7 +390,7 @@ class NativeWorkWriter:
             or row.get("state") not in (("open", "closed") if allow_closed else ("open",))
         ):
             return None
-        facts = self.reader.evidence(row, governance=governance, live_review=live_review)
+        facts = self.reader.evidence(row, governance=governance, review_purpose=review_purpose)
         historical = False
         if withdrawal_readback is not None:
             prior = facts.rejected_candidate
@@ -460,7 +460,7 @@ class NativeWorkWriter:
             if dependent is None:
                 return False
             dependent_facts = self.reader.evidence(
-                dependent, governance=governance, live_review=False
+                dependent, governance=governance, review_purpose="identity"
             )
         else:
             # Reuse only the affected source observed for this qualification,
@@ -1310,7 +1310,7 @@ class NativeWorkWriter:
         integration_base: str | None,
     ) -> tuple[Native, CurrentEvidence] | None:
         """Qualify the finite validated candidate preparation, not publication."""
-        source = self._source(selected)
+        source = self._source(selected, review_purpose="checkpoint")
         if source is None or selected.issue_number is None:
             return None
         gov, row, facts = source
@@ -1410,7 +1410,7 @@ class NativeWorkWriter:
             or current not in (None, selected.head)
         ):
             return False
-        source = self._source(selected, live_review=False)
+        source = self._source(selected, review_purpose="identity")
         if source is None:
             return False
         facts = source[2]
@@ -1789,7 +1789,7 @@ class NativeWorkWriter:
         if branch is None:
             return NativeWriteResult("held")
         try:
-            source = self._source(selected)
+            source = self._source(selected, review_purpose="checkpoint")
             if source is None:
                 return NativeWriteResult("unknown")
             governance, _, facts = source
@@ -2340,7 +2340,7 @@ class NativeWorkWriter:
         row = self.reader.issue(number)
         if row is None or not _native_issue_matches(gov, row, number) or row.get("state") != "open":
             return None
-        facts = self.reader.evidence(row, governance=gov, live_review=False)
+        facts = self.reader.evidence(row, governance=gov, review_purpose="identity")
         if (
             gov.repository != selected.repository
             or gov.revision != gov.source_revision
@@ -2379,7 +2379,7 @@ class NativeWorkWriter:
         row = matches[0]
         actual = row.get("number")
         gov = self.reader.governance()
-        facts = self.reader.evidence(row, governance=gov, live_review=False)
+        facts = self.reader.evidence(row, governance=gov, review_purpose="identity")
         if (
             gov.repository != repository
             or type(actual) is not int

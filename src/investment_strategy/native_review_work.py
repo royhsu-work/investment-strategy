@@ -531,6 +531,7 @@ def current_reviews(
     *,
     historical_base: str | None = None,
     historical_merge_tree: str | None = None,
+    checkpoint: bool = False,
 ) -> CurrentEvidence:
     """Qualify current applicability; stale PASS is never a progress marker."""
     change, head, base, branch = facts.change, facts.head, facts.base, facts.ref
@@ -817,13 +818,17 @@ def current_reviews(
     # Observe an applicable attempt even before implementation completion.
     # Incomplete candidates retain their existing eligibility and gate state;
     # the attempt supplies evidence to the selected owner, never completion.
-    quality_attempt = current_quality_attempt(
-        reader,
-        base=base,
-        head=head,
-        branch=branch,
-        historical=(original[0].quality, original[1]) if original is not None else None,
-        current_runs=current_runs,
+    quality_attempt = (
+        None
+        if checkpoint and historical_base is None
+        else current_quality_attempt(
+            reader,
+            base=base,
+            head=head,
+            branch=branch,
+            historical=(original[0].quality, original[1]) if original is not None else None,
+            current_runs=current_runs,
+        )
     )
     if quality_attempt is not None:
         facts = replace(facts, validation_diagnostics=(quality_attempt,))

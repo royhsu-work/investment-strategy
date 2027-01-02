@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import Literal
 
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
@@ -155,9 +156,9 @@ class CandidateRepository(NativeRepository):
         issue: Mapping[str, object],
         *,
         governance: CurrentGovernance | None = None,
-        live_review: bool = True,
+        review_purpose: Literal["current", "identity", "checkpoint"] = "current",
     ) -> CurrentEvidence:
-        facts = super().evidence(issue, governance=governance, live_review=live_review)
+        facts = super().evidence(issue, governance=governance, review_purpose=review_purpose)
         if issue["number"] != 1 or facts.change != "candidate":
             return facts
         # This service double represents the qualified native-reader seam.

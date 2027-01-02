@@ -246,7 +246,7 @@ class NativeReader(Protocol):
         issue: Native,
         *,
         governance: CurrentGovernance | None = None,
-        live_review: bool = True,
+        review_purpose: Literal["current", "identity", "checkpoint"] = "current",
     ) -> CurrentEvidence: ...
     def comments(self, number: int) -> tuple[Native, ...]: ...
     def dependency_outcome(

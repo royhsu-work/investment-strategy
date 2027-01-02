@@ -1,6 +1,7 @@
 """Actual native lead caller: use no-egress native source and writer fixtures."""
 
 from dataclasses import replace
+from typing import Literal
 
 from investment_strategy.native_lead_work import LeadWork, current_question
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
@@ -22,9 +23,9 @@ class LeadRepository(NativeRepository):
         row: Native,
         *,
         governance: CurrentGovernance | None = None,
-        live_review: bool = True,
+        review_purpose: Literal["current", "identity", "checkpoint"] = "current",
     ) -> CurrentEvidence:
-        facts = super().evidence(row, governance=governance, live_review=live_review)
+        facts = super().evidence(row, governance=governance, review_purpose=review_purpose)
         return replace(facts, human_decision_clear=current_question(self, row).clear)
 
     def read_collection(self, path: str, identity: str) -> tuple[Native, ...]:
