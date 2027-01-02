@@ -474,6 +474,7 @@ class NativeWorkWriter:
         number = selected.issue_number
         if number is None:
             return None
+        row: Native | None
         if isinstance(self.authorize, EffectAuthorizer) and isinstance(
             self.reader, ConnectorCurrentReader
         ):
@@ -499,7 +500,8 @@ class NativeWorkWriter:
                 return None
             facts = self.reader.evidence(row, governance=governance, live_review=live_review)
         if (
-            governance.repository != selected.repository
+            row is None
+            or governance.repository != selected.repository
             or governance.revision != governance.source_revision
             or not _native_issue_matches(governance, row, number)
             or row.get("state") not in (("open", "closed") if allow_closed else ("open",))
@@ -2177,9 +2179,10 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
             governance = prepared[0]
         else:
-            governance = self._read_governance()
-            if governance is None:
+            observed_governance = self._read_governance()
+            if observed_governance is None:
                 return NativeWriteResult("unknown")
+            governance = observed_governance
         if governance.revision != base:
             return NativeWriteResult("held")
 
@@ -2288,9 +2291,10 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
             governance = prepared[0]
         else:
-            governance = self._read_governance()
-            if governance is None:
+            observed_governance = self._read_governance()
+            if observed_governance is None:
                 return NativeWriteResult("unknown")
+            governance = observed_governance
 
         def classify(pr: Native | None, observed: str | None) -> NativeWriteResult:
             if (

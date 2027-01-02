@@ -503,8 +503,8 @@ class ConnectorCurrentReader:
         metadata = re.fullmatch(
             r"/contents/(\.github/workflows/quality.yml)\?ref=([0-9a-f]{40})", path
         )
-        if metadata and (oid := self._tree_source(metadata[2], metadata[1])) is not None:
-            return {"path": metadata[1], "type": "file", "sha": oid}
+        if metadata and (metadata_oid := self._tree_source(metadata[2], metadata[1])) is not None:
+            return {"path": metadata[1], "type": "file", "sha": metadata_oid}
         projected = self._gate_project(path)
         if projected is not None:
             return projected
@@ -871,6 +871,7 @@ class ConnectorCurrentReader:
             )
 
             current = effect_inputs
+            gov: CurrentGovernance | None
             if current is not None and current.number == number and current.governance is None:
                 branch, revision = self._pin(both_refs=facts.change is not None)
                 text = self._source(revision, "AGENTS.md")
