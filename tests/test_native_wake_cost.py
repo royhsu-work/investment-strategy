@@ -131,7 +131,7 @@ def test_existing_writer_fault_boundary_returns_unknown_without_writes() -> None
         assert selected
         repo.branch = HEAD
 
-        def failure(*args: object, error: type[Exception] = error) -> None:
+        def failure(*args: object, error: type[Exception] = error, **kwargs: object) -> None:
             raise error("Temporary or malformed evidence")
 
         repo.evidence = failure  # type: ignore[method-assign, assignment]
@@ -374,7 +374,7 @@ def test_writer_consumes_current_comments_without_reconstructing_gate_log() -> N
     )
     strict_log = host.root + "/actions/jobs/91/logs"
     strict_run = host.root + "/actions/runs/90/attempts/1"
-    outcomes = []
+    outcomes: list[str] = []
 
     def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
         assert wake.selected

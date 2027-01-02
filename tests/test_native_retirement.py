@@ -7,7 +7,12 @@ import pytest
 from investment_strategy.native_lead_work import LeadWork
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
-from investment_strategy.workflow_dispatch import CurrentEvidence, Native, WorkSelection
+from investment_strategy.workflow_dispatch import (
+    CurrentEvidence,
+    CurrentGovernance,
+    Native,
+    WorkSelection,
+)
 from tests.test_native_current_work import REV, blocker, issue, native_pr
 from tests.test_native_work_writer import NativeRepository
 
@@ -49,8 +54,14 @@ class RetirementRepository(NativeRepository):
             return "\n".join(sorted(ORIGINAL))
         raise ValueError(revision)
 
-    def evidence(self, row: Native) -> CurrentEvidence:
-        facts = super().evidence(row)
+    def evidence(
+        self,
+        row: Native,
+        *,
+        governance: CurrentGovernance | None = None,
+        live_review: bool = True,
+    ) -> CurrentEvidence:
+        facts = super().evidence(row, governance=governance, live_review=live_review)
         if row["number"] != 1 or self.pr is None:
             return facts
         if self.unavailable:

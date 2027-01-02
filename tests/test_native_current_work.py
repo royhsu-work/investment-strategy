@@ -63,7 +63,13 @@ class Repository:
         self.target_reads.append(number)
         return next((row for row in self.rows if row["number"] == number), None)
 
-    def evidence(self, issue: Mapping[str, object]) -> CurrentEvidence:
+    def evidence(
+        self,
+        issue: Mapping[str, object],
+        *,
+        governance: CurrentGovernance | None = None,
+        live_review: bool = True,
+    ) -> CurrentEvidence:
         number = issue["number"]
         assert isinstance(number, int)
         return self.facts[number]

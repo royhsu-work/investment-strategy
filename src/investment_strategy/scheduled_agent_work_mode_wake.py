@@ -19,6 +19,7 @@ from investment_strategy.native_github_facts import (
     _github_rate_delay,
 )
 from investment_strategy.native_review_work import CorrectionSource, ReviewSource, current_reviews
+from investment_strategy.scheduled_agent_validation_resource import ExactGateProofs
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
     CurrentGovernance,
@@ -153,6 +154,7 @@ class ConnectorCurrentReader:
         self._dependency_sources = dependency_sources
         self.root = f"https://api.github.com/repos/{repository}"
         self.errors: list[tuple[str, Native]] = []
+        self.gate_proofs: ExactGateProofs | None = None
         self._objects: dict[str, Native] | None = None
         self._sources: dict[tuple[str, str], str] | None = None
         self._settled_reviews: dict[tuple[object, ...], CurrentEvidence] | None = None
@@ -172,10 +174,12 @@ class ConnectorCurrentReader:
             yield
             return
         self._objects, self._sources = {}, {}
+        self.gate_proofs = ExactGateProofs()
         try:
             yield
         finally:
             self._objects = self._sources = None
+            self.gate_proofs = None
 
     @contextmanager
     def immutable_reads(self) -> Iterator[None]:
@@ -439,9 +443,16 @@ class ConnectorCurrentReader:
         except ConnectorReadUnavailable:
             return None
 
-    def evidence(self, issue: Native) -> CurrentEvidence:
+    def evidence(
+        self,
+        issue: Native,
+        *,
+        governance: CurrentGovernance | None = None,
+        live_review: bool = True,
+    ) -> CurrentEvidence:
         try:
-            facts = self._qualify(issue, self)
+            # Only the native reader may supply a current native observation.
+            facts = replace(self._qualify(issue, self), observed_comments=None)
             if facts.scope_qualified is not True:
                 return facts
             from investment_strategy.native_lead_work import (
@@ -449,7 +460,7 @@ class ConnectorCurrentReader:
                 qualify_current_native_target,
             )
 
-            gov = self.governance() if facts.change is not None else None
+            gov = (governance or self.governance()) if facts.change is not None else None
             facts = qualify_current_native_target(self, issue, facts, gov=gov)
             number = issue.get("number")
             if type(number) is not int:
@@ -482,7 +493,11 @@ class ConnectorCurrentReader:
                 # Never export unqualified terminal claims. Do not spend
                 # additional review/gate work on the unsettled target.
                 return replace(
-                    facts, formal_terminal=None, canonical_complete=None, cleanup_clear=None
+                    facts,
+                    formal_terminal=None,
+                    canonical_complete=None,
+                    cleanup_clear=None,
+                    observed_comments=comments,
                 )
             applies = self._question_applies
             comments = self.comments(number) if comments is None else comments
@@ -493,7 +508,7 @@ class ConnectorCurrentReader:
                 applicable=(None if applies is None else lambda raw: applies(issue, raw, self)),
                 observed_comments=comments,
             )
-            facts = replace(facts, human_decision_clear=question.clear)
+            facts = replace(facts, human_decision_clear=question.clear, observed_comments=comments)
             if (
                 question.clear is True
                 and facts.proposal_complete is True
@@ -501,8 +516,24 @@ class ConnectorCurrentReader:
                 and facts.merged is False
                 and facts.pr_number is not None
             ):
-                reviews, corrections = self.review_evidence(issue)
-                facts = current_reviews(self, number, facts, comments, reviews, corrections)
+                if live_review:
+                    reviews, corrections = self.review_evidence(issue)
+                    facts = current_reviews(self, number, facts, comments, reviews, corrections)
+                else:
+                    # Primitive source authorization does not qualify unrelated
+                    # live review or CI. Unknown is not a previously selected PASS.
+                    facts = replace(
+                        facts,
+                        semantic_review_pass=None,
+                        independent_review_pass=None,
+                        exact_checks_pass=None,
+                        reviewed_tree=None,
+                        merge_authorized=None,
+                        verification_pending=None,
+                        implementation_correction_required=None,
+                        validation_diagnostics=(),
+                        review_context=None,
+                    )
             if facts.merged is True and facts.identity_qualified is True:
                 from investment_strategy.scheduled_agent_archive_freshness import (
                     qualify_native_completion,

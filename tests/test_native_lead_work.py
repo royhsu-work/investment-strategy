@@ -5,7 +5,7 @@ from dataclasses import replace
 from investment_strategy.native_lead_work import LeadWork, current_question
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
-from investment_strategy.workflow_dispatch import CurrentEvidence, Native
+from investment_strategy.workflow_dispatch import CurrentEvidence, CurrentGovernance, Native
 from tests.test_native_work_writer import NativeRepository
 
 QUESTION = """## HUMAN_DECISION_REQUIRED
@@ -17,8 +17,14 @@ Response: choose one option using the exact question reference."""
 
 
 class LeadRepository(NativeRepository):
-    def evidence(self, row: Native) -> CurrentEvidence:
-        facts = super().evidence(row)
+    def evidence(
+        self,
+        row: Native,
+        *,
+        governance: CurrentGovernance | None = None,
+        live_review: bool = True,
+    ) -> CurrentEvidence:
+        facts = super().evidence(row, governance=governance, live_review=live_review)
         return replace(facts, human_decision_clear=current_question(self, row).clear)
 
     def read_collection(self, path: str, identity: str) -> tuple[Native, ...]:

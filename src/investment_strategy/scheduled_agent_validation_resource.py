@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, Protocol, cast
 from urllib.parse import urlencode
@@ -325,6 +325,7 @@ def read_native_quality_attempt(
     read: Callable[[str, str, str], object],
     log_read: Callable[[str, str, int], str],
     observe_terminal_job: Callable[[NativeQualityJobTiming], None] | None = None,
+    proofs: ExactGateProofs | None = None,
 ) -> NativeQualityAttempt:
     """Read an exact ordinary attempt without conflating no verdict and missing evidence.
 
@@ -423,6 +424,24 @@ def read_native_quality_attempt(
                 return no_verdict
             if failed == 2:
                 return unknown
+        # Native inventory/attempt and terminal job are re-observed above.
+        # Only the positive proof of an identical exact executed job is reusable.
+        proof_key = (
+            repository,
+            revision,
+            branch,
+            workflow_blob,
+            run_id,
+            run_attempt,
+            event,
+            json.dumps(job, sort_keys=True),
+        )
+        if proofs is not None and (prior := proofs.quality.get(proof_key)) is not None:
+            if observe_terminal_job is not None:
+                timing = native_quality_job_timing(prior, job)
+                if timing is not None:
+                    observe_terminal_job(timing)
+            return prior
         log = log_read(repository, token, job_id)
         receipt = _native_quality_receipt(log)
         if receipt is None or not receipt[4].startswith("quality_definition_sha="):
@@ -509,6 +528,8 @@ def read_native_quality_attempt(
             failed_step=failed_step,
             log_path=f"/actions/jobs/{job_id}/logs",
         )
+        if proofs is not None and result.gate_verdict is True:
+            proofs.quality[proof_key] = result
         if observe_terminal_job is not None:
             timing = native_quality_job_timing(result, job)
             if timing is not None:
@@ -696,6 +717,19 @@ def native_strict_checkout_witness(
     return aggregate is not None and aggregate[0] > 0 and aggregate[1] == 0
 
 
+@dataclass
+class ExactGateProofs:
+    """Positive exact executed proofs, scoped to one existing exact-read lifetime.
+
+    Fresh current run association, attempt metadata and complete job inventory
+    establish applicability before use. No mutable current gate verdict, no
+    cached failures or unknowns, no authority or state beyond the read scope.
+    """
+
+    quality: dict[tuple[object, ...], NativeQualityAttempt] = field(default_factory=dict)
+    strict: set[tuple[object, ...]] = field(default_factory=set)
+
+
 class CurrentStrictReader(Protocol):
     def read_object(self, path: str) -> Mapping[str, object]: ...
     def read_source(self, revision: str, path: str) -> str: ...
@@ -747,6 +781,7 @@ def current_native_strict_attempt(
     head: str,
     branch: str,
     historical: tuple[HistoricalGateAttempt, str] | None = None,
+    proofs: ExactGateProofs | None = None,
 ) -> Literal[True] | NativeValidationDiagnostic | None:
     """Read the exact native Strict attempt, current or independently approved historical."""
     path = ".github/workflows/openspec-validate.yml"
@@ -836,10 +871,27 @@ def current_native_strict_attempt(
             (required[-1], conclusion),
         ):
             return None
+        proof_key = (
+            repository,
+            base,
+            head,
+            branch,
+            run_id,
+            attempt,
+            event,
+            historical,
+            json.dumps(job, sort_keys=True),
+        )
+        if proofs is not None and proof_key in proofs.strict:
+            return True
         log_path = f"/actions/jobs/{job['id']}/logs"
         log = reader.read_text(log_path)
         if conclusion == "success":
-            return True if native_strict_checkout_witness(log, repository, head) else None
+            if not native_strict_checkout_witness(log, repository, head):
+                return None
+            if proofs is not None:
+                proofs.strict.add(proof_key)
+            return True
         aggregate = _strict_aggregate(log)
         if (
             _native_strict_checkout_matches(log, repository, head)

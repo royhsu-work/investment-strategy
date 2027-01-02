@@ -6,7 +6,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -130,6 +130,10 @@ class CurrentEvidence:
     # Exact refusal already qualified by the trusted host for this current Work.
     # This is diagnostic input, never eligibility or mutation authority.
     candidate_refusal: NativeWriteResult | None = None
+    # Raw current comments acquired by this evidence observation. Consumers
+    # within the same read boundary use this exact snapshot; a later boundary
+    # observes again. Never a stored authority claim.
+    observed_comments: tuple[Native, ...] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -237,7 +241,13 @@ class NativeReader(Protocol):
     def governance(self) -> CurrentGovernance: ...
     def issues(self) -> tuple[tuple[Native, ...], EnumerationEvidence]: ...
     def issue(self, number: int) -> Native | None: ...
-    def evidence(self, issue: Native) -> CurrentEvidence: ...
+    def evidence(
+        self,
+        issue: Native,
+        *,
+        governance: CurrentGovernance | None = None,
+        live_review: bool = True,
+    ) -> CurrentEvidence: ...
     def comments(self, number: int) -> tuple[Native, ...]: ...
     def dependency_outcome(
         self,
@@ -831,7 +841,7 @@ def observe_required_trackers(
         facts = (
             open_facts[number]
             if open_facts is not None and number in open_facts
-            else reader.evidence(row)
+            else reader.evidence(row, governance=governance)
         )
         retired = (
             row.get("state") == "closed"
@@ -988,14 +998,16 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
     for number, row in indexed.items():
         if row.get("state") != "open":
             continue
-        facts = reader.evidence(row)
+        facts = reader.evidence(row, governance=governance)
         if facts.scope_qualified is False:
             continue
         open_facts[number] = facts
         if not _source_qualified(governance, row, facts):
             continue
         try:
-            comments = reader.comments(number)
+            comments = facts.observed_comments
+            if comments is None:
+                comments = reader.comments(number)
             if (
                 facts.change is not None
                 and facts.native_pr is not None
@@ -1051,7 +1063,7 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
             return WakeResult(None, "incomplete")
         if target_row.get("state") != "closed":
             continue
-        facts = reader.evidence(target_row)
+        facts = reader.evidence(target_row, governance=governance)
         closed_targets[number] = (target_row, facts)
 
     def satisfied(dependent: int, number: int | None) -> bool:
@@ -1109,12 +1121,14 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
                             and row.get("state") == "closed"
                         ):
                             try:
-                                facts = reader.evidence(row)
+                                facts = reader.evidence(row, governance=governance)
                                 if _source_qualified(governance, row, facts):
                                     affected_declarations[dependent_number] = declared_blockers(
                                         governance.repository,
                                         dependent_number,
-                                        reader.comments(dependent_number),
+                                        facts.observed_comments
+                                        if facts.observed_comments is not None
+                                        else reader.comments(dependent_number),
                                     )
                             except (ValueError, OSError, KeyError):
                                 pass
