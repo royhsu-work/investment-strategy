@@ -619,6 +619,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase(
             )
             assert denied.status == "held" and host.branch == before["sha"]
             host.authorized = True
+        reads_before_save = len(native_reads)
         result = lead.persist_candidate(
             parent=before["sha"],
             tree=target["tree"],
@@ -627,6 +628,10 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase(
             title="Candidate",
             body="Refs #1",
         )
+        # All mutable boundary checks remain independent; only exact pinned
+        # source is reusable within this single public save/link operation.
+        save_reads = native_reads[reads_before_save:]
+        assert sum(url.endswith("/AGENTS.md") for url in save_reads) == 1
         assert host.branch == target["sha"]
         if index < len(groups) - 1:
             assert result.status == "observed" and result.identity == target["sha"]
