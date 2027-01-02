@@ -1,12 +1,41 @@
 """Controlled, no-egress native durability caller: actual target readback, not tool replies."""
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import replace
 
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
 from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
 from investment_strategy.workflow_dispatch import CurrentEvidence, CurrentGovernance
 from tests.test_native_current_work import REPO, Repository, issue
+
+
+class FixtureMergeInputs:
+    """Test-only protocol snapshot for synthetic NativeResourceReader fixtures."""
+
+    def __init__(self, repo: "NativeRepository") -> None:
+        self.repo = repo
+        self.value: object = None
+
+    def _state(self) -> object:
+        return deepcopy(
+            (
+                self.repo.governance(),
+                self.repo.rows,
+                self.repo.facts,
+                self.repo.declarations,
+                getattr(self.repo, "pr", None),
+                getattr(self.repo, "main", None),
+            )
+        )
+
+    def finish(self) -> bool:
+        if self.value is None:
+            self.value = self._state()
+        return True
+
+    def matches(self) -> bool | None:
+        return self.value == self._state()
 
 
 class NativeRepository(Repository):
@@ -21,6 +50,9 @@ class NativeRepository(Repository):
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.mode = "normal"
         self.authorized = True
+
+    def begin_merge_inputs(self) -> FixtureMergeInputs:
+        return FixtureMergeInputs(self)
 
     def read_object(self, path: str) -> Mapping[str, object]:
         raise ValueError(path)
