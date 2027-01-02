@@ -633,27 +633,29 @@ class LeadWork:
     def link_existing_candidate(self, *, title: str, body: str) -> NativeWriteResult:
         """Resume a physically persisted branch whose linked Draft was not observed."""
         from investment_strategy.scheduled_agent_effects import NativeWriteResult
+        from investment_strategy.scheduled_agent_work_mode_wake import invocation_reads
 
-        if (
-            not self._owns_authoring()
-            or self.selected.skill != "openspec-change"
-            or self.selected.head is None
-            or self.selected.pr_number is not None
-        ):
-            return NativeWriteResult("held")
-        try:
-            complete, _ = self._candidate_context(self.selected.head, ())
-            if not complete:
+        with invocation_reads(self.writer.reader):
+            if (
+                not self._owns_authoring()
+                or self.selected.skill != "openspec-change"
+                or self.selected.head is None
+                or self.selected.pr_number is not None
+            ):
                 return NativeWriteResult("held")
-        except (ValueError, OSError, yaml.YAMLError):
-            return NativeWriteResult("unknown")
-        return self.writer.candidate_pr(
-            self.selected,
-            head=self.selected.head,
-            base=self.selected.base or self.selected.revision,
-            title=title,
-            body=body,
-        )
+            try:
+                complete, _ = self._candidate_context(self.selected.head, ())
+                if not complete:
+                    return NativeWriteResult("held")
+            except (ValueError, OSError, yaml.YAMLError):
+                return NativeWriteResult("unknown")
+            return self.writer.candidate_pr(
+                self.selected,
+                head=self.selected.head,
+                base=self.selected.base or self.selected.revision,
+                title=title,
+                body=body,
+            )
 
     def persist_candidate(
         self,
@@ -677,50 +679,52 @@ class LeadWork:
             candidate_refusal,
             with_completed_effects,
         )
+        from investment_strategy.scheduled_agent_work_mode_wake import invocation_reads
 
-        if not self._owns_authoring() or self.selected.skill != "openspec-change":
-            return NativeWriteResult("held")
-        if self.selected.change is None:
-            return NativeWriteResult("held")
-        try:
-            complete, missing_paths = self._candidate_context(parent, files)
-            if not complete:
-                if missing_paths:
-                    return candidate_refusal(
-                        self.selected,
-                        "persist_candidate",
-                        "candidate_context",
-                        {
-                            "parent": parent,
-                            "tree": tree,
-                            "files": candidate_file_request(files),
-                            "message": message,
-                            "title": title,
-                            "body": body,
-                        },
-                        {"observed": {"missing_paths": missing_paths}},
-                    )
+        with invocation_reads(self.writer.reader):
+            if not self._owns_authoring() or self.selected.skill != "openspec-change":
                 return NativeWriteResult("held")
-        except (ValueError, OSError, yaml.YAMLError):
-            return NativeWriteResult("unknown")
-        saved = self.writer.materialize_candidate(
-            self.selected,
-            parent=parent,
-            tree=tree,
-            files=files,
-            message=message,
-            integration=integration,
-        )
-        if saved.status != "observed" or not isinstance(saved.identity, str):
-            return saved
-        if self.selected.pr_number is not None:
-            # The writer verified actual current PR head during the ref write.
-            return saved
-        linked = self.writer.candidate_pr(
-            self.selected,
-            head=saved.identity,
-            base=self.selected.base or self.selected.revision,
-            title=title,
-            body=body,
-        )
-        return with_completed_effects(linked, saved.completed_effects)
+            if self.selected.change is None:
+                return NativeWriteResult("held")
+            try:
+                complete, missing_paths = self._candidate_context(parent, files)
+                if not complete:
+                    if missing_paths:
+                        return candidate_refusal(
+                            self.selected,
+                            "persist_candidate",
+                            "candidate_context",
+                            {
+                                "parent": parent,
+                                "tree": tree,
+                                "files": candidate_file_request(files),
+                                "message": message,
+                                "title": title,
+                                "body": body,
+                            },
+                            {"observed": {"missing_paths": missing_paths}},
+                        )
+                    return NativeWriteResult("held")
+            except (ValueError, OSError, yaml.YAMLError):
+                return NativeWriteResult("unknown")
+            saved = self.writer.materialize_candidate(
+                self.selected,
+                parent=parent,
+                tree=tree,
+                files=files,
+                message=message,
+                integration=integration,
+            )
+            if saved.status != "observed" or not isinstance(saved.identity, str):
+                return saved
+            if self.selected.pr_number is not None:
+                # The writer verified actual current PR head during the ref write.
+                return saved
+            linked = self.writer.candidate_pr(
+                self.selected,
+                head=saved.identity,
+                base=self.selected.base or self.selected.revision,
+                title=title,
+                body=body,
+            )
+            return with_completed_effects(linked, saved.completed_effects)

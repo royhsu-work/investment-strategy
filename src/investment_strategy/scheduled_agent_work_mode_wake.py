@@ -29,6 +29,7 @@ from investment_strategy.workflow_dispatch import (
     NativeReader,
     ObservationProvenance,
     WakeResult,
+    WorkObservation,
     WorkSelection,
     _target_qualified,
     choose_current_work,
@@ -427,17 +428,33 @@ class ConnectorCurrentReader:
             return None
 
     def evidence(self, issue: Native) -> CurrentEvidence:
+        return self._observe_work(issue, pin=False).facts
+
+    def observe_work(
+        self, issue: Native, governance: CurrentGovernance | None = None
+    ) -> WorkObservation:
+        """One decision observation: share current native comments and pinned revision."""
+        return self._observe_work(issue, governance, pin=True)
+
+    def _observe_work(
+        self, issue: Native, governance: CurrentGovernance | None = None, *, pin: bool
+    ) -> WorkObservation:
+        gov = governance
         try:
             facts = self._qualify(issue, self)
+            # A decision supplies its one pin. An affected writer obtains a
+            # current pin after host semantic qualification, not twice around it.
+            if gov is None and (pin or facts.change is not None and facts.scope_qualified is True):
+                gov = self.governance()
             if facts.scope_qualified is not True:
-                return facts
+                return WorkObservation(gov, facts, None)
             from investment_strategy.native_lead_work import (
                 current_question,
                 qualify_current_native_target,
             )
 
-            gov = self.governance() if facts.change is not None else None
-            facts = qualify_current_native_target(self, issue, facts, gov=gov)
+            target_gov = gov if facts.change is not None else None
+            facts = qualify_current_native_target(self, issue, facts, gov=target_gov)
             number = issue.get("number")
             if type(number) is not int:
                 raise ConnectorReadUnavailable("issue identity")
@@ -451,7 +468,7 @@ class ConnectorCurrentReader:
             comments = None
             retirement = False
             if (
-                gov is not None
+                target_gov is not None
                 and facts.identity_qualified is True
                 and facts.native_pr is not None
                 and facts.native_pr.get("state") == "closed"
@@ -462,14 +479,19 @@ class ConnectorCurrentReader:
                     retirement_disposition(self.repository, number, facts, comments) is not None
                 )
             if facts.identity_qualified is not True or (
-                gov is not None and not _target_qualified(gov, number, facts, retirement=retirement)
+                target_gov is not None
+                and not _target_qualified(target_gov, number, facts, retirement=retirement)
             ):
                 facts = replace(facts, affected_resource_clear=None)
             if facts.human_decision_clear is not True or facts.affected_resource_clear is not True:
                 # Never export unqualified terminal claims. Do not spend
                 # additional review/gate work on the unsettled target.
-                return replace(
-                    facts, formal_terminal=None, canonical_complete=None, cleanup_clear=None
+                return WorkObservation(
+                    gov,
+                    replace(
+                        facts, formal_terminal=None, canonical_complete=None, cleanup_clear=None
+                    ),
+                    comments,
                 )
             applies = self._question_applies
             comments = self.comments(number) if comments is None else comments
@@ -495,8 +517,8 @@ class ConnectorCurrentReader:
                     qualify_native_completion,
                 )
 
-                if gov is None:
-                    return CurrentEvidence(None, None, None)
+                if target_gov is None:
+                    return WorkObservation(gov, CurrentEvidence(None, None, None), None)
 
                 def review_sources() -> tuple[
                     tuple[ReviewSource, ...], tuple[CorrectionSource, ...]
@@ -504,11 +526,13 @@ class ConnectorCurrentReader:
                     return self.review_evidence(issue)
 
                 facts = qualify_native_completion(
-                    self, issue, facts, comments, review_sources, gov=gov
+                    self, issue, facts, comments, review_sources, gov=target_gov
                 )
-            return facts
+            return WorkObservation(gov, facts, comments)
         except ConnectorReadUnavailable:
-            return CurrentEvidence(None, None, None, affected_resource_clear=None)
+            return WorkObservation(
+                gov, CurrentEvidence(None, None, None, affected_resource_clear=None), None
+            )
 
     def dependency_outcome(
         self,

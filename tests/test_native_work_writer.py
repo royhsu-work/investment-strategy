@@ -248,14 +248,14 @@ def test_candidate_native_ref_pr_ready_readback_equivalent_reuse() -> None:
         ).status
         == "observed"
     )
-    assert repo.governance_reads - reads == 2  # outer pin + fresh source
+    assert repo.governance_reads - reads == 1  # one fresh affected source
     assert (
         writer.candidate_pr(
             selected, head=HEAD, base=BASE, title="Candidate", body="Refs #1"
         ).status
         == "observed"
     )
-    assert repo.governance_reads - reads == 4
+    assert repo.governance_reads - reads == 2  # one fresh source for each call
     reads = repo.governance_reads
     assert writer.ready_candidate(selected, pr_number=7, head=HEAD, base=BASE).status == "observed"
     assert writer.ready_candidate(selected, pr_number=7, head=HEAD, base=BASE).status == "observed"

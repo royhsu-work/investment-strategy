@@ -13,6 +13,7 @@ from investment_strategy.workflow_dispatch import (
     ObservationProvenance,
     OutcomeEvidence,
     WakeResult,
+    WorkObservation,
 )
 
 REV = "a" * 40
@@ -67,6 +68,12 @@ class Repository:
         number = issue["number"]
         assert isinstance(number, int)
         return self.facts[number]
+
+    def observe_work(
+        self, row: Mapping[str, object], governance: CurrentGovernance | None = None
+    ) -> WorkObservation:
+        facts = self.evidence(row)
+        return WorkObservation(governance or self.governance(), facts, None)
 
     def comments(self, number: int) -> tuple[Mapping[str, object], ...]:
         return self.declarations.get(number, ())

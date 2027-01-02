@@ -233,11 +233,21 @@ class DependencyOutcome:
             return None
 
 
+@dataclass(frozen=True)
+class WorkObservation:
+    governance: CurrentGovernance | None
+    facts: CurrentEvidence
+    comments: tuple[Native, ...] | None
+
+
 class NativeReader(Protocol):
     def governance(self) -> CurrentGovernance: ...
     def issues(self) -> tuple[tuple[Native, ...], EnumerationEvidence]: ...
     def issue(self, number: int) -> Native | None: ...
     def evidence(self, issue: Native) -> CurrentEvidence: ...
+    def observe_work(
+        self, issue: Native, governance: CurrentGovernance | None = None
+    ) -> WorkObservation: ...
     def comments(self, number: int) -> tuple[Native, ...]: ...
     def dependency_outcome(
         self,
@@ -376,7 +386,7 @@ def parse_dependency_command(body: str, issue_number: int) -> tuple[int | None, 
     return (*blockers, None) if "external" in command else blockers
 
 
-def _native_issue_matches(governance: CurrentGovernance, row: Native, number: object) -> bool:
+def _native_issue_matches(repository: str, row: Native, number: object) -> bool:
     """One same-repository native Issue identity for enumeration and targeted reads."""
     return (
         type(number) is int
@@ -384,8 +394,7 @@ def _native_issue_matches(governance: CurrentGovernance, row: Native, number: ob
         and type(row.get("number")) is int
         and row["number"] == number
         and "pull_request" not in row
-        and row.get("url")
-        == f"https://api.github.com/repos/{governance.repository}/issues/{number}"
+        and row.get("url") == f"https://api.github.com/repos/{repository}/issues/{number}"
     )
 
 
@@ -442,7 +451,7 @@ def _source_qualified(governance: CurrentGovernance, row: Native, facts: Current
         or facts.identity_qualified is not True
     ):
         return False
-    if not _native_issue_matches(governance, row, row.get("number")):
+    if not _native_issue_matches(governance.repository, row, row.get("number")):
         return False
     body = row.get("body")
     if not isinstance(body, str):
@@ -805,7 +814,7 @@ def observe_required_trackers(
         if (
             type(number) is not int
             or number in seen
-            or not _native_issue_matches(governance, row, number)
+            or not _native_issue_matches(governance.repository, row, number)
             or row.get("state") not in ("open", "closed")
         ):
             return TrackerObservation("unknown")
@@ -988,14 +997,17 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
     for number, row in indexed.items():
         if row.get("state") != "open":
             continue
-        facts = reader.evidence(row)
+        observation = reader.observe_work(row, governance)
+        facts = observation.facts
         if facts.scope_qualified is False:
             continue
         open_facts[number] = facts
         if not _source_qualified(governance, row, facts):
             continue
         try:
-            comments = reader.comments(number)
+            comments = (
+                reader.comments(number) if observation.comments is None else observation.comments
+            )
             if (
                 facts.change is not None
                 and facts.native_pr is not None
@@ -1044,7 +1056,9 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
     }
     for number in sorted(targets):
         target_row = reader.issue(number)
-        if target_row is None or not _native_issue_matches(governance, target_row, number):
+        if target_row is None or not _native_issue_matches(
+            governance.repository, target_row, number
+        ):
             continue
         if target_row.get("state") == "open":
             # Contradictory open enumeration cannot establish a winner.

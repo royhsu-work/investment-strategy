@@ -1,4 +1,4 @@
-"""Current decision observes each admitted Issue once, without carrying mutable evidence into another wake."""
+"""Each admitted Issue is observed once per decision, not across multiple wakes."""
 
 from investment_strategy.scheduled_agent_work_mode_wake import manual_wake
 from tests.test_native_delivery_current import RealGitDelivery
