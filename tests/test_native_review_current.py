@@ -1215,3 +1215,16 @@ def test_historical_review_qualifies_actual_premerge_not_todays_default() -> Non
         assert qualified.semantic_review_pass is True
         assert qualified.independent_review_pass is True
         assert qualified.exact_checks_pass is True and qualified.reviewed_tree == merged_tree
+
+
+def test_native_gate_input_equality_uses_one_current_exact_git_geometry() -> None:
+    from investment_strategy.scheduled_agent_validation_resource import current_native_strict
+
+    host = Host()
+    reader = host.reader()
+    with reader.exact_reads():
+        assert current_native_strict(reader, repository=REPO, base=host.base, head=host.head, branch="agent/candidate") is True
+        quality = current_quality_attempt(reader, base=host.base, head=host.head, branch="agent/candidate")
+        assert quality and quality.gate_verdict is True
+    assert not [url for url in host.native_reads if "/blob/" in url and "/.github/" in url]
+    assert sum("/git/trees/" in url for url in host.native_reads) <= 2
