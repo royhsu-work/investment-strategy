@@ -1,6 +1,9 @@
 """Actual native lead caller: use no-egress native source and writer fixtures."""
 
 from dataclasses import replace
+from pathlib import Path
+
+import pytest
 
 from investment_strategy.native_lead_work import LeadWork, current_question
 from investment_strategy.scheduled_agent_effects import NativeWorkWriter
@@ -249,23 +252,33 @@ def test_actual_connector_reader_qualifies_current_human_wait_from_native_source
     assert resumed and resumed.issue_number == 1
 
 
-def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> None:
+@pytest.mark.parametrize("partial", [False, True])
+def test_complete_same_issue_native_authoring_candidate_and_current_phase(
+    tmp_path: Path, partial: bool
+) -> None:
     import base64
     import json
     from hashlib import sha1
-    from pathlib import Path
+    from shutil import which
+    from subprocess import check_output
     from urllib.parse import urlsplit
 
     from investment_strategy.native_lead_work import complete_change_paths
     from investment_strategy.scheduled_agent_effects import NativeFileEdit
-    from investment_strategy.scheduled_agent_work_mode_wake import ConnectorCurrentReader
-    from investment_strategy.workflow_dispatch import CurrentEvidence, parse_issue_change
+    from investment_strategy.scheduled_agent_work_mode_wake import (
+        ConnectorCurrentReader,
+        run_normal_wake,
+    )
+    from investment_strategy.workflow_dispatch import (
+        CurrentEvidence,
+        WakeResult,
+        parse_issue_change,
+    )
     from tests.test_native_current_work import REPO, issue
     from tests.test_native_work_writer import CandidateRepository
 
     fixture = json.loads((Path(__file__).parent / "fixtures/native_lead_git.json").read_text())
     base, head = fixture["base"], fixture["head"]
-    base_sha, head_sha = base["sha"], head["sha"]
     changed = {p: c for p, c in head["files"].items() if p not in base["files"]}
     assert len(changed) == 4
     # Fixed concrete new-capability semantic case (not a second schema parser).
@@ -273,30 +286,96 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
         "## Purpose\nExpose the observed current value without writing progress metadata."
     )
 
+    # Create genuine local Git objects for the complete and staged paths. The
+    # native I/O seam independently verifies each requested tree and parent.
+    executable = which("git")
+    assert executable is not None
+
+    def git(*args: str) -> str:
+        return check_output(  # noqa: S603 - fixed executable, isolated fixture
+            [executable, "-C", str(tmp_path), *args], text=True
+        ).strip()
+
+    git("init", "-q")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "user.name", "Fixture")
+
+    def snapshot(files: dict[str, str], message: str) -> dict:
+        for name, content in files.items():
+            destination = tmp_path / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content)
+        git("add", ".")
+        git("commit", "-qm", message)
+        sha = git("rev-parse", "HEAD")
+        tree = git("rev-parse", "HEAD^{tree}")
+        rows = []
+        for entry in git("ls-tree", "-r", "HEAD").splitlines():
+            identity, path = entry.split("\t")
+            mode, kind, blob = identity.split()
+            rows.append({"path": path, "mode": mode, "type": kind, "sha": blob})
+        return {"sha": sha, "tree": tree, "rows": rows, "files": files.copy(), "message": message}
+
+    original_head = head
+    base = snapshot(base["files"], "Base")
+    prefix = "openspec/changes/candidate/"
+    groups = (
+        [
+            {prefix + "proposal.md": changed[prefix + "proposal.md"]},
+            {
+                path: content
+                for path, content in changed.items()
+                if path.endswith(("spec.md", "design.md"))
+            },
+            {prefix + "tasks.md": changed[prefix + "tasks.md"]},
+        ]
+        if partial
+        else [changed]
+    )
+    revisions = [base]
+    for index, group in enumerate(groups):
+        stage = snapshot(revisions[-1]["files"] | group, f"Authoring stage {index + 1}")
+        stage["parent"] = revisions[-1]["sha"]
+        revisions.append(stage)
+    head = revisions[-1]
+    base_sha, head_sha = base["sha"], head["sha"]
+    assert head["tree"] == original_head["tree"]
+    by_sha = {stage["sha"]: stage for stage in revisions}
+
     class Host(CandidateRepository):
         def __init__(self) -> None:
             super().__init__()
             self.gov = replace(self.gov, revision=base_sha, source_revision=base_sha)
             self.blobs: dict[str, str] = {}
-            self.tree_created = False
-            self.commit_created = False
+            self.trees_created = {base["tree"]}
+            self.commits_created = {base_sha}
             self.phase = "pending"
             self.pr_missing = True
             self.rows = (issue(1), issue(2))
 
         def read_object(self, path: str) -> Native:
-            if path == f"/git/commits/{base_sha}":
-                return {"sha": base_sha, "tree": {"sha": base["tree"]}}
-            if path == f"/git/commits/{head_sha}" and self.commit_created:
+            if path.startswith("/compare/"):
+                origin, descendant = path.removeprefix("/compare/").split("...")
+                common = git("merge-base", origin, descendant)
                 return {
-                    "sha": head_sha,
-                    "tree": {"sha": head["tree"]},
-                    "parents": [{"sha": base_sha}],
-                    "message": "Native complete proposal",
+                    "base_commit": {"sha": origin},
+                    "merge_base_commit": {"sha": common},
+                    "status": "ahead" if common == origin else "diverged",
+                    "behind_by": int(git("rev-list", "--count", f"{descendant}..{origin}")),
                 }
-            for item in (base, head):
+            if path.startswith("/git/commits/"):
+                sha = path.rsplit("/", 1)[1]
+                if sha in self.commits_created:
+                    item = by_sha[sha]
+                    return {
+                        "sha": sha,
+                        "tree": {"sha": item["tree"]},
+                        "parents": [{"sha": item["parent"]}] if "parent" in item else [],
+                        "message": item["message"],
+                    }
+            for item in revisions:
                 if path == f"/git/trees/{item['tree']}?recursive=1" and (
-                    item is base or self.tree_created
+                    item["tree"] in self.trees_created
                 ):
                     return {"sha": item["tree"], "truncated": False, "tree": item["rows"]}
             if path.startswith("/git/blobs/"):
@@ -393,7 +472,8 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
                 self.blobs[blob] = content
                 sha = blob
             elif operation == "create_tree":
-                assert args["base_tree_sha"] == base["tree"]
+                before = next(item for item in revisions if item["tree"] == args["base_tree_sha"])
+                target = next(item for item in revisions if item.get("parent") == before["sha"])
                 elements = args["tree_elements"]
                 assert isinstance(elements, list)
                 for element in elements:
@@ -406,13 +486,19 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
                             f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False
                         ).hexdigest()
                         self.blobs[digest] = content
-                assert len(self.blobs) == 4
-                self.tree_created = True
-                sha = head["tree"]
+                assert set(changed) & set(target["files"]) == {
+                    row["path"] for row in target["rows"] if row["sha"] in self.blobs
+                }
+                self.trees_created.add(target["tree"])
+                sha = target["tree"]
             elif operation == "create_commit":
-                assert args["parent_sha"] == base_sha and args["tree_sha"] == head["tree"]
-                self.commit_created = True
-                sha = head_sha
+                target = next(
+                    item for item in revisions if item.get("parent") == args["parent_sha"]
+                )
+                assert args["tree_sha"] == target["tree"]
+                assert args["message"] == target["message"]
+                sha = target["sha"]
+                self.commits_created.add(sha)
             else:
                 if operation == "create_pull_request" and self.pr_missing:
                     self.pr_missing = False
@@ -433,7 +519,10 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
         "Research: actual existing scope needs deterministic observation; evidence current source."
     )
 
+    native_reads: list[str] = []
+
     def get(url: str) -> Native:
+        native_reads.append(url)
         value: object
         try:
             if url.startswith(source_root):
@@ -445,7 +534,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
                 ):
                     value = "Actual role or skill."
                 else:
-                    value = (base if revision == base_sha else head)["files"][path]
+                    value = by_sha[revision]["files"][path]
             elif url == root:
                 value = {"full_name": REPO, "default_branch": "main"}
             else:
@@ -508,7 +597,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
     selection = manual_wake("manual", reader).selected
     assert selection and selection.issue_number == 1 and selection.skill == "openspec-explore"
     writer = NativeWorkWriter(
-        reader, host.execute, lambda *_: True, ref_update_protected=lambda *args: args[2] is None
+        reader, host.execute, lambda *_: host.authorized, ref_update_protected=lambda *_: True
     )
     assert LeadWork(writer, selection).research(research).status == "observed"
     selection = manual_wake("manual", reader).selected
@@ -518,25 +607,76 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
     )
     assert bound and bound.issue_number == 1 and bound.change == "candidate"
     lead = LeadWork(writer, bound)
-    files = tuple(NativeFileEdit(p, None, c) for p, c in changed.items())
-    incomplete = lead.persist_candidate(
-        parent=base_sha,
-        tree=head["tree"],
-        files=files[:-1],
-        message="Native complete proposal",
-        title="Candidate",
-        body="Refs #1",
-    )
-    assert incomplete.status == "held" and len(host.calls) == 2
-    result = lead.persist_candidate(
-        parent=base_sha,
-        tree=head["tree"],
-        files=files,
-        message="Native complete proposal",
-        title="Candidate",
-        body="Refs #1",
-    )
-    assert result.status == "absent" and host.branch == head_sha and host.pr is None
+
+    def persist_stage(index: int, lead: LeadWork) -> None:
+        before, target = revisions[index : index + 2]
+        files = tuple(NativeFileEdit(p, None, c) for p, c in groups[index].items())
+        if partial and index == 1:
+            assert lead.link_existing_candidate(title="Candidate", body="Refs #1").status == "held"
+            assert host.pr is None
+            host.authorized = False
+            denied = lead.persist_candidate(
+                operation="feature",
+                parent=before["sha"],
+                tree=target["tree"],
+                files=files,
+                message=target["message"],
+                title="Candidate",
+                body="Refs #1",
+            )
+            assert denied.status == "held" and host.branch == before["sha"]
+            host.authorized = True
+        reads_before_save = len(native_reads)
+        result = lead.persist_candidate(
+            operation="feature",
+            parent=before["sha"],
+            tree=target["tree"],
+            files=files,
+            message=target["message"],
+            title="Candidate",
+            body="Refs #1",
+        )
+        # All mutable boundary checks remain independent; only exact pinned
+        # source is reusable within this single public save/link operation.
+        save_reads = native_reads[reads_before_save:]
+        assert sum(url.endswith("/AGENTS.md") for url in save_reads) == 1
+        assert host.branch == target["sha"]
+        if index < len(groups) - 1:
+            assert result.status == "observed" and result.identity == target["sha"]
+            assert host.pr is None
+        else:
+            assert result.status == "absent" and host.pr is None
+
+    persist_stage(0, lead)
+    if partial:
+        performed = 0
+
+        def continue_authoring(wake: WakeResult, current_writer: NativeWorkWriter) -> None:
+            nonlocal performed
+            performed += 1
+            resumed = wake.selected
+            assert resumed and resumed.head == revisions[1]["sha"] and resumed.issue_number == 1
+            current_lead = LeadWork(current_writer, resumed)
+            persist_stage(1, current_lead)
+            # No second chooser, no new writer, no new selected responsibility.
+            persist_stage(2, current_lead)
+
+        reads_before = len(native_reads)
+        run_normal_wake(
+            "manual",
+            source_revision=base_sha,
+            get=get,
+            execute=host.execute,
+            qualify=assess,
+            idle_policy=lambda _: False,
+            authorize=lambda *_: host.authorized,
+            ref_update_protected=lambda _, branch, prior: (
+                branch == "agent/candidate" and prior == host.branch
+            ),
+            perform=continue_authoring,
+        )
+        assert performed == 1
+        assert sum("/issues?state=open" in url for url in native_reads[reads_before:]) == 1
     resumed = manual_wake("manual", reader).selected
     assert resumed and resumed.issue_number == 1 and resumed.head == head_sha
     assert (
@@ -550,6 +690,7 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
         "create_tree",
         "create_commit",
         "create_branch",
+        *(["create_tree", "create_commit", "update_ref"] * 2 if partial else []),
         "create_pull_request",
         "create_pull_request",
     ]
@@ -578,6 +719,10 @@ def test_complete_same_issue_native_authoring_candidate_and_current_phase() -> N
     untrusted = ConnectorCurrentReader(REPO, base_sha, get, unqualified, lambda _: False)
     selected = manual_wake("manual", untrusted).selected
     assert selected and selected.skill == "openspec-review"
+    print(
+        f"authoring cost partial={partial}: native logical reads={len(native_reads)}, "
+        f"writes={len(host.calls)}"
+    )
 
 
 def test_required_tracker_is_same_source_and_ambiguous_duplicate_does_not_write() -> None:

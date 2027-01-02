@@ -390,13 +390,13 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         bound = lead.activate(before=str(host.rows[0]["body"]), change="candidate")
         assert bound
         edits = tuple(NativeFileEdit(p, None, c) for p, c in proposal.items())
-        missing_path = "openspec/changes/candidate/proposal.md"
         writes = len(host.calls)
         incomplete = LeadWork(writer, bound).persist_candidate(
+            operation="feature",
             parent=initial,
             tree=proposal_tree,
-            files=tuple(edit for edit in edits if edit.path != missing_path),
-            message="Incomplete proposal",
+            files=(),
+            message="No authoring content",
             title="Observation",
             body="Refs #1",
         )
@@ -408,6 +408,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         # ref creation cannot erase that observed earlier immutable effect.
         host.deny_ref = True
         denied = LeadWork(writer, bound).persist_candidate(
+            operation="feature",
             parent=initial,
             tree=proposal_tree,
             files=edits,
@@ -429,6 +430,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         refusal_observations.append(("primitive", asdict(denied)["observation"]))
 
         saved = LeadWork(writer, bound).persist_candidate(
+            operation="feature",
             parent=initial,
             tree=proposal_tree,
             files=tuple(NativeFileEdit(p, None, c) for p, c in proposal.items()),
@@ -453,6 +455,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         intended = tree(dict(proposal_files, **{path: desired}))
         writes = len(host.calls)
         refused = LeadWork(w, s).persist_candidate(
+            operation="feature",
             parent=proposal_head,
             tree=intended,
             files=(NativeFileEdit(path, expected, desired),),
@@ -467,6 +470,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
         assert observation["operation"] == "materialize_candidate"
         assert observation["predicate"] == "file_preimage"
         assert not observation["entered"]
+        assert observation["request"]["operation"] == "feature"
         assert observation["request"]["parent"] == proposal_head
         assert observation["request"]["tree"] == intended
         assert observation["authority_data"]["observed"] == {
@@ -572,6 +576,7 @@ def test_single_native_work_lifecycle(tmp_path: Path) -> None:
     assert lead_observation["operation"] == "persist_candidate"
     assert lead_observation["predicate"] == "candidate_context"
     assert lead_observation["entered"] is False
+    assert lead_observation["request"]["operation"] == "feature"
     assert lead_observation["request"]["parent"] == initial
     assert lead_observation["request"]["tree"] == proposal_tree
     assert (

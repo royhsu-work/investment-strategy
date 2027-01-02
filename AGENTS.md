@@ -38,7 +38,28 @@ Use formal-first, then runnable preactivation prerequisites of formal work, then
 preactivation work, stable creation time and Issue number. WIP=1 bounds a wake's selection, not
 the open-work count. Different wakes may overlap; new priorities do not cancel selected identity.
 Do not rerun the chooser on effect return. Freshly requalify affected resource and relevant
-competition, never global priority. End at the responsibility boundary; later wake observes facts.
+competition, never global priority.
+
+Finish the current responsibility (including separately authorized repository tasks) by observing
+its own applicable remaining obligations and attributable native delivery, not by an intermediate
+save, successful tool response, local analysis or progress report. For required exact validation,
+use the existing qualified candidate/definition-bound resource discovery when the matching run is
+not yet observable. Bind only an observed matching run. While useful lawful bounded opportunity
+remains, observe that exact resource or complete other actionable obligations of the same
+responsibility; a first absent or pending observation or arbitrary observation count is not an
+exit condition. Do not guess a run identity, infer failure from unknown discovery or trigger
+duplicate validation as a probe. Consume qualified terminal outcomes, including actionable
+correction or disposition within current scope.
+
+Complete authorized independent review delivery by observing the exact native review ID, body,
+state, commit and current target; a read-only assignment does not grant writes. Leave another
+owner's independent judgment or Human decision to that owner. At a genuine execution, source,
+authority, safety or external wait limit, preserve verified effects and actual unmet obligations
+through existing evidence where possible; do not manufacture evidence on forced interruption.
+Later lawful execution freshly observes the affected resource and reconstructs remaining work
+using Native persistence and recovery below; do not replay completed or uncertain effects.
+Stop when the current responsibility is verified complete or genuinely cannot progress lawfully;
+never execute its successor in the same wake.
 
 ### Dependency eligibility
 

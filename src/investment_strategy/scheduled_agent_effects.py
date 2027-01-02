@@ -20,7 +20,6 @@ from investment_strategy.native_closing_preflight import (
     explicit_merge_presentation,
 )
 from investment_strategy.native_github_facts import (
-    exact_merge_commit_matches,
     github_comment_has_app_provenance,
     github_pr_has_nonclosing_issue_link,
     github_pr_identity_is_coherent,
@@ -43,6 +42,7 @@ from investment_strategy.workflow_dispatch import (
     WorkSelection,
     _dependency_declaration,
     _native_issue_matches,
+    _needed_skill,
     _source_qualified,
     _split_dependency_command,
     _target_qualified,
@@ -352,6 +352,9 @@ class NativeWorkWriter:
         # absence; the Connector's create_branch can also update a ref.
         self.ref_update_protected = ref_update_protected
         self.authorize_idle_intake = authorize_idle_intake
+        # This writer belongs to one wake. A qualified idle candidate cannot
+        # grant a second candidate or become a write probe after uncertainty.
+        self._idle_candidate: tuple[str, str, str] | None = None
         # Head precondition on the merge Connector is not base CAS. This
         # capability must be established from actual narrow native protection
         # or the existing qualified Publisher, not the worker's result.
@@ -847,6 +850,10 @@ class NativeWorkWriter:
             return False
         return not native_contains(self.reader, base, parent)
 
+    @staticmethod
+    def _linked_feature(selected: WorkSelection, parent: str) -> bool:
+        return selected.pr_number is not None and selected.head == parent
+
     def _candidate_changes(
         self,
         selected: WorkSelection,
@@ -883,15 +890,17 @@ class NativeWorkWriter:
             raise ValueError("candidate parent/tree mismatch")
         gov = self.reader.governance()
         base = gov.revision
-        needs_integration = self._candidate_needs_integration(parent, base, previous)
         after = self._tree(tree)
         if self._candidate_revision_matches(revision, commit, parent, tree):
-            if integration is not None or needs_integration:
+            if integration is not None or (
+                not self._linked_feature(selected, parent)
+                and self._candidate_needs_integration(parent, base, previous)
+            ):
                 raise ValueError("candidate requires exact current-base integration ancestry")
             before = self._tree(cast(str, parent_tree["sha"]))
             return self._changed_scope(selected, before, after, test_only), None, None
         if (
-            not needs_integration
+            not self._candidate_needs_integration(parent, base, previous)
             or selected.head != parent
             or selected.revision != base
             or base == parent
@@ -952,7 +961,6 @@ class NativeWorkWriter:
         if selected.issue_number is None:
             raise ValueError("missing native integration target")
         pr = self.reader.read_object(f"/pulls/{selected.pr_number}")
-        preview = pr.get("merge_commit_sha")
         identity = github_pr_identity_is_coherent(
             pr,
             repository=selected.repository,
@@ -969,23 +977,11 @@ class NativeWorkWriter:
             raise ValueError("unavailable native integration target")
         if integration is not None:
             return self._resolved_integration_tree(selected, head, base, integration)
-        if pr.get("mergeable") is not True or not _valid_sha(preview):
-            raise ValueError("unavailable native integration preview")
-        native = self.reader.read_object(f"/git/commits/{preview}")
-        raw = native.get("tree")
-        if (
-            not isinstance(raw, Mapping)
-            or not _valid_sha(raw.get("sha"))
-            or not exact_merge_commit_matches(
-                native,
-                revision=cast(str, preview),
-                default=base,
-                head=head,
-                tree=cast(str, raw["sha"]),
-            )
-        ):
+        from investment_strategy.scheduled_agent_merge_acceptance import native_preview_tree
+
+        tree = native_preview_tree(self.reader, pr, base=base, head=head)
+        if tree is None:
             raise ValueError("unqualified native integration preview")
-        tree = cast(str, raw["sha"])
         return _IntegrationPreimage(tree, self._tree(tree))
 
     def _resolved_integration_tree(
@@ -1268,6 +1264,8 @@ class NativeWorkWriter:
         selected: WorkSelection,
         expected_base: str,
         integration_base: str | None,
+        *,
+        linked_feature: bool = False,
     ) -> tuple[Native, CurrentEvidence] | None:
         """Qualify the finite validated candidate preparation, not publication."""
         source = self._source(selected)
@@ -1278,6 +1276,17 @@ class NativeWorkWriter:
             gov.revision != expected_base
             or facts.human_decision_clear is not True
             or (integration_base is not None and facts.head != selected.head)
+            or (
+                linked_feature
+                and (
+                    (facts.pr_number, facts.head, facts.ref, facts.native_ref_sha, facts.merged)
+                    != (selected.pr_number, selected.head, selected.ref, selected.head, False)
+                    or (
+                        selected.revision != gov.revision
+                        and _needed_skill(facts) != (selected.role, selected.skill)
+                    )
+                )
+            )
             or not self._depends_clear(
                 gov,
                 selected.issue_number,
@@ -1390,6 +1399,7 @@ class NativeWorkWriter:
         tree: str,
         files: tuple[NativeFileEdit, ...],
         message: str,
+        operation: Literal["feature", "integrate"],
         test_only: bool = False,
         integration: NativeIntegration | None = None,
     ) -> NativeWriteResult:
@@ -1401,6 +1411,7 @@ class NativeWorkWriter:
                 tree=tree,
                 files=files,
                 message=message,
+                operation=operation,
                 test_only=test_only,
                 integration=integration,
                 completed_effects=completed_effects,
@@ -1415,6 +1426,7 @@ class NativeWorkWriter:
         tree: str,
         files: tuple[NativeFileEdit, ...],
         message: str,
+        operation: Literal["feature", "integrate"],
         test_only: bool,
         integration: NativeIntegration | None,
         completed_effects: list[dict[str, object]],
@@ -1441,10 +1453,18 @@ class NativeWorkWriter:
                 or not _valid_sha(old.get("sha"))
             ):
                 return NativeWriteResult("unknown")
-            needs_integration = self._candidate_needs_integration(parent, gov.revision, prior)
-            if integration is not None and not needs_integration:
+            if operation == "feature":
+                if integration is not None or (
+                    not self._linked_feature(selected, parent)
+                    and self._candidate_needs_integration(parent, gov.revision, prior)
+                ):
+                    return NativeWriteResult("held")
+            elif operation == "integrate":
+                if remaining or not self._candidate_needs_integration(parent, gov.revision, prior):
+                    return NativeWriteResult("held")
+            else:
                 return NativeWriteResult("held")
-            if not remaining and needs_integration:
+            if operation == "integrate":
                 if selected.head != parent or selected.revision != gov.revision or current is None:
                     return NativeWriteResult("held")
                 integration_base = gov.revision
@@ -1479,6 +1499,7 @@ class NativeWorkWriter:
                             "parent": parent,
                             "tree": tree,
                             "files": candidate_file_request(files),
+                            "operation": operation,
                             "message": message,
                             "test_only": test_only,
                         },
@@ -1533,7 +1554,14 @@ class NativeWorkWriter:
                 selected, branch, current
             ):
                 return NativeWriteResult("held")
-            prepared = self._prepare_candidate_objects(selected, gov.revision, integration_base)
+            prepared = self._prepare_candidate_objects(
+                selected,
+                gov.revision,
+                integration_base,
+                linked_feature=operation == "feature"
+                and self._linked_feature(selected, parent)
+                and not remaining,
+            )
             if prepared is None:
                 return NativeWriteResult("held")
             if preimage is not None and integration_base is not None:
@@ -1754,9 +1782,14 @@ class NativeWorkWriter:
             remaining = self._remaining_candidate(selected, parent, existing, governance)
             if integration_base is not None and integration_base != governance.revision:
                 return NativeWriteResult("unknown")
+            linked_feature = integration_base is None and self._linked_feature(selected, parent)
             if not remaining and (
                 selected.head not in (None, parent)
-                or (integration_base is None and selected.base not in (None, governance.revision))
+                or (
+                    integration_base is None
+                    and not linked_feature
+                    and selected.base not in (None, governance.revision)
+                )
             ):
                 return NativeWriteResult("held")
             if existing is None and parent != governance.revision:
@@ -1792,6 +1825,25 @@ class NativeWorkWriter:
                 return NativeWriteResult("absent")
             return NativeWriteResult("unknown")
 
+        def observe_source(
+            source: tuple[CurrentGovernance, Native, CurrentEvidence],
+        ) -> NativeWriteResult:
+            gov, _, facts = source
+            if (
+                facts.pr_number != selected.pr_number
+                or facts.ref != branch
+                or facts.head != existing
+                or facts.native_ref_sha != existing
+                or facts.merged is not False
+                or (
+                    existing != commit
+                    and selected.revision != gov.revision
+                    and _needed_skill(facts) != (selected.role, selected.skill)
+                )
+            ):
+                return NativeWriteResult("held")
+            return observe()
+
         params: dict[str, object] = {
             "repository_full_name": selected.repository,
             "branch_name": branch,
@@ -1816,6 +1868,14 @@ class NativeWorkWriter:
                 **self._integration_authority(integration),
             },
             expected_base=governance.revision,
+            observe_source=observe_source if linked_feature and not remaining else None,
+            before_write=(
+                lambda: NativeWriteResult(
+                    "absent" if self.reader.governance() == governance else "unknown"
+                )
+            )
+            if linked_feature and not remaining
+            else None,
         )
         if result.status == "absent" and result.error_kind in ("access", "policy"):
             # _perform entered the primitive; its observed absence includes
@@ -2251,6 +2311,7 @@ class NativeWorkWriter:
             or facts.source != selected.source
             or facts.change != change
             or facts.affected_resource_clear is not True
+            or (facts.head is not None and facts.base != gov.revision)
         ):
             return None
         return replace(
@@ -2273,7 +2334,7 @@ class NativeWorkWriter:
             if "pull_request" not in row
             and isinstance(row.get("body"), str)
             and source_line in cast(str, row["body"]).splitlines()
-            and row.get("title") == title
+            and (row.get("title") == title or row.get("body") == body)
         ]
         if not matches:
             return NativeWriteResult("absent")
@@ -2290,6 +2351,7 @@ class NativeWorkWriter:
             or not _source_qualified(gov, row, facts)
             or facts.repository_source_qualified is not True
             or facts.source != source
+            or row.get("title") != title
             or row.get("body") != body
             or facts.change is not None
         ):
@@ -2521,6 +2583,7 @@ class NativeWorkWriter:
         admission; the writer verifies physical source linkage. No invented
         selection, fixed ingress Issue, or generic worker result is introduced.
         """
+        candidate = (source, title, body)
         line = f"Source: {source}"
         if (
             wake.reason != "idle"
@@ -2531,6 +2594,8 @@ class NativeWorkWriter:
             or body.splitlines().count(line) != 1
             or sum(item.startswith("Source:") for item in body.splitlines()) != 1
             or self.authorize_idle_intake is None
+            or self._idle_candidate is not None
+            and self._idle_candidate != candidate
         ):
             return NativeWriteResult("held")
         try:
@@ -2552,16 +2617,22 @@ class NativeWorkWriter:
                 return before
             if not self.authorize_idle_intake(wake, source, params):
                 return NativeWriteResult("held")
+            already_qualified = self._idle_candidate is not None
+            self._idle_candidate = candidate
             if before.status == "observed":
                 return before
+            if already_qualified:
+                # Absence after a possible non-idempotent POST is not proof it failed.
+                return NativeWriteResult("unknown")
             latest = self._observe_intake(gov.repository, source, line, title, body)
             if latest.status != "absent":
                 return latest
-            return self._write_once(
+            result = self._write_once(
                 "create_issue",
                 params,
                 lambda: self._observe_intake(gov.repository, source, line, title, body),
             )
+            return replace(result, status="unknown") if result.status == "absent" else result
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
 

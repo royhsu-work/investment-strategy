@@ -453,7 +453,12 @@ def test_candidate_materialization_creates_native_objects_then_exact_ref() -> No
     request = (NativeFileEdit(repo.paths[0], None, content),)
     assert (
         writer.materialize_candidate(
-            selected, parent=parent, tree=tree, files=request, message="Candidate"
+            selected,
+            operation="feature",
+            parent=parent,
+            tree=tree,
+            files=request,
+            message="Candidate",
         ).status
         == "observed"
     )
@@ -462,7 +467,12 @@ def test_candidate_materialization_creates_native_objects_then_exact_ref() -> No
     assert repo.object_reads.count(f"/git/trees/{tree}?recursive=1") == 2
     assert (
         writer.materialize_candidate(
-            selected, parent=parent, tree=tree, files=request, message="Candidate"
+            selected,
+            operation="feature",
+            parent=parent,
+            tree=tree,
+            files=request,
+            message="Candidate",
         ).status
         == "observed"
     )
