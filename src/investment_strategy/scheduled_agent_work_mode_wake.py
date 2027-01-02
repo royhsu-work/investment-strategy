@@ -7,16 +7,19 @@ import re
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from email.message import Message
-from hashlib import sha256
+from functools import wraps
+from hashlib import sha1, sha256
 from io import BytesIO
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 from urllib.error import HTTPError
+from urllib.parse import quote
 
 from investment_strategy.native_github_facts import (
     _GITHUB_GET_WAIT_BUDGET,
     _github_rate_delay,
+    github_exact_tree_blobs,
 )
 from investment_strategy.native_review_work import CorrectionSource, ReviewSource, current_reviews
 from investment_strategy.scheduled_agent_validation_resource import ExactGateProofs
@@ -86,6 +89,69 @@ class ConnectorReadUnavailable(ValueError):
     """Affected native evidence could not be read; never equivalent to absence."""
 
 
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+@dataclass
+class ExactNativeEvidence:
+    """Caller-owned bounded exact proof inputs, not mutable Work state or authority.
+
+    A host may carry the already-acquired native proof objects through legitimate
+    same-Work wakes. Cold hosts acquire them normally; no hidden persistence.
+    """
+
+    repository: str
+    commits: dict[str, str] = field(default_factory=dict)
+    trees: dict[str, str] = field(default_factory=dict)
+    bindings: dict[str, dict[str, str]] = field(default_factory=dict)
+    blobs: dict[str, str] = field(default_factory=dict)
+    gates: ExactGateProofs = field(default_factory=ExactGateProofs)
+
+
+@dataclass
+class _CurrentNativeInputs:
+    """Raw affected native inputs in one uninterrupted observation interval."""
+
+    combine_refs: bool = False
+    objects: dict[str, Native] = field(default_factory=dict)
+    collections: dict[tuple[str, str], tuple[Native, ...]] = field(default_factory=dict)
+    matching_refs: dict[str, str] | None = None
+
+    def clear(self) -> None:
+        self.objects.clear()
+        self.collections.clear()
+        self.matching_refs = None
+
+
+def invalidate_current(reader: NativeReader) -> None:
+    if isinstance(reader, ConnectorCurrentReader):
+        reader.invalidate_current()
+
+
+def external_boundary(reader: NativeReader, callback: Callable[P, T]) -> Callable[P, T]:
+    """No acquired mutable native input crosses an opaque owner or writer callback."""
+
+    @wraps(callback)
+    def call(*args: P.args, **kwargs: P.kwargs) -> T:
+        invalidate_current(reader)
+        try:
+            return callback(*args, **kwargs)
+        finally:
+            invalidate_current(reader)
+
+    return call
+
+
+@contextmanager
+def observation_reads(reader: NativeReader, *, combine_refs: bool = False) -> Iterator[None]:
+    if isinstance(reader, ConnectorCurrentReader):
+        with reader.observation_reads(combine_refs=combine_refs):
+            yield
+    else:
+        yield
+
+
 @contextmanager
 def invocation_reads(reader: NativeReader) -> Iterator[None]:
     """Reuse only exact immutable evidence within one bounded call."""
@@ -98,9 +164,11 @@ def invocation_reads(reader: NativeReader) -> Iterator[None]:
 
 def manual_wake(message: str, reader: NativeReader) -> WakeResult:
     """The message triggers work but cannot supply identity or authority."""
-    with invocation_reads(reader):
+    with invocation_reads(reader), observation_reads(reader):
         try:
             result = choose_current_work(reader)
+            # Skill loading must pin again after complete current selection.
+            invalidate_current(reader)
             if result.selected is not None:
                 selection = result.selected
                 context = reader.load_skill(selection.revision, selection.role, selection.skill)
@@ -140,18 +208,28 @@ class ConnectorCurrentReader:
             [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
         ]
         | None = None,
+        exact_evidence: ExactNativeEvidence | None = None,
     ) -> None:
         if repository != "royhsu-work/investment-strategy":
             raise ValueError("unexpected repository")
         self.repository = repository
+        if exact_evidence is not None and exact_evidence.repository != repository:
+            raise ValueError("exact evidence repository mismatch")
+        self._provided_exact_evidence = exact_evidence
+        self._exact_evidence: ExactNativeEvidence | None = None
         self.source_revision = source_revision
         self._get = get
-        self._qualify = qualify
-        self._idle_policy = idle_policy
+        self._qualify = external_boundary(self, qualify)
+        self._idle_policy = external_boundary(self, idle_policy)
         self._wait = wait or time.sleep
-        self._question_applies = question_applies
-        self._review_sources = review_sources
-        self._dependency_sources = dependency_sources
+        self._question_applies = (
+            external_boundary(self, question_applies) if question_applies else None
+        )
+        self._review_sources = external_boundary(self, review_sources) if review_sources else None
+        self._dependency_sources = (
+            external_boundary(self, dependency_sources) if dependency_sources else None
+        )
+        self._current: _CurrentNativeInputs | None = None
         self.root = f"https://api.github.com/repos/{repository}"
         self.errors: list[tuple[str, Native]] = []
         self.gate_proofs: ExactGateProofs | None = None
@@ -165,6 +243,21 @@ class ConnectorCurrentReader:
             set[HistoricalArchiveBinding | OriginalApplicationBinding] | None
         ) = None
 
+    def invalidate_current(self) -> None:
+        if self._current is not None:
+            self._current.clear()
+
+    @contextmanager
+    def observation_reads(self, *, combine_refs: bool = False) -> Iterator[None]:
+        outer = self._current
+        self.invalidate_current()
+        self._current = _CurrentNativeInputs(combine_refs=combine_refs)
+        try:
+            yield
+        finally:
+            self._current = outer
+            self.invalidate_current()
+
     def review_evidence(
         self, issue: Native
     ) -> tuple[tuple[ReviewSource, ...], tuple[CorrectionSource, ...]]:
@@ -177,11 +270,13 @@ class ConnectorCurrentReader:
             yield
             return
         self._objects, self._sources = {}, {}
-        self.gate_proofs = ExactGateProofs()
+        self._exact_evidence = self._provided_exact_evidence or ExactNativeEvidence(self.repository)
+        self.gate_proofs = self._exact_evidence.gates
         try:
             yield
         finally:
             self._objects = self._sources = None
+            self._exact_evidence = None
             self.gate_proofs = None
 
     @contextmanager
@@ -327,14 +422,72 @@ class ConnectorCurrentReader:
         except ValueError as exc:
             raise ConnectorReadUnavailable(url) from exc
 
+    def source_blob(self, revision: str, path: str) -> str | None:
+        evidence = self._exact_evidence
+        if evidence is None or (commit := evidence.commits.get(revision)) is None:
+            return None
+        commit_row = json.loads(commit)
+        tree = commit_row.get("tree", {}).get("sha")
+        if not isinstance(tree, str):
+            return None
+        return evidence.bindings.get(tree, {}).get(path)
+
+    def _remember_source_bytes(self, revision: str, path: str, source: str) -> None:
+        evidence = self._exact_evidence
+        blob = self.source_blob(revision, path)
+        raw = source.encode()
+        if evidence is not None and blob is not None:
+            if sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest() != blob:
+                raise ConnectorReadUnavailable("source bytes contradict verified native Git tree")
+            evidence.blobs[blob] = source
+
     def read_object(self, path: str) -> Native:
         """Read exact native domain evidence with the same Connector owner."""
         if self._objects is not None and path in self._objects:
             return self._objects[path]
+        evidence = self._exact_evidence
+        exact_commit = re.fullmatch(r"/git/commits/([0-9a-f]{40})", path)
+        exact_tree = re.fullmatch(r"/git/trees/([0-9a-f]{40})\?recursive=1", path)
+        shared = (
+            evidence.commits.get(exact_commit[1])
+            if evidence is not None and exact_commit
+            else evidence.trees.get(exact_tree[1])
+            if evidence is not None and exact_tree
+            else None
+        )
+        if shared is not None:
+            result: Native = json.loads(shared)
+            if self._objects is not None:
+                self._objects[path] = result
+            return result
+        current = self._current
+        current_target = current is not None and (
+            path == "" or re.fullmatch(r"/(?:issues|pulls)/[1-9][0-9]*|/git/ref/heads/.+", path)
+        )
+        if current_target and current is not None and path in current.objects:
+            return current.objects[path]
         value = self._native(path)
         if not isinstance(value, Mapping):
             raise ConnectorReadUnavailable(path)
         result = cast(Native, value)
+        if evidence is not None and exact_commit and result.get("sha") == exact_commit[1]:
+            tree = result.get("tree")
+            if (
+                isinstance(tree, Mapping)
+                and isinstance(tree.get("sha"), str)
+                and re.fullmatch(r"[0-9a-f]{40}", cast(str, tree["sha"]))
+            ):
+                evidence.commits[exact_commit[1]] = json.dumps(result)
+        if evidence is not None and exact_tree and result.get("sha") == exact_tree[1]:
+            bindings = github_exact_tree_blobs(result)
+            if bindings is not None:
+                evidence.trees[exact_tree[1]] = json.dumps(result)
+                evidence.bindings[exact_tree[1]] = bindings
+        if evidence is not None and self._sources is not None and (exact_commit or exact_tree):
+            for (revision, source_path), content in self._sources.items():
+                self._remember_source_bytes(revision, source_path, content)
+        if current_target and current is not None:
+            current.objects[path] = result
         if self._objects is not None:
             oid = re.fullmatch(r"/git/(?:commits|trees)/([0-9a-f]{40})(?:\?recursive=1)?", path)
             comparison = re.fullmatch(r"/compare/([0-9a-f]{40})\.\.\.[0-9a-f]{40}", path)
@@ -380,7 +533,65 @@ class ConnectorCurrentReader:
             page += 1
 
     def read_collection(self, path: str, identity: str) -> tuple[Native, ...]:
-        return self._paged(path, identity)
+        current = self._current
+        current_target = current is not None and (
+            path == "/branches?"
+            or path.startswith("/pulls?")
+            or re.fullmatch(
+                r"/issues/[1-9][0-9]*/(?:comments|events)\?|/pulls/[1-9][0-9]*/commits\?", path
+            )
+        )
+        key = (path, identity)
+        if current_target and current is not None and key in current.collections:
+            return current.collections[key]
+        rows = self._paged(path, identity)
+        if current_target and current is not None:
+            current.collections[key] = rows
+        return rows
+
+    def _matching_heads(self, prefix: str) -> dict[str, str] | None:
+        """Qualify the complete native prefix result; prefix-only is not exact presence."""
+        path = "/git/matching-refs/" + quote(prefix, safe="/")
+        try:
+            rows = self._native(path)
+        except ConnectorReadUnavailable:
+            if self.errors and self.errors[-1][0] == self.root + path:
+                kind, _ = connector_failure(self.errors[-1][1])
+                if kind == "access":
+                    raise
+            return None
+        # Bound the unpaginated native response; oversize/malformed data is
+        # not absence and triggers a narrower independent native observation.
+        if not isinstance(rows, list) or len(rows) >= 1000:
+            return None
+        result: dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                return None
+            ref, target = row.get("ref"), row.get("object")
+            if (
+                not isinstance(ref, str)
+                or not ref.startswith("refs/" + prefix)
+                or ref in result
+                or not isinstance(target, Mapping)
+                or target.get("type") != "commit"
+                or not isinstance(sha := target.get("sha"), str)
+                or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+            ):
+                return None
+            result[ref] = sha
+        return result
+
+    def matching_branch(self, branch: str) -> tuple[bool, str | None]:
+        """One affected exact ref from the same current native input scope."""
+        current = self._current
+        if current is not None and current.combine_refs:
+            if current.matching_refs is None:
+                current.matching_refs = self._matching_heads("heads/")
+            if current.matching_refs is not None:
+                return True, current.matching_refs.get(f"refs/heads/{branch}")
+        rows = self._matching_heads(f"heads/{branch}")
+        return (False, None) if rows is None else (True, rows.get(f"refs/heads/{branch}"))
 
     def _pin(self) -> tuple[str, str]:
         repository = self.read_object("")
@@ -392,6 +603,12 @@ class ConnectorCurrentReader:
             or branch.startswith("refs/")
         ):
             raise ConnectorReadUnavailable(self.root)
+        if self._current is not None and self._current.combine_refs:
+            observed, exact = self.matching_branch(branch)
+            if observed:
+                if exact is None:
+                    raise ConnectorReadUnavailable("default ref absent")
+                return branch, exact
         ref = self.read_object(f"/git/ref/heads/{branch}")
         revision = ref.get("object")
         sha = revision.get("sha") if isinstance(revision, Mapping) else None
@@ -406,8 +623,17 @@ class ConnectorCurrentReader:
     def _source(self, revision: str, path: str) -> str:
         key = (revision, path)
         if self._sources is not None and key in self._sources:
-            return self._sources[key]
-        value = self._text(f"https://github.com/{self.repository}/blob/{revision}/{path}")
+            value = self._sources[key]
+            self._remember_source_bytes(revision, path, value)
+            return value
+        evidence = self._exact_evidence
+        blob = self.source_blob(revision, path)
+        if evidence is not None and blob is not None and blob in evidence.blobs:
+            value = evidence.blobs[blob]
+            self._remember_source_bytes(revision, path, value)
+        else:
+            value = self._text(f"https://github.com/{self.repository}/blob/{revision}/{path}")
+            self._remember_source_bytes(revision, path, value)
         if self._sources is not None and re.fullmatch(r"[0-9a-f]{40}", revision):
             self._sources[key] = value
         return value
@@ -425,11 +651,17 @@ class ConnectorCurrentReader:
             raise ConnectorReadUnavailable(path)
         return self._source(revision, path)
 
-    def governance(self) -> CurrentGovernance:
+    def source_governance(self) -> CurrentGovernance:
         branch, revision = self._pin()
-        text = self._source(revision, "AGENTS.md")
-        return CurrentGovernance(
-            self.repository, branch, revision, self.source_revision, self._idle_policy(text)
+        # The current governed source must be available, but idle authorization
+        # is not a property needed for ordinary selected native effects.
+        self._source(revision, "AGENTS.md")
+        return CurrentGovernance(self.repository, branch, revision, self.source_revision, None)
+
+    def governance(self) -> CurrentGovernance:
+        current = self.source_governance()
+        return replace(
+            current, idle_allowed=self._idle_policy(self._source(current.revision, "AGENTS.md"))
         )
 
     def issues(self) -> tuple[tuple[Native, ...], EnumerationEvidence]:
@@ -470,7 +702,7 @@ class ConnectorCurrentReader:
                 qualify_current_native_target,
             )
 
-            gov = (governance or self.governance()) if facts.change is not None else None
+            gov = (governance or self.source_governance()) if facts.change is not None else None
             facts = qualify_current_native_target(self, issue, facts, gov=gov)
             # Actual native observations must qualify the affected target for
             # both selection and later writes. A formerly selected PR can
@@ -585,7 +817,7 @@ class ConnectorCurrentReader:
             or assessment.disposition != "fulfilled"
         ):
             return None
-        gov = self.governance()
+        gov = self.source_governance()
         if gov.revision != binding.revision or gov.source_revision != binding.revision:
             return None
         if facts.native_pr is None:
@@ -650,7 +882,7 @@ class ConnectorCurrentReader:
         current = self._current_comments
         if current is not None and current[0] == number and current[1] is not None:
             return current[1]
-        observed = self._paged(f"/issues/{number}/comments?", "id")
+        observed = self.read_collection(f"/issues/{number}/comments?", "id")
         if current is not None and current[0] == number:
             self._current_comments = (number, observed)
         return observed
@@ -690,6 +922,7 @@ def run_normal_wake(
         [DependencyBinding, Native, Native, ConnectorCurrentReader], str | None
     ]
     | None = None,
+    exact_evidence: ExactNativeEvidence | None = None,
 ) -> WakeResult:
     """Common live host entry: one message, one selection, same affected writer.
 
@@ -715,6 +948,7 @@ def run_normal_wake(
         question_applies=question_applies,
         review_sources=review_sources,
         dependency_sources=dependency_sources,
+        exact_evidence=exact_evidence,
     )
     with reader.exact_reads():
         wake = manual_wake(message, reader)

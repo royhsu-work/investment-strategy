@@ -103,7 +103,7 @@ def observe_current_merge(
     if selected.head is None or selected.base is None or selected.issue_number is None:
         return NativeWriteResult("held")
     try:
-        gov = reader.governance()
+        gov = reader.source_governance()
         live = gov.revision  # governance() already freshly pins the native default ref
         pr = reader.read_object(f"/pulls/{selected.pr_number}")
         if (

@@ -327,6 +327,7 @@ def read_native_quality_attempt(
     observe_terminal_job: Callable[[NativeQualityJobTiming], None] | None = None,
     proofs: ExactGateProofs | None = None,
     observed_run: Mapping[str, object] | None = None,
+    source_blob: Callable[[str, str], str | None] | None = None,
 ) -> NativeQualityAttempt:
     """Read an exact ordinary attempt without conflating no verdict and missing evidence.
 
@@ -505,6 +506,11 @@ def read_native_quality_attempt(
         # Read immutable Git content at both the selected target and executed
         # definition. Never use the current PR's mutable merge ref as evidence.
         for source in dict.fromkeys((revision, definition_sha)):
+            bound_blob = source_blob(source, workflow_path) if source_blob is not None else None
+            if bound_blob is not None:
+                if bound_blob != workflow_blob:
+                    return unknown
+                continue
             file = _as_mapping(
                 read(repository, token, f"contents/{workflow_path}?{urlencode({'ref': source})}")
             )

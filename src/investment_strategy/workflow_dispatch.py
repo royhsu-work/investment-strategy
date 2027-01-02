@@ -143,7 +143,7 @@ class CurrentGovernance:
     revision: str
     source_revision: str
     # Obtained by the current default branch reader, not from work input.
-    idle_allowed: bool
+    idle_allowed: bool | None
 
 
 @dataclass(frozen=True)
@@ -238,6 +238,7 @@ class DependencyOutcome:
 
 
 class NativeReader(Protocol):
+    def source_governance(self) -> CurrentGovernance: ...
     def governance(self) -> CurrentGovernance: ...
     def issues(self) -> tuple[tuple[Native, ...], EnumerationEvidence]: ...
     def issue(self, number: int) -> Native | None: ...
@@ -958,7 +959,7 @@ def _needed_skill(facts: CurrentEvidence) -> tuple[str, str] | None:
 
 
 def choose_current_work(reader: NativeReader) -> WakeResult:
-    governance = reader.governance()
+    governance = reader.source_governance()
     if (
         governance.repository != "royhsu-work/investment-strategy"
         or not governance.default_branch
@@ -1222,4 +1223,14 @@ def choose_current_work(reader: NativeReader) -> WakeResult:
         )
     if open_facts:
         return WakeResult(None, "blocked")
-    return WakeResult(None, "idle" if governance.idle_allowed else "no-work", governance.revision)
+    # Idle policy is a distinct semantic responsibility needed only for a
+    # genuinely empty current selection, not every source or effect pin.
+    idle = reader.governance()
+    if (idle.repository, idle.default_branch, idle.revision, idle.source_revision) != (
+        governance.repository,
+        governance.default_branch,
+        governance.revision,
+        governance.source_revision,
+    ):
+        return WakeResult(None, "incomplete")
+    return WakeResult(None, "idle" if idle.idle_allowed is True else "no-work", governance.revision)

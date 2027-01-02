@@ -71,7 +71,7 @@ def current_question(
         number = row["number"]
         if type(number) is not int or number <= 0:
             return CurrentQuestion(None)
-        repository = repository or reader.governance().repository
+        repository = repository or reader.source_governance().repository
         owner = repository.split("/", 1)[0]
         url = f"https://api.github.com/repos/{repository}/issues/{number}"
         comments = reader.comments(number) if observed_comments is None else observed_comments
@@ -224,7 +224,7 @@ def qualify_current_native_target(
         canonical = _source_branch(declared)
         if canonical is None:
             return replace(facts, identity_qualified=False)
-        gov = gov or reader.governance()
+        gov = gov or reader.source_governance()
         owner = reader.repository.split("/", 1)[0]
         branches = [canonical]
         replacement: str | None = None
@@ -577,7 +577,7 @@ class LeadWork:
         source = getattr(reader, "read_source", None)
         if not callable(source) or self.selected.change is None:
             return False, ()
-        gov = reader.governance()
+        gov = reader.source_governance()
         current_authoring_config(source, gov.revision)
         commit = reader.read_object(f"/git/commits/{parent}")
         tree = commit.get("tree")

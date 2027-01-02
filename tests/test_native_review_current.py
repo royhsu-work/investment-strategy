@@ -48,6 +48,30 @@ class Host(NativeRepository):
         self.native_reads: list[str] = []
 
     def read_native(self, path: str) -> object:
+        if path.startswith("/git/matching-refs/"):
+            # Model the complete native ref collection, including subclasses'
+            # actual archive/replacement/followup branches and readback errors.
+            prefix = "refs/" + path.removeprefix("/git/matching-refs/")
+            branches = self.read_native("/branches?per_page=100&page=1")
+            assert isinstance(branches, list)
+            rows = [
+                {
+                    "ref": f"refs/heads/{row['name']}",
+                    "object": {"sha": row["commit"]["sha"], "type": "commit"},
+                }
+                for row in branches
+            ]
+            if not any(row["ref"] == "refs/heads/main" for row in rows):
+                default = self.read_native("/git/ref/heads/main")
+                assert isinstance(default, dict)
+                rows.append({**default, "object": {**default["object"], "type": "commit"}})
+            return [row for row in rows if str(row["ref"]).startswith(prefix)]
+        if path.startswith("/branches?"):
+            return (
+                [{"name": "agent/candidate", "commit": {"sha": self.head}}]
+                if self.head is not None
+                else []
+            )
         if path == "":
             return {"full_name": REPO, "default_branch": "main"}
         if path == "/git/ref/heads/main":

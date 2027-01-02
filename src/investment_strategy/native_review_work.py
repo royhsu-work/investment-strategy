@@ -944,6 +944,7 @@ def current_quality_attempt(
             observe_terminal_job=timing.append if historical is not None else None,
             proofs=reader.gate_proofs,
             observed_run=observed,
+            source_blob=reader.source_blob,
         )
         if historical is not None and (
             result.job_id != historical[0].job_id

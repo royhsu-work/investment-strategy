@@ -45,6 +45,10 @@ class Repository:
         self.complete = True
         self.gov = CurrentGovernance(REPO, "main", REV, REV, True)
 
+    def source_governance(self) -> CurrentGovernance:
+        # This double supplies current actual pins directly.
+        return self.governance()
+
     def governance(self) -> CurrentGovernance:
         return self.gov
 

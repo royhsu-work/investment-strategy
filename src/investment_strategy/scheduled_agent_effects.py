@@ -9,8 +9,9 @@ import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
+from functools import wraps
 from pathlib import PurePosixPath
-from typing import Literal, Protocol, cast
+from typing import Concatenate, Literal, ParamSpec, Protocol, TypeVar, cast
 from urllib.parse import quote
 
 from investment_strategy.native_closing_preflight import (
@@ -26,9 +27,13 @@ from investment_strategy.native_github_facts import (
     github_pr_identity_is_coherent,
 )
 from investment_strategy.scheduled_agent_work_mode_wake import (
+    ConnectorCurrentReader,
     ConnectorReadUnavailable,
     connector_failure,
+    external_boundary,
+    invalidate_current,
     invocation_reads,
+    observation_reads,
 )
 from investment_strategy.workflow_dispatch import (
     CurrentEvidence,
@@ -225,7 +230,12 @@ class NativeResourceReader(NativeReader, Protocol):
 
 
 def observe_native_branch(reader: NativeResourceReader, branch: str) -> str | None:
-    # A complete native branch collection is absence proof. An inaccessible
+    if isinstance(reader, ConnectorCurrentReader):
+        observed, exact = reader.matching_branch(branch)
+        if observed:
+            return exact
+    # A separately qualified complete native branch collection can also prove absence
+    # when a matching-prefix resource is not available. An inaccessible
     # individual ref/404 alone is not.
     try:
         ref = reader.read_object(f"/git/ref/heads/{quote(branch, safe='/')}")
@@ -327,6 +337,25 @@ def observe_candidate_withdrawal(
     return NativeWriteResult("unknown")
 
 
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+def native_observation(
+    method: Callable[Concatenate[NativeWorkWriter, P], T],
+) -> Callable[Concatenate[NativeWorkWriter, P], T]:
+    """One affected native operation; nested effects start fresh observations."""
+
+    @wraps(method)
+    def observed(self: NativeWorkWriter, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        selected = args[0] if args else kwargs.get("selected")
+        combine = isinstance(selected, WorkSelection) and selected.change is not None
+        with observation_reads(self.reader, combine_refs=combine):
+            return method(self, *args, **kwargs)
+
+    return observed
+
+
 class NativeWorkWriter:
     """One native persistence boundary; no selector, carrier or durable workflow state.
 
@@ -346,20 +375,26 @@ class NativeWorkWriter:
         merge_protected: Callable[[WorkSelection, str], bool] | None = None,
     ) -> None:
         self.reader = reader
-        self.execute = execute
-        self.authorize = authorize
+        self.execute = external_boundary(reader, execute)
+        self.authorize = external_boundary(reader, authorize)
         # None preimage means qualified create-only behavior / protected
         # absence; the Connector's create_branch can also update a ref.
-        self.ref_update_protected = ref_update_protected
-        self.authorize_idle_intake = authorize_idle_intake
+        self.ref_update_protected = (
+            external_boundary(reader, ref_update_protected) if ref_update_protected else None
+        )
+        self.authorize_idle_intake = (
+            external_boundary(reader, authorize_idle_intake) if authorize_idle_intake else None
+        )
         # Head precondition on the merge Connector is not base CAS. This
         # capability must be established from actual narrow native protection
         # or the existing qualified Publisher, not the worker's result.
-        self.merge_protected = merge_protected
+        self.merge_protected = (
+            external_boundary(reader, merge_protected) if merge_protected else None
+        )
 
     def _read_governance(self) -> CurrentGovernance | None:
         try:
-            return self.reader.governance()
+            return self.reader.source_governance()
         except ConnectorReadUnavailable:
             # Reader already exhausted its bounded GET policy and preserved
             # each observed failure. Unknown authority never becomes absence.
@@ -374,7 +409,7 @@ class NativeWorkWriter:
         withdrawal_readback: RejectedCandidate | None = None,
         live_review: bool = True,
     ) -> tuple[CurrentGovernance, Native, CurrentEvidence] | None:
-        governance = self.reader.governance()
+        governance = self.reader.source_governance()
         number = selected.issue_number
         if (
             number is None
@@ -686,11 +721,14 @@ class NativeWorkWriter:
                 ):
                     return NativeWriteResult("held")
             if before_write is not None:
+                invalidate_current(self.reader)
                 boundary = before_write()
                 if boundary.status != "absent":
                     return boundary
-            if expected_base is not None and self.reader.governance() != governance:
-                return NativeWriteResult("unknown")
+            if expected_base is not None:
+                invalidate_current(self.reader)
+                if self.reader.source_governance() != governance:
+                    return NativeWriteResult("unknown")
         except (OSError, ValueError):
             return NativeWriteResult("unknown")
         return self._write_once(operation, parameters, observe)
@@ -705,6 +743,7 @@ class NativeWorkWriter:
         with suppress(OSError, ValueError):
             response = self.execute(operation, parameters)
         try:
+            invalidate_current(self.reader)
             result = observe()
             kind = None
             if response is not None and response.get("isError") is True:
@@ -789,6 +828,7 @@ class NativeWorkWriter:
         # have one logical meaning, with every native observed ID preserved.
         return NativeWriteResult("observed", min(ids), evidence_ids=tuple(sorted(ids)))
 
+    @native_observation
     def evidence(
         self, selected: WorkSelection, body: str, *, candidate_bound: bool = False
     ) -> NativeWriteResult:
@@ -881,7 +921,7 @@ class NativeWorkWriter:
             or not _valid_sha(parent_tree.get("sha"))
         ):
             raise ValueError("candidate parent/tree mismatch")
-        gov = self.reader.governance()
+        gov = self.reader.source_governance()
         base = gov.revision
         needs_integration = self._candidate_needs_integration(parent, base, previous)
         after = self._tree(tree)
@@ -1382,6 +1422,7 @@ class NativeWorkWriter:
             and native_contains(self.reader, selected.head, parent)
         )
 
+    @native_observation
     def materialize_candidate(
         self,
         selected: WorkSelection,
@@ -1425,7 +1466,7 @@ class NativeWorkWriter:
         repo = selected.repository
         last_response: Native | None = None
         try:
-            gov = self.reader.governance()
+            gov = self.reader.source_governance()
             current = self._branch_head(branch)
             remaining = self._remaining_candidate(selected, parent, current, gov)
             integration_base = None
@@ -1654,6 +1695,7 @@ class NativeWorkWriter:
         except (OSError, ValueError):
             return NativeWriteResult("unknown", response=last_response)
 
+    @native_observation
     def save_candidate(
         self,
         selected: WorkSelection,
@@ -1749,7 +1791,7 @@ class NativeWorkWriter:
         if branch is None:
             return NativeWriteResult("held")
         try:
-            governance = self.reader.governance()
+            governance = self.reader.source_governance()
             existing = self._branch_head(branch)
             remaining = self._remaining_candidate(selected, parent, existing, governance)
             if integration_base is not None and integration_base != governance.revision:
@@ -1862,6 +1904,7 @@ class NativeWorkWriter:
             and pr.get("merged") is False
         )
 
+    @native_observation
     def candidate_pr(
         self,
         selected: WorkSelection,
@@ -1955,6 +1998,7 @@ class NativeWorkWriter:
             observe_source=observe_source,
         )
 
+    @native_observation
     def ready_candidate(
         self, selected: WorkSelection, *, pr_number: int, head: str, base: str
     ) -> NativeWriteResult:
@@ -1987,6 +2031,7 @@ class NativeWorkWriter:
             expected_base=base,
         )
 
+    @native_observation
     def update_issue_body(
         self, selected: WorkSelection, *, before: str, after: str
     ) -> NativeWriteResult:
@@ -2003,7 +2048,7 @@ class NativeWorkWriter:
             return NativeWriteResult("held")
 
         def observe() -> NativeWriteResult:
-            gov = self.reader.governance()
+            gov = self.reader.source_governance()
             row = self.reader.issue(number)
             if (
                 row is None
@@ -2067,6 +2112,7 @@ class NativeWorkWriter:
 
         return all(visit(target) for target in sorted(added))
 
+    @native_observation
     def declare_dependency(
         self, selected: WorkSelection, body: str, *, external_clearance: str | None = None
     ) -> NativeWriteResult:
@@ -2177,7 +2223,7 @@ class NativeWorkWriter:
                 _, relation = followup
                 if set(desired) != set(before) | {relation.prerequisite}:
                     return NativeWriteResult("held")
-                context = relation_context(self.reader.governance())
+                context = relation_context(self.reader.source_governance())
                 if context is None:
                     return NativeWriteResult("held")
                 relation_data = context
@@ -2195,7 +2241,7 @@ class NativeWorkWriter:
             return NativeWriteResult("absent" if current == prior else "unknown")
 
         def validate_targets() -> NativeWriteResult:
-            governance = self.reader.governance()
+            governance = self.reader.source_governance()
             if (
                 governance.repository != selected.repository
                 or governance.revision != selected.revision
@@ -2228,6 +2274,7 @@ class NativeWorkWriter:
             before_write=validate_targets,
         )
 
+    @native_observation
     def bind_current_change(self, selected: WorkSelection, change: str) -> WorkSelection | None:
         """Continue the same selected Issue after its qualified native activation.
 
@@ -2281,7 +2328,7 @@ class NativeWorkWriter:
             return NativeWriteResult("unknown")
         row = matches[0]
         actual = row.get("number")
-        gov = self.reader.governance()
+        gov = self.reader.source_governance()
         facts = self.reader.evidence(row, governance=gov, live_review=False)
         if (
             gov.repository != repository
@@ -2296,6 +2343,7 @@ class NativeWorkWriter:
             return NativeWriteResult("unknown")
         return NativeWriteResult("observed", actual)
 
+    @native_observation
     def create_related_issue(
         self,
         selected: WorkSelection,
@@ -2349,7 +2397,7 @@ class NativeWorkWriter:
                 return NativeWriteResult("held")
 
             def population() -> tuple[CurrentGovernance, tuple[Native, ...]]:
-                governance = self.reader.governance()
+                governance = self.reader.source_governance()
                 if (
                     governance.repository != selected.repository
                     or governance.revision != selected.revision
@@ -2512,6 +2560,7 @@ class NativeWorkWriter:
         except (ValueError, OSError, KeyError):
             return NativeWriteResult("unknown")
 
+    @native_observation
     def create_idle_intake(
         self, wake: WakeResult, *, source: str, title: str, body: str
     ) -> NativeWriteResult:
@@ -2565,6 +2614,7 @@ class NativeWorkWriter:
         except (ValueError, OSError):
             return NativeWriteResult("unknown")
 
+    @native_observation
     def withdraw_rejected_candidate(
         self, selected: WorkSelection, *, decision_id: int, disposition: str | None = None
     ) -> NativeWriteResult:
@@ -2660,6 +2710,7 @@ class NativeWorkWriter:
             return replace(result, status="unknown")
         return result
 
+    @native_observation
     def update_candidate_pr(
         self,
         selected: WorkSelection,
@@ -2721,6 +2772,7 @@ class NativeWorkWriter:
             expected_base=base,
         )
 
+    @native_observation
     def merge_candidate(self, selected: WorkSelection, *, intended_tree: str) -> NativeWriteResult:
         """Exact native merge, using the same writer and readback boundary."""
         with invocation_reads(self.reader):
@@ -2849,6 +2901,7 @@ class NativeWorkWriter:
                 return False
         return True
 
+    @native_observation
     def close_formal(self, selected: WorkSelection) -> NativeWriteResult:
         """Only actual canonical completion and qualified cleanup allow closure."""
         with invocation_reads(self.reader):
@@ -2892,6 +2945,7 @@ class NativeWorkWriter:
                 observe_source=from_source,
             )
 
+    @native_observation
     def retire_non_delivery(self, selected: WorkSelection, disposition: str) -> NativeWriteResult:
         """Complete a qualified Lead non-delivery decision, never formal settlement.
 
@@ -3069,6 +3123,7 @@ class NativeWorkWriter:
             except (OSError, ValueError):
                 return NativeWriteResult("unknown")
 
+    @native_observation
     def close_nonformal(self, selected: WorkSelection, disposition: str) -> NativeWriteResult:
         number = selected.issue_number
         if (

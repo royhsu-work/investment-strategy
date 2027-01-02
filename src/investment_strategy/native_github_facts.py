@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from email.message import Message
 from email.utils import parsedate_to_datetime
+from hashlib import sha1
 from http.client import HTTPException, HTTPResponse
 from io import BufferedReader, BytesIO
 from math import isfinite
@@ -147,6 +148,66 @@ def github_comment_has_app_provenance(
         and isinstance(app, Mapping)
         and app.get("slug") == app_slug
     )
+
+
+def github_exact_tree_blobs(payload: Mapping[str, object]) -> dict[str, str] | None:
+    """Verify the actual complete recursive Git tree; return regular-file blob bindings.
+
+    Do not infer native tree identity from a fixture path map or content URL.
+    Reconstruct every directory's Git tree object including modes, names and IDs.
+    """
+    root, rows = payload.get("sha"), payload.get("tree")
+    if (
+        not isinstance(root, str)
+        or re.fullmatch(r"[0-9a-f]{40}", root) is None
+        or payload.get("truncated") is not False
+        or not isinstance(rows, list)
+    ):
+        return None
+    directories = {"": root}
+    entries: dict[str, list[tuple[bytes, bytes, str]]] = {}
+    blobs: dict[str, str] = {}
+    seen: set[str] = set()
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            return None
+        path, mode, kind, oid = (raw.get(key) for key in ("path", "mode", "type", "sha"))
+        if (
+            not isinstance(path, str)
+            or not path
+            or path in seen
+            or any(part in ("", ".", "..") for part in path.split("/"))
+            or "\x00" in path
+            or not isinstance(oid, str)
+            or re.fullmatch(r"[0-9a-f]{40}", oid) is None
+            or (kind, mode)
+            not in (
+                ("tree", "040000"),
+                ("blob", "100644"),
+                ("blob", "100755"),
+                ("blob", "120000"),
+                ("commit", "160000"),
+            )
+        ):
+            return None
+        seen.add(path)
+        parent, _, name = path.rpartition("/")
+        if kind == "tree":
+            directories[path] = oid
+        elif kind == "blob" and mode in ("100644", "100755"):
+            blobs[path] = oid
+        encoded = name.encode()
+        order = encoded + (b"/" if kind == "tree" else b"")
+        body = cast(str, mode).lstrip("0").encode() + b" " + encoded + b"\0" + bytes.fromhex(oid)
+        entries.setdefault(parent, []).append((order, body, oid))
+    if not set(entries) <= set(directories):
+        return None
+    for directory, oid in directories.items():
+        body = b"".join(row[1] for row in sorted(entries.get(directory, ())))
+        exact = sha1(f"tree {len(body)}\0".encode() + body, usedforsecurity=False).hexdigest()
+        if exact != oid:
+            return None
+    return blobs
 
 
 def github_current_workflow_run(
