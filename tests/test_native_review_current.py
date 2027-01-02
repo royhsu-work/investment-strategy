@@ -67,11 +67,14 @@ class Host(NativeRepository):
                 rows.append({**default, "object": {**default["object"], "type": "commit"}})
             return [row for row in rows if str(row["ref"]).startswith(prefix)]
         if path.startswith("/branches?"):
-            return (
-                [{"name": "agent/candidate", "commit": {"sha": self.head}}]
-                if self.head is not None
-                else []
-            )
+            # The base representative service's single candidate ref comes
+            # from the same actual fixture state as its exact ref endpoint.
+            # Specialized fixtures can override the complete branch population.
+            if self.head is None:
+                return []
+            actual = self.read_native("/git/ref/heads/agent/candidate")
+            assert isinstance(actual, dict)
+            return [{"name": "agent/candidate", "commit": {"sha": actual["object"]["sha"]}}]
         if path == "":
             return {"full_name": REPO, "default_branch": "main"}
         if path == "/git/ref/heads/main":
