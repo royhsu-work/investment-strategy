@@ -10,6 +10,8 @@ from datetime import datetime
 from typing import Literal, Protocol, cast
 from urllib.parse import urlencode
 
+import yaml
+
 from investment_strategy.native_github_facts import (
     github_complete_job_inventory,
     github_current_workflow_run,
@@ -736,6 +738,116 @@ class CurrentStrictReader(Protocol):
     def read_text(self, path: str) -> str: ...
 
 
+# This is the producer's exact event partition, not a policy to prefer an older
+# PASS over a current applicable run. Retain ordinary interpretation for other
+# trusted definitions, including historical sources.
+_GATE_EVENT_GUARD = (
+    "github.event_name != 'push' || "
+    "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+)
+
+
+def current_gate_workflow_run(
+    reader: CurrentStrictReader,
+    inventory: Mapping[str, object],
+    *,
+    repository: str,
+    base: str,
+    head: str,
+    branch: str,
+    path: str,
+    job_name: str,
+) -> tuple[int, int, str] | None:
+    """Remove only positively observed no-execution duplicate producer events.
+
+    The complete inventory wins by existing ordering. A current applicable
+    pending, failed, missing, changed-definition or ambiguous run cannot be
+    displaced. The guarded push must have actually skipped its sole job.
+    """
+    current = github_current_workflow_run(inventory, head=head, branch=branch)
+    if current is None or current[2] != "push":
+        return current
+    try:
+        trusted = reader.read_source(base, path)
+        if reader.read_source(head, path) != trusted:
+            return current
+        workflow = _as_mapping(yaml.safe_load(trusted))
+        jobs = _as_mapping(workflow.get("jobs")) if workflow is not None else None
+        job = _as_mapping(jobs.get(job_name)) if jobs is not None else None
+        if (
+            jobs is None
+            or set(jobs) != {job_name}
+            or job is None
+            or job.get("if") != _GATE_EVENT_GUARD
+            or any(field in job for field in ("needs", "strategy", "uses"))
+        ):
+            return current
+        repo = reader.read_object("")
+        default = repo.get("default_branch")
+        if repo.get("full_name") != repository or not _valid_branch(default) or default == branch:
+            return current
+        rows = inventory["workflow_runs"]
+        if not isinstance(rows, list):  # already qualified by the native owner
+            return current
+        remaining = list(rows)
+        while current is not None and current[2] == "push":
+            run_id, attempt, _ = current
+            detail = reader.read_object(f"/actions/runs/{run_id}/attempts/{attempt}")
+            if (
+                type(detail.get("id")) is not int
+                or detail.get("id") != run_id
+                or type(detail.get("run_attempt")) is not int
+                or detail.get("run_attempt") != attempt
+                or detail.get("event") != "push"
+                or detail.get("path") != path
+                or detail.get("head_sha") != head
+                or detail.get("head_branch") != branch
+                or detail.get("status") != "completed"
+                or detail.get("conclusion") not in ("success", "skipped")
+                or any(
+                    not isinstance(detail.get(field), Mapping)
+                    or cast(Mapping[str, object], detail[field]).get("full_name") != repository
+                    for field in ("repository", "head_repository")
+                )
+            ):
+                return current
+            observed = reader.read_object(f"/actions/runs/{run_id}/attempts/{attempt}/jobs")
+            native_jobs = observed.get("jobs")
+            if (
+                type(observed.get("total_count")) is not int
+                or observed.get("total_count") != 1
+                or not isinstance(native_jobs, list)
+                or len(native_jobs) != 1
+            ):
+                return current
+            native = _as_mapping(native_jobs[0])
+            if (
+                native is None
+                or type(native.get("id")) is not int
+                or cast(int, native["id"]) <= 0
+                or type(native.get("run_id")) is not int
+                or native.get("run_id") != run_id
+                or type(native.get("run_attempt")) is not int
+                or native.get("run_attempt") != attempt
+                or native.get("head_sha") != head
+                or native.get("name") != job_name
+                or native.get("status") != "completed"
+                or native.get("conclusion") != "skipped"
+                or native.get("steps") != []
+            ):
+                return current
+            remaining = [row for row in remaining if row.get("id") != run_id]
+            current = github_current_workflow_run(
+                {"total_count": len(remaining), "workflow_runs": remaining},
+                head=head,
+                branch=branch,
+            )
+        return current
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        # An unavailable producer/skip observation never licenses older evidence.
+        return current
+
+
 STRICT_GATE_INPUTS = (
     ".github/workflows/openspec-validate.yml",
     ".github/openspec-version",
@@ -791,7 +903,16 @@ def current_native_strict_attempt(
                 "/actions/workflows/openspec-validate.yml/runs?"
                 + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
             )
-            run = github_current_workflow_run(rows, head=head, branch=branch)
+            run = current_gate_workflow_run(
+                reader,
+                rows,
+                repository=repository,
+                base=base,
+                head=head,
+                branch=branch,
+                path=path,
+                job_name="validate",
+            )
             if run is None:
                 return None
             run_id, attempt, event = run

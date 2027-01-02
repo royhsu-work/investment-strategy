@@ -13,7 +13,6 @@ from urllib.parse import urlencode
 
 from investment_strategy.native_github_facts import (
     github_comment_has_app_provenance,
-    github_current_workflow_run,
 )
 from investment_strategy.scheduled_agent_archive_freshness import archive_tree_blobs
 from investment_strategy.scheduled_agent_validation_resource import (
@@ -23,6 +22,7 @@ from investment_strategy.scheduled_agent_validation_resource import (
     NativeQualityJobTiming,
     NativeValidationDiagnostic,
     _task_marker_update_is_checkbox_only,
+    current_gate_workflow_run,
     current_native_strict_attempt,
     historical_job_precedes,
     read_native_quality_attempt,
@@ -901,7 +901,16 @@ def current_quality_attempt(
                 "/actions/workflows/quality.yml/runs?"
                 + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
             )
-            run = github_current_workflow_run(inventory, head=head, branch=branch)
+            run = current_gate_workflow_run(
+                reader,
+                inventory,
+                repository=reader.repository,
+                base=base,
+                head=head,
+                branch=branch,
+                path=path,
+                job_name="quality",
+            )
             if run is None:
                 return None
             run_id, run_attempt, event = run

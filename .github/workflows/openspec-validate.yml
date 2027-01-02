@@ -50,6 +50,7 @@ permissions:
 
 jobs:
   validate:
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     env:
       VALIDATION_TARGET_SHA: ${{ inputs.target_revision || github.event.pull_request.head.sha || github.sha }}
