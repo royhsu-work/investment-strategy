@@ -373,7 +373,7 @@ def test_writer_consumes_current_comments_without_reconstructing_gate_log() -> N
         "PASS",
     )
     strict_log = host.root + "/actions/jobs/91/logs"
-    strict_run = host.root + "/actions/runs/90/attempts/1"
+    strict_run = host.root + "/actions/runs?"
     outcomes: list[str] = []
 
     def perform(wake: WakeResult, writer: NativeWorkWriter) -> None:
@@ -398,7 +398,7 @@ def test_writer_consumes_current_comments_without_reconstructing_gate_log() -> N
     assert outcomes == ["observed"] and len(host.calls) == 1
     assert host.native_reads.count(strict_log) == 1
     # The applicable run is freshly observed; prior log is not routing authority.
-    assert host.native_reads.count(strict_run) >= 2
+    assert sum(url.startswith(strict_run) for url in host.native_reads) >= 2
 
 
 def test_host_and_reader_consume_one_current_comment_observation() -> None:

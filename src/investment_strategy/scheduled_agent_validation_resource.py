@@ -326,6 +326,7 @@ def read_native_quality_attempt(
     log_read: Callable[[str, str, int], str],
     observe_terminal_job: Callable[[NativeQualityJobTiming], None] | None = None,
     proofs: ExactGateProofs | None = None,
+    observed_run: Mapping[str, object] | None = None,
 ) -> NativeQualityAttempt:
     """Read an exact ordinary attempt without conflating no verdict and missing evidence.
 
@@ -350,7 +351,13 @@ def read_native_quality_attempt(
         return unknown
     workflow_path = ".github/workflows/quality.yml"
     try:
-        run = _as_mapping(read(repository, token, f"actions/runs/{run_id}/attempts/{run_attempt}"))
+        run = (
+            observed_run
+            if observed_run is not None
+            else _as_mapping(
+                read(repository, token, f"actions/runs/{run_id}/attempts/{run_attempt}")
+            )
+        )
         if run is None:
             return unknown
         run_repo = _as_mapping(run.get("repository"))
@@ -736,6 +743,97 @@ class CurrentStrictReader(Protocol):
     def read_text(self, path: str) -> str: ...
 
 
+@dataclass(frozen=True)
+class CurrentGateInventory:
+    """One complete current exact-head native inventory for both existing gate owners.
+
+    Rows already contain the current attempt detail. Historical attempts still need
+    their own exact attempt observation. Unknown or incomplete is not absence.
+    """
+
+    repository: str
+    head: str
+    branch: str
+    rows: tuple[Mapping[str, object], ...] | None
+
+    def current(self, path: str) -> Mapping[str, object] | None:
+        if self.rows is None:
+            return None
+        matches = [row for row in self.rows if row.get("path") == path]
+        run = github_current_workflow_run(
+            {"total_count": len(matches), "workflow_runs": matches},
+            head=self.head,
+            branch=self.branch,
+        )
+        if run is None:
+            return None
+        return next(row for row in matches if row["id"] == run[0])
+
+
+def current_gate_inventory(
+    reader: CurrentStrictReader,
+    *,
+    repository: str,
+    head: str,
+    branch: str,
+) -> CurrentGateInventory:
+    """Read a complete bounded filtered native run inventory; never save a mutable verdict."""
+    missing = CurrentGateInventory(repository, head, branch, None)
+    rows: list[Mapping[str, object]] = []
+    seen: set[int] = set()
+    total: int | None = None
+    for page in range(1, 11):
+        try:
+            observed = reader.read_object(
+                "/actions/runs?"
+                + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": page})
+            )
+        except (ValueError, OSError):
+            return missing
+        count, raw = observed.get("total_count"), observed.get("workflow_runs")
+        if (
+            type(count) is not int
+            or count < 0
+            or count > 1000
+            or not isinstance(raw, list)
+            or len(raw) > 100
+        ):
+            return missing
+        if total is None:
+            total = count
+        if count != total or len(rows) + len(raw) > total:
+            return missing
+        for row in raw:
+            if not isinstance(row, Mapping):
+                return missing
+            run = row.get("id")
+            attempt = row.get("run_attempt")
+            if (
+                type(run) is not int
+                or run <= 0
+                or run in seen
+                or type(attempt) is not int
+                or attempt <= 0
+                or row.get("head_sha") != head
+                or row.get("head_branch") != branch
+                or not isinstance(row.get("path"), str)
+                or not row["path"]
+                or any(
+                    not isinstance(row.get(field), Mapping)
+                    or cast(Mapping[str, object], row[field]).get("full_name") != repository
+                    for field in ("repository", "head_repository")
+                )
+            ):
+                return missing
+            seen.add(run)
+            rows.append(row)
+        if len(rows) == total:
+            return CurrentGateInventory(repository, head, branch, tuple(rows))
+        if len(raw) != 100:
+            return missing
+    return missing
+
+
 STRICT_GATE_INPUTS = (
     ".github/workflows/openspec-validate.yml",
     ".github/openspec-version",
@@ -782,25 +880,35 @@ def current_native_strict_attempt(
     branch: str,
     historical: tuple[HistoricalGateAttempt, str] | None = None,
     proofs: ExactGateProofs | None = None,
+    inventory: CurrentGateInventory | None = None,
 ) -> Literal[True] | NativeValidationDiagnostic | None:
     """Read the exact native Strict attempt, current or independently approved historical."""
     path = ".github/workflows/openspec-validate.yml"
     try:
         if historical is None:
-            rows = reader.read_object(
-                "/actions/workflows/openspec-validate.yml/runs?"
-                + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
+            inventory = inventory or current_gate_inventory(
+                reader, repository=repository, head=head, branch=branch
             )
-            run = github_current_workflow_run(rows, head=head, branch=branch)
-            if run is None:
+            if (inventory.repository, inventory.head, inventory.branch) != (
+                repository,
+                head,
+                branch,
+            ):
                 return None
-            run_id, attempt, event = run
+            detail = inventory.current(path)
+            if detail is None:
+                return None
+            run_id, attempt, event = (
+                cast(int, detail["id"]),
+                cast(int, detail["run_attempt"]),
+                cast(str, detail["event"]),
+            )
         else:
             original, _ = historical
             if not original.valid_for(head):
                 return None
             run_id, attempt, event = original.run_id, original.run_attempt, original.event
-        detail = reader.read_object(f"/actions/runs/{run_id}/attempts/{attempt}")
+            detail = reader.read_object(f"/actions/runs/{run_id}/attempts/{attempt}")
         if (
             detail.get("id") != run_id
             or detail.get("run_attempt") != attempt
@@ -825,11 +933,11 @@ def current_native_strict_attempt(
             for source in STRICT_GATE_INPUTS
         ):
             return None
-        inventory = reader.read_object(
+        job_inventory = reader.read_object(
             f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"
         )
-        jobs = inventory.get("jobs")
-        if not isinstance(jobs, list) or inventory.get("total_count") != 1 or len(jobs) != 1:
+        jobs = job_inventory.get("jobs")
+        if not isinstance(jobs, list) or job_inventory.get("total_count") != 1 or len(jobs) != 1:
             return None
         job = jobs[0]
         if (

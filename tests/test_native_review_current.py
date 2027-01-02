@@ -121,6 +121,25 @@ class Host(NativeRepository):
                 }
             if path == "/git/trees/" + value["tree"] + "?recursive=1":
                 return {"sha": value["tree"], "truncated": False, "tree": value["rows"]}
+        if path.startswith("/actions/runs?"):
+            # Native repository run listing has the exact current attempt metadata
+            # previously exercised at the filtered workflow/attempt endpoints.
+            rows = []
+            total = 0
+            for workflow in ("openspec-validate", "quality"):
+                result = self.read_native(f"/actions/workflows/{workflow}.yml/runs?")
+                assert isinstance(result, dict)
+                total += result["total_count"]
+                for row in result["workflow_runs"]:
+                    try:
+                        detail = self.read_native(
+                            f"/actions/runs/{row['id']}/attempts/{row['run_attempt']}"
+                        )
+                    except (ValueError, KeyError):
+                        detail = {}
+                    assert isinstance(detail, dict)
+                    rows.append({**detail, **row, "path": f".github/workflows/{workflow}.yml"})
+            return {"total_count": total, "workflow_runs": rows}
         if path.startswith("/actions/workflows/"):
             run = 90 if "openspec-validate" in path else 100
             return {

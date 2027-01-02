@@ -9,20 +9,20 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from hashlib import sha1, sha256
 from typing import TYPE_CHECKING, Literal, cast
-from urllib.parse import urlencode
 
 from investment_strategy.native_github_facts import (
     github_comment_has_app_provenance,
-    github_current_workflow_run,
 )
 from investment_strategy.scheduled_agent_archive_freshness import archive_tree_blobs
 from investment_strategy.scheduled_agent_validation_resource import (
     STRICT_GATE_INPUTS,
+    CurrentGateInventory,
     HistoricalGateAttempt,
     NativeQualityAttempt,
     NativeQualityJobTiming,
     NativeValidationDiagnostic,
     _task_marker_update_is_checkbox_only,
+    current_gate_inventory,
     current_native_strict_attempt,
     historical_job_precedes,
     read_native_quality_attempt,
@@ -748,6 +748,11 @@ def current_reviews(
         ):
             return replace(facts, independent_review_pass=False, exact_checks_pass=None)
         original = approval, prior[0]
+    gate_inventory = (
+        current_gate_inventory(reader, repository=reader.repository, head=head, branch=branch)
+        if original is None
+        else None
+    )
     strict_attempt = current_native_strict_attempt(
         reader,
         repository=reader.repository,
@@ -756,6 +761,7 @@ def current_reviews(
         branch=branch,
         historical=(original[0].strict, original[1]) if original is not None else None,
         proofs=reader.gate_proofs,
+        inventory=gate_inventory,
     )
 
     strict = False if isinstance(strict_attempt, NativeValidationDiagnostic) else strict_attempt
@@ -816,6 +822,7 @@ def current_reviews(
         head=head,
         branch=branch,
         historical=(original[0].quality, original[1]) if original is not None else None,
+        inventory=gate_inventory,
     )
     if quality_attempt is not None:
         facts = replace(facts, validation_diagnostics=(quality_attempt,))
@@ -889,6 +896,7 @@ def current_quality_attempt(
     head: str,
     branch: str,
     historical: tuple[HistoricalGateAttempt, str] | None = None,
+    inventory: CurrentGateInventory | None = None,
 ) -> NativeQualityAttempt | None:
     """Use the mature native attempt owner, preserving source-bound evidence for TDD."""
     path = ".github/workflows/quality.yml"
@@ -897,20 +905,30 @@ def current_quality_attempt(
             trusted = reader.read_source(base, path)
             if reader.read_source(head, path) != trusted:
                 return None
-            inventory = reader.read_object(
-                "/actions/workflows/quality.yml/runs?"
-                + urlencode({"head_sha": head, "branch": branch, "per_page": 100, "page": 1})
+            inventory = inventory or current_gate_inventory(
+                reader, repository=reader.repository, head=head, branch=branch
             )
-            run = github_current_workflow_run(inventory, head=head, branch=branch)
-            if run is None:
+            if (inventory.repository, inventory.head, inventory.branch) != (
+                reader.repository,
+                head,
+                branch,
+            ):
                 return None
-            run_id, run_attempt, event = run
+            observed = inventory.current(path)
+            if observed is None:
+                return None
+            run_id, run_attempt, event = (
+                cast(int, observed["id"]),
+                cast(int, observed["run_attempt"]),
+                cast(str, observed["event"]),
+            )
         else:
             original, _ = historical
             if not original.valid_for(head):
                 return None
             trusted = reader.read_source(original.definition_revision, path)
             run_id, run_attempt, event = original.run_id, original.run_attempt, original.event
+            observed = None
         timing: list[NativeQualityJobTiming] = []
         result = read_native_quality_attempt(
             reader.repository,
@@ -925,6 +943,7 @@ def current_quality_attempt(
             log_read=lambda _repo, _token, job: reader.read_text(f"/actions/jobs/{job}/logs"),
             observe_terminal_job=timing.append if historical is not None else None,
             proofs=reader.gate_proofs,
+            observed_run=observed,
         )
         if historical is not None and (
             result.job_id != historical[0].job_id
